@@ -19,6 +19,15 @@
   margin-bottom: var(--s1u);
 }
 
+.naraApprovalsLive {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .naraApprovalsTop {
   display: flex;
   flex-direction: column;
@@ -66,6 +75,13 @@
   color: var(--fg2);
   background: var(--s2);
   border-radius: var(--r-button);
+}
+
+.phone .naraApprovalsDock .naraApprovalsToggle {
+  min-height: var(--hit, 44px);
+  min-width: var(--hit, 44px);
+  padding-inline: var(--s2_5u);
+  justify-content: center;
 }
 
 .naraApprovalsDock .naraApprovalsToggle:hover:not(:disabled) {
@@ -173,26 +189,6 @@
   color: var(--ink);
 }
 
-.naraApprovalsEmpty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--s1u);
-  padding: var(--s3u) var(--s2u);
-  text-align: center;
-  color: var(--fg2);
-}
-
-.naraApprovalsEmpty b {
-  font-size: var(--t3);
-  color: var(--fg);
-}
-
-.naraApprovalsEmpty small {
-  font-size: var(--t2);
-  color: var(--fg3);
-}
-
 @media (min-height: 441px) {
   .chat:has(> .naraApprovalsDock) > .compose {
     padding-top: var(--s2u);
@@ -202,7 +198,7 @@
 
 @media (max-height: 440px) {
   .naraApprovalsDock {
-    padding: var(--s1_5u) var(--s2u);
+    padding: var(--s1u) var(--s2u);
     gap: var(--s1u);
     margin-top: var(--s1u);
   }
@@ -216,57 +212,28 @@
     padding: var(--s1_5u) var(--s2u);
   }
 
-  .phoneMain:has(> .naraApprovalsDock .naraApprovalCard) .historyWrap .activityRow,
-  .phoneMain:has(> .naraApprovalsDock .naraApprovalCard) .historyWrap .readPosition {
+  .phoneMain[data-approvals-mode="1"] .historyWrap .activityRow,
+  .phoneMain[data-approvals-mode="1"] .historyWrap .readPosition {
     display: none;
   }
 
-  .phoneMain:has(> .naraApprovalsDock .naraApprovalCard) .historyHead {
+  .phoneMain[data-approvals-mode="1"] .historyHead {
     min-height: 28px;
     padding-block: 0;
   }
-}
 
-@media (max-height: 340px) {
-  .phoneMain:has(> .naraApprovalsDock[data-collapsed="false"] .naraApprovalCard) .historyHead {
-    display: none;
+  .phoneMain[data-approvals-mode="1"] .historyLog article {
+    padding-block: var(--s1_5u);
+  }
+
+  .phoneMain[data-approvals-mode="1"] .historyLog .mine {
+    margin-bottom: var(--s2u);
+    padding-block: var(--s1_5u);
   }
 }
 
-@media (max-height: 260px) {
-  .phone .phoneMain:has(> .naraApprovalsDock[data-collapsed="false"] .naraApprovalCard) > .phonetabs {
-    display: none;
-  }
-
-  .phone .phoneMain:has(> .naraApprovalsDock[data-collapsed="false"] .naraApprovalCard) > .phoneheader {
-    min-height: 40px;
-    height: 40px;
-  }
-
-  .phone .phoneMain:has(> .naraApprovalsDock[data-collapsed="false"] .naraApprovalCard) > .phoneheader button {
-    min-height: 40px;
-  }
-
-  .phone .phoneMain:has(> .naraApprovalsDock) > .inputChip {
-    margin-block: var(--s0_5u);
-    padding-block: 0;
-    min-height: 24px;
-  }
-
-  .phone .phoneMain:has(> .naraApprovalsDock) > .inputChip button {
-    min-height: 24px;
-    height: 24px;
-  }
-
-  .phone .phoneMain:has(> .naraApprovalsDock) > .phonewrite {
-    margin-block: var(--s0_5u) var(--s1u);
-    padding-block: var(--s0_5u);
-  }
-
+@media (max-height: 360px) {
   .naraApprovalsDock {
-    padding: var(--s1u) var(--s1_5u);
-    gap: var(--s0_5u);
-    margin-top: var(--s0_5u);
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: thin;
@@ -277,17 +244,61 @@
     overflow: visible;
     flex: none;
   }
+}
+
+@media (max-height: 340px) {
+  .phoneMain[data-approvals-mode="1"] .historyHead {
+    display: none;
+  }
+}
+
+@media (max-height: 260px) {
+  .phone .phoneMain[data-approvals-mode="1"] > .phoneheader {
+    min-height: 40px;
+    height: 40px;
+  }
+
+  .phone .phoneMain[data-approvals-mode="1"] > .phoneheader button {
+    min-height: 40px;
+  }
+
+  .phone .phoneMain[data-approvals-mode="1"]:has(> .naraApprovalsDock) > .phonetabs {
+    display: none;
+  }
+
+  .phone .phoneMain[data-approvals-mode="1"] > .inputChip {
+    margin-block: 0;
+    padding-block: 0;
+    min-height: 24px;
+  }
+
+  .phone .phoneMain[data-approvals-mode="1"] > .inputChip button {
+    min-height: 24px;
+    height: 24px;
+  }
+
+  .phone .phoneMain[data-approvals-mode="1"] > .phonewrite {
+    margin-block: var(--s0_5u) var(--s1u);
+    padding-block: var(--s0_5u);
+  }
+
+  .phoneMain[data-approvals-mode="1"] .historyLog article {
+    padding-block: var(--s0_5u);
+  }
+
+  .phoneMain[data-approvals-mode="1"] .historyLog .mine {
+    margin-bottom: var(--s1u);
+    padding-block: var(--s1u);
+  }
+
+  .naraApprovalsDock {
+    padding: var(--s1u) var(--s1_5u);
+    gap: var(--s0_5u);
+    margin-top: var(--s0_5u);
+  }
 
   .naraApprovalsDock .naraApprovalsTop {
     gap: var(--s0_5u);
-  }
-
-  .naraApprovalsDock .naraApprovalsHead {
-    min-height: 24px;
-  }
-
-  .naraApprovalsDock .naraApprovalsToggle {
-    min-height: 24px;
   }
 
   .naraApprovalsDock .naraApprovalCard {

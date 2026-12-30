@@ -57,6 +57,7 @@
   let countEl = null;
   let toggleEl = null;
   let statusEl = null;
+  let liveEl = null;
   let scrollEl = null;
   let headingEl = null;
   let observedPane = null;
@@ -64,8 +65,12 @@
   let resizeObserver = null;
   let initialConversationKey = null;
   let pendingFocus = null;
+  let pendingSendCheck = null;
+  let lastMineCount = 0;
   const heldKeys = new Set();
   let repeatBlocked = false;
+
+  const isSmallScreen = () => window.innerHeight <= 520 || window.innerWidth < 600;
 
   const outerVerticalHeight = el => {
     if (!el) return 0;
@@ -73,6 +78,8 @@
     if (cs.display === "none") return 0;
     return el.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
   };
+
+  const countMineMessages = () => document.querySelectorAll(".historyLog .mine, .scroll .mine").length;
 
   const getConversationKey = pane => {
     if (pane.classList.contains("phoneMain")) {
@@ -140,8 +147,29 @@
     dockEl.style.setProperty("--nara-thread-pane-h", `${paneH}px`);
   };
 
-  const unmountDock = () => {
+  const ensureLiveRegion = pane => {
+    if (!liveEl) {
+      liveEl = document.createElement("span");
+      liveEl.className = "naraApprovalsLive";
+      liveEl.setAttribute("role", "status");
+      liveEl.setAttribute("aria-live", "polite");
+      liveEl.dataset.testid = "thread-approvals-live";
+    }
+    if (pane && liveEl.parentElement !== pane) {
+      pane.append(liveEl);
+    }
+  };
+
+  const announce = text => {
+    if (!liveEl) return;
+    liveEl.textContent = text;
+  };
+
+  const unmountDock = clearMode => {
     if (dockEl && dockEl.parentElement) dockEl.remove();
+    if (clearMode && observedPane) {
+      delete observedPane.dataset.approvalsMode;
+    }
     if (resizeObserver) {
       resizeObserver.disconnect();
       observedChrome.clear();
@@ -150,19 +178,24 @@
   };
 
   const restoreFocus = () => {
-    if (!pendingFocus || !dockEl || !scrollEl) return;
+    if (!pendingFocus) return;
     const { index, action } = pendingFocus;
     pendingFocus = null;
-    const cards = scrollEl.querySelectorAll(".naraApprovalCard");
-    if (cards.length) {
-      const targetCard = cards[Math.min(index, cards.length - 1)];
-      const targetBtn = targetCard.querySelector(`button[data-action="${action}"]`) || targetCard.querySelector("button");
-      if (targetBtn) {
-        targetBtn.focus({ preventScroll: true });
-        return;
+    if (items.length && scrollEl) {
+      const cards = scrollEl.querySelectorAll(".naraApprovalCard");
+      if (cards.length) {
+        const targetCard = cards[Math.min(index, cards.length - 1)];
+        const targetBtn = targetCard.querySelector(`button[data-action="${action}"]`) || targetCard.querySelector("button");
+        if (targetBtn) {
+          targetBtn.focus({ preventScroll: true });
+          return;
+        }
       }
+      if (headingEl) headingEl.focus({ preventScroll: true });
+      return;
     }
-    if (headingEl) headingEl.focus({ preventScroll: true });
+    const composerInput = document.querySelector("[data-part=\"input\"] textarea");
+    if (composerInput) composerInput.focus({ preventScroll: true });
   };
 
   const ensureDockScaffold = () => {
@@ -199,8 +232,6 @@
 
     statusEl = document.createElement("small");
     statusEl.className = "naraApprovalsStatus";
-    statusEl.setAttribute("role", "status");
-    statusEl.setAttribute("aria-live", "polite");
     statusEl.hidden = true;
 
     top.append(head, statusEl);
@@ -230,6 +261,11 @@
 
   const renderDock = () => {
     ensureDockScaffold();
+    if (!items.length) {
+      unmountDock(false);
+      restoreFocus();
+      return;
+    }
     const savedScroll = scrollEl.scrollTop;
     dockEl.dataset.count = String(items.length);
     dockEl.dataset.initialCount = String(initialCount);
@@ -237,7 +273,6 @@
     countEl.textContent = `${items.length}건`;
     toggleEl.textContent = collapsed ? "펼치기" : "접기";
     toggleEl.setAttribute("aria-expanded", String(!collapsed));
-    toggleEl.hidden = items.length === 0;
 
     if (statusText) {
       statusEl.hidden = false;
@@ -248,59 +283,48 @@
     }
 
     const frag = document.createDocumentFragment();
-    if (items.length) {
-      const list = document.createElement("div");
-      list.className = "naraApprovalsList";
-      items.forEach((item, index) => {
-        const card = document.createElement("section");
-        card.className = "inputProof naraApprovalCard";
-        card.dataset.part = "ask";
-        card.dataset.approvalId = item.id;
-        card.setAttribute("aria-label", item.title);
+    const list = document.createElement("div");
+    list.className = "naraApprovalsList";
+    items.forEach((item, index) => {
+      const card = document.createElement("section");
+      card.className = "inputProof naraApprovalCard";
+      card.dataset.part = "ask";
+      card.dataset.approvalId = item.id;
+      card.setAttribute("aria-label", item.title);
 
-        const top = document.createElement("div");
-        top.className = "between";
-        const title = document.createElement("b");
-        title.className = "naraApprovalTitle";
-        title.textContent = item.title;
-        const meta = document.createElement("span");
-        meta.className = "naraApprovalMeta";
-        meta.textContent = item.meta;
-        top.append(title, meta);
+      const top = document.createElement("div");
+      top.className = "between";
+      const title = document.createElement("b");
+      title.className = "naraApprovalTitle";
+      title.textContent = item.title;
+      const meta = document.createElement("span");
+      meta.className = "naraApprovalMeta";
+      meta.textContent = item.meta;
+      top.append(title, meta);
 
-        const reason = document.createElement("p");
-        reason.className = "naraApprovalReason";
-        reason.textContent = item.reason;
+      const reason = document.createElement("p");
+      reason.className = "naraApprovalReason";
+      reason.textContent = item.reason;
 
-        const actions = document.createElement("div");
-        actions.className = "proofActions";
-        const deny = document.createElement("button");
-        deny.type = "button";
-        deny.textContent = "거절";
-        deny.dataset.action = "deny";
-        deny.addEventListener("click", event => decide(item, index, "deny", "거절함", event));
-        const approve = document.createElement("button");
-        approve.type = "button";
-        approve.className = "primary";
-        approve.textContent = "승인";
-        approve.dataset.action = "approve";
-        approve.addEventListener("click", event => decide(item, index, "approve", "승인함", event));
-        actions.append(deny, approve);
+      const actions = document.createElement("div");
+      actions.className = "proofActions";
+      const deny = document.createElement("button");
+      deny.type = "button";
+      deny.textContent = "거절";
+      deny.dataset.action = "deny";
+      deny.addEventListener("click", event => decide(item, index, "deny", "거절함", event));
+      const approve = document.createElement("button");
+      approve.type = "button";
+      approve.className = "primary";
+      approve.textContent = "승인";
+      approve.dataset.action = "approve";
+      approve.addEventListener("click", event => decide(item, index, "approve", "승인함", event));
+      actions.append(deny, approve);
 
-        card.append(top, reason, actions);
-        list.append(card);
-      });
-      frag.append(list);
-    } else {
-      const empty = document.createElement("div");
-      empty.className = "naraApprovalsEmpty";
-      const bold = document.createElement("b");
-      bold.textContent = "모두 확인했어요";
-      const small = document.createElement("small");
-      small.textContent = "새 요청이 오면 여기에 표시돼요.";
-      empty.append(bold, small);
-      frag.append(empty);
-    }
+      card.append(top, reason, actions);
+      list.append(card);
+    });
+    frag.append(list);
 
     scrollEl.replaceChildren(frag);
     scrollEl.scrollTop = savedScroll;
@@ -311,10 +335,27 @@
     if (event && event.detail === 0 && repeatBlocked) return;
     pendingFocus = { index, action };
     items = items.filter(entry => entry.id !== item.id);
-    if (items.length === 0) collapsed = false;
-    statusText = `${item.title} · ${outcome}`;
+    statusText = items.length
+      ? `${item.title} · ${outcome}`
+      : `${item.title} · ${outcome} · 모든 요청을 처리했어요.`;
+    announce(statusText);
     renderDock();
     updatePhonePaneHeight();
+  };
+
+  const scheduleCollapseOnSend = () => {
+    if (!items.length || collapsed || !isSmallScreen()) return;
+    const before = countMineMessages();
+    if (pendingSendCheck) cancelAnimationFrame(pendingSendCheck);
+    pendingSendCheck = requestAnimationFrame(() => {
+      pendingSendCheck = null;
+      const after = countMineMessages();
+      if (after > before && items.length && !collapsed && isSmallScreen()) {
+        collapsed = true;
+        renderDock();
+        updatePhonePaneHeight();
+      }
+    });
   };
 
   const ensureMounted = () => {
@@ -322,7 +363,7 @@
     const phoneComposer = document.querySelector(".phoneMain > .phonewrite");
     const anchor = desktopComposer || phoneComposer;
     if (!anchor || !anchor.parentElement) {
-      unmountDock();
+      unmountDock(true);
       return;
     }
     const pane = anchor.parentElement;
@@ -333,11 +374,26 @@
       } else if (conversationKey !== initialConversationKey) {
         const sameShell = conversationKey.split(":")[0] === initialConversationKey.split(":")[0];
         if (sameShell) {
-          unmountDock();
+          unmountDock(true);
           return;
         }
         initialConversationKey = conversationKey;
       }
+    }
+
+    pane.dataset.approvalsMode = "1";
+    ensureLiveRegion(pane);
+
+    const mineNow = countMineMessages();
+    if (mineNow > lastMineCount && items.length && !collapsed && isSmallScreen()) {
+      collapsed = true;
+      renderDock();
+    }
+    lastMineCount = mineNow;
+
+    if (!items.length) {
+      if (dockEl && dockEl.parentElement) dockEl.remove();
+      return;
     }
 
     let beforeNode = anchor;
@@ -370,6 +426,7 @@
     if (params.get("approvalsView") !== "1") return;
     initialCount = params.get("approvals") === "1" ? 1 : 4;
     items = sampleItems.slice(0, initialCount);
+    lastMineCount = countMineMessages();
     window.addEventListener("keyup", event => {
       heldKeys.delete(event.key);
       if (!heldKeys.size) repeatBlocked = false;
@@ -378,6 +435,23 @@
       heldKeys.clear();
       repeatBlocked = false;
     });
+    document.addEventListener("click", event => {
+      const target = event.target instanceof Element ? event.target.closest("[data-part=\"input\"] button") : null;
+      if (!target || target.disabled) return;
+      const composer = target.closest("[data-part=\"input\"]");
+      const label = target.getAttribute("aria-label") || "";
+      if (label === "보내기" || label === "메시지 보내기" || target.classList.contains("send")) {
+        const ta = composer ? composer.querySelector("textarea") : null;
+        const hasChip = Boolean(document.querySelector(".inputChip"));
+        if ((ta && ta.value.trim()) || hasChip) scheduleCollapseOnSend();
+      }
+    }, true);
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+      const ta = event.target instanceof HTMLTextAreaElement ? event.target : null;
+      if (!ta || !ta.closest("[data-part=\"input\"]") || !ta.value.trim()) return;
+      scheduleCollapseOnSend();
+    }, true);
     ensureMounted();
     const observer = new MutationObserver(() => ensureMounted());
     observer.observe(document.body, { childList: true, subtree: true });

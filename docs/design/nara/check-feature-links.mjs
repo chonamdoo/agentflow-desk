@@ -168,17 +168,23 @@ try {
       }
       assert.equal(m.btnInDock, true, label);
       assert.equal(m.btnHit, true, label);
-      await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => { d._statusRef = d.querySelector(".naraApprovalsStatus"); });
+      await frame.locator("[data-testid=thread-approvals-live]").evaluate(el => { el._liveRef = el; });
       await frame.locator("[data-testid=thread-approvals-dock] .naraApprovalCard").last().locator("button[data-action=approve]").click();
       await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       assert.equal(await frame.locator(".naraApprovalCard").count(), count - 1, label);
-      assert.match(await frame.locator(".naraApprovalsStatus").innerText(), /승인함/, label);
-      assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => d._statusRef === d.querySelector(".naraApprovalsStatus")), true, `${label} live node identity`);
+      assert.match(await frame.locator("[data-testid=thread-approvals-live]").innerText(), /승인함/, label);
+      assert.equal(await frame.locator("[data-testid=thread-approvals-live]").evaluate(el => el._liveRef === el), true, `${label} live node identity`);
+      if (count - 1 === 0) {
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} empty dock removed`);
+        assert.match(await frame.locator("[data-testid=thread-approvals-live]").innerText(), /모든 요청을 처리했어요/, label);
+      } else {
+        assert.match(await frame.locator(".naraApprovalsStatus").innerText(), /승인함/, label);
+      }
       assert.equal(await frame.locator("[data-part=input] textarea").inputValue(), draftText, label);
       const focusOk = await frame.locator("body").evaluate((_, remaining) => {
         const active = document.activeElement;
         if (remaining > 0) return Boolean(active && active.matches(".naraApprovalCard button[data-action=approve]"));
-        return Boolean(active && active.matches(".naraApprovalsHead h3"));
+        return Boolean(active && active.matches("[data-part=input] textarea"));
       }, count - 1);
       assert.equal(focusOk, true, `${label} focus`);
       if (platform === "phone" && size === "400x380" && count === 4 && theme === "dark" && device === "web") {
@@ -245,17 +251,79 @@ try {
       });
       assert.deepEqual(res, { afterHold: 3, afterFresh: 2 }, label);
     }
-    for (const sz of ["400x380", "320x320", "667x200"]) {
-      for (const th of themes) {
-        const url = new URL(target);
-        url.search = new URLSearchParams({ platform: "phone", device: "web", layout: "b", screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
-        await index.goto(url.href);
-        const frame = index.frameLocator("iframe");
-        await frame.locator("[data-part=input] textarea").fill("우선순위가 궁금합니다.\n예약도 유지해 주세요.");
-        await frame.locator("[data-part=input] button[aria-label=보내기]").click();
-        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-        const histH = await frame.locator(".historyLog").evaluate(el => el.clientHeight);
-        assert.ok(histH > 0, `sent-visible ${sz} ${th} histH=${histH}`);
+    const measureMobileText = frame => frame.locator("body").evaluate(() => {
+      const pm = document.querySelector(".phoneMain");
+      const hdr = pm.querySelector(":scope > .phoneheader");
+      const tabs = pm.querySelector(":scope > .phonetabs");
+      const comp = document.querySelector("[data-part=input]");
+      const dock = document.querySelector("[data-testid=thread-approvals-dock]");
+      const toggle = dock?.querySelector("[data-action=toggle]");
+      const hl = document.querySelector(".historyLog");
+      const lastMine = [...document.querySelectorAll(".historyLog .mine")].at(-1);
+      let textVisiblePx = 0;
+      if (lastMine && hl) {
+        const hlR = hl.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(lastMine);
+        const tR = range.getBoundingClientRect();
+        textVisiblePx = Math.max(0, Math.min(tR.bottom, hlR.bottom) - Math.max(tR.top, hlR.top));
+      }
+      const vis = el => Boolean(el && getComputedStyle(el).display !== "none");
+      return {
+        innerH: innerHeight,
+        textVisiblePx,
+        dockPresent: Boolean(dock),
+        collapsed: dock?.dataset?.collapsed ?? null,
+        toggleH: toggle ? toggle.getBoundingClientRect().height : 0,
+        hdrVis: vis(hdr),
+        tabsVis: vis(tabs),
+        tabsClipped: Boolean(vis(tabs) && tabs.getBoundingClientRect().bottom > innerHeight + 1),
+        compBottom: comp.getBoundingClientRect().bottom,
+      };
+    });
+    for (const [platform, device, layout] of [
+      ["phone", "web", "b"],
+      ["phone", null, "a"],
+      ["phone", null, "b"],
+    ]) {
+      const minHit = layout === "b" && !device ? 44 : 48;
+      for (const sz of ["400x380", "320x320", "280x280", "667x200"]) {
+        for (const th of themes) {
+          const url = new URL(target);
+          url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
+          if (device) url.searchParams.set("device", device);
+          await index.goto(url.href);
+          const frame = index.frameLocator("iframe");
+          await frame.locator("[data-part=input] textarea").fill("우선순위가 궁금합니다.\n예약도 유지해 주세요.");
+          await frame.locator("[data-part=input] button[aria-label=보내기]").click();
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+          const s1 = await measureMobileText(frame);
+          const tag = `small-send ${platform}${device ? "/" + device : ""} ${layout} ${sz} ${th}`;
+          assert.equal(s1.collapsed, "true", tag);
+          assert.ok(s1.textVisiblePx >= 22, `${tag} s1.text=${s1.textVisiblePx}`);
+          assert.ok(s1.toggleH >= minHit - 0.5, `${tag} toggleH=${s1.toggleH}`);
+          assert.equal(s1.hdrVis, true, tag);
+          assert.equal(s1.tabsClipped, false, tag);
+          assert.ok(s1.compBottom <= s1.innerH + 1, `${tag} compBottom=${s1.compBottom}`);
+          assert.equal(s1.tabsVis, sz !== "667x200", tag);
+          await frame.locator("[data-action=toggle]").click();
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          for (let i = 0; i < 4; i++) {
+            await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+              const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+              sb.scrollTop = sb.scrollHeight;
+            });
+            await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").click();
+            await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          }
+          const s3 = await measureMobileText(frame);
+          assert.equal(s3.dockPresent, false, `${tag} s3 dock removed`);
+          assert.ok(s3.textVisiblePx >= 22, `${tag} s3.text=${s3.textVisiblePx}`);
+          assert.equal(s3.hdrVis, true, `${tag} s3 hdr`);
+          assert.equal(s3.tabsVis, true, `${tag} s3 tabs`);
+          assert.equal(s3.tabsClipped, false, `${tag} s3 tabs clipped`);
+          assert.ok(s3.compBottom <= s3.innerH + 1, `${tag} s3 compBottom=${s3.compBottom}`);
+        }
       }
     }
     {
@@ -280,14 +348,18 @@ try {
       assert.equal(chipCheck.adjacent, true, "chip-adjacent");
       assert.ok(chipCheck.compBottom <= chipCheck.innerH + 1, `chip-667x200 bottom=${chipCheck.compBottom}`);
       for (let i = 0; i < 4; i++) {
+        await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+          const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+          sb.scrollTop = sb.scrollHeight;
+        });
         await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").click();
         await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
       }
-      const tabsRestored = await frame.locator(".phonetabs").evaluate(el => getComputedStyle(el).display !== "none");
+      const tabsRestored = await frame.locator(".phonetabs").evaluate(el => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().bottom <= innerHeight + 1);
       assert.equal(tabsRestored, true, "zero-restores-tabs");
     }
     assert.deepEqual(errors, []);
-    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, failures: [] }));
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 24, failures: [] }));
     else await index.goto(catalog.href);
   }
   if (mode === "approvals") {
