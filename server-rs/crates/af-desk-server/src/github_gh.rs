@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use af_desk_db::write::{
@@ -10,6 +12,8 @@ use af_redact::redact_text_secrets_untruncated_json;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::github_remote::{PortError, RepoRef};
 use crate::publish_credential::strip_publish_credential_env;
@@ -18,9 +22,112 @@ use crate::qa_tooling::is_executable_file;
 pub const AFDESK_TEST_GH_BIN_ENV: &str = "AFDESK_TEST_GH_BIN";
 
 const DEFAULT_GH_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECTION_DISPLAY_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_ISSUE_PAGE_LIMIT: usize = 100;
 const PR_HEAD_JSON_FIELDS: &str = "number,state,headRefName,headRefOid";
 const PR_HEAD_LIST_LIMIT: usize = 1000;
+const GITHUB_USER_UNKNOWN: &str = "GitHub 사용자 정보를 확인할 수 없습니다.";
+
+fn disconnected(msg: String) -> Value {
+    serde_json::json!({
+        "connected": false, "login": Value::Null, "source": "gh", "account": Value::Null, "message": msg
+    })
+}
+
+struct SharedConnectionCheck {
+    order: u64,
+    result: watch::Receiver<Option<Value>>,
+}
+
+#[derive(Default)]
+struct ConnectionEntry {
+    last_started: u64,
+    last_recorded: u64,
+    connected: Option<(Instant, Value)>,
+    in_flight: Option<SharedConnectionCheck>,
+}
+
+impl ConnectionEntry {
+    fn start(&mut self) -> u64 {
+        self.last_started += 1;
+        self.last_started
+    }
+
+    fn record(&mut self, order: u64, status: &Value) {
+        if order < self.last_recorded {
+            return;
+        }
+        self.last_recorded = order;
+        self.connected = (status["connected"] == true).then(|| (Instant::now(), status.clone()));
+        self.in_flight.take_if(|check| check.order <= order);
+    }
+}
+
+#[derive(Default)]
+pub struct ConnectionDisplayCache {
+    entries: Mutex<HashMap<PathBuf, ConnectionEntry>>,
+}
+
+impl ConnectionDisplayCache {
+    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, ConnectionEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record(&self, bin: &Path, order: u64, status: &Value) {
+        if let Some(entry) = self.entries().get_mut(bin) {
+            entry.record(order, status);
+        }
+    }
+
+    pub async fn recheck(&self, gh: &GhCli) -> Value {
+        let Ok(bin) = gh.resolve_binary() else {
+            return gh.connection_status().await;
+        };
+        let order = self.entries().entry(bin.clone()).or_default().start();
+        let status = gh.connection_status().await;
+        self.record(&bin, order, &status);
+        status
+    }
+
+    pub async fn recent(self: &Arc<Self>, gh: &GhCli) -> Value {
+        let Ok(bin) = gh.resolve_binary() else {
+            return gh.connection_status().await;
+        };
+        let mut result = {
+            let mut entries = self.entries();
+            let entry = entries.entry(bin.clone()).or_default();
+            if let Some((completed_at, status)) = &entry.connected
+                && completed_at.elapsed() < CONNECTION_DISPLAY_TTL
+            {
+                return status.clone();
+            }
+            match &entry.in_flight {
+                Some(check) if check.result.has_changed().is_ok() => check.result.clone(),
+                _ => {
+                    let (finish, result) = watch::channel(None);
+                    let order = entry.start();
+                    entry.in_flight = Some(SharedConnectionCheck {
+                        order,
+                        result: result.clone(),
+                    });
+                    let (cache, gh) = (Arc::clone(self), gh.clone());
+                    tokio::spawn(async move {
+                        let status = gh.connection_status().await;
+                        cache.record(&bin, order, &status);
+                        finish.send_replace(Some(status));
+                    });
+                    result
+                }
+            }
+        };
+        result
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|status| status.clone())
+            .unwrap_or_else(|| disconnected(GITHUB_USER_UNKNOWN.to_string()))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GhCli {
@@ -542,11 +649,6 @@ impl GhCli {
     }
 
     pub async fn connection_status(&self) -> Value {
-        let disconnected = |msg: String| {
-            serde_json::json!({
-                "connected": false, "login": Value::Null, "source": "gh", "account": Value::Null, "message": msg
-            })
-        };
         if let Err(err) = self.resolve_binary() {
             let msg = match err {
                 PortError::GhNotFound => "GitHub CLI(gh)가 설치되지 않았습니다.".to_string(),
@@ -557,7 +659,7 @@ impl GhCli {
         match self.run_gh_json(&["api", "user"], "gh api user").await {
             Ok(parsed) => {
                 let Some(login) = str_field(&parsed, "login", None).map(ToString::to_string) else {
-                    return disconnected("GitHub 사용자 정보를 확인할 수 없습니다.".to_string());
+                    return disconnected(GITHUB_USER_UNKNOWN.to_string());
                 };
                 serde_json::json!({
                     "connected": true,

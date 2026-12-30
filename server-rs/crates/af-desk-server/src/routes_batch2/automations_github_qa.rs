@@ -2851,7 +2851,7 @@ async fn list_project_github(
     is_pr: bool,
 ) -> Response<Full<Bytes>> {
     let (conn, res) = tokio::join!(
-        gh.connection_status(),
+        ctx.state.github_connection.recent(gh),
         run_db(ctx.db, move |db| Ok((
             if is_pr {
                 db.list_github_prs(&pid)?
@@ -2919,7 +2919,8 @@ async fn handle_github(
     let gh = crate::factory::github_gh::GhCli::new();
     let is_get = *method == Method::GET || *method == Method::HEAD;
     if path == "/github/connection" && is_get {
-        return Some(gh_json(StatusCode::OK, &gh.connection_status().await, ctx));
+        let status = ctx.state.github_connection.recheck(&gh).await;
+        return Some(gh_json(StatusCode::OK, &status, ctx));
     }
 
     if let Some(rest) = path.strip_prefix("/sessions/")
@@ -2932,7 +2933,7 @@ async fn handle_github(
             Err(resp) => return Some(*resp),
         };
         let (conn, res) = tokio::join!(
-            gh.connection_status(),
+            ctx.state.github_connection.recent(&gh),
             run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let mut links = db.list_session_github(&session_id)?;
