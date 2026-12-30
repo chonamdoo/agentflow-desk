@@ -3,33 +3,15 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
-  Archive,
-  ArchiveRestore,
   ArrowRightLeft,
-  Bot,
-  ClipboardCopy,
-  Copy,
-  FileCode2,
-  FileDown,
   FolderTree,
   GitBranch,
   GitFork,
-  Link2,
   MessageSquareText,
-  Monitor,
   MoreHorizontal,
   PanelRight,
-  Pin,
-  PinOff,
-  RotateCcw,
   ScanSearch,
-  Search,
   Shield,
-  ShieldCheck,
-  Square,
-  Trash2,
-  Workflow,
-  X,
 } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Hotkey } from "@/components/common/bits";
@@ -51,6 +33,9 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -68,7 +53,7 @@ import {
 } from "@/lib/pm-work-tasks";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
-import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
 import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
@@ -201,14 +186,10 @@ export function ThreadHeader({
   const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
   const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
   const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
-  const liveMirrorActive = Boolean(
-    liveMirrorOpen && liveMirrorSessionId === session.id,
-  );
+  const liveMirrorActive = Boolean(liveMirrorOpen && liveMirrorSessionId === session.id);
   const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
   const canTogglePanel =
-    hasDetailsPanel ||
-    hasOverviewPanel(session) ||
-    layout.sideChat?.parentSessionId === session.id;
+    hasDetailsPanel || hasOverviewPanel(session) || layout.sideChat?.parentSessionId === session.id;
   const { rightPanelLayout, liveMirrorLayout } = resolveWorkspacePaneLayout({
     viewportWidth,
     isPhone: viewport.phone,
@@ -469,14 +450,12 @@ export function ThreadHeader({
                 openPalette(true, actionsTriggerRef.current);
               }}
             >
-              <Search />
               <span className="min-w-0 flex-1">{t("nav.search")}</span>
               <Hotkey keys={formatCombo(shortcut("palette").combo)} />
             </DropdownMenuItem>
             {confirmCount > 0 && (
               <DropdownMenuItem asChild>
                 <Link to="/inbox" data-testid="ambient-needs-you">
-                  <ShieldCheck />
                   <span className="min-w-0 flex-1">
                     {t("ambient.needsYou", { count: confirmCount })}
                   </span>
@@ -485,13 +464,11 @@ export function ThreadHeader({
             )}
             <DropdownMenuItem asChild>
               <Link to="/settings/$section" params={{ section: "network" }}>
-                <Monitor />
                 <span className="min-w-0 flex-1">{t("ambient.deviceSettings")}</span>
               </Link>
             </DropdownMenuItem>
             <DropdownMenuItem asChild>
               <Link to="/channels">
-                <Link2 />
                 <span className="min-w-0 flex-1">{t("ambient.channelSettings")}</span>
               </Link>
             </DropdownMenuItem>
@@ -523,7 +500,6 @@ export function ThreadHeader({
                 disabled={actions.pinPending}
                 onSelect={actions.togglePin}
               >
-                {actions.pinned ? <PinOff /> : <Pin />}
                 {actions.pinned ? t("sessionMenu.unpin") : t("sessionMenu.pin")}
               </DropdownMenuItem>
             )}
@@ -533,40 +509,36 @@ export function ThreadHeader({
                   void copyWithFeedback(session.branch ?? "", t("thread.branchCopied"))
                 }
               >
-                <Copy /> {t("thread.copyBranch")}
+                {t("thread.copyBranch")}
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onSelect={actions.copyMarkdown}>
-              <ClipboardCopy />
-              <span className="flex min-w-0 flex-col">
-                {t("thread.copyMarkdown")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={actions.downloadMarkdown}>
-              <FileDown />
-              <span className="flex min-w-0 flex-col">
-                {t("thread.downloadMarkdown")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={actions.copyJson} data-testid="thread-copy-json">
-              <FileCode2 />
-              <span className="flex min-w-0 flex-col">
-                {t("thread.copyJson")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={actions.downloadJson} data-testid="thread-download-json">
-              <FileDown />
-              <span className="flex min-w-0 flex-col">
-                {t("thread.downloadJson")}
-                <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
-              </span>
-            </DropdownMenuItem>
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>{t("sessionMenu.export")}</DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                <DropdownMenuItem onSelect={actions.copyMarkdown}>
+                  {t("thread.copyMarkdown")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={actions.downloadMarkdown}>
+                  {t("thread.downloadMarkdown")}
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={actions.copyJson} data-testid="thread-copy-json">
+                  {t("thread.copyJson")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={actions.downloadJson}
+                  data-testid="thread-download-json"
+                >
+                  {t("thread.downloadJson")}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <div className="px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+                  {t("sessionMenu.exportRedactHint")}
+                </div>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             {!everyday && hasDetailsPanel && (
               <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
-                <Bot /> {t("thread.sessionDetails")}
+                {t("thread.sessionDetails")}
               </DropdownMenuItem>
             )}
             {!everyday && actions.canFork && (
@@ -575,10 +547,9 @@ export function ThreadHeader({
                 title={actions.forkBlocked ?? undefined}
                 onSelect={actions.fork}
               >
-                <GitFork />
-                <span className="flex min-w-0 flex-col">
+                <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
                   {t("thread.forkSession")}
-                  <span className="text-2xs text-muted-foreground">
+                  <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
                     {actions.forkBlocked ?? t("thread.forkHint")}
                   </span>
                 </span>
@@ -590,10 +561,9 @@ export function ThreadHeader({
                 title={actions.handoffBlocked ?? undefined}
                 onSelect={() => actions.handoff()}
               >
-                <ArrowRightLeft />
-                <span className="flex min-w-0 flex-col">
+                <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
                   {t("thread.handoff")}
-                  <span className="text-2xs text-muted-foreground">
+                  <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
                     {actions.handoffBlocked ?? t("thread.handoffHint")}
                   </span>
                 </span>
@@ -605,10 +575,9 @@ export function ThreadHeader({
                 title={actions.reviewBlocked ?? undefined}
                 onSelect={() => actions.review()}
               >
-                <ScanSearch />
-                <span className="flex min-w-0 flex-col">
+                <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
                   {t("thread.review")}
-                  <span className="text-2xs text-muted-foreground">
+                  <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
                     {actions.reviewBlocked ?? t("thread.reviewHint")}
                   </span>
                 </span>
@@ -616,7 +585,7 @@ export function ThreadHeader({
             )}
             {actions.canMakeAutomation && (
               <DropdownMenuItem onSelect={actions.makeAutomation}>
-                <Workflow /> {t("thread.makeAutomation")}
+                {t("thread.makeAutomation")}
               </DropdownMenuItem>
             )}
             {fresh.available && (
@@ -630,22 +599,21 @@ export function ThreadHeader({
                     fresh.open();
                   }}
                 >
-                  <RotateCcw />
-                  <span className="flex min-w-0 flex-col">
+                  <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
                     {t("thread.startFresh")}
-                    <span className="text-2xs text-muted-foreground">
+                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
                       {fresh.blocked ?? t("thread.startFreshHint")}
                     </span>
                   </span>
                 </DropdownMenuItem>
               </>
             )}
+            {(session.role === "agent" || actions.canDelete) && <DropdownMenuSeparator />}
             {session.role === "agent" && (
               <>
-                <DropdownMenuSeparator />
                 {actions.archived ? (
                   <DropdownMenuItem onSelect={actions.unarchive}>
-                    <ArchiveRestore /> {t("thread.unarchive")}
+                    {t("thread.unarchive")}
                   </DropdownMenuItem>
                 ) : (
                   <DropdownMenuItem
@@ -655,40 +623,36 @@ export function ThreadHeader({
                       setArchiveOpen(true);
                     }}
                   >
-                    <Archive /> {t("thread.archiveSession")}
+                    {t("thread.archiveSession")}
                   </DropdownMenuItem>
                 )}
                 {actions.canStop && (
                   <DropdownMenuItem variant="destructive" onSelect={actions.stop}>
-                    <X /> {t("thread.stopSession")}
+                    {t("thread.stopSession")}
                   </DropdownMenuItem>
                 )}
               </>
             )}
             {actions.canDelete && (
-              <>
-                {session.role !== "agent" && <DropdownMenuSeparator />}
-                <DropdownMenuItem
-                  variant="destructive"
-                  disabled={actions.deleteBlocked !== null}
-                  title={actions.deleteBlocked ?? undefined}
-                  data-testid="thread-delete-session"
-                  onSelect={() => {
-                    openingDialogRef.current = true;
-                    setDeleteOpen(true);
-                  }}
-                >
-                  <Trash2 />
-                  <span className="flex min-w-0 flex-col">
-                    {t("sessionMenu.delete")}
-                    {actions.deleteBlocked && (
-                      <span className="text-2xs text-muted-foreground">
-                        {actions.deleteBlocked}
-                      </span>
-                    )}
-                  </span>
-                </DropdownMenuItem>
-              </>
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={actions.deleteBlocked !== null}
+                title={actions.deleteBlocked ?? undefined}
+                data-testid="thread-delete-session"
+                onSelect={() => {
+                  openingDialogRef.current = true;
+                  setDeleteOpen(true);
+                }}
+              >
+                <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
+                  {t("sessionMenu.delete")}
+                  {actions.deleteBlocked && (
+                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+                      {actions.deleteBlocked}
+                    </span>
+                  )}
+                </span>
+              </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
             <DropdownMenuItem
@@ -699,7 +663,6 @@ export function ThreadHeader({
                 openStopAll(true);
               }}
             >
-              <Square className="size-3 fill-current" />
               {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
             </DropdownMenuItem>
           </DropdownMenuContent>

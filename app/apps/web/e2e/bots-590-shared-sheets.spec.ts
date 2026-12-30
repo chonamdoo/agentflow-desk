@@ -192,6 +192,10 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
     await sheet.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
     await expect(sheet).toBeHidden();
     await expect(toggle).toBeFocused();
+    await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
+    await expect(page.getByTestId("ds-context-menu").getByText("이 봇 멈추기")).toHaveCount(0);
+    await expect(page.getByTestId("ds-context-menu").getByText("대화 열기")).toBeVisible();
+    await page.keyboard.press("Escape");
     expect(changes).toEqual([]);
 
     await toggle.click();

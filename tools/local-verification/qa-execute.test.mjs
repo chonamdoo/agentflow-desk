@@ -562,7 +562,7 @@ test('catalog changes run the current screens and hold a broken prototype indepe
       const argv=process.argv.slice(2)
       const [mode,query]=argv
       appendFileSync('${callsLog}', JSON.stringify(argv)+'\\n')
-      if ((mode==='sizes'||mode==='approvals')&&argv.length>1) process.exit(1)
+      if (['sizes','approvals','onboarding'].includes(mode)&&argv.length>1) process.exit(1)
       const matched=query==='894행'
       console.log(JSON.stringify(mode==='pair' ?
         {matched:Number(matched),targetVisible:matched,errors:0} :
@@ -604,8 +604,18 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
   assert.ok(readCalls().every(argv => !argv.includes('')))
+  let onboardingBase=menuStyle
+  for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
+    resetCalls()
+    const head=commit(dir+file,text)
+    const {result}=run(head,{base:onboardingBase})
+    assert.deepEqual([result.state,result.targets],['passed',targets])
+    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['onboarding'])))
+    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+    onboardingBase=head
+  }
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
-  const shared=run(style,{base:menuStyle})
+  const shared=run(style,{base:onboardingBase})
   assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
   for (const kind of ['tokens','spacing']) {
     const token='app/apps/web/src/styles/generated-'+kind+'.css'

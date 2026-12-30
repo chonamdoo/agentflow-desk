@@ -449,6 +449,9 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
         if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/thread-approvals\.(css|js)$/.test(file)))) {
           await run('approvals', signal)
         }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:onboarding\.js|common-parts\.(?:css|js)|icons\.js)$/.test(file)))) {
+          await run('onboarding', signal)
+        }
         if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/popup-menus\.(css|js)$/.test(file)))) {
           await run('focused', signal, 'menus')
         }

@@ -10,13 +10,15 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 765개, 피처맵 552행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
+| [index.html](index.html) | 최신 시안 791개, 피처맵 563행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
 | `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
 | [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
 | [activity.js](activity.js) | 실행 상태 캡슐(`LiveActivityPill`)과 `맨 아래로` 버튼을 묶는 `ActivityDock`, 목록과 상세를 여는 `AgentsSheet` |
 | [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
+| [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
+| [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
 | [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
 | [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |
 | [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
@@ -928,11 +930,14 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 node docs/design/nara/check-feature-links.mjs sizes
 node docs/design/nara/check-feature-links.mjs
 node docs/design/nara/check-feature-links.mjs focused <화면명>
+node docs/design/nara/check-feature-links.mjs onboarding
 ```
 
-첫 검사는 화면별 주소, 기기, 테마와 크기 전달을 대조하고 설정과 질문 시안에서 실제 표시 영역을 잰다. 지원 최소 크기(Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 세로 `320×480`, 모바일 가로 `568×320`, 휴대폰 키보드 `390×480`·`360×360`·`667×200`)보다 작은 조합은 건너뛰고 건너뛴 규칙과 수를 출력에 표시한다. 크기 선택 목록은 31종(`260×300`·`280×280`·`320×320` 제외, `500×288`·`1920×1080`·`2560×1440` 추가)이고 두 테마를 곱한 전체 정적 조합은 `2,225 × 31 × 2 = 137,950`개다. 질문을 두 번째로 넘긴 뒤 선택지와 입력칸이 가려지는지, 크기를 바꿔도 두 초안이 남는지 확인한다. 둘째 검사는 피처맵의 행과 동작, 이전 주소를 확인한다. 셋째 검사는 지정한 화면(`screen` 값 또는 `+` ID)의 지원 경로만 다크·라이트 양 테마에서 실제 조작하고 전역 탐색·크기 측정을 생략한다. 없는 화면명이나 잘못된 인자(`""`, `sizes extra` 포함)는 실패하고, 출력은 선택 수·실행 수·소요 시간 요약과 `fullCheckPassed: false`만 남기며 전체 성공으로 표시하지 않는다. 인자 없는 `focused`와 `focused ""`(QA 호환 경로), `sizes`, `pair`, `approvals`, 기본 전체 검사의 동작은 그대로 유지한다. 전체 주소의 조합 수와 사람이 직접 확인한 화면 수는 별도로 기록한다.
+첫 검사는 화면별 주소, 기기, 테마와 크기 전달을 대조하고 설정과 질문 시안에서 실제 표시 영역을 잰다. 지원 최소 크기(Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 세로 `320×480`, 모바일 가로 `568×320`, 휴대폰 키보드 `390×480`·`360×360`·`667×200`)보다 작은 조합은 건너뛰고 건너뛴 규칙과 수를 출력에 표시한다. 크기 선택 목록은 31종(`260×300`·`280×280`·`320×320` 제외, `500×288`·`1920×1080`·`2560×1440` 추가)이고 두 테마를 곱한 전체 정적 조합은 `2,261 × 31 × 2 = 140,182`개다. 질문을 두 번째로 넘긴 뒤 선택지와 입력칸이 가려지는지, 크기를 바꿔도 두 초안이 남는지 확인한다. 둘째 검사는 피처맵의 행과 동작, 이전 주소를 확인한다. 셋째 검사는 지정한 화면(`screen` 값 또는 `+` ID)의 지원 경로만 다크·라이트 양 테마에서 실제 조작하고 전역 탐색·크기 측정을 생략한다. 없는 화면명이나 잘못된 인자(`""`, `sizes extra` 포함)는 실패하고, 출력은 선택 수·실행 수·소요 시간 요약과 `fullCheckPassed: false`만 남기며 전체 성공으로 표시하지 않는다. 인자 없는 `focused`와 `focused ""`(QA 호환 경로), `sizes`, `pair`, `approvals`, 기본 전체 검사의 동작은 그대로 유지한다. 넷째 검사는 첫 실행 온보딩을 Mac 4종, 웹 3종, 모바일 웹 3종(`390×844`·`320×480`·`568×320`) 크기와 두 테마에서 잰다. 아래 버튼 위치, 글자 잘림, 가로 넘침을 확인하고 키보드만으로 완료, 건너뛰기, 다시 시도, 닫기를 조작한다. 전체 주소의 조합 수와 사람이 직접 확인한 화면 수는 별도로 기록한다.
 
 ## 팝업 메뉴와 첫 프로젝트 안내
+
+시안: [봇 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuBot) · [대화 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuThread) · [프로젝트 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuProject) · [메시지 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuMessage) · [첫 프로젝트 안내](Nara-설정-비교.html?platform=mac&layout=b&screen=firstProject). 확인 기준과 구현 상태는 [피처맵 §13.28](../../qa/desk-feature-map.md#1328-글자-중심-메뉴와-첫-프로젝트-안내-4642)에 있다. 첫 실행 온보딩은 [피처맵 §13.27](../../qa/desk-feature-map.md#1327-첫-실행-온보딩-first-run-onboarding)을 따른다.
 
 - 시안 모듈 [popup-menus.js](popup-menus.js)와 [popup-menus.css](popup-menus.css)는 `menuBot`, `menuThread`, `menuProject`, `menuMessage`, `firstProject` 화면을 제공한다.
 - 모든 팝업 메뉴는 글자만 사용하고 줄 앞 아이콘과 대상 이름 제목 칸을 두지 않는다. 체크(`✓`)·하위 화살표(`›`)·단축키는 오른쪽 끝에 둔다.
@@ -949,9 +954,9 @@ node docs/design/nara/check-feature-links.mjs focused <화면명>
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 공용 스타일과 참조하는 생성 파일은 `sharedDesignStyles`에 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 두 시안이 함께 읽는 파일은 두 목록에 모두 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 

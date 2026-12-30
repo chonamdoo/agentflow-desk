@@ -45,11 +45,13 @@ export function HostLocationRow({
   projectId,
   sessionId,
   onSelect,
+  hideKind = false,
 }: {
   className?: string;
   projectId?: string;
   sessionId?: string;
   onSelect?: () => void;
+  hideKind?: boolean;
 }) {
   const { t } = useI18n();
   const client = useClient();
@@ -84,7 +86,7 @@ export function HostLocationRow({
   const name = local
     ? t(isMacPlatform() ? "hostLocation.thisMac" : "hostLocation.thisComputer")
     : hostName || t("hostLocation.remoteHost");
-  const label = `${kind} · ${name}`;
+  const label = hideKind ? name : `${kind} · ${name}`;
   const currentBackend = currentProject?.execution?.backend ?? "local";
   const canSwitchBackend = !viewOnly && !offline;
   const extraBackends = (backendsQuery.data?.backends ?? []).filter(
@@ -98,7 +100,7 @@ export function HostLocationRow({
   const triggerContent = (
     <>
       <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-      <span className="shrink-0 text-[var(--fg3)]">{`${kind} · `}</span>
+      {!hideKind && <span className="shrink-0 text-[var(--fg3)]">{`${kind} · `}</span>}
       <span title={name} className="min-w-0 truncate font-medium text-[var(--fg)]">
         {name}
       </span>

@@ -26,6 +26,7 @@ figcaption span{color:var(--muted);font-size:12px}
 iframe{border:0;display:block;transform-origin:0 0}
 footer{font-size:12px;color:var(--muted);padding:12px 18px;justify-content:space-between;gap:6px;flex-wrap:wrap}
 footer a{color:inherit;text-underline-offset:3px}
+#featureMap{color:inherit;font-size:13px;line-height:34px;padding:0 8px;white-space:nowrap;text-align:center;text-underline-offset:3px}
 [hidden]{display:none!important}
 #stage.single{padding:0 10px}
 #stage.single figure figcaption{min-height:33px}
@@ -78,6 +79,7 @@ figcaption span{flex:none;white-space:nowrap}
 <select id="theme" aria-label="색상"><option value="dark">다크</option><option value="light">라이트</option></select>
 <button id="drop" hidden>연결 끊김 재현</button>
 <button id="reset">처음부터</button>
+<a id="featureMap" href="Nara-피처맵.html">피처맵 ↗</a>
 </header>
 <main id="stage"></main>
 <dialog id="browser" aria-labelledby="browsername"><form method="dialog">
@@ -102,6 +104,9 @@ const handheld={'질문에 답하기':{"answerOne": "질문 · 하나 선택", "
 const params=new URLSearchParams(location.search)
 desktop['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 handheld['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
+const onboarding={onboardTools:'도구 연결',onboardChecking:'도구 연결 · 확인 중',onboardNone:'도구 연결 · 준비된 도구 없음',onboardStatusError:'도구 연결 · 상태 확인 실패',onboardExtras:'음성과 알림 · 웹',onboardProject:'첫 프로젝트',onboardAdded:'첫 프로젝트 · 추가됨',onboardSaveError:'설정 저장 실패',onboardReopen:'설정에서 다시 열기'}
+desktop['첫 실행']=onboarding
+const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010}
 desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 handheld['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
@@ -122,7 +127,7 @@ const reviewDetails={"상세 · 대화 입력":{"detail30":"새 대화","detail3
 function initialize(){
  isPhone=platform.value==='phone'||platform.value==='mobileWeb'
  screenPick.innerHTML=''
- for(const [group,items] of Object.entries({...isPhone?handheld:desktop,...steps,...reviewDetails})){
+ for(const [group,items] of Object.entries({...isPhone?handheld:desktop,...platform.value==='mobileWeb'?{'첫 실행':onboarding}:{},...steps,...reviewDetails})){
  const o=document.createElement('optgroup');o.label=group
  for(const [v,t] of Object.entries(items))o.append(new Option(t,v))
  screenPick.append(o)
@@ -149,6 +154,10 @@ function draw(){
  const mobileWeb=platform.value==='mobileWeb'
  const current=screenPick.value,comparable=isPhone?!mobileWeb:!!desktop['설정'][current]
  const offline=!!desktop['연결 상태'][current]
+ const featureUrl=new URL('Nara-피처맵.html',location.href)
+ if(featureRows[current])featureUrl.searchParams.set('row',platform.value!=='mac'&&current.startsWith('onboard')?996:featureRows[current])
+ featureUrl.searchParams.set('theme',theme.value)
+ $('featureMap').href=featureUrl
  $('drop').hidden=isPhone&&['offline','confirm','project','pair','check','manual','lost'].includes(current)
  const labels=isPhone?['Android','iPhone','나란히 보기']:['A  전체 화면','B  오버레이','나란히 보기']
  modes.replaceChildren()
@@ -174,6 +183,11 @@ function draw(){
  const frame=fig.querySelector('iframe'),area=fig.querySelector('.area'),shell=frame.parentElement
  if(isPhone)shell.classList.add('phone')
  const options=new URLSearchParams({mode:i?'overlay':'full',screen:current==='threadApprovals'?(isPhone?'paired':'chat'):current==='voiceSettings'?'voice':current==='projectAdd'?'project':current,theme:theme.value})
+ if(Object.hasOwn(onboarding,current)){
+  const scene=current.slice(7)
+  options.set('onboarding',scene[0].toLowerCase()+scene.slice(1))
+  options.set('screen',current==='onboardReopen'?isPhone?'prefs':'accounts':isPhone?'paired':'threadEmpty')
+ }
  if(current==='threadApprovals'){options.set('approvalsView','1');const count=new URLSearchParams(location.search).get('approvals');if(count==='1'||count==='4')options.set('approvals',count)}
  if(current==='listen'&&new URLSearchParams(location.search).get('recording')==='1')options.set('recording','1')
  if(isPhone)options.set('phone',i?'ios':'android')
@@ -181,7 +195,7 @@ function draw(){
  frames.push({frame,area,shell,caption:fig.querySelector('figcaption span')})
  stage.append(fig)
  fit()
- frame.srcdoc=source.replace('<link rel="stylesheet" href="composer.css"><script src="composer.js"><\/script>','<link rel="stylesheet" href="composer.css"><link rel="stylesheet" href="thread-approvals.css"><link rel="stylesheet" href="popup-menus.css"><script src="composer.js"><\/script><script src="thread-approvals.js"><\/script><script src="popup-menus.js"><\/script>').replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
+ frame.srcdoc=source.replace('<link rel="stylesheet" href="composer.css"><script src="composer.js"><\/script>','<link rel="stylesheet" href="composer.css"><link rel="stylesheet" href="thread-approvals.css"><link rel="stylesheet" href="popup-menus.css"><link rel="stylesheet" href="common-parts.css"><script src="composer.js"><\/script><script src="thread-approvals.js"><\/script><script src="popup-menus.js"><\/script><script src="icons.js"><\/script><script src="common-parts.js"><\/script><script defer src="onboarding.js"><\/script>').replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
  }
  $('help').innerHTML=offline?'마지막으로 받은 내용을 유지합니다. 복구 후에도 초안은 직접 보내세요.':isPhone?'<a target="_blank" rel="noopener" href="https://developer.android.com/develop/ui/compose/components/navigation-bar">Material 3</a> · <a target="_blank" rel="noopener" href="https://developer.apple.com/design/human-interface-guidelines/tab-bars">Apple HIG</a>':comparable?'A · 앱으로 돌아가기　 B · 닫기　 Esc · 대화로 복귀':current==='tokens'||current==='cost'?'막대를 누르면 해당 날짜의 내역이 보입니다.':'왼쪽 아래에서 사용량과 설정을 열 수 있습니다.'
  fit()
