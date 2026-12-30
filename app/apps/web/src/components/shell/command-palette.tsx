@@ -258,7 +258,7 @@ function CommandPaletteContent({
   const layout = useLayoutStore();
   const togglePanel = useToggleRightPanel();
   const toggleTheme = useThemeStore((s) => s.toggle);
-  const { lang, setLanguage, t } = useI18n();
+  const { lang, t } = useI18n();
   const { update } = useSettings();
   // The session page that's open, if any: "Make an automation from this session…" and "Fork this
   // session" act on it.
@@ -272,7 +272,6 @@ function CommandPaletteContent({
   };
   const switchLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
-    setLanguage(next);
     update({ appearance: { language: next } });
   };
   const projectNames = useMemo(
