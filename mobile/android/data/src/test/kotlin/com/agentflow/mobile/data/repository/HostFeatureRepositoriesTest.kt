@@ -260,6 +260,7 @@ class HostFeatureRepositoriesTest {
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
             val repo = ProjectSessionRepositoryImpl(FakeHostRepository(), api, null, SessionDetailCache(registry))
+            val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             val calls = AtomicInteger()
             fun session(title: String) = MockResponse().setHeader("ETag", "\"$title\"")
@@ -267,7 +268,11 @@ class HostFeatureRepositoriesTest {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (calls.incrementAndGet()) {
                     1 -> session("v1")
-                    2 -> MockResponse().setResponseCode(304).also { check(release.await(10, TimeUnit.SECONDS)) }
+                    2 -> {
+                        entered.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                        MockResponse().setResponseCode(304)
+                    }
                     3 -> session("v2")
                     else -> MockResponse().setResponseCode(304)
                 }
@@ -278,10 +283,14 @@ class HostFeatureRepositoriesTest {
             assertEquals("v1", title())
             assertNull(tag())
             val held = async(start = CoroutineStart.UNDISPATCHED) { title() }
-            assertEquals("\"v1\"", tag())
-            assertEquals("v2", title())
-            assertEquals("\"v1\"", tag())
-            release.countDown()
+            try {
+                assertEquals("\"v1\"", tag())
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                assertEquals("v2", title())
+                assertEquals("\"v1\"", tag())
+            } finally {
+                release.countDown()
+            }
             assertEquals("v1", held.await())
             assertEquals("v2", title())
             assertEquals("\"v2\"", tag())
