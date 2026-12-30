@@ -10,7 +10,7 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 791개, 피처맵 563행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
+| [index.html](index.html) | 최신 시안 791개, 피처맵 565행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
 | `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
@@ -888,18 +888,18 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 [대화 안의 HTML](Nara-설정-비교.html?screen=rendered&platform=mac)은 같은 예시 데이터를 읽기 전용 표와 원문으로 표시합니다. 확대 후 닫기나 Esc로 원래 대화로 돌아옵니다. 이 시안은 임의의 HTML을 실행하지 않습니다. 제품에서 지원할 구조와 접근 범위는 #4378에서 검증합니다. report.v1의 실행 금지는 유지합니다.
 
-[대화 압축 중](Nara-설정-비교.html?screen=packing&platform=phone&layout=b)에는 입력창 위에서 한 번만 알립니다. 완료, 실패와 재시도를 분리합니다. [이전 대화 읽기](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)에서는 새 응답으로 자동 이동하지 않습니다. 끝에서 160px 이상 올라가거나 새 메시지가 오면 아래쪽 이동 버튼을 보입니다. 질문으로 이동한 뒤에는 원래 위치와 초안을 복원합니다.
+[대화 압축 중](Nara-설정-비교.html?screen=packing&platform=phone&layout=b)에는 입력창 위에서 한 번만 알립니다. 완료, 실패와 재시도를 분리합니다. [이전 대화 읽기](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)에서는 새 응답으로 자동 이동하지 않습니다. 끝에서 160px 이상 올라가거나 새 메시지가 오면 아래쪽 이동 버튼을 보입니다. 질문으로 이동한 뒤 원래 위치와 초안을 복원하는 동작은 시안에서 제공하며, 제품은 후속 PR로 분리합니다.
 
 ## 대화 턴 바로가기 레일 (`turn_jump_rail`, 안 1 승인)
 
-데스크톱 세션 대화와 1:1 봇 대화에서 읽던 위치를 잃지 않고 이전 질문으로 이동하는 `글(msg)`의 공용 보조 부품입니다. `design/tokens/shared-parts.json`에 `turn_jump_rail`(Web 정본 `TurnJumpRail`)로 등록합니다.
+데스크톱 세션 대화, 1:1 봇 대화, 그룹방에서 읽던 위치를 잃지 않고 이전 질문으로 이동하는 `글(msg)`의 공용 보조 부품입니다. `design/tokens/shared-parts.json`에 `turn_jump_rail`(Web 정본 `TurnJumpRail`)로 등록합니다.
 
 | 조건 | 동작 |
 |---|---|
 | `W < 792px` 또는 `G < 56px` 또는 `H < 122px` | 레일·카드·클릭 영역·탭 순서를 모두 숨깁니다. |
 | `792px ≤ W < 1,224px` (`56px ≤ G < 272px`, `H ≥ 122px`) | 눈금은 680px 열 왼쪽 바깥(`x = L + 8`)에 고정합니다. 호버·키보드 탐색 중에만 미리보기 카드를 본문 왼쪽 위에 일시 부유시키고 이탈·클릭·`Esc` 시 즉시 닫습니다. |
 | `W ≥ 1,224px` (`G ≥ 272px`, `H ≥ 122px`) | 눈금과 카드(`C = min(288, G - 64)`)를 본문 침범 0px로 나란히 배치합니다. |
-| 제외 범위 | 그룹방(여러 발신자), 검색 결과 전용 화면, 빈 대화, 턴 0~1개, 터치 전용·모바일(눈금 대신 `바로가기` 목록, 북마크, 원래 위치 복귀와 `맨 아래로` 제공). |
+| 제외 범위 | 검색 결과 전용 화면, 빈 대화, 질문 0~1개, 터치 전용(`(hover: none) and (pointer: coarse)`)·모바일(눈금 대신 `바로가기` 목록, 북마크와 `맨 아래로` 제공. `원래 위치` 복귀는 시안 제공, 제품은 후속 PR). 그룹방은 내가 보낸 메시지 기준으로 눈금을 만들고 답한 봇 이름을 모두 보입니다. |
 
 - 여백과 치수는 `design/tokens/spacing.json` 13단계(`--s0_5u`–`--s9u`)만 참조합니다.
 - 색상은 `--popover`, `--line-2`, `--fg`, `--fg3`, `--running`, `--ring`, `--sel`만 씁니다.
@@ -942,7 +942,10 @@ node docs/design/nara/check-feature-links.mjs onboarding
 - 시안 모듈 [popup-menus.js](popup-menus.js)와 [popup-menus.css](popup-menus.css)는 `menuBot`, `menuThread`, `menuProject`, `menuMessage`, `firstProject` 화면을 제공한다.
 - 모든 팝업 메뉴는 글자만 사용하고 줄 앞 아이콘과 대상 이름 제목 칸을 두지 않는다. 체크(`✓`)·하위 화살표(`›`)·단축키는 오른쪽 끝에 둔다.
 - 줄 높이는 데스크톱 `28px`, 휴대폰 `44px` 이상(`Android` `48px`), 글자 `14px`를 쓴다. 되돌리기 어려운 항목은 맨 아래 빨간 글자로 두고 다음 입력이 필요한 항목은 `…`를 붙인다.
-- 봇 메뉴에는 `대화 열기`, `봇 ID 복사`, `확인 기준`(`매번 확인`·`위험할 때만 확인`·`바로 실행`)만 두고 멈추기·다시 켜기는 봇 설정에 남긴다. 멈춘 봇은 왼쪽 목록에 `멈춤` 표시로 나타낸다.
+- 봇 메뉴에는 기존 `#4642` 항목(`대화 열기`, `봇 ID 복사`, `확인 기준`: `매번 확인`·`위험할 때만 확인`·`바로 실행`)을 보존하고 `#4658` 항목(`봇 설정`, `봇 일시 정지`/`봇 재개`, 구분선, 위험색 `봇 삭제`)을 같은 공용 메뉴 형식으로 추가한다. 보기 전용(`readOnly=1`)일 때 모든 변경 항목(`확인 기준` 3종, `봇 일시 정지`/`봇 재개`, `봇 삭제`, `action822` 고유 항목)은 비활성이다. 멈춘 봇은 왼쪽 목록에 `멈춤` 표시로 나타낸다.
+- 기존 `action579`·`action822` 머리줄도 같은 `window.naraOpenBotMenu`(`popup-menus.js`)를 `⋯` 단일 버튼으로 호출한다. `action579` 설정 버튼 문구도 `봇 일시 정지`/`봇 재개`, `봇 삭제`로 통일하고 `봇 설정` 클릭 시 열린 설정을 닫지 않는다. `action822`는 URL `readOnly=1`을 초기 보기 전용 상태로 읽으며, 기존 고유 항목(`복제`, `작업 폴더 관리`)을 `extraItems`로 보존하고 중복 `보관` 항목은 `봇 삭제` 확인 창으로 합친다. 단독 `menuBot`에서 `봇 삭제`/`봇 설정`을 누르면 새 확인 창을 만들지 않고 같은 봇 이름·멈춤·확인 기준·보기 전용 상태로 `action579`의 기존 `ql("warn")` 확인/설정 경로로 이동하며, 취소·Esc 시 연 버튼으로 초점이 돌아간다. 보기 전용(`readOnly=1`)일 때 확인 창 직행도 열지 않는다. 입력창은 `composer.js`의 `createNaraComposer`와 기존 `.send` 원형 버튼을 변경 없이 그대로 쓴다.
+- `action794`는 `Nara-설정-비교.html`이 `host.js`를 불러오지 않으므로 전용 구현을 늘리지 않고 기존 `보기`·`숨김 선택` 동작을 그대로 유지한다.
+- `봇 삭제`는 서버 `DELETE /api/bots/:id`(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:5867-5885` → `af-desk-db/src/write_bots.rs:169` → `af-desk-db-bots/src/write_bots.rs:3506` → `af-desk-db/src/rooms.rs:4758`)의 보관(`archived`) 처리라 대화 기록·기억을 지우지 않고 이 봇이 차례를 맡은 그룹방(`TURN_ACTIVE`·`ROUTING`)만 멈추며 대기 요청은 `denied` 처리된다. 확인 창은 사용자 언어만 보여 준다.
 - 프로젝트가 0개일 때 왼쪽 목록에는 `프로젝트` 제목과 `+` 버튼만 두고, 열린 대화가 없으면 가운데에 `첫 프로젝트를 추가하세요`, `프로젝트마다 대화와 작업이 따로 모여요.`, `프로젝트 추가`, `프로젝트 없이 시작`을 보여 준다.
 - `node docs/design/nara/check-feature-links.mjs focused menus`로 새 화면 5종과 키보드·초점 복귀·가장자리 보정을 따로 확인한다.
 

@@ -475,17 +475,18 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const checker = 'docs/design/nara/check.mjs'
   const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
+  const commonChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:common-parts\.(?:css|js)|icons\.js|parts\.js)$/.test(file)))
   return {
     focused: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
       run: async signal => {
-        if (checkChanged || composerChanged) {
+        if (checkChanged || composerChanged || commonChanged) {
           const base = realpathSync(root)
           const script = realpathSync(join(base, checker))
           check(script.startsWith(base + sep), 'design_path_escape')
-          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : [])]
+          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : []), ...(commonChanged ? ['common'] : [])]
           await execFileAsync(process.execPath, [script, ...modes], {
             cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
           })
