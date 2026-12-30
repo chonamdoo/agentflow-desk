@@ -74,6 +74,7 @@ mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
+pub use af_desk_db_core::search_index;
 pub mod self_improvement;
 pub mod session_cli_processes;
 pub mod session_flow;

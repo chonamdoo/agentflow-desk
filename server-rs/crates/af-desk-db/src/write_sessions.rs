@@ -473,33 +473,13 @@ impl WhenBusyMode {
     }
 }
 
-fn upsert_item_search_text_on_conn(
+pub fn upsert_item_search_text_on_conn(
     conn: &Connection,
     session_id: &str,
     item_id: &str,
     text: &str,
 ) -> Result<(), DbError> {
-    if text.is_empty() {
-        conn.execute(
-            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
-            params![session_id, item_id],
-        )?;
-        return Ok(());
-    }
-    let existing_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
-            params![session_id, item_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing_id {
-        conn.execute(
-            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
-            params![id, text],
-        )?;
-        return Ok(());
-    }
+    let has_bigram = af_desk_db_core::has_bigram_index_on_conn(conn)?;
     let item_rowid: Option<i64> = conn
         .query_row(
             "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
@@ -507,6 +487,40 @@ fn upsert_item_search_text_on_conn(
             |r| r.get(0),
         )
         .optional()?;
+    if text.is_empty() {
+        conn.execute(
+            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+            params![session_id, item_id],
+        )?;
+        if has_bigram && let Some(rowid) = item_rowid {
+            af_desk_db_core::delete_bigram_row_on_conn(conn, rowid)?;
+        }
+        return Ok(());
+    }
+    let existing: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, text FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
+            params![session_id, item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, old_text)) = existing {
+        if old_text == text {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
+            params![id, text],
+        )?;
+        if has_bigram && let Some(rowid) = item_rowid {
+            let old_folded = af_desk_db_core::validation::fold_text_for_search(&old_text);
+            let new_folded = af_desk_db_core::validation::fold_text_for_search(text);
+            if old_folded != new_folded {
+                af_desk_db_core::replace_bigram_row_on_conn(conn, rowid, &new_folded, true)?;
+            }
+        }
+        return Ok(());
+    }
     let Some(rowid) = item_rowid else {
         return Ok(());
     };
@@ -518,6 +532,10 @@ fn upsert_item_search_text_on_conn(
                 ?2, ?3, ?4",
         params![rowid, session_id, item_id, text],
     )?;
+    if has_bigram {
+        let new_folded = af_desk_db_core::validation::fold_text_for_search(text);
+        af_desk_db_core::replace_bigram_row_on_conn(conn, rowid, &new_folded, true)?;
+    }
     Ok(())
 }
 
@@ -545,10 +563,18 @@ pub fn sync_item_search_by_id_on_conn(
         )
         .optional()?;
     let Some((kind, raw_data)) = row else {
-        conn.execute(
-            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
-            params![session_id, item_id],
-        )?;
+        let deleted_id: Option<i64> = conn
+            .query_row(
+                "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2 RETURNING id",
+                params![session_id, item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = deleted_id
+            && af_desk_db_core::has_bigram_index_on_conn(conn)?
+        {
+            af_desk_db_core::delete_bigram_row_on_conn(conn, id)?;
+        }
         return Ok(());
     };
     let text = extract_item_search_text_from_raw(&kind, &raw_data);

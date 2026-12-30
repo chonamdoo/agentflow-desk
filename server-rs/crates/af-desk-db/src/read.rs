@@ -1958,14 +1958,27 @@ impl DeskDb {
             });
         }
 
+        if cursor.is_some_and(|c| c <= 0) {
+            return Ok(TranscriptSearchResponse {
+                query: q,
+                hits: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let match_expr = if matcher.has_literal_fallback() {
+            None
+        } else {
+            af_desk_db_core::build_bigram_match_expr(matcher.terms())
+        };
+
         self.with_search_conn(|conn| {
-            let mut clauses = vec![
+            let mut base_clauses = vec![
                 "TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string(),
                 "s.deleted_at IS NULL".to_string(),
             ];
-            let mut args: Vec<SqlValue> = Vec::new();
+            let mut base_args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
-                clauses.push("s.archived_at IS NULL".to_string());
+                base_clauses.push("s.archived_at IS NULL".to_string());
             }
             for (column, value) in [
                 ("s.project_id", scope.project_id),
@@ -1973,32 +1986,10 @@ impl DeskDb {
                 ("s.role", scope.role),
             ] {
                 if let Some(value) = value {
-                    args.push(SqlValue::Text(value.to_owned()));
-                    clauses.push(format!("{column} = ?{}", args.len()));
+                    base_args.push(SqlValue::Text(value.to_owned()));
+                    base_clauses.push(format!("{column} = ?{}", base_args.len()));
                 }
             }
-            if let Some(c) = cursor {
-                args.push(SqlValue::Integer(c));
-                clauses.push(format!("i.rowid < ?{}", args.len()));
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
-            };
-
-            let sql = format!(
-                "SELECT i.rowid, i.session_id, i.id, isrc.text,
-                        CASE WHEN isrc.text IS NULL THEN i.data END,
-                        i.thread_id, i.kind, s.root_thread_id, s.project_id
-                 FROM items i
-                 JOIN sessions s ON s.id = i.session_id
-                 LEFT JOIN item_search isrc
-                   ON isrc.session_id = i.session_id AND isrc.item_id = i.id
-                 {where_sql}
-                 ORDER BY i.rowid DESC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
             let mut meta_stmt = conn.prepare_cached(
                 "SELECT json_extract(i.data, '$.toolKind'), i.created_at
                  FROM items i
@@ -2008,23 +1999,21 @@ impl DeskDb {
             let mut owners = HashMap::new();
             let mut last_seen_id: Option<i64> = None;
             let mut has_more = false;
-            let rows = stmt.query_map(params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                ))
-            })?;
-            for row in rows {
-                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row?;
+            let mut visit_row = |row: (
+                i64,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+            )|
+             -> Result<bool, DbError> {
+                let (rowid, sid, iid, indexed_text, raw_data, tid, kind, root, project_id) = row;
                 if !project_visible(project_id.as_deref()) {
-                    continue;
+                    return Ok(false);
                 }
                 let text = match indexed_text {
                     Some(t) => t,
@@ -2034,11 +2023,11 @@ impl DeskDb {
                     ),
                 };
                 if !matcher.matches(&text) {
-                    continue;
+                    return Ok(false);
                 }
                 if hits.len() >= clamped {
                     has_more = true;
-                    break;
+                    return Ok(true);
                 }
                 let (tool_kind, created_at): (Option<String>, String) =
                     meta_stmt.query_row(params![rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -2072,6 +2061,171 @@ impl DeskDb {
                     snippet,
                     created_at,
                 });
+                Ok(false)
+            };
+
+            let read_row = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            };
+
+            let run_scan = |lower_exclusive: Option<i64>,
+                            upper_inclusive: Option<i64>,
+                            visit: &mut dyn FnMut(
+                (
+                    i64,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                ),
+            ) -> Result<bool, DbError>|
+             -> Result<bool, DbError> {
+                let mut clauses = base_clauses.clone();
+                let mut args = base_args.clone();
+                if let Some(upper) = upper_inclusive {
+                    args.push(SqlValue::Integer(upper));
+                    clauses.push(format!("i.rowid <= ?{}", args.len()));
+                }
+                if let Some(lower) = lower_exclusive {
+                    args.push(SqlValue::Integer(lower));
+                    clauses.push(format!("i.rowid > ?{}", args.len()));
+                }
+                let sql = format!(
+                    "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                            CASE WHEN isrc.text IS NULL THEN i.data END,
+                            i.thread_id, i.kind, s.root_thread_id, s.project_id
+                     FROM items i
+                     JOIN sessions s ON s.id = i.session_id
+                     LEFT JOIN item_search isrc
+                       ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                     WHERE {}
+                     ORDER BY i.rowid DESC",
+                    clauses.join(" AND ")
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), read_row)?;
+                for row in rows {
+                    if visit(row?)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+
+            let run_fts = |expr: &str,
+                           min_inv_inclusive: Option<i64>,
+                           min_inv_exclusive: Option<i64>,
+                           max_inv_exclusive: Option<i64>,
+                           visit: &mut dyn FnMut(
+                (
+                    i64,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                ),
+            ) -> Result<bool, DbError>|
+             -> Result<bool, DbError> {
+                let mut clauses = base_clauses.clone();
+                let mut args = base_args.clone();
+                args.push(SqlValue::Integer(af_desk_db_core::MAX_SEARCH_ROWID));
+                let inv_idx = args.len();
+                args.push(SqlValue::Text(expr.to_owned()));
+                clauses.push(format!("item_search_bigram_fts MATCH ?{}", args.len()));
+                if let Some(min_inc) = min_inv_inclusive {
+                    args.push(SqlValue::Integer(min_inc));
+                    clauses.push(format!("f.rowid >= ?{}", args.len()));
+                }
+                if let Some(min_exc) = min_inv_exclusive {
+                    args.push(SqlValue::Integer(min_exc));
+                    clauses.push(format!("f.rowid > ?{}", args.len()));
+                }
+                if let Some(max_exc) = max_inv_exclusive {
+                    args.push(SqlValue::Integer(max_exc));
+                    clauses.push(format!("f.rowid < ?{}", args.len()));
+                }
+                let sql = format!(
+                    "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                            CASE WHEN isrc.text IS NULL THEN i.data END,
+                            i.thread_id, i.kind, s.root_thread_id, s.project_id
+                     FROM item_search_bigram_fts f
+                     JOIN items i ON i.rowid = (?{inv_idx} - f.rowid)
+                     JOIN sessions s ON s.id = i.session_id
+                     LEFT JOIN item_search isrc
+                       ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                     WHERE {}
+                     ORDER BY f.rowid ASC",
+                    clauses.join(" AND ")
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(args), read_row)?;
+                for row in rows {
+                    if visit(row?)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+
+            let state = af_desk_db_core::read_bigram_backfill_state_on_conn(conn)?;
+            match (match_expr.as_deref(), state) {
+                (Some(expr), Some(st)) if st.done => {
+                    let min_inv_exc = cursor.and_then(af_desk_db_core::to_inverted_search_rowid);
+                    let _ = run_fts(expr, None, min_inv_exc, None, &mut visit_row)?;
+                }
+                (Some(expr), Some(st)) => {
+                    let mut stopped = false;
+                    let min_inv_exc = cursor.and_then(af_desk_db_core::to_inverted_search_rowid);
+                    if cursor.is_none_or(|c| c > st.target_rowid.saturating_add(1)) {
+                        let max_inv_exc =
+                            af_desk_db_core::to_inverted_search_rowid(st.target_rowid);
+                        stopped = run_fts(expr, None, min_inv_exc, max_inv_exc, &mut visit_row)?;
+                    }
+                    if !stopped {
+                        let gap_upper = match cursor {
+                            Some(c) => st.target_rowid.min(c.saturating_sub(1)),
+                            None => st.target_rowid,
+                        };
+                        if gap_upper > st.indexed_through_rowid {
+                            stopped = run_scan(
+                                Some(st.indexed_through_rowid),
+                                Some(gap_upper),
+                                &mut visit_row,
+                            )?;
+                        }
+                    }
+                    if !stopped
+                        && st.indexed_through_rowid > 0
+                        && cursor.is_none_or(|c| c > 1)
+                        && let Some(min_inv_inc) =
+                            af_desk_db_core::to_inverted_search_rowid(st.indexed_through_rowid)
+                    {
+                        let _ =
+                            run_fts(expr, Some(min_inv_inc), min_inv_exc, None, &mut visit_row)?;
+                    }
+                }
+                _ => {
+                    let upper = cursor.map(|c| c.saturating_sub(1));
+                    let _ = run_scan(None, upper, &mut visit_row)?;
+                }
             }
 
             let next_cursor = if has_more {

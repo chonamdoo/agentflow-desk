@@ -9075,7 +9075,7 @@ fn sync_subagent_item_search_on_conn(
     item_id: &str,
     item: &Value,
 ) -> Result<(), DbError> {
-    use af_desk_db::rusqlite::{OptionalExtension, params};
+    use af_desk_db::rusqlite::OptionalExtension;
 
     let has_table: bool = conn
         .query_row(
@@ -9101,38 +9101,7 @@ fn sync_subagent_item_search_on_conn(
     if text.is_empty() {
         return Ok(());
     }
-    let existing_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
-            params![session_id, item_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing_id {
-        conn.execute(
-            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
-            params![id, text],
-        )?;
-        return Ok(());
-    }
-    let item_rowid: Option<i64> = conn
-        .query_row(
-            "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-            params![session_id, item_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(rowid) = item_rowid {
-        conn.execute(
-            "INSERT INTO item_search (id, session_id, item_id, text) \
-             SELECT CASE WHEN EXISTS (SELECT 1 FROM item_search WHERE id = ?1) \
-                         THEN (SELECT COALESCE(MAX(id), 0) + 1 FROM item_search) \
-                         ELSE ?1 END, \
-                    ?2, ?3, ?4",
-            params![rowid, session_id, item_id, text],
-        )?;
-    }
-    Ok(())
+    af_desk_db::write_sessions::upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
 fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats> {

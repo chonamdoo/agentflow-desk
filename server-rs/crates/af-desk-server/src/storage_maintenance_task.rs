@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::storage_maintenance::{
     EVENTS_MIN_RETAIN_DAYS, EVENTS_PRUNE_BATCH_ROWS, IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES,
-    MAINTENANCE_BATCH_ROWS,
+    ITEM_SEARCH_BACKFILL_BATCH_ROWS, MAINTENANCE_BATCH_ROWS,
 };
 use af_desk_db::{DbError, DeskDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -135,6 +135,11 @@ pub fn spawn_storage_maintenance(
         data_dir.clone(),
         shutdown_rx.clone(),
     );
+    spawn_item_search_backfill(
+        Arc::clone(&db),
+        Arc::clone(&storage_gate),
+        shutdown_rx.clone(),
+    );
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(STORAGE_MAINTENANCE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -172,6 +177,50 @@ pub fn spawn_storage_maintenance(
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_item_search_backfill(
+    db: Arc<DeskDb>,
+    storage_gate: Arc<StorageGate>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut logged_start = false;
+        while !stop_requested(&shutdown_rx) {
+            let outcome = when_database_free(&db, &storage_gate, &shutdown_rx, |d: &DeskDb| {
+                d.try_run_item_search_backfill_batch(ITEM_SEARCH_BACKFILL_BATCH_ROWS)
+            })
+            .await;
+            match outcome {
+                Some(Ok(res)) if res.done => {
+                    if logged_start {
+                        eprintln!(
+                            "item_search bigram backfill: complete at rowid {}",
+                            res.target_rowid
+                        );
+                    }
+                    return;
+                }
+                Some(Ok(res)) => {
+                    if !logged_start {
+                        logged_start = true;
+                        eprintln!(
+                            "item_search bigram backfill: indexing through rowid {} of {}",
+                            res.indexed_through_rowid, res.target_rowid
+                        );
+                    }
+                    tokio::time::sleep(SESSION_PURGE_BACKOFF).await;
+                }
+                Some(Err(error)) => {
+                    eprintln!("item_search bigram backfill: failed, stopping loop: {error}");
+                    return;
+                }
+                None => {
+                    return;
                 }
             }
         }
