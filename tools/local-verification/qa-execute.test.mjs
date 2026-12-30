@@ -598,7 +598,7 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
   assert.ok(readCalls().every(argv => !argv.includes('')))
   let onboardingBase=approvalsScript
-  for (const [name,query] of [['popup-menus','menus'],['gallery-screens','gallery']]) {
+  for (const [name,query] of [['popup-menus','menus'],['gallery-screens','gallery'],['desktop-preview','desktopPreview']]) {
     for (const [ext,text] of [['js','const current = true\n'],['css','.current { display: block }\n']]) {
       resetCalls()
       const file=name+'.'+ext

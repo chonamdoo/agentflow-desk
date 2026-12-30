@@ -259,6 +259,14 @@
   min-width: 0;
 }
 
+.naraPreviewTitleIcon,
+.naraPreviewCopyIcon,
+.naraPreviewNoticeIcon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
 .naraPreviewTitleGroup svg {
   color: var(--fg3);
   flex: none;
@@ -291,8 +299,8 @@
   background: var(--s2);
 }
 
-.naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewModeGroup button {
-  min-height: 26px;
+.naraPreviewViewer.htmlResult .naraPreviewModeGroup button {
+  min-height: 28px;
   min-width: 0;
   padding: 0 var(--s2u, 8px);
   border-radius: var(--dp-r-sm);
@@ -302,14 +310,14 @@
   white-space: nowrap;
 }
 
-.naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewModeGroup button[aria-pressed="true"] {
+.naraPreviewViewer.htmlResult .naraPreviewModeGroup button[aria-pressed="true"] {
   background: var(--s3);
   color: var(--fg);
   font-weight: 600;
   box-shadow: var(--sh1);
 }
 
-.light .naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewModeGroup button[aria-pressed="true"] {
+.light .naraPreviewViewer.htmlResult .naraPreviewModeGroup button[aria-pressed="true"] {
   background: var(--bg);
 }
 
@@ -344,6 +352,10 @@
   font-size: var(--t1, 12px);
   background: var(--s2);
   color: var(--fg3);
+}
+
+.naraPreviewNotice[hidden] {
+  display: none;
 }
 
 .naraPreviewNotice[data-tone="warn"] {
@@ -978,10 +990,14 @@
   color: var(--fg3);
 }
 
+.naraPreviewFindMeta[hidden] {
+  display: none;
+}
+
 .naraPreviewFindMeta button {
-  width: 26px;
-  height: 26px;
-  min-height: 26px;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
   padding: 0;
   justify-content: center;
 }
@@ -1088,10 +1104,10 @@ dialog.previewLarge.naraPreviewDialog::backdrop {
 }
 
 @media (max-width: 680px) {
-  .app.naraDesktopPreview[data-narrow-view="preview"] .chat {
+  .app.naraDesktopPreview[data-dock-open="true"] .chat {
     display: none;
   }
-  .app.naraDesktopPreview[data-narrow-view="preview"] .threadDock {
+  .app.naraDesktopPreview[data-dock-open="true"] .threadDock:not([hidden]) {
     display: flex;
     width: 100%;
     min-width: 0;
@@ -1099,10 +1115,10 @@ dialog.previewLarge.naraPreviewDialog::backdrop {
     flex: 1;
     border-left: 0;
   }
-  .app.naraDesktopPreview[data-narrow-view="chat"] .threadDock {
+  .app.naraDesktopPreview[data-dock-open="false"] .threadDock {
     display: none;
   }
-  .app.naraDesktopPreview[data-narrow-view="chat"] .chat {
+  .app.naraDesktopPreview[data-dock-open="false"] .chat {
     display: flex;
     flex: 1;
   }
@@ -1138,7 +1154,7 @@ dialog.previewLarge.naraPreviewDialog::backdrop {
     padding: var(--s1u, 4px) var(--s2u, 8px);
   }
   .app.naraDesktopPreview .naraPreviewStripBtn {
-    min-height: 24px;
+    min-height: 28px;
   }
   .app.naraDesktopPreview .naraPreviewViewer.htmlResult > header.naraPreviewHead {
     min-height: 36px;

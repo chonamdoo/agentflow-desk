@@ -82,8 +82,8 @@
   <form aria-label="포스터 신청 양식 (미리 보기)">
     <label>신청자 이름 <input type="text" value="김서연" readonly></label>
     <label>포스터 종류 <input type="text" value="A2 리소그래프 (민트·코랄)" readonly></label>
-    <label>수령 방식 <input type="text" value="현장 수령 · 연남 생활문화센터" readonly></label>
-    <label>신청 부수 <input type="text" value="1부 (잔여 82부)" readonly></label>
+    <label>수령 방식 <input type="text" value="현장 수령 · 연남 생활문화센터 2층 안내 데스크" readonly></label>
+    <label>신청 수량 <input type="text" value="1부 (잔여 82부)" readonly></label>
     <button type="button" disabled>사전 신청 접수 (미리 보기에서는 제출 안 됨)</button>
   </form>
 
@@ -202,7 +202,10 @@ build_summary:
         "]\\n",
         "total_apps = sum(r[1] for r in rows)\\n",
         "total_copies = sum(r[2] for r in rows)\\n",
-        "print(f'총 신청 {total_apps}건 · 예약 {total_copies}부 · 달성률 {total_copies/300:.1%}')"
+        "approved = sum(r[3] for r in rows)\\n",
+        "canceled = sum(r[4] for r in rows)\\n",
+        "print(f'총 신청 {total_apps}건 · 예약 {total_copies}부 · 달성률 {total_copies/300:.1%}')\\n",
+        "print(f'승인 완료 {approved}건 · 취소 {canceled}건 (취소율 {canceled/total_apps:.1%})')"
       ],
       "outputs": [
         {
@@ -229,6 +232,19 @@ build_summary:
           "output_type": "stream",
           "name": "stdout",
           "text": ["OK: 품목 합계 218부 · 초판 잔여 82부"]
+        },
+        {
+          "output_type": "display_data",
+          "data": {
+            "text/plain": ["저장된 노트북 수량 확인 막대 (예약 218부 72.7% · 잔여 82부 / 초판 300부)"],
+            "image/svg+xml": [
+              "<svg viewBox='0 0 420 56' width='100%' height='56' role='img' aria-label='저장된 노트북 수량 확인 막대'>",
+              "<rect x='0' y='6' width='420' height='14' rx='7' fill='var(--s3)'/>",
+              "<rect x='0' y='6' width='305' height='14' rx='7' fill='var(--green)'/>",
+              "</svg>"
+            ]
+          },
+          "metadata": {}
         }
       ]
     }
@@ -265,7 +281,7 @@ build_summary:
     formatId: "html",
     tableDialect: "csv",
     mode: "preview",
-    narrowView: "preview",
+    panelOpen: true,
     expanded: false,
     svgZoom: 100,
     selectedChannelIdx: 0,
@@ -286,14 +302,43 @@ build_summary:
   let toastTimer = null;
   let copyTimer = null;
   let dockObserver = null;
+  let dockAttrObserver = null;
   let listenersBound = false;
   let hasInitialScroll = false;
   let restoringScroll = false;
+  let programmaticDockClick = false;
+  let isComposingFind = false;
   let wasNarrow = window.innerWidth <= 680;
 
   const isNarrow = () => window.innerWidth <= 680;
 
-  const isChatVisible = log => Boolean(log && log.clientHeight > 0 && (!isNarrow() || state.narrowView === "chat"));
+  const getThreadBtn = () => appEl?.querySelector(".titlebar .threadButton") || null;
+
+  const isDockOpen = () => {
+    const btn = getThreadBtn();
+    if (btn) return btn.getAttribute("aria-expanded") === "true";
+    return Boolean(dockEl && !dockEl.hidden);
+  };
+
+  const setDockOpen = wantOpen => {
+    const btn = getThreadBtn();
+    if (!btn) return;
+    const cur = btn.getAttribute("aria-expanded") === "true";
+    if (cur === wantOpen) return;
+    programmaticDockClick = true;
+    try {
+      btn.click();
+    } finally {
+      programmaticDockClick = false;
+    }
+  };
+
+  const syncDockAttr = () => {
+    if (!appEl) return;
+    appEl.dataset.dockOpen = isDockOpen() ? "true" : "false";
+  };
+
+  const isChatVisible = log => Boolean(log && log.clientHeight > 0 && (!isNarrow() || !isDockOpen()));
 
   const captureChatScroll = () => {
     if (restoringScroll) return;
@@ -319,21 +364,29 @@ build_summary:
     textarea.dispatchEvent(new Event("change", { bubbles: true }));
   };
 
-  const restoreChatScroll = () => {
-    if (state.savedChatScrollTop === null) return;
-    const targetTop = state.savedChatScrollTop;
+  const restoreOrInitChatScroll = onSettled => {
     const apply = () => {
-      const log = document.querySelector(".historyLog");
-      if (!isChatVisible(log)) return;
+      const log = appEl?.querySelector(".historyLog");
+      if (!isChatVisible(log)) return false;
       restoringScroll = true;
-      log.scrollTop = targetTop;
+      if (!hasInitialScroll && state.savedChatScrollTop === null) {
+        log.scrollTop = log.scrollHeight;
+        state.savedChatScrollTop = log.scrollTop;
+        hasInitialScroll = true;
+      } else if (state.savedChatScrollTop !== null) {
+        log.scrollTop = state.savedChatScrollTop;
+      }
       log.dispatchEvent(new Event("scroll"));
       restoringScroll = false;
+      return true;
     };
     apply();
     requestAnimationFrame(() => {
       apply();
-      requestAnimationFrame(apply);
+      requestAnimationFrame(() => {
+        apply();
+        if (typeof onSettled === "function") onSettled();
+      });
     });
   };
 
@@ -353,6 +406,8 @@ build_summary:
 
   const showToast = msg => {
     if (!toastEl) return;
+    const host = dialogEl && dialogEl.isConnected && dialogEl.open ? dialogEl : appEl;
+    if (host && toastEl.parentElement !== host) host.append(toastEl);
     toastEl.textContent = msg;
     toastEl.hidden = false;
     clearTimeout(toastTimer);
@@ -361,13 +416,32 @@ build_summary:
     }, 1800);
   };
 
+  const updateCopyButtons = () => {
+    const roots = [dockHostEl, dialogEl].filter(Boolean);
+    for (const root of roots) {
+      const btn = root.querySelector("[data-fv-copy]");
+      if (!btn) continue;
+      const next = state.copied ? "true" : "false";
+      if (btn.dataset.copied !== next) {
+        btn.dataset.copied = next;
+        const iconSlot = btn.querySelector(".naraPreviewCopyIcon");
+        const labelSlot = btn.querySelector(".naraPreviewCopyLabel");
+        if (iconSlot) iconSlot.innerHTML = ico(state.copied ? "ok" : "copy", 14);
+        if (labelSlot) labelSlot.textContent = state.copied ? "복사됨" : "복사";
+      }
+    }
+  };
+
   const fallbackCopy = (text, onDone) => {
+    const prevActive = document.activeElement;
+    const host = dialogEl && dialogEl.isConnected && dialogEl.open ? dialogEl : document.body;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
     ta.style.position = "fixed";
     ta.style.opacity = "0";
-    document.body.appendChild(ta);
+    host.appendChild(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
     let copied = false;
     try {
@@ -375,12 +449,15 @@ build_summary:
     } catch (_) {
       copied = false;
     }
-    document.body.removeChild(ta);
+    ta.remove();
+    if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+      prevActive.focus({ preventScroll: true });
+    }
     if (copied) {
       onDone();
     } else {
       state.copied = false;
-      renderViewer();
+      updateCopyButtons();
       showToast("복사할 수 없어요. 원문에서 직접 선택해 주세요.");
     }
   };
@@ -389,13 +466,13 @@ build_summary:
     const finish = () => {
       if (label !== getActiveFileName()) return;
       state.copied = true;
-      renderViewer();
+      updateCopyButtons();
       showToast(`${label} 원문을 복사했어요`);
       clearTimeout(copyTimer);
       copyTimer = setTimeout(() => {
         if (label !== getActiveFileName()) return;
         state.copied = false;
-        renderViewer();
+        updateCopyButtons();
       }, 1500);
     };
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -436,7 +513,7 @@ build_summary:
           <div class="naraPreviewFieldGrid">
             <div class="naraPreviewField"><span>신청자 이름</span><strong>김서연</strong></div>
             <div class="naraPreviewField"><span>포스터 종류</span><strong>A2 리소그래프 (민트·코랄)</strong></div>
-            <div class="naraPreviewField"><span>수령 방식</span><strong>현장 수령 · 2층 안내 데스크</strong></div>
+            <div class="naraPreviewField"><span>수령 방식</span><strong>현장 수령 · 연남 생활문화센터 2층 안내 데스크</strong></div>
             <div class="naraPreviewField"><span>신청 수량</span><strong>1부 (잔여 82부)</strong></div>
           </div>
           <div class="naraPreviewCtaRow">
@@ -643,7 +720,10 @@ build_summary:
 ]
 total_apps = sum(r[1] for r in rows)
 total_copies = sum(r[2] for r in rows)
-print(f'총 신청 {total_apps}건 · 예약 {total_copies}부 · 달성률 {total_copies/300:.1%}')</pre>
+approved = sum(r[3] for r in rows)
+canceled = sum(r[4] for r in rows)
+print(f'총 신청 {total_apps}건 · 예약 {total_copies}부 · 달성률 {total_copies/300:.1%}')
+print(f'승인 완료 {approved}건 · 취소 {canceled}건 (취소율 {canceled/total_apps:.1%})')</pre>
         <div class="naraPreviewNbOut">
           <span class="naraPreviewNbOutLabel">Out [1] · 저장된 출력 (stdout)</span>
           <pre>총 신청 184건 · 예약 218부 · 달성률 72.7%
@@ -694,8 +774,66 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     `;
   };
 
-  const renderSourceView = (sourceText, scopeKey) => {
+  const renderTableScrollHtml = () => {
+    const isTsv = state.tableDialect === "tsv";
+    const parsed = parseDelimited(isTsv ? TSV_SOURCE : CSV_SOURCE, isTsv ? "\t" : ",");
+    return `
+      <table class="naraPreviewTable">
+        <thead>
+          <tr>
+            ${parsed.headers.map((h, i) => `<th scope="col"${i >= 1 && i <= 5 ? ' class="naraPreviewNum"' : ""}>${esc(h)}</th>`).join("")}
+          </tr>
+        </thead>
+        <tbody>
+          ${parsed.body.map(row => `
+            <tr>
+              ${row.map((cell, i) => i === 0
+                ? `<th scope="row">${esc(cell)}</th>`
+                : `<td${i >= 1 && i <= 5 ? ' class="naraPreviewNum"' : ""}>${esc(cell)}</td>`
+              ).join("")}
+            </tr>
+          `).join("")}
+        </tbody>
+        <tfoot>
+          <tr>
+            ${parsed.footer.map((cell, i) => i === 0
+              ? `<th scope="row">${esc(cell)}</th>`
+              : `<td${i >= 1 && i <= 5 ? ' class="naraPreviewNum"' : ""}>${esc(cell)}</td>`
+            ).join("")}
+          </tr>
+        </tfoot>
+      </table>
+    `;
+  };
+
+  const renderSourceShellHtml = (sourceText, scopeKey) => {
     const lines = sourceText.split("\n");
+    return `
+      <div class="naraPreviewSourceWrap">
+        <div class="naraPreviewSourceBar">
+          <div class="naraPreviewFindBox">
+            ${ico("search", 13)}
+            <input type="search" data-testid="file-viewer-find-input" data-find-input="${scopeKey}" value="${esc(state.findQuery)}" placeholder="파일 안에서 찾기" aria-label="파일 안에서 찾기">
+          </div>
+          <span class="naraPreviewFindMeta" hidden>
+            <span data-testid="file-viewer-find-count"></span>
+            <button type="button" data-find-step="-1" disabled aria-label="이전 일치">${ico("up", 13)}</button>
+            <button type="button" data-find-step="1" disabled aria-label="다음 일치">${ico("d", 13)}</button>
+          </span>
+          <span style="font-family:var(--dp-mono);font-size:12px;color:var(--fg4)">${lines.length}줄</span>
+        </div>
+        <pre class="naraPreviewSourcePre" tabindex="0"><table class="naraPreviewSourceTable"><tbody>${lines.map((line, i) => {
+          const ln = i + 1;
+          return `<tr data-line="${ln}" data-match="false"><td class="ln">${ln}</td><td class="lc">${esc(line || " ")}</td></tr>`;
+        }).join("")}</tbody></table></pre>
+      </div>
+    `;
+  };
+
+  const updateSourceMatches = (viewer, { scrollToMatch = false } = {}) => {
+    const wrap = viewer?.querySelector(".naraPreviewSourceWrap");
+    if (!wrap) return;
+    const lines = getActiveSource().split("\n");
     const q = state.findQuery.trim().toLowerCase();
     const matches = [];
     if (q) {
@@ -704,88 +842,180 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       });
     }
     const activeMatchLine = matches.length > 0 ? matches[state.findIdx % matches.length] : null;
-    const countText = !q ? "" : matches.length > 0 ? `${(state.findIdx % matches.length) + 1} / ${matches.length}` : "일치 항목 없음";
-
-    return `
-      <div class="naraPreviewSourceWrap">
-        <div class="naraPreviewSourceBar">
-          <div class="naraPreviewFindBox">
-            ${ico("search", 13)}
-            <input type="search" data-testid="file-viewer-find-input" data-find-input="${scopeKey}" value="${esc(state.findQuery)}" placeholder="파일 안에서 찾기" aria-label="파일 안에서 찾기">
-          </div>
-          ${q ? `
-            <span class="naraPreviewFindMeta">
-              <span data-testid="file-viewer-find-count">${countText}</span>
-              <button type="button" data-find-step="-1" ${matches.length === 0 ? "disabled" : ""} aria-label="이전 일치">${ico("up", 13)}</button>
-              <button type="button" data-find-step="1" ${matches.length === 0 ? "disabled" : ""} aria-label="다음 일치">${ico("d", 13)}</button>
-            </span>
-          ` : ""}
-          <span style="font-family:var(--dp-mono);font-size:12px;color:var(--fg4)">${lines.length}줄</span>
-        </div>
-        <pre class="naraPreviewSourcePre" tabindex="0"><table class="naraPreviewSourceTable"><tbody>${lines.map((line, i) => {
-          const ln = i + 1;
-          const hit = activeMatchLine === ln;
-          return `<tr data-line="${ln}" data-match="${hit ? "true" : "false"}"><td class="ln">${ln}</td><td class="lc">${esc(line || " ")}</td></tr>`;
-        }).join("")}</tbody></table></pre>
-      </div>
-    `;
+    const meta = wrap.querySelector(".naraPreviewFindMeta");
+    const countEl = wrap.querySelector('[data-testid="file-viewer-find-count"]');
+    const stepBtns = wrap.querySelectorAll("[data-find-step]");
+    if (meta) meta.hidden = !q;
+    if (countEl) {
+      countEl.textContent = !q ? "" : matches.length > 0 ? `${(state.findIdx % matches.length) + 1} / ${matches.length}` : "일치 항목 없음";
+    }
+    stepBtns.forEach(b => {
+      b.disabled = matches.length === 0;
+    });
+    const prevMatched = wrap.querySelectorAll('tr[data-match="true"]');
+    prevMatched.forEach(row => {
+      if (Number(row.dataset.line) !== activeMatchLine) row.dataset.match = "false";
+    });
+    if (activeMatchLine !== null) {
+      const activeRow = wrap.querySelector(`tr[data-line="${activeMatchLine}"]`);
+      if (activeRow) {
+        activeRow.dataset.match = "true";
+        if (scrollToMatch) {
+          const pre = wrap.querySelector(".naraPreviewSourcePre");
+          if (pre) {
+            const targetTop = Math.max(0, activeRow.offsetTop - Math.floor((pre.clientHeight - activeRow.offsetHeight) / 2));
+            pre.scrollTop = Math.min(targetTop, Math.max(0, pre.scrollHeight - pre.clientHeight));
+          }
+        }
+      }
+    }
   };
 
-  const renderViewerMarkup = ({ scope, isExpanded }) => {
+  const ensureViewerShell = (container, { isExpanded }) => {
+    let viewer = container.querySelector(".naraPreviewViewer");
+    if (viewer) return viewer;
+    container.innerHTML = `
+      <section class="naraPreviewViewer htmlResult" data-testid="${isExpanded ? "desktop-preview-expanded" : "desktop-preview-viewer"}" data-format="${state.formatId}">
+        <header class="naraPreviewHead">
+          <div class="naraPreviewTitleGroup">
+            <span class="naraPreviewTitleIcon"></span>
+            <span class="naraPreviewFileName"></span>
+          </div>
+          <div class="naraPreviewActions">
+            <div class="naraPreviewModeGroup" role="group" aria-label="보기 방식">
+              <button type="button" data-testid="file-viewer-mode-preview" data-fv-mode="preview" aria-pressed="true">미리 보기</button>
+              <button type="button" data-testid="file-viewer-mode-source" data-fv-mode="source" aria-pressed="false">원문</button>
+            </div>
+            <button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-copy" data-fv-copy="1" data-copied="false" aria-label="원문 복사">
+              <span class="naraPreviewCopyIcon">${ico("copy", 14)}</span>
+              <span class="naraPreviewCopyLabel">복사</span>
+            </button>
+            ${isExpanded
+              ? `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-restore" data-fv-close-expand="1" aria-label="복귀">${ico("x", 14)}<span>복귀</span></button>`
+              : `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-expand" data-fv-expand="1" aria-label="확대" title="확대">${ico("big", 14)}<span>확대</span></button>`
+            }
+          </div>
+        </header>
+        <div class="naraPreviewNotice" data-tone="neutral" role="status">
+          <span class="naraPreviewNoticeIcon"></span>
+          <span class="naraPreviewNoticeText"></span>
+        </div>
+        <div class="naraPreviewBody"></div>
+      </section>
+    `;
+    return container.querySelector(".naraPreviewViewer");
+  };
+
+  const syncViewerInContainer = (container, { scope, isExpanded, scrollToMatch = false }) => {
+    if (!container) return;
+    const viewer = ensureViewerShell(container, { isExpanded });
     const f = getActiveFormat();
     const fileName = getActiveFileName();
     const isSource = state.mode === "source";
     const noticeIcon = f.notice.tone === "warn" ? "warn" : "info";
-    let bodyHtml = "";
-    if (isSource) {
-      bodyHtml = renderSourceView(getActiveSource(), scope);
-    } else if (f.id === "html") {
-      bodyHtml = renderHtmlPreview();
-    } else if (f.id === "chart") {
-      bodyHtml = renderChartPreview();
-    } else if (f.id === "table") {
-      bodyHtml = renderTablePreview();
-    } else if (f.id === "markdown") {
-      bodyHtml = renderMarkdownPreview();
-    } else if (f.id === "notebook") {
-      bodyHtml = renderNotebookPreview();
-    } else if (f.id === "svg") {
-      bodyHtml = renderSvgPreview(isExpanded);
-    }
-
     const expandLabel = f.id === "html" ? "HTML 확대" : `${f.label} 확대`;
 
-    return `
-      <section class="naraPreviewViewer htmlResult" data-testid="${isExpanded ? "desktop-preview-expanded" : "desktop-preview-viewer"}" data-format="${f.id}" aria-label="${esc(fileName)} 결과 보기">
-        <header class="naraPreviewHead">
-          <div class="naraPreviewTitleGroup">
-            ${ico(f.icon, 15)}
-            <span class="naraPreviewFileName" title="${esc(fileName)}">${esc(fileName)}</span>
-          </div>
-          <div class="naraPreviewActions">
-            <div class="naraPreviewModeGroup" role="group" aria-label="보기 방식">
-              <button type="button" data-testid="file-viewer-mode-preview" data-fv-mode="preview" aria-pressed="${!isSource}">미리 보기</button>
-              <button type="button" data-testid="file-viewer-mode-source" data-fv-mode="source" aria-pressed="${isSource}">원문</button>
-            </div>
-            <button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-copy" data-fv-copy="1" data-copied="${state.copied ? "true" : "false"}" aria-label="원문 복사">
-              ${ico(state.copied ? "ok" : "copy", 14)}
-              <span>${state.copied ? "복사됨" : "복사"}</span>
-            </button>
-            ${isExpanded
-              ? `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-restore" data-fv-close-expand="1" aria-label="복귀">${ico("x", 14)}<span>복귀</span></button>`
-              : `<button type="button" class="naraPreviewActionBtn" data-testid="desktop-preview-expand" data-fv-expand="1" aria-label="${esc(expandLabel)}" title="확대">${ico("big", 14)}<span>확대</span></button>`
-            }
-          </div>
-        </header>
-        ${!isSource ? `
-          <div class="naraPreviewNotice" data-tone="${f.notice.tone}" role="status">
-            ${ico(noticeIcon, 14)}
-            <span>${esc(f.notice.text)}</span>
-          </div>
-        ` : ""}
-        <div class="naraPreviewBody">${bodyHtml}</div>
-      </section>
-    `;
+    viewer.dataset.format = f.id;
+    viewer.setAttribute("aria-label", `${fileName} 결과 보기`);
+
+    const titleIcon = viewer.querySelector(".naraPreviewTitleIcon");
+    if (titleIcon && titleIcon.dataset.icon !== f.icon) {
+      titleIcon.dataset.icon = f.icon;
+      titleIcon.innerHTML = ico(f.icon, 15);
+    }
+    const nameEl = viewer.querySelector(".naraPreviewFileName");
+    if (nameEl) {
+      nameEl.textContent = fileName;
+      nameEl.title = fileName;
+    }
+
+    const previewBtn = viewer.querySelector('[data-fv-mode="preview"]');
+    const sourceBtn = viewer.querySelector('[data-fv-mode="source"]');
+    if (previewBtn) previewBtn.setAttribute("aria-pressed", String(!isSource));
+    if (sourceBtn) sourceBtn.setAttribute("aria-pressed", String(isSource));
+
+    if (!isExpanded) {
+      const expandBtn = viewer.querySelector("[data-fv-expand]");
+      if (expandBtn) expandBtn.setAttribute("aria-label", expandLabel);
+    }
+
+    const noticeEl = viewer.querySelector(".naraPreviewNotice");
+    if (noticeEl) {
+      noticeEl.hidden = isSource;
+      noticeEl.dataset.tone = f.notice.tone;
+      const nIcon = noticeEl.querySelector(".naraPreviewNoticeIcon");
+      if (nIcon && nIcon.dataset.icon !== noticeIcon) {
+        nIcon.dataset.icon = noticeIcon;
+        nIcon.innerHTML = ico(noticeIcon, 14);
+      }
+      const nText = noticeEl.querySelector(".naraPreviewNoticeText");
+      if (nText) nText.textContent = f.notice.text;
+    }
+
+    const body = viewer.querySelector(".naraPreviewBody");
+    if (!body) return;
+
+    if (isSource) {
+      const sourceKey = `source:${f.id}:${f.id === "table" ? state.tableDialect : "default"}`;
+      if (body.dataset.renderKey !== sourceKey) {
+        body.innerHTML = renderSourceShellHtml(getActiveSource(), scope);
+        body.dataset.renderKey = sourceKey;
+      }
+      const inp = body.querySelector("[data-find-input]");
+      if (inp && document.activeElement !== inp && inp.value !== state.findQuery) {
+        inp.value = state.findQuery;
+      }
+      updateSourceMatches(viewer, { scrollToMatch });
+    } else if (f.id === "chart") {
+      if (body.dataset.renderKey !== "preview:chart") {
+        body.innerHTML = renderChartPreview();
+        body.dataset.renderKey = "preview:chart";
+      } else {
+        const ch = CHANNELS[state.selectedChannelIdx] || CHANNELS[0];
+        body.querySelectorAll("[data-chart-ch]").forEach(btn => {
+          btn.setAttribute("aria-pressed", String(Number(btn.getAttribute("data-chart-ch")) === state.selectedChannelIdx));
+        });
+        const note = body.querySelector(".naraPreviewChartNote");
+        if (note) {
+          note.innerHTML = `<span>선택: <strong>${esc(ch.name)}</strong> · 예약 ${ch.copies}부 · 승인 완료 ${ch.approved}건 · 취소 ${ch.canceled}건</span><span>대표 선택: ${esc(ch.topPoster)}</span>`;
+        }
+      }
+    } else if (f.id === "table") {
+      const isTsv = state.tableDialect === "tsv";
+      if (body.dataset.renderKey !== "preview:table") {
+        body.innerHTML = renderTablePreview();
+        body.dataset.renderKey = "preview:table";
+      } else {
+        body.querySelectorAll("[data-table-dialect]").forEach(btn => {
+          btn.setAttribute("aria-pressed", String(btn.getAttribute("data-table-dialect") === state.tableDialect));
+        });
+        const sub = body.querySelector(".naraPreviewTableBar .naraPreviewBoxHead span");
+        if (sub) sub.textContent = `${isTsv ? "TSV (탭 구분)" : "CSV (쉼표 구분)"} · 4개 채널`;
+        const scroll = body.querySelector(".naraPreviewTableScroll");
+        if (scroll) scroll.innerHTML = renderTableScrollHtml();
+      }
+    } else if (f.id === "svg") {
+      const svgKey = `preview:svg:${isExpanded ? 1 : 0}`;
+      const baseW = isExpanded ? 340 : 244;
+      const widthPx = Math.round((baseW * state.svgZoom) / 100);
+      if (body.dataset.renderKey !== svgKey) {
+        body.innerHTML = renderSvgPreview(isExpanded);
+        body.dataset.renderKey = svgKey;
+      } else {
+        const resetBtn = body.querySelector('[data-svg-zoom="reset"]');
+        if (resetBtn) resetBtn.textContent = `${state.svgZoom}% · 맞춤`;
+        const canvas = body.querySelector(".naraPreviewPosterCanvas");
+        if (canvas) canvas.style.width = `${widthPx}px`;
+      }
+    } else {
+      const key = `preview:${f.id}`;
+      if (body.dataset.renderKey !== key) {
+        if (f.id === "html") body.innerHTML = renderHtmlPreview();
+        else if (f.id === "markdown") body.innerHTML = renderMarkdownPreview();
+        else if (f.id === "notebook") body.innerHTML = renderNotebookPreview();
+        body.dataset.renderKey = key;
+      }
+    }
   };
 
   const renderOutList = () => {
@@ -821,38 +1051,30 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     });
   };
 
-  const renderViewer = () => {
+  const renderViewer = ({ scrollToMatch = false } = {}) => {
     if (!dockHostEl) return;
-    const mount = dockHostEl.querySelector(".naraPreviewViewerMount");
-    if (mount) mount.innerHTML = renderViewerMarkup({ scope: "dock", isExpanded: false });
+    const mountEl = dockHostEl.querySelector(".naraPreviewViewerMount");
+    syncViewerInContainer(mountEl, { scope: "dock", isExpanded: false, scrollToMatch });
     if (dialogEl && state.expanded) {
-      dialogEl.innerHTML = renderViewerMarkup({ scope: "expanded", isExpanded: true });
-      if (!dialogEl.open && typeof dialogEl.showModal === "function") dialogEl.showModal();
-    }
-    renderOutList();
-    renderStrip();
-    syncNarrowAttr();
-  };
-
-  const syncNarrowAttr = () => {
-    if (!appEl) return;
-    const narrow = isNarrow();
-    if (!wasNarrow && narrow && state.narrowView === "preview") {
-      captureChatScroll();
-    }
-    appEl.dataset.narrowView = state.narrowView;
-    if (dockEl) {
-      if (narrow) {
-        dockEl.hidden = state.narrowView !== "preview";
-      } else if (wasNarrow) {
-        dockEl.hidden = false;
+      syncViewerInContainer(dialogEl, { scope: "expanded", isExpanded: true, scrollToMatch });
+      if (!dialogEl.open && typeof dialogEl.showModal === "function") {
+        dialogEl.showModal();
+        const closeBtn = dialogEl.querySelector("[data-fv-close-expand]");
+        if (closeBtn) closeBtn.focus({ preventScroll: true });
       }
     }
-    const returningToWide = wasNarrow && !narrow;
-    wasNarrow = narrow;
-    if (returningToWide) {
-      restoreChatScroll();
+    updateCopyButtons();
+    renderOutList();
+    renderStrip();
+    syncDockAttr();
+  };
+
+  const reconcileDockWithState = () => {
+    if (!appEl || !appEl.isConnected) return;
+    if (isDockOpen() !== state.panelOpen) {
+      setDockOpen(state.panelOpen);
     }
+    syncDockAttr();
   };
 
   const openExpanded = triggerEl => {
@@ -866,6 +1088,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
   const closeExpanded = () => {
     if (!state.expanded) return;
     state.expanded = false;
+    if (toastEl && appEl && toastEl.parentElement === dialogEl) appEl.append(toastEl);
     if (dialogEl?.open) dialogEl.close();
     if (dialogEl) dialogEl.innerHTML = "";
     renderViewer();
@@ -974,18 +1197,6 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     return true;
   };
 
-  const openDockIfHidden = () => {
-    const d = document.querySelector(".threadDock");
-    if (!d) {
-      const threadBtn = [...document.querySelectorAll(".titlebar button")].find(b =>
-        (b.textContent || "").trim().includes("스레드")
-      );
-      if (threadBtn) threadBtn.click();
-    } else if (d.hidden) {
-      d.hidden = false;
-    }
-  };
-
   const mount = () => {
     const currentApp = document.querySelector(".app");
     const article = currentApp?.querySelector(".historyLog article");
@@ -997,13 +1208,14 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       }
       return;
     }
-    if (!currentApp.querySelector(".threadDock")) {
-      openDockIfHidden();
-      return;
-    }
+    if (!currentApp.querySelector(".threadDock")) return;
     if (dockObserver) {
       dockObserver.disconnect();
       dockObserver = null;
+    }
+    if (dockAttrObserver) {
+      dockAttrObserver.disconnect();
+      dockAttrObserver = null;
     }
     appEl = currentApp;
     dockHostEl = null;
@@ -1012,7 +1224,6 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     renameChromeText();
     buildChatTurns(article);
     ensureDockMounted();
-    if (dockEl && !isNarrow()) dockEl.hidden = false;
 
     appEl.querySelectorAll(".naraPreviewDialog, .naraPreviewToast").forEach(node => node.remove());
 
@@ -1045,20 +1256,12 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     }
 
     wasNarrow = isNarrow();
+    reconcileDockWithState();
     renderViewer();
-
-    if (!hasInitialScroll && state.savedChatScrollTop === null) {
-      hasInitialScroll = true;
-      requestAnimationFrame(() => {
-        const log = appEl?.querySelector(".historyLog");
-        if (log && isChatVisible(log)) {
-          log.scrollTop = log.scrollHeight;
-          state.savedChatScrollTop = log.scrollTop;
-        }
-      });
-    } else {
-      restoreChatScroll();
-    }
+    requestAnimationFrame(() => {
+      reconcileDockWithState();
+      restoreOrInitChatScroll();
+    });
 
     dockObserver = new MutationObserver(() => {
       if (!appEl || !appEl.isConnected) return;
@@ -1068,6 +1271,14 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       }
     });
     dockObserver.observe(appEl, { childList: true, subtree: true });
+
+    dockAttrObserver = new MutationObserver(() => {
+      if (!appEl || !appEl.isConnected) return;
+      syncDockAttr();
+    });
+    const threadBtn = getThreadBtn();
+    if (threadBtn) dockAttrObserver.observe(threadBtn, { attributes: true, attributeFilter: ["aria-expanded"] });
+    if (dockEl) dockAttrObserver.observe(dockEl, { attributes: true, attributeFilter: ["hidden"] });
   };
 
   const bindGlobalListeners = () => {
@@ -1077,7 +1288,13 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     window.addEventListener("resize", () => {
       captureDraft();
       captureChatScroll();
-      syncNarrowAttr();
+      const returningToWide = wasNarrow && !isNarrow();
+      wasNarrow = isNarrow();
+      reconcileDockWithState();
+      requestAnimationFrame(() => {
+        reconcileDockWithState();
+        if (returningToWide) restoreOrInitChatScroll();
+      });
     });
 
     document.addEventListener(
@@ -1088,6 +1305,27 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         if (el && el.classList && el.classList.contains("historyLog") && isChatVisible(el)) {
           state.savedChatScrollTop = el.scrollTop;
         }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "click",
+      event => {
+        if (programmaticDockClick) return;
+        const threadBtn = event.target.closest(".titlebar .threadButton");
+        if (!threadBtn || !appEl || !appEl.contains(threadBtn)) return;
+        const currentlyOpen = threadBtn.getAttribute("aria-expanded") === "true";
+        if (isNarrow() && !currentlyOpen) {
+          captureChatScroll();
+        }
+        state.panelOpen = !currentlyOpen;
+        requestAnimationFrame(() => {
+          syncDockAttr();
+          if (isNarrow() && !isDockOpen()) {
+            restoreOrInitChatScroll();
+          }
+        });
       },
       true
     );
@@ -1106,9 +1344,9 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         state.mode = "preview";
         state.findQuery = "";
         state.findIdx = 0;
-        openDockIfHidden();
+        state.panelOpen = true;
+        setDockOpen(true);
         ensureDockMounted();
-        if (isNarrow()) state.narrowView = "preview";
         renderViewer();
         if (!isNarrow() && visible && log && prevScrollTop !== null) {
           log.scrollTop = prevScrollTop;
@@ -1120,10 +1358,10 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       }
 
       if (btn.hasAttribute("data-dp-back")) {
-        state.narrowView = "chat";
-        syncNarrowAttr();
-        restoreChatScroll();
-        requestAnimationFrame(() => {
+        state.panelOpen = false;
+        setDockOpen(false);
+        syncDockAttr();
+        restoreOrInitChatScroll(() => {
           outListEl?.querySelector('[data-select-format][aria-current="true"]')?.focus({ preventScroll: true });
         });
         return;
@@ -1131,7 +1369,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
 
       if (btn.hasAttribute("data-fv-mode")) {
         state.mode = btn.getAttribute("data-fv-mode");
-        renderViewer();
+        renderViewer({ scrollToMatch: state.mode === "source" && Boolean(state.findQuery.trim()) });
         return;
       }
 
@@ -1178,7 +1416,32 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         const lines = getActiveSource().split("\n");
         const total = q ? lines.filter(l => l.toLowerCase().includes(q)).length : 0;
         state.findIdx = total > 0 ? (state.findIdx + step + total) % total : 0;
-        renderViewer();
+        [dockHostEl, dialogEl].forEach(root => {
+          const viewer = root?.querySelector(".naraPreviewViewer");
+          if (viewer) updateSourceMatches(viewer, { scrollToMatch: true });
+        });
+      }
+    });
+
+    document.addEventListener("compositionstart", event => {
+      if (event.target?.hasAttribute?.("data-find-input")) {
+        isComposingFind = true;
+      }
+    });
+
+    document.addEventListener("compositionend", event => {
+      const inp = event.target;
+      if (inp?.hasAttribute?.("data-find-input")) {
+        isComposingFind = false;
+        state.findQuery = inp.value;
+        state.findIdx = 0;
+        [dockHostEl, dialogEl].forEach(root => {
+          const viewer = root?.querySelector(".naraPreviewViewer");
+          if (!viewer) return;
+          const other = viewer.querySelector("[data-find-input]");
+          if (other && other !== inp) other.value = state.findQuery;
+          updateSourceMatches(viewer, { scrollToMatch: true });
+        });
       }
     });
 
@@ -1189,26 +1452,41 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         return;
       }
       if (inp && inp.hasAttribute && inp.hasAttribute("data-find-input")) {
-        const scope = inp.getAttribute("data-find-input");
-        const pos = inp.selectionStart;
+        if (event.isComposing || isComposingFind) return;
         state.findQuery = inp.value;
         state.findIdx = 0;
-        renderViewer();
-        const restored = document.querySelector(`[data-find-input="${scope}"]`);
-        if (restored) {
-          restored.focus({ preventScroll: true });
-          if (typeof pos === "number") restored.setSelectionRange(pos, pos);
-        }
+        [dockHostEl, dialogEl].forEach(root => {
+          const viewer = root?.querySelector(".naraPreviewViewer");
+          if (!viewer) return;
+          const other = viewer.querySelector("[data-find-input]");
+          if (other && other !== inp) other.value = state.findQuery;
+          updateSourceMatches(viewer, { scrollToMatch: true });
+        });
       }
     });
 
     window.addEventListener(
       "keydown",
       event => {
-        if (event.key === "Escape" && state.expanded) {
+        if (event.key === "Escape" && state.expanded && dialogEl && dialogEl.isConnected && dialogEl.open) {
           event.preventDefault();
           event.stopImmediatePropagation();
           closeExpanded();
+          return;
+        }
+        if (event.key === "Enter" && event.target?.hasAttribute?.("data-find-input") && !event.isComposing && !isComposingFind) {
+          const q = state.findQuery.trim().toLowerCase();
+          const lines = getActiveSource().split("\n");
+          const total = q ? lines.filter(l => l.toLowerCase().includes(q)).length : 0;
+          if (total > 0) {
+            event.preventDefault();
+            const step = event.shiftKey ? -1 : 1;
+            state.findIdx = (state.findIdx + step + total) % total;
+            [dockHostEl, dialogEl].forEach(root => {
+              const viewer = root?.querySelector(".naraPreviewViewer");
+              if (viewer) updateSourceMatches(viewer, { scrollToMatch: true });
+            });
+          }
         }
       },
       true
