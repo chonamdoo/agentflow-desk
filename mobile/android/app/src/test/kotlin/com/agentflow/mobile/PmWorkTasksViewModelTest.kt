@@ -5,7 +5,9 @@ import com.agentflow.mobile.core.model.EnsureProjectPmResult
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE
 import com.agentflow.mobile.core.model.WorkTaskAnswer
 import com.agentflow.mobile.core.model.WorkTaskAnswerReceipt
 import com.agentflow.mobile.core.model.WorkTaskCompletion
@@ -20,9 +22,11 @@ import com.agentflow.mobile.core.model.WorkTaskStatus
 import com.agentflow.mobile.domain.repository.PmWorkTasksRepository
 import com.agentflow.mobile.viewmodel.PmWorkTasksViewModel
 import com.agentflow.mobile.viewmodel.WorkTaskListFilter
+import com.agentflow.mobile.viewmodel.WorkTaskSessionLock
 import com.agentflow.mobile.viewmodel.canMutateWorkTask
 import com.agentflow.mobile.viewmodel.computeNewPmAnswerCount
 import com.agentflow.mobile.viewmodel.filterWorkTasks
+import com.agentflow.mobile.viewmodel.resolveWorkTaskSessionLock
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -306,5 +310,162 @@ class PmWorkTasksViewModelTest {
 
         vm.seedSnapshot(listSnapshot(parentSessionId = "session-pm", projectId = "proj-wrong", revision = "rev-bad"))
         assertEquals("proj-1", vm.state.value.snapshot?.projectId)
+    }
+
+    @Test
+    fun realtimeRefreshDuringActionDoesNotDropPauseOrAnswerResultAndAllowsRetry() = runTest(dispatcher) {
+        val pauseDeferred = CompletableDeferred<Result<WorkTaskItem>>()
+        val answerDeferred = CompletableDeferred<Result<WorkTaskAnswerReceipt>>()
+        val detailDeferred = CompletableDeferred<Result<WorkTaskDetailSnapshot>>()
+        var listRevision = "rev-1"
+        val repo = FakeRepo(
+            listHandler = { Result.success(listSnapshot(revision = listRevision)) },
+            detailHandler = { _, _ ->
+                if (listRevision == "rev-1") Result.success(sendDetail()) else detailDeferred.await()
+            },
+            pauseHandler = { _, _ -> pauseDeferred.await() },
+            answerHandler = { _, _, _ -> answerDeferred.await() },
+        )
+        val vm = PmWorkTasksViewModel(repo)
+        vm.bind(host(), "session-pm", "proj-1", available = true, onPmSession = false)
+        vm.openTask("slice-mail")
+        advanceUntilIdle()
+
+        vm.pauseTask("slice-mail", offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        vm.answerRequest("session-mail", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        advanceUntilIdle()
+        assertTrue("slice-mail" in vm.state.value.inFlightTaskIds)
+        assertTrue("wreq-mail" in vm.state.value.inFlightRequestIds)
+
+        listRevision = "rev-2"
+        vm.handleRealtimeUpdate(
+            DeskRealtimeEvent.WorkTasksUpdated(
+                action = "updated",
+                projectId = "proj-1",
+                sessionId = "session-pm",
+                revision = "rev-2",
+                timestampEpochMs = 10L,
+            ),
+        )
+        advanceUntilIdle()
+
+        pauseDeferred.complete(Result.failure(IllegalStateException("pause_failed")))
+        answerDeferred.complete(Result.failure(IllegalStateException("answer_failed")))
+        detailDeferred.complete(Result.success(sendDetail()))
+        advanceUntilIdle()
+
+        assertFalse("slice-mail" in vm.state.value.inFlightTaskIds)
+        assertFalse("wreq-mail" in vm.state.value.inFlightRequestIds)
+        assertEquals("answer_failed", vm.state.value.actionError)
+
+        vm.pauseTask("slice-mail", offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        vm.answerRequest("session-mail", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        advanceUntilIdle()
+        assertEquals(2, repo.pauseCalls.size)
+        assertEquals(2, repo.answerCalls.size)
+    }
+
+    @Test
+    fun actionResponseAfterHostSwitchIsDroppedWithoutLeakingErrorOrInFlight() = runTest(dispatcher) {
+        val answerDeferred = CompletableDeferred<Result<WorkTaskAnswerReceipt>>()
+        val repo = FakeRepo(
+            listHandler = { sid ->
+                Result.success(
+                    listSnapshot(
+                        parentSessionId = sid,
+                        projectId = if (sid == "pm-1") "proj-1" else "proj-2",
+                        revision = "rev-$sid",
+                    ),
+                )
+            },
+            detailHandler = { _, _ -> Result.success(sendDetail()) },
+            answerHandler = { _, _, _ -> answerDeferred.await() },
+        )
+        val vm = PmWorkTasksViewModel(repo)
+        vm.bind(host("host-1"), "pm-1", "proj-1", available = true, onPmSession = false)
+        vm.openTask("slice-mail")
+        advanceUntilIdle()
+
+        vm.answerRequest("session-mail", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        advanceUntilIdle()
+
+        vm.bind(host("host-2"), "pm-2", "proj-2", available = true, onPmSession = false)
+        advanceUntilIdle()
+        answerDeferred.complete(Result.failure(IllegalStateException("stale_host_error")))
+        advanceUntilIdle()
+
+        assertEquals("pm-2", vm.state.value.parentSessionId)
+        assertNull(vm.state.value.actionError)
+        assertTrue(vm.state.value.inFlightRequestIds.isEmpty())
+    }
+
+    @Test
+    fun initialListFailureKeepsAvailabilityForRetryRecovery() = runTest(dispatcher) {
+        var attempt = 0
+        val repo = FakeRepo(
+            listHandler = {
+                attempt += 1
+                if (attempt == 1) Result.failure(IllegalStateException("network_down"))
+                else Result.success(listSnapshot(revision = "rev-ok"))
+            },
+        )
+        val vm = PmWorkTasksViewModel(repo)
+        vm.bind(host(), "session-pm", "proj-1", available = true, onPmSession = true)
+        advanceUntilIdle()
+
+        assertTrue(vm.state.value.available)
+        assertNull(vm.state.value.snapshot)
+        assertEquals("network_down", vm.state.value.loadError)
+
+        vm.refresh()
+        advanceUntilIdle()
+        assertNull(vm.state.value.loadError)
+        assertEquals("rev-ok", vm.state.value.snapshot?.revision)
+    }
+
+    @Test
+    fun resolveWorkTaskSessionLockFailsClosedForUnverifiedAndPastAttempts() = runTest(dispatcher) {
+        val repo = FakeRepo(
+            listHandler = { Result.success(listSnapshot(tasks = listOf(task(id = "slice-mail", sessionId = "session-mail-2")))) },
+            detailHandler = { _, _ -> Result.failure(IllegalStateException("detail_500")) },
+        )
+        val vm = PmWorkTasksViewModel(repo)
+        val workChildCurrent = ProjectSessionSummary(
+            sessionId = "session-mail-2",
+            projectId = "proj-1",
+            title = "홍보 메일",
+            status = "idle",
+            purpose = WORK_TASK_SESSION_PURPOSE,
+            parentSessionId = "session-pm",
+        )
+        val workChildPast = workChildCurrent.copy(sessionId = "session-mail-1")
+        val workChildNoParent = workChildCurrent.copy(parentSessionId = null)
+        val normalSession = ProjectSessionSummary(
+            sessionId = "session-normal",
+            projectId = "proj-1",
+            title = "일반 대화",
+            status = "idle",
+        )
+
+        assertEquals(WorkTaskSessionLock.NONE, resolveWorkTaskSessionLock(normalSession, true, vm.state.value, "session-normal"))
+        assertEquals(WorkTaskSessionLock.UNVERIFIED, resolveWorkTaskSessionLock(workChildNoParent, true, vm.state.value, "session-mail-2"))
+        assertEquals(WorkTaskSessionLock.UNVERIFIED, resolveWorkTaskSessionLock(workChildCurrent, true, vm.state.value, "session-mail-2"))
+
+        vm.bind(host(), "session-pm", "proj-1", available = true, onPmSession = false)
+        advanceUntilIdle()
+        assertEquals(WorkTaskSessionLock.NONE, resolveWorkTaskSessionLock(workChildCurrent, true, vm.state.value, "session-mail-2"))
+        assertEquals(WorkTaskSessionLock.PAST_ATTEMPT, resolveWorkTaskSessionLock(workChildPast, true, vm.state.value, "session-mail-1"))
+
+        vm.openTask("slice-mail")
+        advanceUntilIdle()
+        assertEquals("detail_500", vm.state.value.detailError)
+        repo.detailHandler = { _, _ -> Result.success(sendDetail(requestSessionId = "session-mail-2")) }
+        vm.loadDetail("slice-mail")
+        advanceUntilIdle()
+        assertNull(vm.state.value.detailError)
+
+        vm.answerRequest("session-mail-1", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        advanceUntilIdle()
+        assertTrue(repo.answerCalls.isEmpty())
     }
 }

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use desk_protocol::{
-    ApprovalDecision, Capabilities, DeskError, RuntimeResponse, Session, WORK_TASK_SESSION_PURPOSE,
-    WorkTaskAttempt, WorkTaskDetailResponse, WorkTaskItem, WorkTaskListResponse,
-    WorkTaskMutationResponse, WorkTaskRequestDetail, WorkTaskStatus, WorkTasksRealtimeEvent,
-    is_pm_work_tasks_available,
+    ApprovalDecision, Capabilities, DeskError, HostMode, RuntimeResponse, Session,
+    UserQuestionPrompt, WORK_TASK_SESSION_PURPOSE, WorkTaskAttempt, WorkTaskDetailResponse,
+    WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskRequestDetail,
+    WorkTaskStatus, WorkTasksRealtimeEvent, is_pm_work_tasks_available,
+    validate_session_question_identifier,
 };
 use gpui::{
     App, Div, FontWeight, Hsla, MouseButton, ParentElement, SharedString, Stateful, Styled, Window,
@@ -13,6 +14,7 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
+use crate::session_question_card::SessionQuestionMeta;
 use crate::theme::{StatusTone, ThemePalette, nara_layout, radius, space, type_scale};
 use crate::ui_components::nara::NaraDisplayLang;
 
@@ -28,6 +30,53 @@ pub enum PmWorkTaskFilter {
 pub enum PmWorkTaskMutationAction {
     Pause,
     Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PmWorkTaskActionGuard {
+    pub connected: bool,
+    pub revoked: bool,
+    pub host_mode: HostMode,
+    pub host_can_mutate: bool,
+    pub bots_estop: bool,
+    pub archived: bool,
+}
+
+pub fn build_work_task_question_meta(
+    task_session_id: &str,
+    req: &WorkTaskRequestDetail,
+) -> Option<SessionQuestionMeta> {
+    if req.request_type != "question" || !req.options.is_empty() {
+        return None;
+    }
+    let session_id = validate_session_question_identifier(task_session_id, "sessionId").ok()?;
+    let request_id = validate_session_question_identifier(&req.id, "requestId").ok()?;
+    if !request_id.starts_with("wreq-") {
+        return None;
+    }
+    let context = req
+        .content
+        .get("context")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&req.title);
+    Some(SessionQuestionMeta {
+        inbox_id: request_id.to_string(),
+        session_id: session_id.to_string(),
+        request_id: request_id.to_string(),
+        item_id: request_id.to_string(),
+        title: req.title.clone(),
+        body: context.to_string(),
+        questions: vec![UserQuestionPrompt {
+            id: "answer".to_string(),
+            header: Some(req.title.clone()),
+            question: context.to_string(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_free_text: true,
+        }],
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +294,68 @@ fn tone_color(tone: StatusTone, palette: &'static ThemePalette) -> Hsla {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkTaskDetailSyncKey {
+    pub attempt: u32,
+    pub session_id: Option<String>,
+    pub request_id: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub ended_at: Option<String>,
+}
+
+impl WorkTaskDetailSyncKey {
+    pub fn from_task(task: &WorkTaskItem) -> Self {
+        Self {
+            attempt: task.attempt,
+            session_id: task.session_id.clone(),
+            request_id: task.request.as_ref().map(|r| r.id.clone()),
+            status: task.status.clone(),
+            reason: task.reason.clone(),
+            ended_at: task.ended_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkTaskChoicePreview {
+    pub id: String,
+    pub title: String,
+    pub format: Option<String>,
+    pub content: Option<String>,
+}
+
+pub fn choice_option_previews(req: &WorkTaskRequestDetail) -> Vec<WorkTaskChoicePreview> {
+    let raw_options = req.content.get("options").and_then(|v| v.as_array());
+    req.options
+        .iter()
+        .map(|opt| {
+            let matched = raw_options.and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(opt.id.as_str()))
+            });
+            let format = matched
+                .and_then(|item| item.get("format"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let content = matched
+                .and_then(|item| item.get("content"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            WorkTaskChoicePreview {
+                id: opt.id.clone(),
+                title: opt.title.clone(),
+                format,
+                content,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct PmWorkTasksUiState {
     pub connection_gen: u64,
@@ -257,6 +368,8 @@ pub struct PmWorkTasksUiState {
     pub detail: Option<(String, WorkTaskDetailResponse)>,
     pub loading: bool,
     pub detail_loading: bool,
+    pub detail_in_flight_key: Option<(String, WorkTaskDetailSyncKey)>,
+    pub last_detail_sync_key: Option<(String, WorkTaskDetailSyncKey)>,
     pub error: Option<String>,
     pub busy_task_id: Option<String>,
     pub action_error: Option<String>,
@@ -284,6 +397,8 @@ impl PmWorkTasksUiState {
         self.detail = None;
         self.loading = false;
         self.detail_loading = false;
+        self.detail_in_flight_key = None;
+        self.last_detail_sync_key = None;
         self.error = None;
         self.busy_task_id = None;
         self.action_error = None;
@@ -358,7 +473,7 @@ impl PmWorkTasksUiState {
                     .iter()
                     .any(|task| task.session_id.as_deref() == Some(sid))
             })
-            || self.active_past_attempt_session_id.as_deref() == Some(sid)
+            || self.is_past_attempt_session(sid)
     }
 
     pub fn is_past_attempt_session(&self, sid: &str) -> bool {
@@ -376,7 +491,48 @@ impl PmWorkTasksUiState {
                 return true;
             }
         }
+        if self.list.is_some()
+            && self.work_task_parents.contains_key(sid)
+            && self.task_for_session(sid).is_none()
+        {
+            return true;
+        }
         false
+    }
+
+    pub fn task_session_read_only_reason(
+        &self,
+        sid: &str,
+        lang: NaraDisplayLang,
+    ) -> Option<&'static str> {
+        if !self.is_task_session(sid) {
+            return None;
+        }
+        if self.is_past_attempt_session(sid) {
+            return Some(lang.text(
+                "지난 시도는 읽기 전용이에요.",
+                "Past attempts are read-only.",
+            ));
+        }
+        if self.error.is_some() {
+            return Some(lang.text(
+                "작업 상태를 확인하지 못해 읽기 전용이에요.",
+                "Task state unavailable; read-only until refreshed.",
+            ));
+        }
+        if self.loading || self.list.is_none() {
+            return Some(lang.text(
+                "작업 상태를 확인하는 중이라 잠시 읽기 전용이에요.",
+                "Checking task state; temporarily read-only.",
+            ));
+        }
+        if self.task_for_session(sid).is_none() {
+            return Some(lang.text(
+                "최신 작업 시도가 아니므로 읽기 전용이에요.",
+                "Not the latest task attempt; read-only.",
+            ));
+        }
+        None
     }
 
     pub fn task_for_session(&self, sid: &str) -> Option<&WorkTaskItem> {
@@ -404,6 +560,8 @@ impl PmWorkTasksUiState {
         self.detail = None;
         self.loading = false;
         self.detail_loading = false;
+        self.detail_in_flight_key = None;
+        self.last_detail_sync_key = None;
         self.error = None;
         self.busy_task_id = None;
         self.action_error = None;
@@ -424,6 +582,9 @@ impl PmWorkTasksUiState {
             self.detail = None;
             self.detail_request_seq = self.detail_request_seq.wrapping_add(1);
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            self.detail_loading = false;
+            self.detail_in_flight_key = None;
+            self.last_detail_sync_key = None;
             self.busy_task_id = None;
             self.filter = PmWorkTaskFilter::All;
             self.sheet_open = false;
@@ -439,10 +600,74 @@ impl PmWorkTasksUiState {
         (self.connection_gen, parent_session_id, self.request_seq)
     }
 
+    pub fn reset_detail_sync_for_task(&mut self, task_id: &str) {
+        let same_in_flight = self
+            .detail_in_flight_key
+            .as_ref()
+            .is_some_and(|(id, _)| id == task_id);
+        if !same_in_flight
+            && self
+                .last_detail_sync_key
+                .as_ref()
+                .is_some_and(|(id, _)| id == task_id)
+        {
+            self.last_detail_sync_key = None;
+        }
+    }
+
+    pub fn plan_active_detail_refresh(
+        &mut self,
+        active_sid: &str,
+    ) -> Option<(u64, String, String, u64)> {
+        if self.is_past_attempt_session(active_sid) {
+            return None;
+        }
+        let task = self.task_for_session(active_sid)?;
+        let task_id = task.id.clone();
+        let key = WorkTaskDetailSyncKey::from_task(task);
+        if self
+            .detail_in_flight_key
+            .as_ref()
+            .is_some_and(|(id, k)| id == &task_id && k == &key)
+        {
+            return None;
+        }
+        let cached_matches = self.detail.as_ref().is_some_and(|(id, detail)| {
+            id == &task_id && WorkTaskDetailSyncKey::from_task(&detail.task) == key
+        });
+        if cached_matches {
+            self.last_detail_sync_key = Some((task_id, key));
+            return None;
+        }
+        if self
+            .last_detail_sync_key
+            .as_ref()
+            .is_some_and(|(id, k)| id == &task_id && k == &key)
+        {
+            return None;
+        }
+        self.begin_detail_load_with_key(task_id, Some(key))
+    }
+
     pub fn begin_detail_load(&mut self, task_id: String) -> Option<(u64, String, String, u64)> {
+        let key = self
+            .list
+            .as_ref()
+            .and_then(|list| list.tasks.iter().find(|t| t.id == task_id))
+            .map(WorkTaskDetailSyncKey::from_task);
+        self.begin_detail_load_with_key(task_id, key)
+    }
+
+    fn begin_detail_load_with_key(
+        &mut self,
+        task_id: String,
+        key: Option<WorkTaskDetailSyncKey>,
+    ) -> Option<(u64, String, String, u64)> {
         let parent = self.parent_session_id.clone()?;
         self.detail_request_seq = self.detail_request_seq.wrapping_add(1);
         self.detail_loading = true;
+        self.detail_in_flight_key = key.clone().map(|k| (task_id.clone(), k));
+        self.last_detail_sync_key = key.map(|k| (task_id.clone(), k));
         if self.detail.as_ref().is_some_and(|(id, _)| id != &task_id) {
             self.detail = None;
         }
@@ -501,6 +726,18 @@ impl PmWorkTasksUiState {
                 self.project_id = Some(list.project_id.clone());
                 self.error = None;
                 let answer_count = list.pm.answer_count;
+                if let Some((detail_id, detail)) = self.detail.as_mut()
+                    && let Some(list_task) = list.tasks.iter().find(|t| t.id == *detail_id)
+                {
+                    let list_req_id = list_task.request.as_ref().map(|r| r.id.as_str());
+                    let detail_req_id = detail.request.as_ref().map(|r| r.id.as_str());
+                    if list_req_id != detail_req_id
+                        || list_task.attempt != detail.task.attempt
+                        || list_task.session_id != detail.task.session_id
+                    {
+                        detail.request = None;
+                    }
+                }
                 self.list = Some(list);
                 if viewing_pm_directly {
                     self.seen_pm_answers
@@ -533,6 +770,7 @@ impl PmWorkTasksUiState {
             return false;
         }
         self.detail_loading = false;
+        self.detail_in_flight_key = None;
         match result {
             Ok(detail) => {
                 if detail.task.id != task_id {
@@ -640,30 +878,32 @@ impl PmWorkTasksUiState {
     pub fn can_mutate(
         &self,
         caps: Option<&Capabilities>,
-        connected: bool,
-        revoked: bool,
-        archived: bool,
+        guard: PmWorkTaskActionGuard,
         active_sid: Option<&str>,
     ) -> bool {
         is_pm_work_tasks_available(caps)
-            && connected
-            && !revoked
+            && guard.connected
+            && !guard.revoked
+            && guard.host_mode == HostMode::Normal
+            && guard.host_can_mutate
+            && !guard.bots_estop
             && !self.device_read_only
-            && !archived
-            && !active_sid.is_some_and(|sid| self.is_past_attempt_session(sid))
+            && !guard.archived
+            && !active_sid.is_some_and(|sid| {
+                self.task_session_read_only_reason(sid, NaraDisplayLang::Ko)
+                    .is_some()
+            })
     }
 
     pub fn can_send_task_decision(
         &self,
         caps: Option<&Capabilities>,
-        connected: bool,
-        revoked: bool,
-        archived: bool,
+        guard: PmWorkTaskActionGuard,
         active_sid: Option<&str>,
         task_session_id: Option<&str>,
         request: &WorkTaskRequestDetail,
     ) -> bool {
-        if !self.can_mutate(caps, connected, revoked, archived, active_sid) {
+        if !self.can_mutate(caps, guard, active_sid) {
             return false;
         }
         if task_session_id.is_none() || task_session_id != active_sid {
@@ -672,8 +912,25 @@ impl PmWorkTasksUiState {
         if self.pending_decisions.contains(&request.id) {
             return false;
         }
+        if let Some(list_task) = self.list.as_ref().and_then(|list| {
+            list.tasks
+                .iter()
+                .find(|task| task.session_id.as_deref() == task_session_id)
+        }) {
+            let list_req_id = list_task.request.as_ref().map(|r| r.id.as_str());
+            if list_req_id != Some(request.id.as_str())
+                || list_task.session_id.as_deref() != task_session_id
+            {
+                return false;
+            }
+        }
         if matches!(request.request_type.as_str(), "send" | "send_check") {
             return request.send_content().is_some();
+        }
+        if request.request_type == "result" && !request.options.is_empty() {
+            let previews = choice_option_previews(request);
+            return previews.len() == request.options.len()
+                && previews.iter().all(|p| p.content.is_some());
         }
         true
     }
@@ -1176,6 +1433,7 @@ pub fn render_pm_work_task_decision_card(
     detail: &WorkTaskDetailResponse,
     can_respond: bool,
     busy: bool,
+    free_text_question_card: Option<Div>,
     lang: NaraDisplayLang,
     palette: &'static ThemePalette,
     callbacks: PmWorkTaskDecisionCallbacks,
@@ -1430,8 +1688,65 @@ pub fn render_pm_work_task_decision_card(
                         .child(summary.to_string()),
                 );
             }
+            let choice_previews = is_choice.then(|| choice_option_previews(req));
+            if let Some(previews) = choice_previews.as_ref() {
+                let mut preview_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
+                for preview in previews {
+                    let header = match preview.format.as_deref() {
+                        Some(fmt) => format!("{} ({fmt})", preview.title),
+                        None => preview.title.clone(),
+                    };
+                    let mut box_el = div()
+                        .id(SharedString::from(format!(
+                            "pm-task-choice-preview-{}",
+                            preview.id
+                        )))
+                        .w_full()
+                        .p(px(space::S2U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s1))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .child(header),
+                        );
+                    if let Some(body) = preview.content.as_deref() {
+                        box_el = box_el.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg))
+                                .child(body.to_string()),
+                        );
+                    } else {
+                        box_el = box_el.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.failed))
+                                .child(lang.text(
+                                    "선택안 내용을 확인하지 못해 승인할 수 없어요.",
+                                    "Cannot approve without option preview content.",
+                                )),
+                        );
+                    }
+                    preview_col = preview_col.child(box_el);
+                }
+                card = card.child(preview_col);
+            }
             let mut opts = div().flex().flex_wrap().gap(px(space::S2U));
             for opt in &req.options {
+                let opt_enabled = enabled
+                    && choice_previews.as_ref().is_none_or(|previews| {
+                        previews
+                            .iter()
+                            .find(|p| p.id == opt.id)
+                            .is_some_and(|p| p.content.is_some())
+                    });
                 let tid = detail.task.id.clone();
                 let rid = req.id.clone();
                 let sid = task_session_id.clone().unwrap_or_default();
@@ -1442,7 +1757,7 @@ pub fn render_pm_work_task_decision_card(
                     SharedString::from(format!("pm-task-opt-{}", opt.id)),
                     opt.title.clone(),
                     false,
-                    enabled,
+                    opt_enabled,
                     palette,
                     move |window, cx| {
                         let answers = BTreeMap::from([(key_str.clone(), vec![opt_id.clone()])]);
@@ -1459,36 +1774,55 @@ pub fn render_pm_work_task_decision_card(
             }
             card = card.child(opts);
         } else if req.request_type == "question" {
-            if let Some(context) = req
+            if let Some(question_card) = free_text_question_card {
+                card = card.child(question_card);
+            } else {
+                if let Some(context) = req
+                    .content
+                    .get("context")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    card = card.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(context.to_string()),
+                    );
+                }
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(lang.text(
+                            "질문 입력창을 준비하지 못했어요. 최신 상태를 다시 불러와 주세요.",
+                            "Could not open the answer input. Refresh and try again.",
+                        )),
+                );
+            }
+        } else if is_approval {
+            let summary = req
                 .content
-                .get("context")
+                .get("summary")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body = req
+                .content
+                .get("content")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            if let Some(summary) = summary
+                && body.is_none_or(|b| b.trim() != summary)
             {
                 card = card.child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(context.to_string()),
+                        .child(summary.to_string()),
                 );
             }
-            card = card.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(lang.text(
-                        "아래 입력창에서 질문에 답해 주세요.",
-                        "Reply in the composer below.",
-                    )),
-            );
-        } else if is_approval {
-            if let Some(body) = req
-                .content
-                .get("content")
-                .or_else(|| req.content.get("summary"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(body) = body {
                 card = card.child(
                     div()
                         .w_full()
@@ -1788,6 +2122,17 @@ mod tests {
         }
     }
 
+    fn normal_guard() -> PmWorkTaskActionGuard {
+        PmWorkTaskActionGuard {
+            connected: true,
+            revoked: false,
+            host_mode: HostMode::Normal,
+            host_can_mutate: true,
+            bots_estop: false,
+            archived: false,
+        }
+    }
+
     #[test]
     fn guards_stale_wrong_pm_wrong_project_and_connection_switch() {
         let doc = fixture_doc();
@@ -1841,15 +2186,53 @@ mod tests {
             serde_json::from_value(doc["details"]["sendOpen"].clone()).expect("send detail");
         let retried: WorkTaskDetailResponse =
             serde_json::from_value(doc["details"]["retriedDone"].clone()).expect("retried detail");
+        let mut list: WorkTaskListResponse =
+            serde_json::from_value(doc["list"].clone()).expect("list");
         let caps = available_caps();
+        let guard = normal_guard();
 
         let mut state = PmWorkTasksUiState::default();
+        list.tasks.push(retried.task.clone());
+        let (c, p, lseq) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq, Ok(list), false));
         state.detail = Some(("slice-copy-3".to_string(), retried));
         assert!(state.is_past_attempt_session("session-copy-1"));
         assert!(!state.is_past_attempt_session("session-copy-3"));
-        assert!(!state.can_mutate(Some(&caps), true, false, false, Some("session-copy-1")));
-        assert!(state.can_mutate(Some(&caps), true, false, false, Some("session-copy-3")));
-        assert!(!state.can_mutate(Some(&caps), false, false, false, Some("session-copy-3")));
+        assert!(!state.can_mutate(Some(&caps), guard, Some("session-copy-1")));
+        assert!(state.can_mutate(Some(&caps), guard, Some("session-copy-3")));
+        assert!(!state.can_mutate(
+            Some(&caps),
+            PmWorkTaskActionGuard {
+                connected: false,
+                ..guard
+            },
+            Some("session-copy-3"),
+        ));
+        assert!(!state.can_mutate(
+            Some(&caps),
+            PmWorkTaskActionGuard {
+                bots_estop: true,
+                ..guard
+            },
+            Some("session-copy-3"),
+        ));
+        assert!(!state.can_mutate(
+            Some(&caps),
+            PmWorkTaskActionGuard {
+                host_mode: HostMode::BootHold,
+                ..guard
+            },
+            Some("session-copy-3"),
+        ));
+        assert!(!state.can_mutate(
+            Some(&caps),
+            PmWorkTaskActionGuard {
+                host_can_mutate: false,
+                ..guard
+            },
+            Some("session-copy-3"),
+        ));
 
         let disabled_caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
@@ -1863,29 +2246,39 @@ mod tests {
             arch: None,
             ssh_attach_enabled: None,
         };
-        assert!(!state.can_mutate(
-            Some(&disabled_caps),
-            true,
-            false,
-            false,
-            Some("session-copy-3")
-        ));
+        assert!(!state.can_mutate(Some(&disabled_caps), guard, Some("session-copy-3")));
 
         let send_req = detail.request.clone().expect("send req");
         assert!(state.can_send_task_decision(
             Some(&caps),
-            true,
-            false,
-            false,
+            guard,
             Some("session-mail"),
             Some("session-mail"),
             &send_req,
         ));
         assert!(!state.can_send_task_decision(
             Some(&caps),
-            true,
-            false,
-            false,
+            PmWorkTaskActionGuard {
+                bots_estop: true,
+                ..guard
+            },
+            Some("session-mail"),
+            Some("session-mail"),
+            &send_req,
+        ));
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            PmWorkTaskActionGuard {
+                host_mode: HostMode::Quarantine,
+                ..guard
+            },
+            Some("session-mail"),
+            Some("session-mail"),
+            &send_req,
+        ));
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            guard,
             Some("other-session"),
             Some("session-mail"),
             &send_req,
@@ -1899,16 +2292,95 @@ mod tests {
             .remove("body");
         assert!(!state.can_send_task_decision(
             Some(&caps),
-            true,
-            false,
-            false,
+            guard,
             Some("session-mail"),
             Some("session-mail"),
             &missing_body,
         ));
 
         state.device_read_only = true;
-        assert!(!state.can_mutate(Some(&caps), true, false, false, Some("session-copy-3")));
+        assert!(!state.can_mutate(Some(&caps), guard, Some("session-copy-3")));
+    }
+
+    #[test]
+    fn task_session_read_only_fails_closed_for_loading_error_and_unlisted_past_attempts() {
+        let doc = fixture_doc();
+        let list: WorkTaskListResponse = serde_json::from_value(doc["list"].clone()).expect("list");
+        let mut state = PmWorkTasksUiState::default();
+        state
+            .work_task_parents
+            .insert("session-copy".to_string(), "session-pm".to_string());
+        state
+            .work_task_parents
+            .insert("session-old-copy".to_string(), "session-pm".to_string());
+
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+        assert!(
+            state
+                .task_session_read_only_reason("session-pm", NaraDisplayLang::Ko)
+                .is_none()
+        );
+
+        let (c, p, lseq) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+
+        assert!(state.accept_list(
+            c,
+            &p,
+            lseq,
+            Err(PmWorkTaskActionError::plain("offline")),
+            false,
+        ));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+
+        let (_, _, lseq2) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq2, Ok(list), false));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_none()
+        );
+        assert!(state.is_past_attempt_session("session-old-copy"));
+        assert!(
+            state
+                .task_session_read_only_reason("session-old-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn free_text_question_builds_wreq_meta_and_rejects_option_questions() {
+        let doc = fixture_doc();
+        let question_open: WorkTaskDetailResponse =
+            serde_json::from_value(doc["details"]["questionOpen"].clone()).expect("questionOpen");
+        let with_options = question_open.request.clone().expect("req");
+        assert!(build_work_task_question_meta("session-survey", &with_options).is_none());
+
+        let mut free_text = with_options;
+        free_text.options.clear();
+        let meta = build_work_task_question_meta("session-survey", &free_text)
+            .expect("free-text question meta");
+        assert_eq!(meta.inbox_id, free_text.id);
+        assert_eq!(meta.request_id, free_text.id);
+        assert_eq!(meta.session_id, "session-survey");
+        assert_eq!(meta.questions.len(), 1);
+        assert_eq!(meta.questions[0].id, "answer");
+        assert!(meta.questions[0].options.is_empty());
+        assert!(meta.questions[0].allow_free_text);
     }
 
     #[test]
@@ -1998,5 +2470,164 @@ mod tests {
         );
         assert_eq!(err.code.as_deref(), Some("capability_unavailable"));
         assert!(!err.should_refresh);
+    }
+
+    #[test]
+    fn detail_sync_refetches_on_new_request_and_revision_without_duplicates_or_stale_overwrite() {
+        let doc = fixture_doc();
+        let approval_open: WorkTaskDetailResponse =
+            serde_json::from_value(doc["details"]["approvalOpen"].clone()).expect("approvalOpen");
+        let list_base: WorkTaskListResponse =
+            serde_json::from_value(doc["list"].clone()).expect("list");
+        let caps = available_caps();
+
+        let mut running_task = approval_open.task.clone();
+        running_task.status = "running".to_string();
+        running_task.reason = None;
+        running_task.request = None;
+
+        let mut running_detail = approval_open.clone();
+        running_detail.task = running_task.clone();
+        running_detail.request = None;
+
+        let mut list_running = list_base.clone();
+        list_running.tasks = vec![running_task];
+
+        let mut state = PmWorkTasksUiState::default();
+        let (c, p, lseq1) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq1, Ok(list_running), false));
+
+        let (dc1, dp1, dt1, dseq1) = state
+            .plan_active_detail_refresh("session-copy")
+            .expect("initial detail fetch");
+        assert_eq!(dt1, "slice-copy");
+        assert!(state.plan_active_detail_refresh("session-copy").is_none());
+        assert!(state.accept_detail(dc1, &dp1, &dt1, dseq1, Ok(running_detail)));
+        assert!(state.plan_active_detail_refresh("session-copy").is_none());
+
+        let mut list_req1 = list_base.clone();
+        list_req1.revision = "1111111111111111".to_string();
+        list_req1.tasks = vec![approval_open.task.clone()];
+        let (_, _, lseq2) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq2, Ok(list_req1), false));
+
+        let (dc2, dp2, dt2, dseq2) = state
+            .plan_active_detail_refresh("session-copy")
+            .expect("refetch when request transitions from null to wreq-copy");
+        assert_ne!(dseq2, dseq1);
+        assert!(state.plan_active_detail_refresh("session-copy").is_none());
+
+        let mut task_req2 = approval_open.task.clone();
+        let mut req2_summary = task_req2.request.clone().expect("req summary");
+        req2_summary.id = "wreq-copy-2".to_string();
+        task_req2.request = Some(req2_summary);
+        let mut list_req2 = list_base.clone();
+        list_req2.revision = "2222222222222222".to_string();
+        list_req2.tasks = vec![task_req2.clone()];
+        let (_, _, lseq3) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq3, Ok(list_req2), false));
+
+        let (dc3, dp3, dt3, dseq3) = state
+            .plan_active_detail_refresh("session-copy")
+            .expect("preempt in-flight detail on revision request wreq-copy-2");
+        assert!(!state.accept_detail(dc2, &dp2, &dt2, dseq2, Ok(approval_open.clone())));
+
+        let mut detail_req2 = approval_open.clone();
+        detail_req2.task = task_req2;
+        if let Some(req) = detail_req2.request.as_mut() {
+            req.id = "wreq-copy-2".to_string();
+        }
+        assert!(state.accept_detail(dc3, &dp3, &dt3, dseq3, Ok(detail_req2.clone())));
+        assert_eq!(
+            state
+                .detail_for_task("slice-copy")
+                .and_then(|d| d.request.as_ref())
+                .map(|r| r.id.as_str()),
+            Some("wreq-copy-2")
+        );
+        assert!(state.plan_active_detail_refresh("session-copy").is_none());
+
+        let mut list_cleared = list_base;
+        list_cleared.revision = "3333333333333333".to_string();
+        let mut cleared_task = approval_open.task;
+        cleared_task.request = None;
+        cleared_task.status = "running".to_string();
+        cleared_task.reason = None;
+        list_cleared.tasks = vec![cleared_task];
+        let (_, _, lseq4) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq4, Ok(list_cleared), false));
+        assert!(
+            state
+                .detail_for_task("slice-copy")
+                .and_then(|d| d.request.as_ref())
+                .is_none()
+        );
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-copy"),
+            Some("session-copy"),
+            detail_req2.request.as_ref().expect("req2"),
+        ));
+
+        let (dc4, dp4, dt4, dseq4) = state
+            .plan_active_detail_refresh("session-copy")
+            .expect("refetch when request closes");
+        assert!(state.accept_detail(
+            dc4,
+            &dp4,
+            &dt4,
+            dseq4,
+            Err(PmWorkTaskActionError::plain("transient")),
+        ));
+        assert!(state.plan_active_detail_refresh("session-copy").is_none());
+        state.reset_detail_sync_for_task("slice-copy");
+        assert!(state.plan_active_detail_refresh("session-copy").is_some());
+    }
+
+    #[test]
+    fn choice_option_previews_match_fixture_and_fail_closed_when_content_missing() {
+        let doc = fixture_doc();
+        let choice_open: WorkTaskDetailResponse =
+            serde_json::from_value(doc["details"]["choiceOpen"].clone()).expect("choiceOpen");
+        let req = choice_open.request.expect("choice request");
+        let previews = choice_option_previews(&req);
+        assert_eq!(previews.len(), 2);
+        assert_eq!(previews[0].id, "option-1");
+        assert_eq!(previews[0].format.as_deref(), Some("svg"));
+        assert_eq!(
+            previews[0].content.as_deref(),
+            Some("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        );
+        assert_eq!(previews[1].id, "option-2");
+        assert_eq!(previews[1].format.as_deref(), Some("html"));
+        assert_eq!(previews[1].content.as_deref(), Some("<p>차가운 색</p>"));
+
+        let caps = available_caps();
+        let state = PmWorkTasksUiState::default();
+        assert!(state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-poster"),
+            Some("session-poster"),
+            &req,
+        ));
+
+        let mut missing_content = req;
+        missing_content.content["options"][1]
+            .as_object_mut()
+            .expect("opt obj")
+            .remove("content");
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-poster"),
+            Some("session-poster"),
+            &missing_content,
+        ));
     }
 }

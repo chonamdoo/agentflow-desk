@@ -168,8 +168,10 @@ import com.agentflow.mobile.ui.screens.projectSessionLockNoticeText
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.PmWorkTasksViewModel
+import com.agentflow.mobile.viewmodel.WorkTaskSessionLock
 import com.agentflow.mobile.viewmodel.canMutateWorkTask
 import com.agentflow.mobile.viewmodel.resolveWorkTaskActionDisabledReason
+import com.agentflow.mobile.viewmodel.resolveWorkTaskSessionLock
 import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
 import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
 import com.agentflow.mobile.ui.screens.PmWorkTasksMobileTriggerLine
@@ -1912,17 +1914,18 @@ fun AgentFlowAppShell(
                     var previewTaskId by remember(key.sessionId) { mutableStateOf<String?>(null) }
                     LaunchedEffect(
                         homeState.activeHost,
+                        sessionSynced,
                         workTasksParentSessionId,
                         workTasksProjectId,
                         workTasksAvailable,
                         workTasksOnPm,
                         homeState.authExpired,
                     ) {
-                        if (workTasksParentSessionId != null &&
-                            workTasksProjectId != null &&
-                            homeState.activeHost != null &&
-                            !homeState.authExpired
-                        ) {
+                        if (homeState.activeHost == null) {
+                            pmWorkTasksViewModel.resetConnection()
+                        } else if (homeState.authExpired) {
+                            pmWorkTasksViewModel.clear()
+                        } else if (workTasksParentSessionId != null && workTasksProjectId != null) {
                             pmWorkTasksViewModel.bind(
                                 host = homeState.activeHost,
                                 parentSessionId = workTasksParentSessionId,
@@ -1930,9 +1933,7 @@ fun AgentFlowAppShell(
                                 available = workTasksAvailable,
                                 onPmSession = workTasksOnPm,
                             )
-                        } else if (!homeState.authExpired && homeState.activeHost == null) {
-                            pmWorkTasksViewModel.resetConnection()
-                        } else {
+                        } else if (sessionSynced) {
                             pmWorkTasksViewModel.clear()
                         }
                     }
@@ -2046,17 +2047,27 @@ fun AgentFlowAppShell(
                         }
                         val htmlPreviewScopeKey =
                             "${sessionOverviewState.hostKey.orEmpty()}|${sessionOverviewState.htmlPreviewEpoch}|${key.sessionId}"
-                        val isPastAttemptView = pmWorkTasksState.viewingAttemptSessionId == key.sessionId
+                        val workTaskSessionLock = resolveWorkTaskSessionLock(
+                            session = projectSessionState.session,
+                            sessionSynced = sessionSynced,
+                            state = pmWorkTasksState,
+                            currentSessionId = key.sessionId,
+                        )
+                        val isPastAttemptView = workTaskSessionLock != WorkTaskSessionLock.NONE
+                        val isConfirmedPastAttempt = workTaskSessionLock == WorkTaskSessionLock.PAST_ATTEMPT
                         val currentTaskForView = if (workTasksParentSessionId != null && !workTasksOnPm) {
                             pmWorkTasksState.activeTask
                                 ?: pmWorkTasksState.tasks.firstOrNull { it.sessionId == key.sessionId }
                         } else {
                             null
                         }
+                        val hasWorkTasksError = workTasksParentSessionId != null &&
+                            pmWorkTasksState.available &&
+                            pmWorkTasksState.snapshot == null &&
+                            pmWorkTasksState.loadError != null
                         val hasWorkTasksPanel = workTasksParentSessionId != null &&
                             pmWorkTasksState.available &&
-                            pmWorkTasksState.snapshot != null &&
-                            pmWorkTasksState.tasks.isNotEmpty()
+                            ((pmWorkTasksState.snapshot != null && pmWorkTasksState.tasks.isNotEmpty()) || hasWorkTasksError)
                         val effectiveHostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL
                         val estopActiveNow = snapshot?.estop?.active == true
                         val openWorkTask: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
@@ -2095,7 +2106,7 @@ fun AgentFlowAppShell(
                         val workTaskComposerPlaceholder = when {
                             isPastAttemptView -> null
                             currentTaskForView != null -> "${currentTaskForView.title} 담당에게 메시지"
-                            workTasksOnPm && hasWorkTasksPanel -> "대표 PM에게 메시지"
+                            workTasksOnPm && pmWorkTasksState.tasks.isNotEmpty() -> "대표 PM에게 메시지"
                             else -> null
                         }
                         ProjectSessionScreen(
@@ -2117,6 +2128,11 @@ fun AgentFlowAppShell(
                             htmlPreviewEnabled = htmlPreviewEnabled,
                             composerPlaceholderOverride = workTaskComposerPlaceholder,
                             isPastAttemptReadOnly = isPastAttemptView,
+                            composerLockNoticeOverride = when (workTaskSessionLock) {
+                                WorkTaskSessionLock.UNVERIFIED -> "작업 상태를 확인하는 중이거나 확인할 수 없어 읽기 전용입니다."
+                                WorkTaskSessionLock.PAST_ATTEMPT -> "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
+                                WorkTaskSessionLock.NONE -> null
+                            },
                             initialScrollPosition = if (workTasksParentSessionId != null) {
                                 pmWorkTasksViewModel.scrollPositionFor(key.sessionId)
                             } else {
@@ -2135,7 +2151,7 @@ fun AgentFlowAppShell(
                                     val inFlight = task != null && task.id in pmWorkTasksState.inFlightTaskIds
                                     PmWorkTasksBackBar(
                                         task = task,
-                                        isPastAttempt = isPastAttemptView,
+                                        isPastAttempt = isConfirmedPastAttempt || isPastAttemptView,
                                         newPmAnswerCount = pmWorkTasksState.newPmAnswerCount,
                                         canPause = task != null && canMutateWorkTask(
                                             writable = allowEdit && sessionSynced,
@@ -2216,6 +2232,8 @@ fun AgentFlowAppShell(
                                             pmWorkTasksViewModel.openPastAttempt(currentTaskForView.id, attemptSid)
                                             openSession(attemptSid, cachedMatch?.first ?: key.projectName)
                                         },
+                                        detailError = pmWorkTasksState.detailError,
+                                        onRetryDetail = { pmWorkTasksViewModel.loadDetail(currentTaskForView.id) },
                                     )
                                 }
                             } else {
@@ -2239,6 +2257,7 @@ fun AgentFlowAppShell(
                                     PmWorkTasksMobileTriggerLine(
                                         taskCount = pmWorkTasksState.tasks.size,
                                         onClick = { showWorkTasksSheet = true },
+                                        loadFailed = hasWorkTasksError,
                                     )
                                 }
                             } else {

@@ -315,6 +315,7 @@ fun ProjectSessionScreen(
     pmWorkTasksAboveComposerSlot: (@Composable () -> Unit)? = null,
     composerPlaceholderOverride: String? = null,
     isPastAttemptReadOnly: Boolean = false,
+    composerLockNoticeOverride: String? = null,
     initialScrollPosition: Pair<Int, Int>? = null,
     onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1412,7 +1413,7 @@ fun ProjectSessionScreen(
                 } else if (lockReason != ProjectSessionComposerLockReason.OFFLINE) {
                     Text(
                         text = if (isPastAttemptReadOnly) {
-                            "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
+                            composerLockNoticeOverride ?: "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
                         } else {
                             projectSessionLockNoticeText(lockReason)
                         },

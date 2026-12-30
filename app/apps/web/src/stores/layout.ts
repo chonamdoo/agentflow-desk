@@ -102,6 +102,9 @@ interface LayoutState {
   expandedProjects: Record<string, boolean>;
   activeRightSessionId: string | null;
   shellSessionId: string | null;
+  rightTabSelectionSeq: number;
+  rightTabSelectedForSessionId: string | null;
+  pendingExternalRightTab: boolean;
   dismissedRightForSession: Record<string, boolean>;
   lastConversation: LastConversation | null;
   rememberConversation: (next: (last: LastConversation | null) => LastConversation | null) => void;
@@ -122,7 +125,7 @@ interface LayoutState {
     },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
-  openRightTab: (tab: RightTab) => void;
+  openRightTab: (tab: RightTab, sessionId?: string) => void;
   openFileInPanel: (sessionId: string, path: string) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
   openSideChat: (parentSessionId: string, sessionId: string) => void;
@@ -148,6 +151,9 @@ export const useLayoutStore = create<LayoutState>()(
       expandedProjects: { "p-storefront": true, "p-billing": true },
       activeRightSessionId: null,
       shellSessionId: null,
+      rightTabSelectionSeq: 0,
+      rightTabSelectedForSessionId: null,
+      pendingExternalRightTab: false,
       dismissedRightForSession: {},
       lastConversation: null,
       rememberConversation: (next) =>
@@ -164,12 +170,30 @@ export const useLayoutStore = create<LayoutState>()(
       setRightWidth: (w) => set({ rightWidth: w === null ? null : clamp(w, RIGHT.min, RIGHT.max) }),
       setActiveRightSessionId: (sessionId) =>
         set((s) => {
-          if (s.activeRightSessionId === sessionId) return s;
-          if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
+          if (s.activeRightSessionId === sessionId) {
+            if (sessionId && s.pendingExternalRightTab) {
+              return {
+                rightTabSelectedForSessionId: sessionId,
+                pendingExternalRightTab: false,
+              };
+            }
+            return s;
+          }
+          if (s.activeRightSessionId === null) {
+            return {
+              activeRightSessionId: sessionId,
+              ...(sessionId && s.pendingExternalRightTab
+                ? { rightTabSelectedForSessionId: sessionId, pendingExternalRightTab: false }
+                : {}),
+            };
+          }
           return {
             activeRightSessionId: sessionId,
             rightSheetOpen: false,
             savedRightPanel: null,
+            rightTabSelectedForSessionId:
+              sessionId && s.pendingExternalRightTab ? sessionId : null,
+            pendingExternalRightTab: false,
           };
         }),
       setShellSessionId: (shellSessionId) => set({ shellSessionId }),
@@ -229,8 +253,19 @@ export const useLayoutStore = create<LayoutState>()(
         return shouldCloseNav;
       },
       autoOpenRightForSession: (_sessionId) => set((s) => s),
-      openRightTab: (tab) =>
-        set({ rightTab: tab, rightOpen: true, rightSheetOpen: true, savedRightPanel: null }),
+      openRightTab: (tab, sessionId) =>
+        set((s) => {
+          const targetSessionId = sessionId ?? s.activeRightSessionId ?? s.shellSessionId;
+          return {
+            rightTab: tab,
+            rightOpen: true,
+            rightSheetOpen: true,
+            savedRightPanel: null,
+            rightTabSelectionSeq: s.rightTabSelectionSeq + 1,
+            rightTabSelectedForSessionId: targetSessionId,
+            pendingExternalRightTab: targetSessionId === null,
+          };
+        }),
       openFileInPanel: (sessionId, path) =>
         set((s) => ({
           selectedFile: { sessionId, path, seq: (s.selectedFile?.seq ?? 0) + 1 },
@@ -239,29 +274,44 @@ export const useLayoutStore = create<LayoutState>()(
           rightOpen: true,
           rightSheetOpen: true,
           savedRightPanel: null,
+          rightTabSelectionSeq: s.rightTabSelectionSeq + 1,
+          rightTabSelectedForSessionId: sessionId,
+          pendingExternalRightTab: false,
         })),
       openChildThread: (sessionId, threadId, focusItemId) =>
-        set({
+        set((s) => ({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
           activeRightSessionId: sessionId,
           rightTab: "thread",
           rightOpen: true,
           rightSheetOpen: true,
           savedRightPanel: null,
-        }),
+          rightTabSelectionSeq: s.rightTabSelectionSeq + 1,
+          rightTabSelectedForSessionId: sessionId,
+          pendingExternalRightTab: false,
+        })),
       openSideChat: (parentSessionId, sessionId) =>
-        set({
+        set((s) => ({
           sideChat: { parentSessionId, sessionId },
           activeRightSessionId: parentSessionId,
           rightTab: "side-chat",
           rightOpen: true,
           rightSheetOpen: true,
           savedRightPanel: null,
-        }),
+          rightTabSelectionSeq: s.rightTabSelectionSeq + 1,
+          rightTabSelectedForSessionId: parentSessionId,
+          pendingExternalRightTab: false,
+        })),
       closeSideChat: () =>
         set((s) => ({
           sideChat: null,
-          ...(s.rightTab === "side-chat" ? { rightTab: "diff" } : {}),
+          ...(s.rightTab === "side-chat"
+            ? {
+                rightTab: "diff",
+                rightTabSelectedForSessionId: null,
+                pendingExternalRightTab: false,
+              }
+            : {}),
         })),
       toggleProject: (id, open) =>
         set((s) => ({
@@ -286,6 +336,9 @@ export const useLayoutStore = create<LayoutState>()(
         savedRightPanel: _srp,
         activeRightSessionId: _ar,
         shellSessionId: _ss,
+        rightTabSelectionSeq: _rts,
+        rightTabSelectedForSessionId: _rtsid,
+        pendingExternalRightTab: _pert,
         ...rest
       }) => rest,
       merge: (persistedState, currentState) => {

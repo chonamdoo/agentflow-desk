@@ -387,7 +387,7 @@ async fn authorize(
             }
             Ok(enforced) => Ok((
                 enforced.resolved_model.provider,
-                crate::capability::pm_work_tasks_enabled(Some(&settings)),
+                crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir)),
             )),
             Err(reason) => Err(reason.into()),
         })

@@ -61,7 +61,15 @@ function statusToneClass(tone: WorkTaskTone): string {
   return "border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg2,var(--muted-foreground))]";
 }
 
-function WorkTaskDetailBody({ sessionId, taskId }: { sessionId: string; taskId: string }) {
+function WorkTaskDetailBody({
+  sessionId,
+  taskId,
+  onOpenTask,
+}: {
+  sessionId: string;
+  taskId: string;
+  onOpenTask: () => void;
+}) {
   const detailQuery = useQuery({
     queryKey: pmWorkTasksKeys.detail(sessionId, taskId),
     queryFn: ({ signal }) => fetchPmWorkTaskDetail(sessionId, taskId, signal),
@@ -127,6 +135,7 @@ function WorkTaskDetailBody({ sessionId, taskId }: { sessionId: string; taskId: 
                     <Link
                       to="/sessions/$sessionId"
                       params={{ sessionId: attempt.sessionId }}
+                      onClick={onOpenTask}
                       className="text-[var(--fg,var(--foreground))] underline underline-offset-2"
                     >
                       대화 보기
@@ -288,7 +297,9 @@ function WorkTaskRow({
         </div>
       </div>
 
-      {expanded ? <WorkTaskDetailBody sessionId={sessionId} taskId={task.id} /> : null}
+      {expanded ? (
+        <WorkTaskDetailBody sessionId={sessionId} taskId={task.id} onOpenTask={onOpenTask} />
+      ) : null}
     </li>
   );
 }

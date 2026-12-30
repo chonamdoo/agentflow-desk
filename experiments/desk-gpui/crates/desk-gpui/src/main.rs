@@ -3579,6 +3579,7 @@ pub struct DeskApp {
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
     swarm_batches_state: swarm_batches::SwarmBatchesState,
     pm_work_tasks_state: pm_work_tasks::PmWorkTasksUiState,
+    pm_work_question_drafts: crate::session_question_card::SessionQuestionDraftStore,
     swarm_revise_editor: Entity<swarm_revise_editor::SwarmReviseEditor>,
     swarm_inbox_snapshot: Vec<desk_protocol::InboxItem>,
     resolved_inbox: Vec<desk_protocol::InboxItem>,
@@ -7401,6 +7402,8 @@ impl DeskApp {
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
             swarm_batches_state: swarm_batches::SwarmBatchesState::default(),
             pm_work_tasks_state: pm_work_tasks::PmWorkTasksUiState::default(),
+            pm_work_question_drafts:
+                crate::session_question_card::SessionQuestionDraftStore::default(),
             swarm_revise_editor,
             swarm_inbox_snapshot: Vec::new(),
             resolved_inbox: Vec::new(),
@@ -12436,6 +12439,8 @@ impl DeskApp {
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
             self.pm_work_tasks_state.on_connection_change(generation);
+            self.pm_work_question_drafts =
+                crate::session_question_card::SessionQuestionDraftStore::default();
             *self.pack_caps_slot.lock().expect("pack caps") = None;
             self.automations_pane.update(cx, |pane, cx| {
                 pane.set_capabilities(None, cx);
@@ -14515,12 +14520,11 @@ impl DeskApp {
                 ) {
                     if let Some(active_sid) = self.active_session_id.as_deref()
                         && !viewing_pm
-                        && let Some(task) = self.pm_work_tasks_state.task_for_session(active_sid)
-                        && self.pm_work_tasks_state.detail_for_task(&task.id).is_none()
                     {
-                        let task_id = task.id.clone();
-                        if let Some((c, p, tid, d_seq)) =
-                            self.pm_work_tasks_state.begin_detail_load(task_id)
+                        self.sync_pm_work_task_read_only_lock(active_sid, cx);
+                        if let Some((c, p, tid, d_seq)) = self
+                            .pm_work_tasks_state
+                            .plan_active_detail_refresh(active_sid)
                         {
                             self.backend.load_pm_work_task_detail(
                                 c,
@@ -14548,16 +14552,8 @@ impl DeskApp {
                     request_seq,
                     result,
                 ) {
-                    if let Some(active_sid) = self.active_session_id.as_deref()
-                        && self.pm_work_tasks_state.is_past_attempt_session(active_sid)
-                    {
-                        let label = self
-                            .display_lang
-                            .text("지난 시도는 읽기 전용이에요.", "Past attempts are read-only.")
-                            .to_string();
-                        self.thread_pane.update(cx, |pane, _| {
-                            pane.set_read_only_override(Some(label));
-                        });
+                    if let Some(active_sid) = self.active_session_id.as_deref() {
+                        self.sync_pm_work_task_read_only_lock(active_sid, cx);
                     }
                     cx.notify();
                 }
@@ -14587,11 +14583,32 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::PmWorkTaskQuestionSubmit {
+                task_id,
+                task_session_id,
+                request_id,
+                response,
+            } => {
+                if let Err(msg) = self.respond_pm_work_task_decision(
+                    task_id,
+                    task_session_id.clone(),
+                    request_id.clone(),
+                    response,
+                    cx,
+                ) {
+                    self.pm_work_question_drafts.finish_work_task_request(
+                        &task_session_id,
+                        &request_id,
+                        Some(msg),
+                    );
+                    cx.notify();
+                }
+            }
             BackendMsg::PmWorkTaskDecisionResult {
                 connection,
                 parent_session_id,
                 task_id,
-                task_session_id: _,
+                task_session_id,
                 request_id,
                 result,
             } => {
@@ -14609,6 +14626,8 @@ impl DeskApp {
                 }
                 match result {
                     Ok(()) => {
+                        self.pm_work_question_drafts
+                            .finish_work_task_request(&task_session_id, &request_id, None);
                         self.pm_work_tasks_state.action_error = None;
                         let pid = self.pm_work_tasks_state.project_id.clone();
                         let (c, p, seq) = self
@@ -14632,6 +14651,11 @@ impl DeskApp {
                         if err.is_read_only_device {
                             self.pm_work_tasks_state.device_read_only = true;
                         }
+                        self.pm_work_question_drafts.finish_work_task_request(
+                            &task_session_id,
+                            &request_id,
+                            Some(err.message.clone()),
+                        );
                         self.pm_work_tasks_state.action_error = Some(err.message);
                         if err.should_refresh
                             && let Some((dc, dp, dtid, dseq)) =
@@ -27165,6 +27189,9 @@ impl DeskApp {
             {
                 self.pm_work_tasks_state.clear_active_scope();
             }
+            if let Some(active_sid) = self.active_session_id.clone() {
+                self.sync_pm_work_task_read_only_lock(&active_sid, cx);
+            }
             return;
         }
         let Some(active_sid) = self.active_session_id.clone() else {
@@ -27202,26 +27229,39 @@ impl DeskApp {
                 .load_pm_work_tasks(req_conn, req_parent, req_seq, self.display_lang);
         }
         if active_sid != parent_sid {
-            if self.pm_work_tasks_state.is_past_attempt_session(&active_sid) {
-                let label = self
-                    .display_lang
-                    .text("지난 시도는 읽기 전용이에요.", "Past attempts are read-only.")
-                    .to_string();
-                self.thread_pane.update(cx, |pane, _| {
-                    pane.set_read_only_override(Some(label));
-                });
-            } else if let Some(task_id) = self
-                .pm_work_tasks_state
-                .task_for_session(&active_sid)
-                .map(|t| t.id.clone())
-                && self.pm_work_tasks_state.detail_for_task(&task_id).is_none()
-                && !self.pm_work_tasks_state.detail_loading
-                && let Some((dc, dp, dtid, dseq)) =
-                    self.pm_work_tasks_state.begin_detail_load(task_id)
+            self.sync_pm_work_task_read_only_lock(&active_sid, cx);
+            if !self.pm_work_tasks_state.is_past_attempt_session(&active_sid)
+                && let Some((dc, dp, dtid, dseq)) = self
+                    .pm_work_tasks_state
+                    .plan_active_detail_refresh(&active_sid)
             {
                 self.backend
                     .load_pm_work_task_detail(dc, dp, dtid, dseq, self.display_lang);
             }
+        }
+    }
+
+    fn sync_pm_work_task_read_only_lock(&self, sid: &str, cx: &mut Context<Self>) {
+        let reason = self
+            .pm_work_tasks_state
+            .task_session_read_only_reason(sid, self.display_lang)
+            .map(ToString::to_string);
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_read_only_override(reason);
+        });
+    }
+
+    fn pm_work_task_action_guard(&self, session_id: &str) -> pm_work_tasks::PmWorkTaskActionGuard {
+        pm_work_tasks::PmWorkTaskActionGuard {
+            connected: self.surface_state.connection.connected,
+            revoked: self.backend.is_session_revoked(),
+            host_mode: self.surface_state.host_mode.mode,
+            host_can_mutate: self.surface_state.can_mutate(),
+            bots_estop: self.bots_estop,
+            archived: self
+                .sessions_meta
+                .get(session_id)
+                .is_some_and(|m| m.archived),
         }
     }
 
@@ -27285,11 +27325,12 @@ impl DeskApp {
         self.pm_work_tasks_state.sheet_open = false;
         self.pm_work_tasks_state.more_menu_open = false;
         self.pm_work_tasks_state.action_error = None;
+        self.pm_work_tasks_state.reset_detail_sync_for_task(&task_id);
+        let selected_sid = task_session_id.clone();
         self.select_session(task_session_id, cx);
-        if self.pm_work_tasks_state.detail_for_task(&task_id).is_none()
-            && !self.pm_work_tasks_state.detail_loading
-            && let Some((dc, dp, dtid, dseq)) =
-                self.pm_work_tasks_state.begin_detail_load(task_id)
+        if let Some((dc, dp, dtid, dseq)) = self
+            .pm_work_tasks_state
+            .plan_active_detail_refresh(&selected_sid)
         {
             self.backend
                 .load_pm_work_task_detail(dc, dp, dtid, dseq, self.display_lang);
@@ -27339,7 +27380,7 @@ impl DeskApp {
         request_id: String,
         response: desk_protocol::RuntimeResponse,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         if matches!(
             response,
             desk_protocol::RuntimeResponse::Cancel
@@ -27348,42 +27389,37 @@ impl DeskApp {
                     ..
                 }
         ) {
-            return;
+            return Err("직접 답하거나 한 번만 승인해 주세요.".to_string());
         }
         let Some(parent_sid) = self.pm_work_tasks_state.parent_session_id.clone() else {
-            return;
+            return Err("대상 PM 대화를 찾지 못했어요.".to_string());
         };
         let active_sid = self.active_session_id.as_deref();
-        let archived = self
-            .sessions_meta
-            .get(&task_session_id)
-            .is_some_and(|m| m.archived);
+        let guard = self.pm_work_task_action_guard(&task_session_id);
         let Some(detail) = self.pm_work_tasks_state.detail_for_task(&task_id) else {
-            return;
+            return Err("최신 작업 정보를 찾지 못했어요.".to_string());
         };
         let Some(req) = detail.request.as_ref().filter(|r| r.id == request_id) else {
-            return;
+            return Err("이미 닫혔거나 바뀐 요청이에요.".to_string());
         };
         if !self.pm_work_tasks_state.can_send_task_decision(
             self.capabilities.as_ref(),
-            self.surface_state.connection.connected,
-            self.backend.is_session_revoked(),
-            archived,
+            guard,
             active_sid,
             detail.task.session_id.as_deref(),
             req,
         ) {
-            return;
+            return Err("읽기 전용이거나 전체 멈춤 상태에서는 응답할 수 없어요.".to_string());
         }
         if detail.task.session_id.as_deref() != Some(task_session_id.as_str()) {
-            return;
+            return Err("현재 작업 대화와 요청이 일치하지 않아요.".to_string());
         }
         if !self
             .pm_work_tasks_state
             .pending_decisions
             .insert(request_id.clone())
         {
-            return;
+            return Err("이미 응답을 보내는 중이에요.".to_string());
         }
         self.pm_work_tasks_state.action_error = None;
         self.backend.respond_pm_work_task_decision(
@@ -27396,6 +27432,7 @@ impl DeskApp {
             self.display_lang,
         );
         cx.notify();
+        Ok(())
     }
 
     fn follow_moved_chat(
@@ -28523,15 +28560,10 @@ impl DeskApp {
                     {
                         let task_item = self.pm_work_tasks_state.task_for_session(sid);
                         let is_past = self.pm_work_tasks_state.is_past_attempt_session(sid);
-                        let archived = self
-                            .sessions_meta
-                            .get(sid)
-                            .is_some_and(|m| m.archived);
+                        let guard = self.pm_work_task_action_guard(sid);
                         let can_mutate = self.pm_work_tasks_state.can_mutate(
                             self.capabilities.as_ref(),
-                            self.surface_state.connection.connected,
-                            self.backend.is_session_revoked(),
-                            archived,
+                            guard,
                             Some(sid),
                         );
                         let busy = task_item.is_some_and(|t| {
@@ -28570,6 +28602,18 @@ impl DeskApp {
                                 }),
                                 on_mutate: Arc::new(move |task_id, action, _, cx| {
                                     app_mutate.update(cx, |this, cx| {
+                                        let Some(active_sid) = this.active_session_id.as_deref()
+                                        else {
+                                            return;
+                                        };
+                                        let guard = this.pm_work_task_action_guard(active_sid);
+                                        if !this.pm_work_tasks_state.can_mutate(
+                                            this.capabilities.as_ref(),
+                                            guard,
+                                            Some(active_sid),
+                                        ) {
+                                            return;
+                                        }
                                         if let Some((c, p, tid, mseq)) =
                                             this.pm_work_tasks_state.begin_mutation(&task_id)
                                         {
@@ -28596,16 +28640,11 @@ impl DeskApp {
                         && let Some(task) = self.pm_work_tasks_state.task_for_session(sid)
                         && let Some(detail) = self.pm_work_tasks_state.detail_for_task(&task.id)
                     {
-                        let archived = self
-                            .sessions_meta
-                            .get(sid)
-                            .is_some_and(|m| m.archived);
+                        let guard = self.pm_work_task_action_guard(sid);
                         let can_respond = detail.request.as_ref().is_some_and(|req| {
                             self.pm_work_tasks_state.can_send_task_decision(
                                 self.capabilities.as_ref(),
-                                self.surface_state.connection.connected,
-                                self.backend.is_session_revoked(),
-                                archived,
+                                guard,
                                 Some(sid),
                                 detail.task.session_id.as_deref(),
                                 req,
@@ -28614,19 +28653,53 @@ impl DeskApp {
                         let busy = detail.request.as_ref().is_some_and(|req| {
                             self.pm_work_tasks_state.pending_decisions.contains(&req.id)
                         });
+                        let free_text_question_card = detail.request.as_ref().and_then(|req| {
+                            let meta = pm_work_tasks::build_work_task_question_meta(sid, req)?;
+                            let tx = self.backend.ui_tx.clone();
+                            let tid_q = detail.task.id.clone();
+                            let respond_handler: crate::session_question_card::SessionQuestionRespondHandler =
+                                Arc::new(move |_, task_session_id, req_id, response| {
+                                    tx.try_send(BackendMsg::PmWorkTaskQuestionSubmit {
+                                        task_id: tid_q.clone(),
+                                        task_session_id,
+                                        request_id: req_id,
+                                        response,
+                                    })
+                                    .map_err(|_| "응답 요청을 전달하지 못했어요.".to_string())
+                                });
+                            Some(crate::session_question_card::render_work_task_question_card(
+                                &meta,
+                                self,
+                                crate::session_question_card::SessionQuestionCardConfig {
+                                    surface: "pm-work-task",
+                                    expected_session_id: Some(sid.to_string()),
+                                    transcript_item: None,
+                                    gate_blocked: !can_respond || busy,
+                                    body_max_height_px: Some(space::S9U * 3.0),
+                                    palette,
+                                    draft_store: |app: &DeskApp| &app.pm_work_question_drafts,
+                                    draft_store_mut: |app: &mut DeskApp| {
+                                        &mut app.pm_work_question_drafts
+                                    },
+                                    on_respond: respond_handler,
+                                },
+                                cx,
+                            ))
+                        });
                         let app_resp = cx.entity();
                         let app_attempt = cx.entity();
                         pm_work_tasks::render_pm_work_task_decision_card(
                             detail,
                             can_respond,
                             busy,
+                            free_text_question_card,
                             self.display_lang,
                             palette,
                             pm_work_tasks::PmWorkTaskDecisionCallbacks {
                                 on_respond: Arc::new(
                                     move |task_id, task_session_id, req_id, response, _, cx| {
                                         app_resp.update(cx, |this, cx| {
-                                            this.respond_pm_work_task_decision(
+                                            let _ = this.respond_pm_work_task_decision(
                                                 task_id,
                                                 task_session_id,
                                                 req_id,

@@ -55,6 +55,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAskCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -123,6 +124,7 @@ fun PmWorkTasksMobileTriggerLine(
     taskCount: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    loadFailed: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     Box(
@@ -146,10 +148,10 @@ fun PmWorkTasksMobileTriggerLine(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 Text(
-                    text = "작업 $taskCount",
+                    text = if (loadFailed) "작업 목록 다시 시도" else "작업 $taskCount",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
-                    color = tokens.fg,
+                    color = if (loadFailed) tokens.failed else tokens.fg,
                     maxLines = 1,
                 )
             }
@@ -513,6 +515,8 @@ fun PmWorkTaskDetailHeaderCard(
     onSelectChoice: (requestId: String, optionId: String) -> Unit,
     onAnswer: (requestId: String, answer: WorkTaskAnswer) -> Unit,
     onOpenPastAttempt: ((WorkTaskAttempt) -> Unit)? = null,
+    detailError: String? = null,
+    onRetryDetail: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -525,6 +529,15 @@ fun PmWorkTaskDetailHeaderCard(
                 title = "지난 시도 · 읽기 전용",
                 body = "앞 시도의 대화는 읽기만 할 수 있습니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다.",
                 tone = NoticeTone.INFO,
+            )
+        }
+        detailError?.let { err ->
+            NaraNote(
+                title = "작업 상세를 불러오지 못했어요",
+                reason = err,
+                actionLabel = if (onRetryDetail != null) "다시 시도" else null,
+                onAction = onRetryDetail,
+                isError = true,
             )
         }
         actionNotice?.let { NoticeBox("처리 완료", it, tone = NoticeTone.INFO) }
@@ -720,13 +733,24 @@ private fun WorkTaskRequestCard(
 
         when (request.type) {
             WorkTaskRequestType.SEND -> {
+                val sendContent = request.content as? WorkTaskRequestContent.Send
+                val sendContentReady = sendContent != null &&
+                    sendContent.body.isNotBlank() &&
+                    (sendContent.recipients.any { it.isNotBlank() } || sendContent.accountLabel.isNotBlank())
+                if (!sendContentReady) {
+                    NoticeBox(
+                        title = "발송 내용을 확인하지 못했어요",
+                        body = "받는 곳과 본문이 확인되기 전에는 발송을 승인할 수 없습니다.",
+                        tone = NoticeTone.WARN,
+                    )
+                }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     PrimaryActionButton(
                         label = "발송 승인",
-                        enabled = canAct,
+                        enabled = canAct && sendContentReady,
                         onClick = { onAnswer(WorkTaskAnswer.Approve) },
                         modifier = Modifier.testTag("pm-send-approve-$taskId"),
                     )
@@ -925,16 +949,23 @@ private fun WorkTaskContentPreview(content: WorkTaskRequestContent) {
     val tokens = AgentFlowTokens.colors
     when (content) {
         is WorkTaskRequestContent.Send -> {
+            val cleanedRecipients = content.recipients.map { it.trim() }.filter { it.isNotEmpty() }
+            val recipientLabel = when {
+                cleanedRecipients.isNotEmpty() -> cleanedRecipients.joinToString(", ")
+                content.accountLabel.isNotBlank() -> content.accountLabel
+                else -> "지정 안 됨"
+            }
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 WorkTaskKvRow("보내는 계정", "${content.accountLabel} (${content.kind})")
-                if (content.recipients.isNotEmpty()) {
-                    WorkTaskKvRow("받는 곳", content.recipients.joinToString(", "))
-                }
+                WorkTaskKvRow("받는 곳", recipientLabel)
                 content.subject?.takeIf { it.isNotBlank() }?.let {
                     WorkTaskKvRow("제목", it)
+                }
+                content.threadId?.takeIf { it.isNotBlank() }?.let {
+                    WorkTaskKvRow("대화 스레드", it)
                 }
                 Spacer(Modifier.height(AgentFlowSpacing.s0_5u))
                 Box(
@@ -986,6 +1017,8 @@ private fun WorkTaskContentPreview(content: WorkTaskRequestContent) {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                 }
                 content.options.forEach { opt ->
+                    var expanded by rememberSaveable(opt.id, opt.content.length) { mutableStateOf(false) }
+                    var hasOverflow by remember(opt.id, opt.content) { mutableStateOf(false) }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1003,9 +1036,21 @@ private fun WorkTaskContentPreview(content: WorkTaskRequestContent) {
                             text = opt.content,
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.fg,
-                            maxLines = 4,
+                            maxLines = if (expanded) Int.MAX_VALUE else 4,
                             overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { layout ->
+                                if (!expanded) {
+                                    hasOverflow = layout.hasVisualOverflow
+                                }
+                            },
                         )
+                        if (hasOverflow || expanded) {
+                            TextAction(
+                                label = if (expanded) "접기" else "전체 보기",
+                                onClick = { expanded = !expanded },
+                                modifier = Modifier.align(Alignment.End),
+                            )
+                        }
                     }
                 }
             }

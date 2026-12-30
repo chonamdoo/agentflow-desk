@@ -5294,13 +5294,22 @@ mod tests {
                 })
                 .expect("change task");
         }
-        let cases: [(&str, Change); 4] = [
+        fn update_sessions(desk: &LimitDesk, value: serde_json::Value) {
+            std::fs::write(
+                desk.runtime.data_dir.join("settings.json"),
+                json!({ "sessions": value }).to_string(),
+            )
+            .expect("settings");
+        }
+        let cases: [(&str, Change); 6] = [
             ("setting off", |desk| {
-                std::fs::write(
-                    desk.runtime.data_dir.join("settings.json"),
-                    json!({ "sessions": { "pmWorkTasks": false } }).to_string(),
-                )
-                .expect("settings");
+                update_sessions(desk, json!({ "pmWorkTasks": false }));
+            }),
+            ("invalid task setting", |desk| {
+                update_sessions(desk, json!({ "pmWorkTasks": "true" }));
+            }),
+            ("invalid sessions", |desk| {
+                update_sessions(desk, json!("bad"))
             }),
             ("project removed", |desk| {
                 desk.runtime.db.archive_project("p1").expect("remove");

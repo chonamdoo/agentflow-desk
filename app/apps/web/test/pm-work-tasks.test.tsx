@@ -7,7 +7,7 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   useWorkTaskSessionState,
@@ -19,6 +19,7 @@ import {
   PmWorkTasksNarrowToggle,
   PmWorkTasksPanel,
 } from "@/components/orchestration/pm-work-tasks-panel";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import {
@@ -39,10 +40,22 @@ import {
   writePmConversationScroll,
 } from "@/lib/pm-work-tasks";
 import { activeSessions } from "@/lib/session-filter";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
+vi.mock("@/components/on-demand", () => ({
+  DiffPanel: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="mock-diff-panel">{sessionId}</div>
+  ),
+  FilesPanel: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="mock-files-panel">{sessionId}</div>
+  ),
+}));
+
 vi.mock("@tanstack/react-router", () => ({
+  useNavigate: () => vi.fn(),
   Link: ({
     to,
     params,
@@ -110,12 +123,13 @@ function renderPanel(
   pmWorkTasksAvailable: boolean,
   sessionId = "session-pm",
   extra?: Parameters<typeof makeQueryClient>[1],
+  onTaskOpened?: () => void,
 ) {
   const qc = makeQueryClient(pmWorkTasksAvailable, extra);
   return render(
     <QueryClientProvider client={qc}>
       <ClientProvider client={createMockClient()}>
-        <PmWorkTasksPanel sessionId={sessionId} />
+        <PmWorkTasksPanel sessionId={sessionId} onTaskOpened={onTaskOpened} />
       </ClientProvider>
     </QueryClientProvider>,
   );
@@ -126,6 +140,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
   clearPmWorkTasksClientState();
   useTranscriptsStore.getState().clearAll();
+  useComposerStore.setState({ drafts: {} });
+  useLayoutStore.setState({
+    rightOpen: true,
+    rightSheetOpen: false,
+    savedRightPanel: null,
+    rightTab: "diff",
+    childThread: null,
+    selectedFile: null,
+    sideChat: null,
+    activeRightSessionId: null,
+    shellSessionId: null,
+    rightTabSelectionSeq: 0,
+    rightTabSelectedForSessionId: null,
+    pendingExternalRightTab: false,
+  });
   useConnectionStore.setState({
     viewOnly: false,
     hostMode: "normal",
@@ -423,11 +452,15 @@ describe("PM work tasks contracts and panel", () => {
       });
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderPanel(true);
+    const closePanel = vi.fn();
+    renderPanel(true, "session-pm", undefined, closePanel);
     fireEvent.click(await screen.findByTestId("pm-work-task-detail-toggle-slice-poster"));
     const attempts = await screen.findByTestId("pm-work-task-attempts-slice-poster");
     expect(attempts.textContent).toContain("1번째");
-    expect(attempts.querySelector("a")?.getAttribute("href")).toBe("/sessions/session-poster-old");
+    const link = within(attempts).getByRole("link", { name: "대화 보기" });
+    expect(link.getAttribute("href")).toBe("/sessions/session-poster-old");
+    fireEvent.click(link);
+    expect(closePanel).toHaveBeenCalledTimes(1);
   });
 
   it("renders work tasks for general and mixed project PM sessions without opening coding PR controls", async () => {
@@ -845,5 +878,176 @@ describe("PM work tasks contracts and panel", () => {
     expect(mobileBtn.textContent).toContain("작업");
     fireEvent.click(mobileBtn);
     expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+  });
+
+  it("honors external right-panel tab opens including same-tab re-selection, manual PM return, and preserves drafts", async () => {
+    class MockResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(FIXTURE.list), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+
+    const mockClient = createMockClient();
+    const baseSnapshot = await mockClient.getSnapshot();
+    const baseProject = baseSnapshot.projects[0]!;
+    const baseSession = baseSnapshot.sessions[0]!;
+    const project: Project = { ...baseProject, id: "project-1", name: "Alpha" };
+    const pmSession: Session = {
+      ...baseSession,
+      id: "session-pm",
+      projectId: "project-1",
+      role: "pm",
+      purpose: "pm",
+      parentSessionId: null,
+      worktreePath: null,
+      rootThreadId: "thread-pm",
+      archivedAt: null,
+    };
+    const taskSession: Session = {
+      ...baseSession,
+      id: "session-poster",
+      projectId: "project-1",
+      role: "agent",
+      purpose: "work_task",
+      parentSessionId: "session-pm",
+      worktreePath: null,
+      rootThreadId: "thread-poster",
+      archivedAt: null,
+    };
+
+    const snapshot: Snapshot = {
+      ...baseSnapshot,
+      projects: [project],
+      sessions: [pmSession, taskSession],
+      capabilities: {
+        schema: 1,
+        items: {
+          "sessions.pm_work_tasks": { state: "available" },
+        },
+      } as Snapshot["capabilities"],
+    };
+    vi.spyOn(mockClient, "getSnapshot").mockResolvedValue(snapshot);
+
+    useComposerStore.getState().setText("session-pm", "PM 초안 보호");
+    useComposerStore.getState().setText("session-poster", "담당 초안 보호");
+    useLayoutStore.setState({
+      rightTab: "diff",
+      rightOpen: true,
+      activeRightSessionId: "session-pm",
+      shellSessionId: "session-pm",
+      rightTabSelectedForSessionId: null,
+      pendingExternalRightTab: false,
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData<Snapshot>(["snapshot"], snapshot);
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <RightPanel sessionId="session-pm" width={420} allowSessionTabs />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Work tasks|작업 목록/ }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    act(() => {
+      useLayoutStore.getState().openRightTab("diff");
+    });
+    expect(await screen.findByTestId("mock-diff-panel")).toBeTruthy();
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    expect(screen.getByRole("tab", { name: /Diff|변경/ }).getAttribute("aria-selected")).toBe("true");
+
+    act(() => {
+      useLayoutStore.getState().openRightTab("details");
+    });
+    expect(screen.getByRole("tab", { name: /Details|세부 정보/ }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: /Work tasks|작업 목록/ }));
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Work tasks|작업 목록/ }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    act(() => {
+      useLayoutStore.getState().setActiveRightSessionId("session-poster");
+    });
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <RightPanel sessionId="session-poster" width={420} allowSessionTabs />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+
+    act(() => {
+      useLayoutStore.getState().openFileInPanel("session-poster", "src/app.tsx");
+    });
+    expect(await screen.findByTestId("mock-files-panel")).toBeTruthy();
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    expect(screen.getByRole("tab", { name: /Files|폴더/ }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: /Work tasks|작업 목록/ }));
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+
+    act(() => {
+      useLayoutStore.getState().openRightTab("diff");
+    });
+    expect(await screen.findByTestId("mock-diff-panel")).toBeTruthy();
+
+    act(() => {
+      useLayoutStore.getState().setActiveRightSessionId("session-pm");
+    });
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <RightPanel sessionId="session-pm" width={420} allowSessionTabs />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+
+    act(() => {
+      useLayoutStore.getState().setActiveRightSessionId(null);
+      useLayoutStore.getState().setShellSessionId(null);
+      useLayoutStore.getState().openRightTab("github");
+      useLayoutStore.getState().setActiveRightSessionId("session-poster");
+    });
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <RightPanel sessionId="session-poster" width={420} allowSessionTabs />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByRole("tab", { name: /Issue \/ PR|이슈 · PR/ }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+
+    expect(getDraft(useComposerStore.getState(), "session-pm").text).toBe("PM 초안 보호");
+    expect(getDraft(useComposerStore.getState(), "session-poster").text).toBe("담당 초안 보호");
   });
 });

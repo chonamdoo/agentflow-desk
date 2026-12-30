@@ -9,6 +9,7 @@ struct PmWorkTasksListView: View {
     let isCompactTouch: Bool
     let activeTaskSessionId: String?
     let onSelectTask: (PmWorkTask) -> Void
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -35,8 +36,16 @@ struct PmWorkTasksListView: View {
                 }
 
             if let loadError = model.loadError {
-                NaraNote(message: loadError, tone: .failed)
-                    .padding(.vertical, AgentFlowSpace.u2)
+                NaraNote(
+                    message: model.loadFailureKind == .offline ? "연결이 끊겨 작업 목록을 불러오지 못했어요" : "작업 목록을 불러오지 못했어요",
+                    reason: model.loadFailureKind == .offline ? nil : loadError,
+                    tone: model.loadFailureKind == .offline ? .neutral : .failed,
+                    actionTitle: (model.canRetryLoad && onRetry != nil) ? NaraCopy.retryAction : nil,
+                    actionIdentifier: "pm-work-tasks-retry",
+                    onAction: model.canRetryLoad ? onRetry : nil
+                )
+                .padding(.vertical, AgentFlowSpace.u2)
+                .accessibilityIdentifier("pm-work-tasks-load-error")
             }
 
             if let actionError = model.actionError {
@@ -295,7 +304,107 @@ struct PmWorkTaskTodoSummaryBar: View {
     }
 }
 
+private struct PmWorkTaskPreviewPayload: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let format: String
+    let content: String
+}
+
+struct PmWorkTaskContentPreview: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let format: String
+    let content: String
+    let maxHeight: CGFloat?
+    var onExpand: (() -> Void)? = nil
+
+    private var normalizedFormat: String {
+        let trimmed = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? "markdown" : trimmed
+    }
+
+    private var formatLabel: String? {
+        switch normalizedFormat {
+        case "html": return "HTML 원문"
+        case "svg": return "SVG 원문"
+        case "markdown": return nil
+        default: return "\(normalizedFormat.uppercased()) 원문"
+        }
+    }
+
+    private var trimmedContent: String {
+        content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+            if formatLabel != nil || (onExpand != nil && !trimmedContent.isEmpty) {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    if let formatLabel {
+                        Text("\(formatLabel) · 스크립트와 외부 자료는 실행하지 않아요")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                    }
+                    Spacer(minLength: 0)
+                    if let onExpand, !trimmedContent.isEmpty {
+                        Button("크게 보기", action: onExpand)
+                            .font(AgentFlowFont.xxs.weight(.medium))
+                            .foregroundStyle(palette.fg2)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("pm-work-task-content-expand")
+                    }
+                }
+            }
+
+            if trimmedContent.isEmpty {
+                NaraNote(message: "확인할 내용이 없어요.", tone: .neutral)
+            } else {
+                contentContainer(palette: palette)
+                    .padding(AgentFlowSpace.u2_5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(shape.fill(palette.sunk))
+                    .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func contentContainer(palette: AgentFlowPalette) -> some View {
+        let body = Group {
+            if normalizedFormat == "markdown" {
+                MarkdownText(content, font: AgentFlowFont.ui, color: palette.fg)
+                    .textSelection(.enabled)
+            } else {
+                Text(verbatim: content)
+                    .font(AgentFlowFont.monoSmall)
+                    .foregroundStyle(palette.fg)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        if let maxHeight {
+            ScrollView {
+                body
+            }
+            .frame(maxHeight: maxHeight)
+        } else {
+            body
+        }
+    }
+}
+
 struct PmWorkTaskRequestCard: View {
+    static func canConfirmChoice(option: PmWorkTaskChoiceOption?) -> Bool {
+        guard let option else { return false }
+        return !option.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func canConfirmApproval(content: String) -> Bool {
+        !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     let task: PmWorkTask
     let request: PmWorkTaskRequestDetail
@@ -307,6 +416,7 @@ struct PmWorkTaskRequestCard: View {
     @State private var selectedOptionId: String = ""
     @State private var textDraft: String = ""
     @State private var showFeedbackField = false
+    @State private var previewingContent: PmWorkTaskPreviewPayload?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -370,9 +480,11 @@ struct PmWorkTaskRequestCard: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
                 }
+                let selectedOption = effectiveSelectedOption(options)
+                let canConfirm = Self.canConfirmChoice(option: selectedOption)
                 VStack(spacing: AgentFlowSpace.u1_5) {
                     ForEach(options) { option in
-                        let selected = effectiveSelectedOptionId(options) == option.id
+                        let selected = selectedOption?.id == option.id
                         Button {
                             selectedOptionId = option.id
                         } label: {
@@ -383,6 +495,12 @@ struct PmWorkTaskRequestCard: View {
                                     .font(AgentFlowFont.ui)
                                     .foregroundStyle(palette.fg)
                                 Spacer(minLength: 0)
+                                let fmt = option.format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                if !fmt.isEmpty && fmt != "markdown" {
+                                    Text(fmt.uppercased())
+                                        .font(AgentFlowFont.xxxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
                             }
                             .padding(AgentFlowSpace.u2_5)
                             .background(
@@ -392,7 +510,27 @@ struct PmWorkTaskRequestCard: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!canMutate || isBusy)
+                        .accessibilityIdentifier("pm-choice-option-\(task.id)-\(option.id)")
                     }
+                }
+                if let selectedOption {
+                    PmWorkTaskContentPreview(
+                        format: selectedOption.format,
+                        content: selectedOption.content,
+                        maxHeight: 220,
+                        onExpand: {
+                            previewingContent = PmWorkTaskPreviewPayload(
+                                id: "\(request.id)-\(selectedOption.id)",
+                                title: selectedOption.title,
+                                format: selectedOption.format,
+                                content: selectedOption.content
+                            )
+                        }
+                    )
+                    .accessibilityIdentifier("pm-choice-preview-\(task.id)")
+                }
+                if !canConfirm {
+                    NaraNote(message: "선택한 안의 내용을 확인하지 못해 승인할 수 없어요.", tone: .neutral)
                 }
                 if showFeedbackField {
                     TextField("고칠 점을 적어 주세요", text: $textDraft, axis: .vertical)
@@ -407,13 +545,14 @@ struct PmWorkTaskRequestCard: View {
                 }
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button(isBusy ? "처리 중..." : "선택 승인") {
-                        let optionId = effectiveSelectedOptionId(options)
-                        if let payload = request.choiceAnswerResponse(optionId: optionId) {
+                        if let option = selectedOption,
+                           canConfirm,
+                           let payload = request.choiceAnswerResponse(optionId: option.id) {
                             onAnswerQuestion(payload)
                         }
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canMutate || isBusy || effectiveSelectedOptionId(options).isEmpty)
+                    .disabled(!canMutate || isBusy || !canConfirm)
                     .accessibilityIdentifier("pm-choice-approve-\(task.id)")
 
                     Button("수정 요청") {
@@ -429,21 +568,30 @@ struct PmWorkTaskRequestCard: View {
                     .accessibilityIdentifier("pm-choice-revise-\(task.id)")
                 }
 
-            case (.result, .approval(let summary, _, let content)):
+            case (.result, .approval(let summary, let format, let content)):
+                let canConfirm = Self.canConfirmApproval(content: content)
                 if let summary, !summary.isEmpty {
                     Text(summary)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg2)
                 }
-                Text(verbatim: content)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .fill(palette.sunk)
-                    )
+                PmWorkTaskContentPreview(
+                    format: format,
+                    content: content,
+                    maxHeight: 240,
+                    onExpand: {
+                        previewingContent = PmWorkTaskPreviewPayload(
+                            id: "\(request.id)-approval",
+                            title: request.title,
+                            format: format,
+                            content: content
+                        )
+                    }
+                )
+                .accessibilityIdentifier("pm-result-preview-\(task.id)")
+                if !canConfirm {
+                    NaraNote(message: "확인할 결과 내용이 없어 승인할 수 없어요.", tone: .neutral)
+                }
                 if showFeedbackField {
                     TextField("고칠 점을 적어 주세요", text: $textDraft, axis: .vertical)
                         .font(AgentFlowFont.ui)
@@ -457,10 +605,11 @@ struct PmWorkTaskRequestCard: View {
                 }
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button(isBusy ? "처리 중..." : "승인") {
+                        guard canConfirm else { return }
                         onApproveDecision(.approve, nil)
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(!canMutate || isBusy)
+                    .disabled(!canMutate || isBusy || !canConfirm)
                     .accessibilityIdentifier("pm-result-approve-\(task.id)")
 
                     Button("수정 요청") {
@@ -536,6 +685,35 @@ struct PmWorkTaskRequestCard: View {
         .background(shape.fill(palette.lift))
         .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("pm-task-decision-\(task.id)")
+        .onChange(of: request.id) { _, _ in
+            selectedOptionId = ""
+            textDraft = ""
+            showFeedbackField = false
+            previewingContent = nil
+        }
+        .sheet(item: $previewingContent) { payload in
+            let sheetPalette = AgentFlowPalette.resolved(for: colorScheme)
+            NavigationStack {
+                ScrollView {
+                    PmWorkTaskContentPreview(
+                        format: payload.format,
+                        content: payload.content,
+                        maxHeight: nil
+                    )
+                    .padding(AgentFlowSpace.u4)
+                }
+                .screenBackground(sheetPalette)
+                .navigationTitle(payload.title)
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { previewingContent = nil }
+                    }
+                }
+            }
+        }
     }
 
     private var badgeLabel: String {
@@ -548,11 +726,12 @@ struct PmWorkTaskRequestCard: View {
         }
     }
 
-    private func effectiveSelectedOptionId(_ options: [PmWorkTaskChoiceOption]) -> String {
-        if !selectedOptionId.isEmpty && options.contains(where: { $0.id == selectedOptionId }) {
-            return selectedOptionId
+    private func effectiveSelectedOption(_ options: [PmWorkTaskChoiceOption]) -> PmWorkTaskChoiceOption? {
+        if !selectedOptionId.isEmpty,
+           let matched = options.first(where: { $0.id == selectedOptionId }) {
+            return matched
         }
-        return options.first?.id ?? ""
+        return options.first
     }
 }
 
@@ -606,6 +785,7 @@ struct PmWorkTaskDetailSheet: View {
     let onResume: () -> Void
     let onOpenSession: (String, String) -> Void
     let onClose: () -> Void
+    var onRetry: (() -> Void)? = nil
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -637,7 +817,13 @@ struct PmWorkTaskDetailSheet: View {
                     }
 
                     if let errorMessage {
-                        NaraNote(message: errorMessage, tone: .failed)
+                        NaraNote(
+                            message: errorMessage,
+                            tone: .failed,
+                            actionTitle: onRetry != nil ? NaraCopy.retryAction : nil,
+                            actionIdentifier: "pm-work-tasks-detail-retry",
+                            onAction: onRetry
+                        )
                     }
 
                     if isLoading && detail == nil {
@@ -651,10 +837,28 @@ struct PmWorkTaskDetailSheet: View {
                     }
 
                     if let result = detail?.result {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             Text(result.choice.map { "고른 항목: \($0.title)" } ?? result.title)
                                 .font(AgentFlowFont.ui.weight(.semibold))
                                 .foregroundStyle(palette.fg)
+                            switch result.content {
+                            case .choice(_, let options):
+                                if let chosen = options.first(where: { $0.id == result.choice?.id }) ?? options.first {
+                                    PmWorkTaskContentPreview(
+                                        format: chosen.format,
+                                        content: chosen.content,
+                                        maxHeight: 220
+                                    )
+                                }
+                            case .approval(_, let format, let content):
+                                PmWorkTaskContentPreview(
+                                    format: format,
+                                    content: content,
+                                    maxHeight: 220
+                                )
+                            default:
+                                EmptyView()
+                            }
                         }
                     }
 

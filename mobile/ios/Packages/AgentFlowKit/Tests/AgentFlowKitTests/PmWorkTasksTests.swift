@@ -628,6 +628,229 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertEqual(PmWorkTasksStubURLProtocol.requests.first?.path, "/api/sessions/session-mail/respond")
         XCTAssertNil(model.actionError)
     }
+
+    @MainActor
+    func testEmptyListFailureStatesAndContentConfirmationGuards() async throws {
+        let root = try fixtureRoot()
+        let baseList = try JSONDecoder().decode(PmWorkTasksView.self, from: try fixtureData(root["list"]))
+        let emptyList = PmWorkTasksView(
+            schema: baseList.schema,
+            sessionId: baseList.sessionId,
+            projectId: baseList.projectId,
+            revision: "empty00000000000",
+            pm: baseList.pm,
+            tasks: []
+        )
+        let details = try XCTUnwrap(root["details"] as? [String: Any])
+        let choiceDetail = try JSONDecoder().decode(PmWorkTaskDetail.self, from: try fixtureData(details["choiceOpen"]))
+        let approvalDetail = try JSONDecoder().decode(PmWorkTaskDetail.self, from: try fixtureData(details["approvalOpen"]))
+
+        let fakeRepo = FakePmWorkTasksRepository(
+            listResult: .failure(DomainError.networkFailure("timeout")),
+            detailResult: .success(choiceDetail)
+        )
+        let model = PmWorkTasksViewModel()
+
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertFalse(model.shouldShowTaskList)
+        XCTAssertTrue(model.shouldShowEmptyListError)
+        XCTAssertTrue(model.canRetryLoad)
+        XCTAssertEqual(model.loadFailureKind, .failed)
+        XCTAssertFalse(model.isFeatureDisabled)
+        XCTAssertFalse(model.isScopeDenied)
+
+        await fakeRepo.setListResult(.success(baseList))
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(model.shouldShowTaskList)
+        XCTAssertFalse(model.shouldShowEmptyListError)
+        XCTAssertNil(model.loadError)
+        XCTAssertNil(model.loadFailureKind)
+
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: false,
+            isOffline: true
+        )
+        XCTAssertEqual(model.loadFailureKind, .offline)
+        XCTAssertTrue(model.canRetryLoad)
+        XCTAssertEqual(model.tasks.count, 6)
+
+        await fakeRepo.setListResult(.success(emptyList))
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertFalse(model.shouldShowTaskList)
+        XCTAssertFalse(model.shouldShowEmptyListError)
+        XCTAssertFalse(model.shouldShowScopeDeniedNotice)
+        XCTAssertNil(model.loadError)
+        XCTAssertNil(model.loadFailureKind)
+
+        await fakeRepo.setListResult(.failure(DomainError.serverRefused(code: "project_forbidden", message: "forbidden")))
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(model.isScopeDenied)
+        XCTAssertEqual(model.loadFailureKind, .scopeChanged)
+        XCTAssertFalse(model.shouldShowEmptyListError)
+        XCTAssertTrue(model.shouldShowScopeDeniedNotice)
+        XCTAssertFalse(model.canRetryLoad)
+        XCTAssertFalse(PmWorkTasksViewModel.canMutate(scope: .standard, estopActive: false, hostMode: .normal, isOffline: false, isArchived: false, isPastAttempt: false, isAccessUnavailable: false, isMismatchedOwner: false, isScopeDenied: true))
+
+        await fakeRepo.setListResult(.failure(DomainError.serverRefused(code: "session_not_found", message: "missing")))
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertTrue(model.isScopeDenied)
+        XCTAssertEqual(model.loadFailureKind, .scopeChanged)
+        XCTAssertFalse(model.shouldShowEmptyListError)
+        XCTAssertFalse(model.canRetryLoad)
+
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-1",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: false,
+            isFeatureDisabled: true
+        )
+        XCTAssertTrue(model.isFeatureDisabled)
+        XCTAssertFalse(model.shouldShowEmptyListError)
+        XCTAssertFalse(model.shouldShowScopeDeniedNotice)
+        XCTAssertFalse(model.canRetryLoad)
+        XCTAssertNil(model.loadError)
+
+        guard case .choice(_, let options) = choiceDetail.request?.content else {
+            return XCTFail("Expected choice content")
+        }
+        XCTAssertEqual(options.map(\.format), ["svg", "html"])
+        XCTAssertTrue(PmWorkTaskRequestCard.canConfirmChoice(option: options.first))
+        XCTAssertFalse(PmWorkTaskRequestCard.canConfirmChoice(option: PmWorkTaskChoiceOption(id: "option-empty", title: "빈 시안", format: "html", content: "   ")))
+        XCTAssertFalse(PmWorkTaskRequestCard.canConfirmChoice(option: nil))
+
+        guard case .approval(_, let approvalFormat, let approvalContent) = approvalDetail.request?.content else {
+            return XCTFail("Expected approval content")
+        }
+        XCTAssertEqual(approvalFormat, "markdown")
+        XCTAssertTrue(PmWorkTaskRequestCard.canConfirmApproval(content: approvalContent))
+        XCTAssertFalse(PmWorkTaskRequestCard.canConfirmApproval(content: "\n  "))
+    }
+
+    @MainActor
+    func testDetailErrorFailClosedUnknownFilterAndAnswerSeenStoreScope() async throws {
+        let root = try fixtureRoot()
+        let baseList = try JSONDecoder().decode(PmWorkTasksView.self, from: try fixtureData(root["list"]))
+        let details = try XCTUnwrap(root["details"] as? [String: Any])
+        let sendDetail = try JSONDecoder().decode(PmWorkTaskDetail.self, from: try fixtureData(details["sendOpen"]))
+
+        let unknownTask = PmWorkTask(
+            id: "slice-unknown",
+            title: "미확인 작업",
+            status: .unknown("future_state"),
+            sessionId: "session-unknown"
+        )
+        let listWithUnknown = PmWorkTasksView(
+            schema: baseList.schema,
+            sessionId: baseList.sessionId,
+            projectId: baseList.projectId,
+            revision: "unknown000000001",
+            pm: PmWorkTaskPmSummary(answerCount: 5, latestAnswerAt: "2026-12-23T05:05:00Z"),
+            tasks: baseList.tasks + [unknownTask]
+        )
+        XCTAssertTrue(PmWorkTaskFilter.needsReview.matches(unknownTask))
+
+        let seenStore = PmWorkTasksAnswerSeenStore()
+        seenStore.recordSeen(hostId: "h1", authContextKey: "auth-a", pmSessionId: "session-pm", answerCount: 5)
+        XCTAssertEqual(seenStore.unreadCount(hostId: "h1", authContextKey: "auth-b", pmSessionId: "session-pm", currentAnswerCount: 7), 0)
+        seenStore.recordSeen(hostId: "h1", authContextKey: "auth-a", pmSessionId: "session-pm", answerCount: 2)
+        XCTAssertEqual(seenStore.unreadCount(hostId: "h1", authContextKey: "auth-a", pmSessionId: "session-pm", currentAnswerCount: 4), 2)
+        seenStore.reset()
+        XCTAssertEqual(seenStore.unreadCount(hostId: "h1", authContextKey: "auth-a", pmSessionId: "session-pm", currentAnswerCount: 4), 0)
+
+        let model = PmWorkTasksViewModel(seenStore: seenStore)
+        let fakeRepo = FakePmWorkTasksRepository(
+            listResult: .success(listWithUnknown),
+            detailResult: .failure(DomainError.networkFailure("detail timeout"))
+        )
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-a",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-pm",
+            isWorkTaskSession: false,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertEqual(model.needsReviewCount, baseList.tasks.filter { $0.status == .needsReview }.count + 1)
+
+        await model.load(
+            hostId: "h1",
+            authContextKey: "auth-a",
+            expectedProjectId: "project-1",
+            pmSessionId: "session-pm",
+            currentSessionId: "session-mail",
+            isWorkTaskSession: true,
+            repository: fakeRepo,
+            allowLoad: true
+        )
+        XCTAssertNotNil(model.detailError)
+        XCTAssertTrue(model.isWorkSessionWriteLocked)
+
+        await fakeRepo.setDetailResult(.success(sendDetail))
+        await model.loadDetail(taskId: "slice-mail", repository: fakeRepo)
+        XCTAssertNil(model.detailError)
+        XCTAssertFalse(model.isWorkSessionWriteLocked)
+        XCTAssertTrue(model.matchesActiveWorkTaskSession("session-mail"))
+        XCTAssertFalse(model.matchesActiveWorkTaskSession("session-other"))
+    }
 }
 
 private actor FakePmWorkTasksRepository: PmWorkTasksRepository {

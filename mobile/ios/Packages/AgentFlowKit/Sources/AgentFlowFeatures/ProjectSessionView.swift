@@ -361,8 +361,16 @@ public struct ProjectSessionView: View {
     }
 
     private var isWorkTaskReadOnlyBlocked: Bool {
-        pmWorkTasksModel.isPastAttempt
-            || (isWorkTaskSession && (pmWorkTasksModel.isMismatchedOwner || pmWorkTasksModel.isUnlinkedWorkSession))
+        if pmWorkTasksModel.isPastAttempt {
+            return true
+        }
+        guard isWorkTaskSession else {
+            return false
+        }
+        if pmWorkTasksModel.isWorkSessionWriteLocked {
+            return true
+        }
+        return !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)
     }
 
     private func pmWorkTasksCanMutate(state: ProjectSessionState, disconnected: Bool) -> Bool {
@@ -375,8 +383,16 @@ public struct ProjectSessionView: View {
             isPastAttempt: pmWorkTasksModel.isPastAttempt,
             isAccessUnavailable: state.accessState.isUnavailable || state.isDeleted,
             isMismatchedOwner: pmWorkTasksModel.isMismatchedOwner,
-            isUnlinkedWorkSession: isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession
+            isUnlinkedWorkSession: isWorkTaskSession && (pmWorkTasksModel.isUnlinkedWorkSession || pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)),
+            isScopeDenied: pmWorkTasksModel.isScopeDenied
         )
+    }
+
+    private var pmWorkTasksExplicitlyDisabled: Bool {
+        guard case .unavailable(let reason) = projectsStore?.state.serverCapabilities.sessionsPmWorkTasks else {
+            return false
+        }
+        return reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     private func pmWorkTasksShouldLoad() -> Bool {
@@ -388,11 +404,108 @@ public struct ProjectSessionView: View {
         )
     }
 
+    private var workTaskLoadNote: some View {
+        let offline = pmWorkTasksModel.loadFailureKind == .offline
+        let retry: (() -> Void)? = pmWorkTasksModel.canRetryLoad ? { retryWorkTasksLoad() } : nil
+        return NaraNote(
+            message: offline ? "연결이 끊겨 작업 목록을 불러오지 못했어요" : "작업 목록을 불러오지 못했어요",
+            reason: offline ? nil : pmWorkTasksModel.loadError,
+            tone: offline ? .neutral : .failed,
+            actionTitle: retry == nil ? nil : NaraCopy.retryAction,
+            actionIdentifier: "pm-work-tasks-retry",
+            onAction: retry
+        )
+    }
+
+    @ViewBuilder
+    private func workTaskNotes(state: ProjectSessionState) -> some View {
+        let detailUnavailable = isWorkTaskSession && pmWorkTasksModel.loadError != nil
+            && !pmWorkTasksModel.isFeatureDisabled && !pmWorkTasksModel.isMismatchedOwner
+            && !pmWorkTasksModel.isScopeDenied
+        if pmWorkTasksModel.shouldShowEmptyListError || detailUnavailable,
+           !state.accessState.isUnavailable,
+           !(pmWorkTasksModel.loadFailureKind == .offline && state.isOffline && state.errorMessage != nil) {
+            workTaskLoadNote
+                .accessibilityIdentifier("pm-work-tasks-load-error")
+        } else if pmWorkTasksModel.shouldShowScopeDeniedNotice, !state.accessState.isUnavailable {
+            NaraNote(
+                message: pmWorkTasksModel.loadError ?? "이 프로젝트의 작업 목록에 접근할 수 없어요.",
+                tone: .neutral
+            )
+            .accessibilityIdentifier("pm-work-tasks-scope-denied")
+        }
+
+        if isWorkTaskSession,
+           let detailError = pmWorkTasksModel.detailError,
+           !state.accessState.isUnavailable {
+            NaraNote(
+                message: "작업 상세를 불러오지 못했어요",
+                reason: detailError,
+                tone: .failed,
+                actionTitle: NaraCopy.retryAction,
+                actionIdentifier: "pm-work-tasks-detail-retry",
+                onAction: {
+                    if let task = pmWorkTasksModel.activeTask {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } else {
+                        retryWorkTasksLoad()
+                    }
+                }
+            )
+            .accessibilityIdentifier("pm-work-tasks-detail-error")
+        }
+
+        if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
+            NaraNote(message: "이전 시도의 대화예요. 읽기만 할 수 있어요.", tone: .neutral)
+                .accessibilityIdentifier("pm-work-task-past-attempt-note")
+        } else if isWorkTaskSession && pmWorkTasksModel.isMismatchedOwner {
+            NaraNote(message: "이 프로젝트의 PM 작업 목록과 맞지 않아 변경을 막았어요.", tone: .failed)
+        } else if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
+            NaraNote(message: "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요.", tone: .neutral)
+        }
+
+        if isWorkTaskSession, let todo = pmWorkTasksModel.activeTask?.todo {
+            PmWorkTaskTodoSummaryBar(todo: todo, taskId: pmWorkTasksModel.activeTask?.id ?? sessionId)
+        }
+
+        if let actionError = pmWorkTasksModel.actionError, isWorkTaskSession {
+            NaraNote(message: actionError, tone: .failed)
+        } else if let actionNotice = pmWorkTasksModel.actionNotice, isWorkTaskSession {
+            NaraNote(message: actionNotice, tone: .neutral)
+        }
+    }
+
+    private func retryWorkTasksLoad() {
+        guard let parentPmId = workTaskParentSessionId else { return }
+        let offline = isDisconnected(state: store.state)
+        if offline {
+            store.send(.refresh)
+        }
+        let allowLoad = pmWorkTasksShouldLoad() && !offline
+        Task {
+            await pmWorkTasksModel.load(
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                expectedProjectId: sessionProjectId,
+                pmSessionId: parentPmId,
+                currentSessionId: sessionId,
+                isWorkTaskSession: isWorkTaskSession,
+                repository: pmWorkTasksRepository,
+                allowLoad: allowLoad,
+                isOffline: offline,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+            )
+        }
+    }
+
     private var pmWorkTasksLoadKey: String {
         let caps = projectsStore?.state.serverCapabilities
         let capState = "\(caps?.supportsPmWorkTasks == true ? "1" : "0")"
-        let disabledState = "\(caps?.sessionsPmWorkTasks == .unavailable(reason: "disabled") ? "1" : "0")"
-        return "\(hostId ?? "")|\(workItemsAuthContextKey ?? "")|\(sessionProjectId ?? "")|\(workTaskParentSessionId ?? "")|\(sessionId)|\(isWorkTaskSession ? "1" : "0")|\(capState)|\(disabledState)|\(workItemsRefreshToken)"
+        let disabledState = "\(pmWorkTasksExplicitlyDisabled ? "1" : "0")"
+        let offlineState = "\(isDisconnected(state: store.state) ? "1" : "0")"
+        return "\(hostId ?? "")|\(workItemsAuthContextKey ?? "")|\(sessionProjectId ?? "")|\(workTaskParentSessionId ?? "")|\(sessionId)|\(isWorkTaskSession ? "1" : "0")|\(capState)|\(disabledState)|\(offlineState)|\(workItemsRefreshToken)"
     }
 
     private func openWorkTasksSheet() {
@@ -728,7 +841,8 @@ public struct ProjectSessionView: View {
                             showsHeader: true,
                             isCompactTouch: false,
                             activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
-                            onSelectTask: selectWorkTask
+                            onSelectTask: selectWorkTask,
+                            onRetry: retryWorkTasksLoad
                         )
                         .padding(AgentFlowSpace.u3)
                     }
@@ -820,24 +934,7 @@ public struct ProjectSessionView: View {
 
                 WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
 
-                if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
-                    NaraNote(message: "이전 시도의 대화예요. 읽기만 할 수 있어요.", tone: .neutral)
-                        .accessibilityIdentifier("pm-work-task-past-attempt-note")
-                } else if isWorkTaskSession && pmWorkTasksModel.isMismatchedOwner {
-                    NaraNote(message: "이 프로젝트의 PM 작업 목록과 맞지 않아 변경을 막았어요.", tone: .failed)
-                } else if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
-                    NaraNote(message: "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요.", tone: .neutral)
-                }
-
-                if isWorkTaskSession, let todo = pmWorkTasksModel.activeTask?.todo {
-                    PmWorkTaskTodoSummaryBar(todo: todo, taskId: pmWorkTasksModel.activeTask?.id ?? sessionId)
-                }
-
-                if let actionError = pmWorkTasksModel.actionError, isWorkTaskSession {
-                    NaraNote(message: actionError, tone: .failed)
-                } else if let actionNotice = pmWorkTasksModel.actionNotice, isWorkTaskSession {
-                    NaraNote(message: actionNotice, tone: .neutral)
-                }
+                workTaskNotes(state: state)
 
                 if isWorkTaskSession,
                    !pmWorkTasksModel.isPastAttempt,
@@ -1441,6 +1538,7 @@ public struct ProjectSessionView: View {
             closeDetailSheet()
             closeWorkTasksSheet()
             closeWorkTaskDetailSheet()
+            PmWorkTasksAnswerSeenStore.shared.reset()
             pmWorkTasksModel.resetContext()
             dismissStopConfirmation()
             invalidateAnswerSideActions()
@@ -1461,6 +1559,9 @@ public struct ProjectSessionView: View {
         .onChange(of: workItemsAuthContextKey, initial: true) { oldValue, newValue in
             activeAuthContextKey = newValue
             if oldValue != newValue {
+                if oldValue != nil {
+                    PmWorkTasksAnswerSeenStore.shared.reset()
+                }
                 invalidateAnswerSideActions()
             }
         }
@@ -1600,7 +1701,9 @@ public struct ProjectSessionView: View {
                 currentSessionId: sessionId,
                 isWorkTaskSession: isWorkTaskSession,
                 repository: pmWorkTasksRepository,
-                allowLoad: allowLoad
+                allowLoad: allowLoad,
+                isOffline: disconnected,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
             )
         }
         .task(id: "wt-rt-\(hostId ?? "")-\(workTaskParentSessionId ?? "")-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
@@ -1629,7 +1732,8 @@ public struct ProjectSessionView: View {
                         showsHeader: false,
                         isCompactTouch: layoutTier == .phone,
                         activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
-                        onSelectTask: selectWorkTask
+                        onSelectTask: selectWorkTask,
+                        onRetry: retryWorkTasksLoad
                     )
                     .padding(AgentFlowSpace.u4)
                 }
@@ -1692,7 +1796,12 @@ public struct ProjectSessionView: View {
                         let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
                         onOpenWorkTaskSession?(targetProjectId, sid, title, parentPmId)
                     },
-                    onClose: closeWorkTaskDetailSheet
+                    onClose: closeWorkTaskDetailSheet,
+                    onRetry: pmWorkTasksModel.detailError != nil ? {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } : nil
                 )
             }
         }
@@ -3517,11 +3626,20 @@ public struct ProjectSessionView: View {
                 if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
                     return "이전 시도의 대화예요. 읽기만 할 수 있어요."
                 }
-                if isWorkTaskSession && pmWorkTasksModel.isMismatchedOwner {
+                if isWorkTaskSession && (pmWorkTasksModel.isMismatchedOwner || pmWorkTasksModel.isScopeDenied) {
                     return "이 프로젝트의 PM 작업 목록과 맞지 않아 메시지를 보낼 수 없어요."
                 }
                 if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
                     return "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isFeatureDisabled {
+                    return "작업 세션 기능이 꺼져 있어 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.loadError != nil || pmWorkTasksModel.detailError != nil) {
+                    return "작업 상태를 확인하지 못해 메시지를 잠갔어요. 다시 불러온 뒤 보내 주세요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)) {
+                    return "작업 상태를 확인하는 중이에요. 확인이 끝나면 입력할 수 있어요."
                 }
                 if estopActive {
                     return "전체 정지 중에는 메시지를 보낼 수 없습니다."

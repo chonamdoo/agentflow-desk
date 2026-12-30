@@ -66,6 +66,7 @@ data class PmWorkTasksUiState(
     val loadError: String? = null,
     val loadErrorCode: String? = null,
     val loadErrorHttpStatus: Int? = null,
+    val detailError: String? = null,
     val actionError: String? = null,
     val actionNotice: String? = null,
 ) {
@@ -135,6 +136,40 @@ fun resolveWorkTaskActionDisabledReason(
     else -> null
 }
 
+enum class WorkTaskSessionLock {
+    NONE,
+    PAST_ATTEMPT,
+    UNVERIFIED,
+}
+
+fun resolveWorkTaskSessionLock(
+    session: com.agentflow.mobile.core.model.ProjectSessionSummary?,
+    sessionSynced: Boolean,
+    state: PmWorkTasksUiState,
+    currentSessionId: String,
+): WorkTaskSessionLock {
+    if (state.viewingAttemptSessionId == currentSessionId) {
+        return WorkTaskSessionLock.PAST_ATTEMPT
+    }
+    if (!sessionSynced || session == null || !session.isWorkTask) {
+        return WorkTaskSessionLock.NONE
+    }
+    val parentId = session.parentSessionId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return WorkTaskSessionLock.UNVERIFIED
+    if (!state.available || state.parentSessionId != parentId) {
+        return WorkTaskSessionLock.UNVERIFIED
+    }
+    val snap = state.snapshot ?: return WorkTaskSessionLock.UNVERIFIED
+    if (state.activeDetail?.attempts?.any { it.sessionId == currentSessionId } == true) {
+        return WorkTaskSessionLock.PAST_ATTEMPT
+    }
+    return if (snap.tasks.any { it.sessionId == currentSessionId }) {
+        WorkTaskSessionLock.NONE
+    } else {
+        WorkTaskSessionLock.PAST_ATTEMPT
+    }
+}
+
 fun canAnswerWorkTaskRequest(
     requestId: String,
     requestSessionId: String?,
@@ -176,7 +211,8 @@ class PmWorkTasksViewModel @Inject constructor(
     private var boundParentSessionId: String? = null
     private var boundAvailable: Boolean = false
     private var currentlyOnPmSession: Boolean = true
-    private var generation: Long = 0L
+    private var contextGeneration: Long = 0L
+    private var listGeneration: Long = 0L
     private var detailGeneration: Long = 0L
     private var refreshJob: Job? = null
     private var detailJob: Job? = null
@@ -226,7 +262,8 @@ class PmWorkTasksViewModel @Inject constructor(
         }
 
         val hostChanged = boundHost != host
-        generation += 1L
+        contextGeneration += 1L
+        listGeneration += 1L
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()
@@ -267,7 +304,8 @@ class PmWorkTasksViewModel @Inject constructor(
     }
 
     fun clear() {
-        generation += 1L
+        contextGeneration += 1L
+        listGeneration += 1L
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()
@@ -355,6 +393,7 @@ class PmWorkTasksViewModel @Inject constructor(
                         activeTaskId = null,
                         activeDetail = null,
                         viewingAttemptSessionId = null,
+                        detailError = null,
                         actionError = null,
                         actionNotice = null,
                     )
@@ -371,6 +410,7 @@ class PmWorkTasksViewModel @Inject constructor(
                     it.copy(
                         activeTaskId = matchedTask.id,
                         viewingAttemptSessionId = null,
+                        detailError = null,
                         actionError = null,
                         actionNotice = null,
                     )
@@ -394,6 +434,7 @@ class PmWorkTasksViewModel @Inject constructor(
             it.copy(
                 activeTaskId = cleanTaskId,
                 viewingAttemptSessionId = null,
+                detailError = null,
                 actionError = null,
                 actionNotice = null,
             )
@@ -409,6 +450,7 @@ class PmWorkTasksViewModel @Inject constructor(
             it.copy(
                 activeTaskId = cleanTaskId,
                 viewingAttemptSessionId = cleanAttemptSession,
+                detailError = null,
                 actionError = null,
                 actionNotice = null,
             )
@@ -424,6 +466,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 activeDetail = null,
                 viewingAttemptSessionId = null,
                 isLoadingDetail = false,
+                detailError = null,
                 actionError = null,
                 actionNotice = null,
             )
@@ -456,7 +499,8 @@ class PmWorkTasksViewModel @Inject constructor(
             clearForAuthExpiry(UnauthorizedSessionException().message)
             return
         }
-        val reqGen = ++generation
+        val ctxGen = contextGeneration
+        val reqListGen = ++listGeneration
         refreshJob?.cancel()
         _state.update {
             it.copy(
@@ -468,7 +512,7 @@ class PmWorkTasksViewModel @Inject constructor(
         }
         refreshJob = viewModelScope.launch {
             val result = repository.listWorkTasks(parent)
-            if (!isCurrentContext(host, parent, project, reqGen)) return@launch
+            if (!isCurrentListRequest(host, parent, project, ctxGen, reqListGen)) return@launch
             result.onSuccess { snapshot ->
                 if (snapshot.projectId.isNotBlank() && snapshot.projectId != project) {
                     _state.update {
@@ -501,13 +545,13 @@ class PmWorkTasksViewModel @Inject constructor(
             clearForAuthExpiry(UnauthorizedSessionException().message)
             return
         }
-        val listGen = generation
+        val ctxGen = contextGeneration
         val reqGen = ++detailGeneration
         detailJob?.cancel()
-        _state.update { it.copy(isLoadingDetail = true) }
+        _state.update { it.copy(isLoadingDetail = true, detailError = null) }
         detailJob = viewModelScope.launch {
             val result = repository.getWorkTask(parent, cleanTaskId)
-            if (!isCurrentContext(host, parent, project, listGen) || detailGeneration != reqGen) {
+            if (!isSameContext(host, parent, project, ctxGen) || detailGeneration != reqGen) {
                 return@launch
             }
             result.onSuccess { detail ->
@@ -518,6 +562,7 @@ class PmWorkTasksViewModel @Inject constructor(
                         current.copy(
                             isLoadingDetail = false,
                             activeDetail = detail,
+                            detailError = null,
                         )
                     }
                 }
@@ -529,7 +574,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 _state.update {
                     it.copy(
                         isLoadingDetail = false,
-                        actionError = userMessageForError(error),
+                        detailError = userMessageForError(error),
                     )
                 }
             }
@@ -575,7 +620,7 @@ class PmWorkTasksViewModel @Inject constructor(
         ) {
             return
         }
-        val reqGen = generation
+        val ctxGen = contextGeneration
         _state.update {
             it.copy(
                 inFlightTaskIds = (it.inFlightTaskIds + cleanTaskId).toImmutableSet(),
@@ -589,7 +634,7 @@ class PmWorkTasksViewModel @Inject constructor(
             } else {
                 repository.resumeWorkTask(parent, cleanTaskId)
             }
-            if (!isCurrentContext(host, parent, project, reqGen)) return@launch
+            if (!isSameContext(host, parent, project, ctxGen)) return@launch
             result.onSuccess { updated ->
                 _state.update { state ->
                     val nextTasks = state.snapshot?.tasks?.map { item ->
@@ -608,7 +653,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 }
                 refresh()
             }.onFailure { error ->
-                handleActionFailure(host, reqGen, error, removeTaskId = cleanTaskId, removeRequestId = null)
+                handleActionFailure(host, parent, project, ctxGen, error, removeTaskId = cleanTaskId, removeRequestId = null)
             }
         }
     }
@@ -628,6 +673,12 @@ class PmWorkTasksViewModel @Inject constructor(
         val current = _state.value
         val activeRequest = current.activeDetail?.request
         val writable = MobileScope.isMobileOwner(host.scope)
+        val matchesCurrentTaskSession = current.snapshot?.tasks?.any { it.sessionId == taskSessionId } == true
+        if (!matchesCurrentTaskSession) {
+            _state.update { it.copy(actionError = "현재 담당 세션이 아닙니다. 최신 상태를 다시 확인해 주세요.") }
+            refresh()
+            return
+        }
         if (activeRequest == null || activeRequest.id != requestId) {
             _state.update { it.copy(actionError = "요청 상태가 바뀌었습니다. 최신 상태를 다시 확인해 주세요.") }
             refresh()
@@ -649,7 +700,7 @@ class PmWorkTasksViewModel @Inject constructor(
         ) {
             return
         }
-        val reqGen = generation
+        val ctxGen = contextGeneration
         _state.update {
             it.copy(
                 inFlightRequestIds = (it.inFlightRequestIds + requestId).toImmutableSet(),
@@ -659,7 +710,7 @@ class PmWorkTasksViewModel @Inject constructor(
         }
         viewModelScope.launch {
             val result = repository.answerWorkRequest(taskSessionId, requestId, answer)
-            if (!isCurrentContext(host, parent, project, reqGen)) return@launch
+            if (!isSameContext(host, parent, project, ctxGen)) return@launch
             result.onSuccess { receipt ->
                 val notice = when {
                     receipt.idempotentReplay -> "이미 같은 답이 처리되었습니다."
@@ -677,7 +728,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 refresh()
                 onSettled?.invoke()
             }.onFailure { error ->
-                handleActionFailure(host, reqGen, error, removeTaskId = null, removeRequestId = requestId)
+                handleActionFailure(host, parent, project, ctxGen, error, removeTaskId = null, removeRequestId = requestId)
             }
         }
     }
@@ -759,12 +810,14 @@ class PmWorkTasksViewModel @Inject constructor(
 
     private fun handleActionFailure(
         host: HostProfile,
-        reqGen: Long,
+        parent: String,
+        project: String,
+        ctxGen: Long,
         error: Throwable,
         removeTaskId: String?,
         removeRequestId: String?,
     ) {
-        if (generation != reqGen || boundHost != host) return
+        if (!isSameContext(host, parent, project, ctxGen)) return
         if (error is UnauthorizedSessionException) {
             clearForAuthExpiry(error.message)
             return
@@ -790,19 +843,28 @@ class PmWorkTasksViewModel @Inject constructor(
         }
     }
 
-    private fun isCurrentContext(
+    private fun isSameContext(
         host: HostProfile,
         parent: String,
         project: String,
-        reqGen: Long,
-    ): Boolean = generation == reqGen &&
+        ctxGen: Long,
+    ): Boolean = contextGeneration == ctxGen &&
         boundHost == host &&
         boundParentSessionId == parent &&
         boundProjectId == project &&
         !sessionExpiry.isExpired(host)
 
+    private fun isCurrentListRequest(
+        host: HostProfile,
+        parent: String,
+        project: String,
+        ctxGen: Long,
+        reqListGen: Long,
+    ): Boolean = isSameContext(host, parent, project, ctxGen) && listGeneration == reqListGen
+
     private fun clearForAuthExpiry(message: String?) {
-        generation += 1L
+        contextGeneration += 1L
+        listGeneration += 1L
         detailGeneration += 1L
         refreshJob?.cancel()
         detailJob?.cancel()

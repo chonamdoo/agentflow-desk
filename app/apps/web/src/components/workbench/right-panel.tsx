@@ -610,6 +610,9 @@ export function RightPanel({
   const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const activeRightSessionId = useLayoutStore((s) => s.activeRightSessionId);
+  const rightTabSelectedForSessionId = useLayoutStore((s) => s.rightTabSelectedForSessionId);
+  const pendingExternalRightTab = useLayoutStore((s) => s.pendingExternalRightTab);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -620,10 +623,6 @@ export function RightPanel({
   const session = useSession(sessionId);
   const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
   const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
-  const [explicitTabState, setExplicitTabState] = useState<{
-    readonly sessionId: string;
-    readonly tab: RightTab;
-  } | null>(null);
   const hasWorkbench = hasRightPanel(session);
   const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
   const showChild = Boolean(child && child.sessionId === sessionId);
@@ -643,8 +642,7 @@ export function RightPanel({
     pmWorkParentId && (pmWorkTaskCount > 0 || pmWorkTasksQuery.isError),
   );
   const selectTab = (nextTab: RightTab) => {
-    setExplicitTabState({ sessionId, tab: nextTab });
-    openTab(nextTab);
+    openTab(nextTab, sessionId);
   };
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -728,9 +726,12 @@ export function RightPanel({
       : hasPmWorkTasksTab
         ? tabs.filter((item) => item.id === "work-tasks")
         : [];
+  const explicitTabSelected =
+    rightTabSelectedForSessionId === sessionId ||
+    (pendingExternalRightTab && activeRightSessionId === null);
   const preferWorkTasks =
     hasPmWorkTasksTab &&
-    explicitTabState?.sessionId !== sessionId &&
+    !explicitTabSelected &&
     (session?.role === "pm" || isWorkTaskSession(session));
   const validTab = preferWorkTasks
     ? "work-tasks"
@@ -741,12 +742,13 @@ export function RightPanel({
         : hasDiffAndDetails
           ? "diff"
           : "details";
+  const hasOtherTabs = hasDiffAndDetails || hasPmWorkTasksTab;
   const active =
     tab === "thread" && showChild
       ? "thread"
-      : showSideChat && (!hasDiffAndDetails || tab === "side-chat")
+      : showSideChat && (!hasOtherTabs || tab === "side-chat")
         ? "side-chat"
-        : !hasDiffAndDetails && showChild
+        : !hasOtherTabs && showChild
           ? "thread"
           : validTab;
 

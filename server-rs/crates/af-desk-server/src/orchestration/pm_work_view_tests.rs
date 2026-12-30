@@ -469,20 +469,28 @@ fn talking_to_a_paused_task_reaches_the_pm_and_time_never_changes_the_revision()
     });
     let snapshot = snapshot(vec![task]);
     assert_eq!(
-        snapshot
-            .digest(|id, limit| {
-                assert_eq!(id, "session-poster");
-                assert_eq!(limit, 8);
-                Ok(ConversationWindow {
-                    messages: vec![ConversationMessage {
-                        message_id: "direct".to_string(),
-                        text: "더 밝게\n부탁해요".to_string(),
-                    }],
-                    omitted: false,
-                })
+        snapshot.digest(|id, limit| {
+            assert_eq!(id, "session-poster");
+            assert_eq!(limit, 8);
+            Ok(ConversationWindow {
+                messages: vec![ConversationMessage {
+                    message_id: "direct".to_string(),
+                    text: "더 밝게\n부탁해요".to_string(),
+                }],
+                omitted: false,
             })
-            .expect("digest"),
+        }),
         [r#"- poster [poster] status=running owner_said_in_task="더 밝게\n부탁해요""#]
+    );
+    let unavailable = snapshot.digest(|_, _| {
+        Err(DbError::NotFound {
+            code: "session_not_found",
+            message: "unavailable".into(),
+        })
+    });
+    assert_eq!(
+        unavailable,
+        ["- poster [poster] status=running owner_messages_incomplete=true"]
     );
     let early = snapshot.to_json(later());
     let late = snapshot.to_json(later() + chrono::Duration::seconds(30));

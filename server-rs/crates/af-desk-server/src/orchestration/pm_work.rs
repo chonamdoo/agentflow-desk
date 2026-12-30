@@ -876,7 +876,7 @@ pub async fn work_digest(
         return None;
     }
     let lines = run_db(db, move |db| {
-        snapshot.digest(|session, limit| db.recent_session_owner_messages(session, limit))
+        Ok(snapshot.digest(|session, limit| db.recent_session_owner_messages(session, limit)))
     })
     .await
     .ok()?;

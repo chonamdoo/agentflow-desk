@@ -574,6 +574,12 @@ pub enum BackendMsg {
             crate::pm_work_tasks::PmWorkTaskActionError,
         >,
     },
+    PmWorkTaskQuestionSubmit {
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        response: desk_protocol::RuntimeResponse,
+    },
     PmWorkTaskDecisionResult {
         connection: u64,
         parent_session_id: String,

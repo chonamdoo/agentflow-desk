@@ -12,7 +12,12 @@ public enum PmWorkTaskFilter: String, CaseIterable, Sendable, Equatable {
         case .all:
             return true
         case .needsReview:
-            return task.status == .needsReview
+            switch task.status {
+            case .needsReview, .unknown:
+                return true
+            default:
+                return false
+            }
         case .running:
             return task.status == .running
         }
@@ -26,20 +31,17 @@ public final class PmWorkTasksAnswerSeenStore {
 
     public init() {}
 
-    public func key(hostId: String?, pmSessionId: String) -> String {
-        "\(hostId ?? "local")|\(pmSessionId)"
+    public func key(hostId: String?, authContextKey: String?, pmSessionId: String) -> String {
+        "\(hostId ?? "local")|\(authContextKey ?? "offline")|\(pmSessionId)"
     }
 
-    public func recordSeen(hostId: String?, pmSessionId: String, answerCount: Int) {
-        let storageKey = key(hostId: hostId, pmSessionId: pmSessionId)
-        let current = countsByKey[storageKey] ?? 0
-        if answerCount >= current {
-            countsByKey[storageKey] = answerCount
-        }
+    public func recordSeen(hostId: String?, authContextKey: String?, pmSessionId: String, answerCount: Int) {
+        let storageKey = key(hostId: hostId, authContextKey: authContextKey, pmSessionId: pmSessionId)
+        countsByKey[storageKey] = max(0, answerCount)
     }
 
-    public func unreadCount(hostId: String?, pmSessionId: String, currentAnswerCount: Int) -> Int {
-        let storageKey = key(hostId: hostId, pmSessionId: pmSessionId)
+    public func unreadCount(hostId: String?, authContextKey: String?, pmSessionId: String, currentAnswerCount: Int) -> Int {
+        let storageKey = key(hostId: hostId, authContextKey: authContextKey, pmSessionId: pmSessionId)
         guard let seen = countsByKey[storageKey] else {
             return 0
         }
@@ -117,6 +119,12 @@ public enum PmWorkTasksCopy {
     }
 }
 
+public enum PmWorkTasksLoadFailure: Sendable, Equatable {
+    case offline
+    case scopeChanged
+    case failed
+}
+
 @MainActor
 @Observable
 public final class PmWorkTasksViewModel {
@@ -128,11 +136,13 @@ public final class PmWorkTasksViewModel {
     public private(set) var busyTaskId: String?
     public private(set) var busyRequestId: String?
     public private(set) var loadError: String?
+    public private(set) var loadFailureKind: PmWorkTasksLoadFailure?
     public private(set) var detailError: String?
     public private(set) var actionError: String?
     public private(set) var actionNotice: String?
     public private(set) var isFeatureDisabled = false
     public private(set) var isMismatchedOwner = false
+    public private(set) var isScopeDenied = false
     public private(set) var isPastAttempt = false
     public private(set) var isUnlinkedWorkSession = false
 
@@ -163,7 +173,7 @@ public final class PmWorkTasksViewModel {
     }
 
     public var needsReviewCount: Int {
-        tasks.filter { $0.status == .needsReview }.count
+        tasks.filter { PmWorkTaskFilter.needsReview.matches($0) }.count
     }
 
     public var runningCount: Int {
@@ -171,7 +181,42 @@ public final class PmWorkTasksViewModel {
     }
 
     public var shouldShowTaskList: Bool {
-        !isFeatureDisabled && !isMismatchedOwner && !tasks.isEmpty
+        !isFeatureDisabled && !isMismatchedOwner && !isScopeDenied && !tasks.isEmpty
+    }
+
+    public var shouldShowEmptyListError: Bool {
+        !isFeatureDisabled && !isMismatchedOwner && !isScopeDenied && tasks.isEmpty && loadError != nil
+    }
+
+    public var shouldShowScopeDeniedNotice: Bool {
+        isScopeDenied && !isFeatureDisabled && !isMismatchedOwner && loadError != nil
+    }
+
+    public var canRetryLoad: Bool {
+        loadFailureKind == .failed || loadFailureKind == .offline
+    }
+
+    public var isWorkSessionWriteLocked: Bool {
+        if isPastAttempt {
+            return true
+        }
+        guard activeIsWorkTaskSession else {
+            return false
+        }
+        if isMismatchedOwner || isScopeDenied || isUnlinkedWorkSession || isFeatureDisabled {
+            return true
+        }
+        if isLoading || isLoadingDetail || loadError != nil || detailError != nil {
+            return true
+        }
+        guard let activeTask, let detail = activeTaskDetail, detail.task.id == activeTask.id else {
+            return true
+        }
+        return false
+    }
+
+    public func matchesActiveWorkTaskSession(_ sessionId: String) -> Bool {
+        activeIsWorkTaskSession && activeCurrentSessionId == sessionId
     }
 
     public var activeTask: PmWorkTask? {
@@ -197,6 +242,7 @@ public final class PmWorkTasksViewModel {
         }
         return seenStore.unreadCount(
             hostId: activeHostId,
+            authContextKey: activeAuthContextKey,
             pmSessionId: pmId,
             currentAnswerCount: answerCount
         )
@@ -228,7 +274,8 @@ public final class PmWorkTasksViewModel {
         isPastAttempt: Bool,
         isAccessUnavailable: Bool,
         isMismatchedOwner: Bool,
-        isUnlinkedWorkSession: Bool = false
+        isUnlinkedWorkSession: Bool = false,
+        isScopeDenied: Bool = false
     ) -> Bool {
         guard scope == .standard,
               !estopActive,
@@ -237,7 +284,8 @@ public final class PmWorkTasksViewModel {
               !isPastAttempt,
               !isAccessUnavailable,
               !isMismatchedOwner,
-              !isUnlinkedWorkSession else {
+              !isUnlinkedWorkSession,
+              !isScopeDenied else {
             return false
         }
         return hostMode != .quarantine && hostMode != .adopting
@@ -254,11 +302,13 @@ public final class PmWorkTasksViewModel {
         busyTaskId = nil
         busyRequestId = nil
         loadError = nil
+        loadFailureKind = nil
         detailError = nil
         actionError = nil
         actionNotice = nil
         isFeatureDisabled = false
         isMismatchedOwner = false
+        isScopeDenied = false
         isPastAttempt = false
         isUnlinkedWorkSession = false
         activeHostId = nil
@@ -300,7 +350,12 @@ public final class PmWorkTasksViewModel {
         }
         view = snapshot
         if !isWorkTaskSession, let count = snapshot.pm?.answerCount {
-            seenStore.recordSeen(hostId: hostId, pmSessionId: pmSessionId, answerCount: count)
+            seenStore.recordSeen(
+                hostId: hostId,
+                authContextKey: resolvedAuth,
+                pmSessionId: pmSessionId,
+                answerCount: count
+            )
         }
     }
 
@@ -318,7 +373,9 @@ public final class PmWorkTasksViewModel {
         isWorkTaskSession: Bool,
         repository: (any PmWorkTasksRepository)?,
         allowLoad: Bool,
-        isKnownPastAttempt: Bool = false
+        isKnownPastAttempt: Bool = false,
+        isOffline: Bool = false,
+        isFeatureDisabled: Bool = false
     ) async {
         let resolvedAuth = authContextKey ?? "offline"
         let switched = activeHostId != hostId
@@ -342,8 +399,23 @@ public final class PmWorkTasksViewModel {
             isPastAttempt = true
         }
 
+        if isFeatureDisabled {
+            view = nil
+            selectedDetail = nil
+            loadError = nil
+            loadFailureKind = nil
+            self.isFeatureDisabled = true
+            isScopeDenied = false
+            isLoading = false
+            return
+        }
+
         guard allowLoad, let repository else {
             isLoading = false
+            if isOffline && repository != nil {
+                loadFailureKind = .offline
+                loadError = "연결이 끊겨 작업 목록을 불러오지 못했어요."
+            }
             return
         }
 
@@ -351,7 +423,9 @@ public final class PmWorkTasksViewModel {
         let gen = loadGeneration
         isLoading = true
         loadError = nil
-        isFeatureDisabled = false
+        loadFailureKind = nil
+        self.isFeatureDisabled = false
+        isScopeDenied = false
         defer {
             if loadGeneration == gen {
                 isLoading = false
@@ -371,13 +445,22 @@ public final class PmWorkTasksViewModel {
                 || (expectedProjectId?.isEmpty == false && fetched.projectId != expectedProjectId) {
                 view = nil
                 selectedDetail = nil
+                loadError = nil
+                loadFailureKind = .scopeChanged
                 isMismatchedOwner = true
                 return
             }
             isMismatchedOwner = false
+            isScopeDenied = false
+            loadFailureKind = nil
             view = fetched
             if !isWorkTaskSession, let count = fetched.pm?.answerCount {
-                seenStore.recordSeen(hostId: hostId, pmSessionId: pmSessionId, answerCount: count)
+                seenStore.recordSeen(
+                    hostId: hostId,
+                    authContextKey: resolvedAuth,
+                    pmSessionId: pmSessionId,
+                    answerCount: count
+                )
             }
             if isWorkTaskSession {
                 if let matched = fetched.tasks.first(where: { $0.sessionId == currentSessionId }) {
@@ -399,6 +482,7 @@ public final class PmWorkTasksViewModel {
             return
         } catch DomainError.noActiveProfile {
             guard loadGeneration == gen else { return }
+            seenStore.reset()
             resetContext()
         } catch DomainError.serverRefused(let code, let message) {
             guard loadGeneration == gen,
@@ -410,12 +494,28 @@ public final class PmWorkTasksViewModel {
             case "capability_unavailable":
                 view = nil
                 selectedDetail = nil
-                isFeatureDisabled = true
-            case "work_tasks_not_found", "session_not_found":
+                loadError = nil
+                loadFailureKind = nil
+                self.isFeatureDisabled = true
+            case "work_tasks_not_found":
                 view = nil
                 selectedDetail = nil
                 loadError = nil
+                loadFailureKind = nil
+            case "session_not_found":
+                view = nil
+                selectedDetail = nil
+                loadError = nil
+                loadFailureKind = .scopeChanged
+                isScopeDenied = true
+            case "project_forbidden", "forbidden", "owner_required":
+                view = nil
+                selectedDetail = nil
+                loadFailureKind = .scopeChanged
+                isScopeDenied = true
+                loadError = PmWorkTasksCopy.errorMessageKo(DomainError.serverRefused(code: code, message: message))
             default:
+                loadFailureKind = .failed
                 loadError = PmWorkTasksCopy.errorMessageKo(DomainError.serverRefused(code: code, message: message))
             }
         } catch {
@@ -424,7 +524,25 @@ public final class PmWorkTasksViewModel {
                   activePmSessionId == pmSessionId else {
                 return
             }
-            loadError = PmWorkTasksCopy.errorMessageKo(error)
+            if Self.isOfflineTransportError(error) {
+                loadFailureKind = .offline
+                loadError = "연결이 끊겨 작업 목록을 불러오지 못했어요."
+            } else {
+                loadFailureKind = .failed
+                loadError = PmWorkTasksCopy.errorMessageKo(error)
+            }
+        }
+    }
+
+    private static func isOfflineTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else {
+            return false
+        }
+        switch urlError.code {
+        case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+            return true
+        default:
+            return false
         }
     }
 
@@ -483,6 +601,7 @@ public final class PmWorkTasksViewModel {
             return
         } catch DomainError.noActiveProfile {
             guard detailGeneration == gen else { return }
+            seenStore.reset()
             resetContext()
         } catch {
             guard detailGeneration == gen,
@@ -640,6 +759,7 @@ public final class PmWorkTasksViewModel {
               !isMismatchedOwner,
               !isPastAttempt,
               !isUnlinkedWorkSession,
+              !isWorkSessionWriteLocked,
               let authContextKey = activeAuthContextKey,
               let pmSessionId = activePmSessionId,
               let currentSessionId = activeCurrentSessionId,
@@ -714,6 +834,7 @@ public final class PmWorkTasksViewModel {
               !isMismatchedOwner,
               !isPastAttempt,
               !isUnlinkedWorkSession,
+              !isWorkSessionWriteLocked,
               let authContextKey = activeAuthContextKey,
               let pmSessionId = activePmSessionId,
               let currentSessionId = activeCurrentSessionId,

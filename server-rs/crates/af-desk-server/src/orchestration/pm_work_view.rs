@@ -547,7 +547,7 @@ impl WorkSnapshot {
     pub fn digest(
         &self,
         owner_messages: impl Fn(&str, usize) -> Result<ConversationWindow, DbError>,
-    ) -> Result<Vec<String>, DbError> {
+    ) -> Vec<String> {
         self.tasks
             .iter()
             .map(|task| {
@@ -565,12 +565,10 @@ impl WorkSnapshot {
                     line.push_str(&format!(" now=\"{activity}\""));
                 }
                 if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
-                    append_direct_messages(
-                        &mut line,
-                        owner_messages(session, MAX_DIRECT_MESSAGES)?,
-                    );
+                    let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
+                    append_direct_messages(&mut line, messages);
                 }
-                Ok(line)
+                line
             })
             .collect()
     }
