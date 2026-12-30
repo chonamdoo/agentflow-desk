@@ -2477,12 +2477,12 @@ function ScopedBotsPage({
               <div
                 className={
                   inspectorOpen && inspector
-                    ? "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(calc(var(--s8u)*2),1fr)_minmax(0,45dvh)_auto] overflow-x-clip overflow-y-auto overscroll-contain scroll-thin lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto]"
+                    ? "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto] lg:overflow-x-clip lg:overflow-y-auto lg:overscroll-contain lg:scroll-thin"
                     : "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(calc(var(--s8u)*2),1fr)_auto] overflow-x-clip overflow-y-auto overscroll-contain scroll-thin lg:grid-cols-12 lg:grid-rows-[minmax(0,1fr)_auto]"
                 }
               >
                 <div
-                  className={`relative flex min-h-0 flex-col lg:col-start-1 lg:row-start-1 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
+                  className={`relative flex min-h-0 flex-col lg:col-start-1 lg:row-start-1 ${inspectorOpen && inspector ? "max-lg:invisible max-lg:pointer-events-none max-lg:col-start-1 max-lg:row-start-1 lg:col-span-8" : "lg:col-span-12"}`}
                 >
                   <div
                     ref={pageScrollRef}
@@ -2508,7 +2508,7 @@ function ScopedBotsPage({
                 {inspectorOpen && inspector ? inspector : null}
                 {composer ? (
                   <div
-                    className={`shrink-0 bg-bg px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s3u)] lg:col-start-1 lg:row-start-2 ${inspectorOpen && inspector ? "lg:col-span-8" : "lg:col-span-12"}`}
+                    className={`shrink-0 bg-bg px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s3u)] lg:col-start-1 lg:row-start-2 ${inspectorOpen && inspector ? "max-lg:hidden lg:col-span-8" : "lg:col-span-12"}`}
                   >
                     {composer}
                   </div>

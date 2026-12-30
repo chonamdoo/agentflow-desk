@@ -8251,7 +8251,7 @@ export function BotWorkspace({
         data-testid="bot-inspector"
         className={
           renderBotChrome
-            ? "ds-drawer-enter flex min-h-0 min-w-0 flex-col gap-[var(--s3u)] overflow-y-auto overscroll-contain scroll-thin border-t border-line bg-bg px-[var(--s4u)] py-[var(--s3u)] lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l"
+            ? "ds-drawer-enter flex min-h-0 min-w-0 flex-col gap-[var(--s3u)] overflow-y-auto overscroll-contain scroll-thin border-t border-line bg-bg px-[var(--s4u)] py-[var(--s3u)] max-lg:relative max-lg:z-10 max-lg:col-start-1 max-lg:row-start-1 lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l"
             : "ds-drawer-enter flex min-w-0 flex-col gap-[var(--s3u)] border-t border-line bg-bg py-[var(--s3u)] lg:col-span-4 lg:border-t-0 lg:border-l lg:pl-[var(--s4u)]"
         }
       >
