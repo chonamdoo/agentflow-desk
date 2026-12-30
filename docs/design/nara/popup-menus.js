@@ -6,7 +6,13 @@
   let isAndroid = false;
   let screen = "";
 
+  const parseApproval = value => (value === "risky" || value === "direct" ? value : "always");
+
   let botApproval = "always";
+  let botPaused = true;
+  let botReadOnly = false;
+  let botRowBadgeEl = null;
+  let activeMenuOpts = null;
   let openMenuEl = null;
   let backdropEl = null;
   let lastTriggerEl = null;
@@ -33,16 +39,45 @@
     }
   };
 
+  const routeStandaloneBot = (botName, extra, opts) => {
+    const targetWin = window.parent && window.parent !== window ? window.parent : window;
+    const q = new URLSearchParams(targetWin.location.search || window.naraParams || "");
+    const effectiveReadOnly = Boolean(opts?.readOnly ?? botReadOnly);
+    const effectivePaused = Boolean(opts?.paused ?? botPaused);
+    const effectiveApproval = parseApproval(opts?.approval ?? botApproval);
+    q.set("screen", "action579");
+    q.set("botName", botName || "beta-sheet-bot");
+    q.set("botPaused", effectivePaused ? "1" : "0");
+    q.set("botApproval", effectiveApproval);
+    if (effectiveReadOnly) q.set("readOnly", "1");
+    else q.delete("readOnly");
+    q.delete("botConfirm");
+    q.delete("botOpen");
+    for (const [k, v] of Object.entries(extra || {})) q.set(k, v);
+    targetWin.location.search = q.toString();
+  };
+
   const menuEntries = kind => {
     if (kind === "bot") {
+      const paused = activeMenuOpts?.paused ?? botPaused;
+      const readOnly = activeMenuOpts?.readOnly ?? botReadOnly;
+      const approval = parseApproval(activeMenuOpts?.approval ?? botApproval);
+      const archived = Boolean(activeMenuOpts?.archived);
+      const extras = Array.isArray(activeMenuOpts?.extraItems) ? activeMenuOpts.extraItems : [];
       return [
         { type: "item", id: "bot-open", label: "대화 열기" },
         { type: "item", id: "bot-copy-id", label: "봇 ID 복사" },
         { type: "sep" },
         { type: "group", label: "확인 기준" },
-        { type: "radio", id: "mode-always", label: "매번 확인", checked: botApproval === "always", value: "always" },
-        { type: "radio", id: "mode-risky", label: "위험할 때만 확인", checked: botApproval === "risky", value: "risky" },
-        { type: "radio", id: "mode-direct", label: "바로 실행", checked: botApproval === "direct", value: "direct" },
+        { type: "radio", id: "mode-always", label: "매번 확인", checked: approval === "always", value: "always", disabled: readOnly || archived },
+        { type: "radio", id: "mode-risky", label: "위험할 때만 확인", checked: approval === "risky", value: "risky", disabled: readOnly || archived },
+        { type: "radio", id: "mode-direct", label: "바로 실행", checked: approval === "direct", value: "direct", disabled: readOnly || archived },
+        { type: "sep" },
+        { type: "item", id: "bot-settings", label: "봇 설정" },
+        { type: "item", id: "bot-toggle-pause", label: paused ? "봇 재개" : "봇 일시 정지", disabled: readOnly || archived },
+        ...extras.map(item => ({ type: "item", id: item.id, label: item.label, disabled: Boolean(item.disabled), onClick: item.onClick })),
+        { type: "sep" },
+        { type: "item", id: "bot-delete", label: "봇 삭제", destructive: true, disabled: readOnly || archived },
       ];
     }
     if (kind === "thread") {
@@ -110,8 +145,9 @@
     return [...openMenuEl.querySelectorAll("button.naraPopupItem:not(:disabled)")];
   };
 
-  const openMenu = (kind, trigger, point) => {
+  const openMenu = (kind, trigger, point, opts = null) => {
     closeMenu(false);
+    activeMenuOpts = opts;
     lastTriggerEl = trigger || null;
     if (lastTriggerEl) lastTriggerEl.setAttribute("aria-expanded", "true");
 
@@ -163,7 +199,53 @@
         }
 
         btn.addEventListener("click", () => {
-          if (entry.type === "radio" && entry.value) botApproval = entry.value;
+          const opts = activeMenuOpts;
+          const isReadOnly = Boolean(opts?.readOnly ?? botReadOnly);
+          if (entry.disabled) return;
+          if (entry.type === "radio" && entry.value) {
+            if (isReadOnly) return;
+            if (opts?.onApproval) opts.onApproval(entry.value);
+            else botApproval = entry.value;
+          }
+          if (typeof entry.onClick === "function") {
+            closeMenu(true);
+            entry.onClick();
+            return;
+          }
+          if (entry.id === "bot-settings") {
+            if (opts?.onSettings) {
+              closeMenu(true);
+              opts.onSettings();
+              return;
+            }
+            closeMenu(false);
+            routeStandaloneBot(opts?.name || "beta-sheet-bot", { botOpen: "settings" }, opts);
+            return;
+          }
+          if (entry.id === "bot-toggle-pause") {
+            if (isReadOnly) return;
+            if (opts?.onTogglePause) {
+              closeMenu(true);
+              opts.onTogglePause();
+              return;
+            }
+            botPaused = !botPaused;
+            if (botRowBadgeEl) botRowBadgeEl.textContent = botPaused ? "멈춤" : "활성";
+            setStatus(`선택함: ${entry.label}`);
+            closeMenu(true);
+            return;
+          }
+          if (entry.id === "bot-delete") {
+            if (isReadOnly) return;
+            if (opts?.onDelete) {
+              closeMenu(true);
+              opts.onDelete();
+              return;
+            }
+            closeMenu(false);
+            routeStandaloneBot(opts?.name || "beta-sheet-bot", { botConfirm: "delete" }, opts);
+            return;
+          }
           setStatus(`선택함: ${entry.label}`);
           closeMenu(true);
         });
@@ -200,7 +282,8 @@
     });
 
     openMenuEl = menu;
-    document.body.append(backdropEl, menu);
+    const host = trigger?.closest?.("dialog[open]") || document.body;
+    host.append(backdropEl, menu);
 
     const anchorRect = trigger ? trigger.getBoundingClientRect() : null;
     const x = point ? point.x : anchorRect ? anchorRect.right + 4 : 24;
@@ -219,6 +302,12 @@
     row.addEventListener("contextmenu", event => {
       event.preventDefault();
       openMenu(kind, trigger, { x: event.clientX, y: event.clientY });
+    });
+    row.addEventListener("keydown", event => {
+      if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+        event.preventDefault();
+        openMenu(kind, trigger, null);
+      }
     });
     row.addEventListener("touchstart", event => {
       if (longPressTimer) clearTimeout(longPressTimer);
@@ -274,10 +363,18 @@
   const boot = () => {
     const params = new URLSearchParams(window.naraParams || location.search);
     screen = params.get("screen") || "";
-    if (!SCREENS.has(screen)) return;
     const phoneKind = params.get("phone") || "";
     isPhone = Boolean(phoneKind);
     isAndroid = phoneKind === "android";
+    botReadOnly = params.get("readOnly") === "1";
+    botPaused = params.get("botPaused") === "0" ? false : true;
+    botApproval = parseApproval(params.get("botApproval"));
+    window.naraOpenBotMenu = (trigger, opts) => {
+      const r = trigger?.getBoundingClientRect?.();
+      const pt = r ? { x: r.left, y: r.bottom + 4 } : null;
+      openMenu("bot", trigger, pt, opts || null);
+    };
+    if (!SCREENS.has(screen)) return;
 
     const root = document.createElement("div");
     root.className = "naraMenuDemoRoot";
@@ -341,7 +438,8 @@
       botHead.append(botTitle);
       side.append(botHead);
 
-      const botRow = makeRow("bot", "beta-sheet-bot", "멈춤", screen === "menuBot", "trigger-bot");
+      const botRow = makeRow("bot", "beta-sheet-bot", botPaused ? "멈춤" : "활성", screen === "menuBot", "trigger-bot");
+      botRowBadgeEl = botRow.row.querySelector(".naraMenuDemoBadge");
       side.append(botRow.row);
       triggers.menuBot = botRow.trigger;
 
