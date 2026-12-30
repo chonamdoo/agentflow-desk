@@ -1641,8 +1641,8 @@ impl PmShared {
         accepted: &[PmPlanSlice],
         verdicts: &[PmSliceVerdict],
         provenance: SliceProvenance,
+        work_tasks: bool,
     ) -> PlanDraft {
-        let work_tasks = self.turn.backend.work_tasks_enabled();
         let body = json!({
             "baseOid": base_oid,
             "slices": pm_workflow::add_to_plan(
@@ -1694,7 +1694,7 @@ impl PmShared {
 
     async fn plan_slices(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         reject_unknown_keys(args, &["baseOid", "slices", "planId", "expectedPlanSha"])?;
-        let work_tasks = self.turn.backend.work_tasks_enabled();
+        let work_enabled = self.turn.backend.work_tasks_enabled();
         let target_plan_id = opt_str(args, "planId", MAX_ID_LEN)?;
         let expected_plan_sha = opt_str(args, "expectedPlanSha", 64)?;
         if expected_plan_sha.is_some() && target_plan_id.is_none() {
@@ -1709,6 +1709,7 @@ impl PmShared {
             )));
         }
         let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
+        let mut work_tasks = false;
         let mut chosen_workflows = Vec::with_capacity(raw_slices.len());
         let settings = self.turn.backend.settings_json();
         for raw in raw_slices {
@@ -1725,7 +1726,8 @@ impl PmShared {
                 "effort",
                 "composition",
             ];
-            if work_tasks {
+            if work_enabled {
+                work_tasks |= WORK_FIELDS.iter().any(|key| slice.contains_key(*key));
                 allowed.extend(WORK_FIELDS);
             }
             reject_unknown_keys(slice, &allowed)?;
@@ -1932,12 +1934,26 @@ impl PmShared {
                     "A revised batch requires at least two accepted slices",
                 ));
             }
+            let lookup = existing_plan_id.clone();
+            if let Some(parent) = self.db(move |db| db.pm_work_plan_parent(&lookup)).await? {
+                if parent != self.turn.session_id {
+                    return Err(PmToolError::new(
+                        "parent_session_mismatch",
+                        "PM plan belongs to another conversation",
+                    ));
+                }
+                if !work_enabled {
+                    return Err(super::pm_runtime::work_tasks_disabled());
+                }
+                work_tasks = true;
+            }
             let draft = self.draft_plan(
                 existing_plan_id.clone(),
                 &base_oid,
                 &accepted,
                 &verdicts,
                 provenance,
+                work_tasks,
             );
             let plan_sha = draft.plan_sha.clone();
             let refs: Vec<String> = accepted
@@ -2001,6 +2017,7 @@ impl PmShared {
             &accepted,
             &verdicts,
             provenance,
+            work_tasks,
         );
         let plan_id = draft.plan_id.clone();
         let plan_sha = draft.plan_sha.clone();

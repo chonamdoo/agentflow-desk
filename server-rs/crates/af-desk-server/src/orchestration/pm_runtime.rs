@@ -935,7 +935,7 @@ pub struct DeskPmBackend {
     inbox: &'static dyn SessionInboxHost,
 }
 
-fn work_tasks_disabled() -> PmToolError {
+pub(super) fn work_tasks_disabled() -> PmToolError {
     PmToolError::new(
         af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE,
         "PM work tasks are turned off",
