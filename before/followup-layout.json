@@ -1,0 +1,470 @@
+[
+  {
+    "label": "light-320",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 300
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 300
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 312
+    }
+  },
+  {
+    "label": "light-360",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 340
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 340
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 352
+    }
+  },
+  {
+    "label": "light-390",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 370
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 370
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 382
+    }
+  },
+  {
+    "label": "light-768",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 60,
+      "right": 708
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 60,
+      "right": 708
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 44,
+      "right": 724
+    }
+  },
+  {
+    "label": "light-1024",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 312,
+      "right": 960
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 312,
+      "right": 960
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 296,
+      "right": 976
+    }
+  },
+  {
+    "label": "light-1440",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.28,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 293.515625,
+      "right": 941.515625
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 293.515625,
+      "right": 941.515625
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 277.515625,
+      "right": 957.515625
+    }
+  },
+  {
+    "label": "dark-320",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 300
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 300
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 312
+    }
+  },
+  {
+    "label": "dark-360",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 340
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 340
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 352
+    }
+  },
+  {
+    "label": "dark-390",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 370
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 370
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 382
+    }
+  },
+  {
+    "label": "dark-768",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 60,
+      "right": 708
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 60,
+      "right": 708
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 44,
+      "right": 724
+    }
+  },
+  {
+    "label": "dark-1024",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 312,
+      "right": 960
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 312,
+      "right": 960
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 296,
+      "right": 976
+    }
+  },
+  {
+    "label": "dark-1440",
+    "framePadding": "14.96px 16px 12px 16px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "0px 4px 0px 4px",
+    "height": 44,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 0,
+    "rowTextInset": 28,
+    "inputTextInset": 20,
+    "textInsetDiff": 8,
+    "inputRightInset": 16,
+    "inputRightTextInset": 20,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 605.40625,
+      "bottom": 649.40625,
+      "left": 293.515625,
+      "right": 941.515625
+    },
+    "inputRect": {
+      "top": 649.40625,
+      "bottom": 693.40625,
+      "left": 293.515625,
+      "right": 941.515625
+    },
+    "outerRect": {
+      "top": 590.453125,
+      "bottom": 757.40625,
+      "left": 277.515625,
+      "right": 957.515625
+    }
+  },
+  {
+    "label": "dark-320-long",
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "height": 155.5,
+    "contrast": 6.25,
+    "opacity": "1",
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "rowClipped": 0,
+    "overflowX": 0,
+    "buttonRect": {
+      "top": 357.5,
+      "bottom": 513,
+      "left": 20,
+      "right": 300
+    },
+    "inputRect": {
+      "top": 513,
+      "bottom": 557,
+      "left": 20,
+      "right": 300
+    },
+    "outerRect": {
+      "top": 353.5,
+      "bottom": 609,
+      "left": 8,
+      "right": 312
+    }
+  }
+]

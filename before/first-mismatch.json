@@ -1,0 +1,40 @@
+{
+  "condition": "light-320",
+  "failingLine": "app/apps/web/e2e/composer-followup-suggestion.spec.ts:150",
+  "expected": {
+    "gapToInput": ">= 8",
+    "inputTextInset": ">= 16",
+    "inputRightInset": ">= 16",
+    "textInsetDiff": "<= 1"
+  },
+  "actual": {
+    "gapToInput": 0,
+    "visualTextGap": 8,
+    "rowTextInset": 24,
+    "inputTextInset": 16,
+    "textInsetDiff": 8,
+    "inputRightInset": 12,
+    "inputRightTextInset": 16,
+    "framePadding": "4px 12px 4px 12px",
+    "buttonPadding": "8px 12px 8px 12px",
+    "fieldPadding": "8px 4px 8px 4px",
+    "buttonRect": {
+      "top": 569,
+      "bottom": 613,
+      "left": 20,
+      "right": 300
+    },
+    "inputRect": {
+      "top": 613,
+      "bottom": 657,
+      "left": 20,
+      "right": 300
+    },
+    "outerRect": {
+      "top": 565,
+      "bottom": 709,
+      "left": 8,
+      "right": 312
+    }
+  }
+}
