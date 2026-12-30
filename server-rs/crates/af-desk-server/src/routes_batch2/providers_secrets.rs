@@ -2001,10 +2001,42 @@ pub async fn handle(
                             let is_ready = captured
                                 .as_ref()
                                 .is_some_and(|(s, _, _)| s.auth_state == "ready");
+                            let mut effective_acc_gen = acc_gen;
+                            let mut acc = acc;
                             let final_ok = match captured {
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
+                                    if refresh_token
+                                        && let Some((ref snap, _, _)) = other
+                                        && snap.effective_verification_state() == "verified"
+                                        && let Some(target_gen) = snap.auth_generation
+                                        && target_gen > acc_gen
+                                        && matches!(
+                                            outcome,
+                                            crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
+                                        )
+                                    {
+                                        let gid = acc_id.clone();
+                                        if let Ok(Some(next_gen)) = run_db(ctx.db, move |db| {
+                                            db.bump_provider_account_auth_generation_if_eq(
+                                                &gid,
+                                                acc_gen,
+                                                target_gen,
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            effective_acc_gen = next_gen;
+                                            ctx.state.auth_checks.sync_generation(&acc_id, next_gen);
+                                            if let Some(obj) = acc.as_object_mut() {
+                                                obj.insert(
+                                                    "authGeneration".to_string(),
+                                                    json!(next_gen),
+                                                );
+                                            }
+                                        }
+                                    }
                                     let can_mark_codex_stale = resolved.is_some_and(|p| {
                                         p.marks_stale_on_probe_failure()
                                             && eligible_quota_subscription_for(&acc, p)
@@ -2032,7 +2064,7 @@ pub async fn handle(
                                         ctx.state,
                                         ctx.data_dir,
                                         &acc_id,
-                                        acc_gen,
+                                        effective_acc_gen,
                                         outcome,
                                         other.map(|(s, _, _)| s),
                                     )
@@ -2060,7 +2092,7 @@ pub async fn handle(
                                                         .get("authGeneration")
                                                         .and_then(Value::as_i64)
                                                 })
-                                                == Some(acc_gen);
+                                                == Some(effective_acc_gen);
                                         if gen_matches {
                                             ctx.state.usage_cache.invalidate_account(&acc_id);
                                             let stale_provider_id = stale_provider.id();
@@ -2076,7 +2108,7 @@ pub async fn handle(
                                                         af_desk_db::RateLimitWriteScope {
                                                             provider: stale_provider_id.to_string(),
                                                             account_id: apply_key,
-                                                            auth_generation: acc_gen,
+                                                            auth_generation: effective_acc_gen,
                                                         };
                                                     let started = probe_started.clone();
                                                     if let Err(err) = run_db(ctx.db, move |db| {

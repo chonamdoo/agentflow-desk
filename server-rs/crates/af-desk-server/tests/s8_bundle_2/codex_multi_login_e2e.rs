@@ -1353,7 +1353,7 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
         recovered_probe["account"]["authGeneration"].as_i64(),
         "status.authGeneration must match authoritative DB account.authGeneration"
     );
-    assert!(gen_after_refresh >= 1);
+    assert!(gen_after_refresh >= 2);
 
     fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
     let (st_exp_msg, _) = api(
@@ -1371,6 +1371,45 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
         .expect("exec log")
         .lines()
         .count();
+
+    for attempt in 0..2 {
+        let (st_login_req, body_login_req) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_AFTER_EXPIRED_TURN" })),
+        )
+        .await;
+        assert_eq!(
+            st_login_req,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {body_login_req}"
+        );
+        assert_eq!(
+            body_login_req["error"]["code"], "account_login_required",
+            "attempt {attempt}: {body_login_req}"
+        );
+    }
+    let (_, after_exp_reject) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_exp_reject["turns"].as_array().unwrap().len(),
+        1,
+        "expired login rejects must create 0 turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth,
+        "expired login rejects must run 0 CLI exec calls"
+    );
 
     seed_profile_login(
         &dir_rec,
