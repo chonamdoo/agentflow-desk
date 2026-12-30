@@ -45,6 +45,13 @@
   <text x="52" y="518" font-family="-apple-system, Apple SD Gothic Neo, sans-serif" font-size="11.5" font-weight="600" fill="#F6F3EC">사전 신청 184건 · 218/300부</text>
 </svg>`;
 
+  const NOTEBOOK_GRAPH = `<svg viewBox="0 0 420 56" width="100%" height="56" role="img" aria-label="저장된 노트북 수량 확인 막대">
+            <rect x="0" y="6" width="420" height="14" rx="7" fill="var(--s3)"></rect>
+            <rect x="0" y="6" width="305" height="14" rx="7" fill="var(--green)"></rect>
+            <text x="0" y="40" font-size="11.5" fill="var(--fg2)" font-family="ui-monospace, SF Mono, Menlo, monospace">예약 218부 (72.7%)</text>
+            <text x="420" y="40" text-anchor="end" font-size="11.5" fill="var(--fg3)" font-family="ui-monospace, SF Mono, Menlo, monospace">잔여 82부 / 초판 300부</text>
+          </svg>`;
+
   const CSV_SOURCE = `채널,신청 건수,비중,예약 부수,승인 완료,취소,대표 포스터
 동네 서점 QR,78,42.4%,94,76,2,A2 리소그래프
 뉴스레터 링크,52,28.3%,61,50,2,A2 리소그래프
@@ -237,12 +244,7 @@ build_summary:
           "output_type": "display_data",
           "data": {
             "text/plain": ["저장된 노트북 수량 확인 막대 (예약 218부 72.7% · 잔여 82부 / 초판 300부)"],
-            "image/svg+xml": [
-              "<svg viewBox='0 0 420 56' width='100%' height='56' role='img' aria-label='저장된 노트북 수량 확인 막대'>",
-              "<rect x='0' y='6' width='420' height='14' rx='7' fill='var(--s3)'/>",
-              "<rect x='0' y='6' width='305' height='14' rx='7' fill='var(--green)'/>",
-              "</svg>"
-            ]
+            "image/svg+xml": [${JSON.stringify(NOTEBOOK_GRAPH)}]
           },
           "metadata": {}
         }
@@ -307,7 +309,7 @@ build_summary:
   let hasInitialScroll = false;
   let restoringScroll = false;
   let programmaticDockClick = false;
-  let isComposingFind = false;
+  const composingFindInputs = new WeakSet();
   let wasNarrow = window.innerWidth <= 680;
 
   const isNarrow = () => window.innerWidth <= 680;
@@ -338,7 +340,7 @@ build_summary:
     appEl.dataset.dockOpen = isDockOpen() ? "true" : "false";
   };
 
-  const isChatVisible = log => Boolean(log && log.clientHeight > 0 && (!isNarrow() || !isDockOpen()));
+  const isChatVisible = log => Boolean(log && log.clientWidth > 0 && log.clientHeight > 0 && (!isNarrow() || !isDockOpen()));
 
   const captureChatScroll = () => {
     if (restoringScroll) return;
@@ -743,12 +745,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         <div class="naraPreviewNbOut">
           <span class="naraPreviewNbOutLabel">Out [2] · 저장된 출력 (stdout + 정적 그림)</span>
           <pre>OK: 품목 합계 218부 · 초판 잔여 82부</pre>
-          <svg viewBox="0 0 420 56" width="100%" height="56" role="img" aria-label="저장된 노트북 수량 확인 막대">
-            <rect x="0" y="6" width="420" height="14" rx="7" fill="var(--s3)"/>
-            <rect x="0" y="6" width="305" height="14" rx="7" fill="var(--green)"/>
-            <text x="0" y="40" font-size="11.5" fill="var(--fg2)" font-family="ui-monospace, SF Mono, Menlo, monospace">예약 218부 (72.7%)</text>
-            <text x="420" y="40" text-anchor="end" font-size="11.5" fill="var(--fg3)" font-family="ui-monospace, SF Mono, Menlo, monospace">잔여 82부 / 초판 300부</text>
-          </svg>
+          ${NOTEBOOK_GRAPH}
         </div>
       </div>
     </div>
@@ -955,11 +952,16 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
     const body = viewer.querySelector(".naraPreviewBody");
     if (!body) return;
 
+    const renderKey = isSource ? `source:${fileName}` : `preview:${f.id}`;
+    const changed = body.dataset.renderKey !== renderKey;
+    if (changed) {
+      body.dataset.renderKey = renderKey;
+      body.scrollTop = 0;
+      body.scrollLeft = 0;
+    }
     if (isSource) {
-      const sourceKey = `source:${f.id}:${f.id === "table" ? state.tableDialect : "default"}`;
-      if (body.dataset.renderKey !== sourceKey) {
+      if (changed) {
         body.innerHTML = renderSourceShellHtml(getActiveSource(), scope);
-        body.dataset.renderKey = sourceKey;
       }
       const inp = body.querySelector("[data-find-input]");
       if (inp && document.activeElement !== inp && inp.value !== state.findQuery) {
@@ -967,9 +969,8 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       }
       updateSourceMatches(viewer, { scrollToMatch });
     } else if (f.id === "chart") {
-      if (body.dataset.renderKey !== "preview:chart") {
+      if (changed) {
         body.innerHTML = renderChartPreview();
-        body.dataset.renderKey = "preview:chart";
       } else {
         const ch = CHANNELS[state.selectedChannelIdx] || CHANNELS[0];
         body.querySelectorAll("[data-chart-ch]").forEach(btn => {
@@ -982,9 +983,8 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
       }
     } else if (f.id === "table") {
       const isTsv = state.tableDialect === "tsv";
-      if (body.dataset.renderKey !== "preview:table") {
+      if (changed) {
         body.innerHTML = renderTablePreview();
-        body.dataset.renderKey = "preview:table";
       } else {
         body.querySelectorAll("[data-table-dialect]").forEach(btn => {
           btn.setAttribute("aria-pressed", String(btn.getAttribute("data-table-dialect") === state.tableDialect));
@@ -995,12 +995,10 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         if (scroll) scroll.innerHTML = renderTableScrollHtml();
       }
     } else if (f.id === "svg") {
-      const svgKey = `preview:svg:${isExpanded ? 1 : 0}`;
       const baseW = isExpanded ? 340 : 244;
       const widthPx = Math.round((baseW * state.svgZoom) / 100);
-      if (body.dataset.renderKey !== svgKey) {
+      if (changed) {
         body.innerHTML = renderSvgPreview(isExpanded);
-        body.dataset.renderKey = svgKey;
       } else {
         const resetBtn = body.querySelector('[data-svg-zoom="reset"]');
         if (resetBtn) resetBtn.textContent = `${state.svgZoom}% · 맞춤`;
@@ -1008,12 +1006,10 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         if (canvas) canvas.style.width = `${widthPx}px`;
       }
     } else {
-      const key = `preview:${f.id}`;
-      if (body.dataset.renderKey !== key) {
+      if (changed) {
         if (f.id === "html") body.innerHTML = renderHtmlPreview();
         else if (f.id === "markdown") body.innerHTML = renderMarkdownPreview();
         else if (f.id === "notebook") body.innerHTML = renderNotebookPreview();
-        body.dataset.renderKey = key;
       }
     }
   };
@@ -1287,8 +1283,8 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
 
     window.addEventListener("resize", () => {
       captureDraft();
-      captureChatScroll();
       const returningToWide = wasNarrow && !isNarrow();
+      if (!returningToWide) captureChatScroll();
       wasNarrow = isNarrow();
       reconcileDockWithState();
       requestAnimationFrame(() => {
@@ -1425,14 +1421,14 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
 
     document.addEventListener("compositionstart", event => {
       if (event.target?.hasAttribute?.("data-find-input")) {
-        isComposingFind = true;
+        composingFindInputs.add(event.target);
       }
     });
 
     document.addEventListener("compositionend", event => {
       const inp = event.target;
       if (inp?.hasAttribute?.("data-find-input")) {
-        isComposingFind = false;
+        composingFindInputs.delete(inp);
         state.findQuery = inp.value;
         state.findIdx = 0;
         [dockHostEl, dialogEl].forEach(root => {
@@ -1452,7 +1448,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
         return;
       }
       if (inp && inp.hasAttribute && inp.hasAttribute("data-find-input")) {
-        if (event.isComposing || isComposingFind) return;
+        if (event.isComposing || composingFindInputs.has(event.target)) return;
         state.findQuery = inp.value;
         state.findIdx = 0;
         [dockHostEl, dialogEl].forEach(root => {
@@ -1474,7 +1470,7 @@ print(f'OK: 품목 합계 {sum(mix.values())}부 · 초판 잔여 {remaining}부
           closeExpanded();
           return;
         }
-        if (event.key === "Enter" && event.target?.hasAttribute?.("data-find-input") && !event.isComposing && !isComposingFind) {
+        if (event.key === "Enter" && event.target?.hasAttribute?.("data-find-input") && !event.isComposing && !composingFindInputs.has(event.target)) {
           const q = state.findQuery.trim().toLowerCase();
           const lines = getActiveSource().split("\n");
           const total = q ? lines.filter(l => l.toLowerCase().includes(q)).length : 0;

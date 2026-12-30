@@ -2572,6 +2572,28 @@ try {
               return { scrollTop: el.scrollTop, end: er.bottom - lr.bottom, h: lr.height };
             });
             assert.ok(viewerBottom.scrollTop > 0 && viewerBottom.h > 0 && viewerBottom.end >= -1, `dp:${plat}:${w}x${h}:${theme} viewer bottom ${JSON.stringify(viewerBottom)}`);
+            if (w === 400) {
+              const body = viewer.locator(".naraPreviewBody");
+              const strip = f.locator(".naraPreviewFileStrip");
+              await strip.getByRole("button", { name: "노트북" }).click();
+              assert.ok(await body.evaluate(n => n.scrollTop <= 1), `dp:${theme} changed file starts at top`);
+              await strip.getByRole("button", { name: "HTML" }).click();
+              const source = viewer.getByTestId("file-viewer-mode-source");
+              const find = viewer.getByTestId("file-viewer-find-input");
+              await source.click();
+              await find.dispatchEvent("compositionstart");
+              await viewer.getByTestId("file-viewer-mode-preview").click();
+              await source.click();
+              await find.fill("</section>");
+              const hit = viewer.locator('tr[data-match="true"]');
+              assert.ok(await hit.evaluate(row => {
+                const r = row.getBoundingClientRect();
+                return ["pre", ".naraPreviewBody"].every(selector => {
+                  const box = row.closest(selector).getBoundingClientRect();
+                  return r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+                });
+              }), `dp:${theme} last search result visible after interrupted composition`);
+            }
             await f.getByTestId("nara-dock-back").click();
             await p.waitForTimeout(80);
             assert.deepEqual(await readDockState(f), { expanded: "false", dockVisible: false, chatVisible: true }, `dp:${plat}:${w}x${h}:${theme} back to chat`);
@@ -2747,10 +2769,13 @@ try {
               assert.ok((await viewer.innerText()).includes("72.7%"), `${label} md 72.7%`);
               await fileList.getByRole("button", { name: /poster-analysis\.ipynb/ }).click();
               const nbText = await viewer.innerText();
+              const savedChart = await viewer.getByRole("img", { name: "저장된 노트북 수량 확인 막대" }).evaluate(n => n.outerHTML);
               assert.ok(nbText.includes("저장된 결과만 보여 줘요") && nbText.includes("72.7%"), `${label} nb 72.7%`);
               assert.equal(await viewer.getByRole("button", { name: /실행|Run/ }).count(), 0, `${label} nb no run`);
               await viewer.getByTestId("file-viewer-mode-source").click();
-              const nbSource = await viewer.locator("pre").innerText();
+              const nbSource = (await viewer.locator("pre .lc").allTextContents()).join("\n");
+              const nbOutputs = JSON.parse(nbSource).cells.flatMap(cell => cell.outputs ?? []);
+              assert.equal(nbOutputs.find(out => out.data?.["image/svg+xml"])?.data["image/svg+xml"].join(""), savedChart, `${label} saved notebook figure`);
               assert.ok(nbSource.includes('"nbformat": 4') && nbSource.includes("image/svg+xml") && nbSource.includes("approved = sum(r[3]"), `${label} nb source parity`);
               await fileList.getByRole("button", { name: /poster-v2\.svg/ }).click();
               assert.equal(await viewer.locator("svg script").count(), 0, `${label} svg no script`);
