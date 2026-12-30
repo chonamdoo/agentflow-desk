@@ -143,7 +143,7 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 @media(prefers-reduced-motion:reduce){.tap{animation:none}}
 
 .pc.sit{margin:0 0 32px}.pc.sit .smp>.ask{box-shadow:none}.sxb{display:grid;gap:12px;margin:0 0 24px}#sxs,#rlx{background:#2a2a2d;color:#fff;border:0;border-radius:6px;padding:4px 8px;font-size:12px;height:26px;max-width:220px}.pv{font-family:ui-monospace,Menlo,monospace;font-size:var(--t2);background:var(--s2);border-radius:var(--r2);padding:12px;margin:0 0 12px;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
-.nm{display:flex;align-items:center;gap:4px}.mm{margin:-8px 0;opacity:0}.say0:hover .mm,.mm:focus-visible,.phone .mm{opacity:1}.phone .mm{margin:-12px 0;color:var(--fg4)}
+.nm{display:flex;align-items:center;gap:4px}.mm{display:none!important}
 .fold{min-height:var(--h)}.fold b{font-weight:500}.fold>svg{color:var(--fg4);flex:none}.ss.fd{margin-bottom:8px}
 .phone .acts .b{min-width:48px}
 .f h2{font-size:18px}.f h3{font-size:14px}.f.phone h3,.phone h3{font-size:15px}
@@ -378,7 +378,7 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 @media(pointer:coarse){
 .desk.f :is(button,input,textarea,select){min-height:var(--h);min-width:var(--h)}
 .desk.f .sw{box-sizing:border-box;border-block-width:var(--s2_5u)}
-.desk .mm{opacity:1;color:var(--fg4)}
+.desk .mm{display:none!important}
 .desk .dsw{min-width:0;overflow:auto;scrollbar-width:none}
 .desk .dsw .ib{width:var(--h)}
 .desk .hno>.ib{margin:calc(-1 * var(--s2u)) calc(-1 * var(--s2u)) 0 0}

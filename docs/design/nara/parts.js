@@ -20,7 +20,7 @@ const sk=n=>`<div class="sk" role="status" aria-label="불러오는 중">${'<i><
 const C={
 head:(t,sub,acts,back)=>pt('head',`${back||''}<div class="ti"><h1>${t}</h1>${sub?`<small>${sub}</small>`:''}</div>${acts}`,'head','header'),
 me:t=>pt('msg',t,'me','p'),
-msg:(w,t,o={})=>pt('msg',`${wi(w,20)}<div><div class="nm">${wn(w)}<button class="ib mm" data-a="sheet:n_c_msg" aria-label="이 답으로 할 일">${i('dots',16)}</button></div>${t}${o.src?lk('pan:'+o.src,'근거 '+(o.n||''),1):''}</div>`,'say0'),
+msg:(w,t,o={})=>pt('msg',`${wi(w,20)}<div><div class="nm">${wn(w)}</div>${t}${o.src?lk('pan:'+o.src,'근거 '+(o.n||''),1):''}</div>`,'say0', 'div', 'tabindex="0" aria-keyshortcuts="Shift+F10"'),
 toe:()=>pt('msg',i('d',20),'toe','button','data-a="toe" data-shape="맨 아래로" aria-label="맨 아래로" disabled'),
 sure:(k,t)=>`<div class="cl"><span class="mk ${k}">${i({y:'ok',g:'spark',n:'warn',x:'x'}[k],16)}${{y:'확인함',g:'추측',n:'확인 안 됨',x:'틀림'}[k]}</span><p>${t}</p></div>`,
 run:(w,t,time,st='done',d='')=>{const id='r'+t,op=S.open[id];return pt('run',`<button class="rl0" data-a="open:${esc(id)}" ${d?`aria-expanded="${!!op}"`:'disabled'}>${ld(st=='done'?'ok':st)}<span class="rt">${t}${d?i('r',16):''}</span><time class="num">${time}</time>${who(w)}</button>${op&&d?`<div class="rd">${d}</div>`:''}`,'run '+st)},
