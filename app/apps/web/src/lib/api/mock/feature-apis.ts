@@ -279,7 +279,7 @@ function mockVoice(): VoiceApi {
         ],
       }),
     tts: () => delay(new Blob([], { type: "audio/mpeg" })),
-    stt: (_audio, query) => {
+    stt: async (_audio, query) => {
       const parsed = SttQuery.parse(query);
       return delay(
         parsed.engine === "local"

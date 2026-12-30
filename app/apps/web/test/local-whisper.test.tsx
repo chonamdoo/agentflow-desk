@@ -50,8 +50,10 @@ describe("local Whisper settings", () => {
       );
     const voice = httpVoiceApi(fetcher);
     const clip = new Blob(["RIFF"], { type: "audio/wav" });
+    const mockVoice = createMockClient().voice;
     for (const value of [{}, { engine: "browser" }, { engine: "" }]) {
       await expect(Reflect.apply(voice.stt, voice, [clip, value])).rejects.toThrow();
+      await expect(Reflect.apply(mockVoice.stt, mockVoice, [clip, value])).rejects.toThrow();
     }
     expect(send).not.toHaveBeenCalled();
     await voice.stt(clip, { engine: "openai", language: "en" });
