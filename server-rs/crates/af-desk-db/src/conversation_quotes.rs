@@ -53,31 +53,40 @@ pub struct ConversationMessage {
     pub text: String,
 }
 
+#[derive(Debug, Default)]
+pub struct ConversationWindow {
+    pub messages: Vec<ConversationMessage>,
+    pub omitted: bool,
+}
+
 fn collect_newest_first<P: Params>(
     conn: &Connection,
     sql: &str,
     args: P,
-) -> Result<Vec<ConversationMessage>, DbError> {
+    limit: usize,
+) -> Result<ConversationWindow, DbError> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(args)?;
-    let mut out: Vec<ConversationMessage> = Vec::new();
+    let mut window = ConversationWindow::default();
     let mut remaining = MAX_CONVERSATION_SCAN_BYTES;
-    while out.len() < MAX_CONVERSATION_SCAN_MESSAGES {
-        let Some(row) = rows.next()? else {
+    while let Some(row) = rows.next()? {
+        if window.messages.len() >= limit.min(MAX_CONVERSATION_SCAN_MESSAGES) {
+            window.omitted = true;
             break;
-        };
+        }
         let byte_len = usize::try_from(row.get::<_, i64>(2)?).unwrap_or(usize::MAX);
         if byte_len > remaining {
+            window.omitted = true;
             break;
         }
         let text: String = row.get(1)?;
         remaining -= byte_len;
-        out.push(ConversationMessage {
+        window.messages.push(ConversationMessage {
             message_id: row.get(0)?,
             text,
         });
     }
-    Ok(out)
+    Ok(window)
 }
 
 fn purge_queued(conn: &Connection, kind: &str, owner_id: &str) -> Result<bool, DbError> {
@@ -93,11 +102,20 @@ impl DeskDb {
         &self,
         session_id: &str,
     ) -> Result<Vec<ConversationMessage>, DbError> {
+        self.recent_session_owner_messages(session_id, MAX_CONVERSATION_SCAN_MESSAGES)
+            .map(|window| window.messages)
+    }
+
+    pub fn recent_session_owner_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<ConversationWindow, DbError> {
         self.with_conn(|conn| {
             if purge_queued(conn, "session", session_id)? {
-                return Ok(Vec::new());
+                return Ok(ConversationWindow::default());
             }
-            collect_newest_first(conn, SESSION_OWNER_MESSAGES_SQL, params![session_id])
+            collect_newest_first(conn, SESSION_OWNER_MESSAGES_SQL, params![session_id], limit)
         })
     }
 
@@ -128,7 +146,9 @@ impl DeskDb {
                 conn,
                 BOT_USER_MESSAGES_SQL,
                 params![canonical, conversation_id],
+                MAX_CONVERSATION_SCAN_MESSAGES,
             )
+            .map(|window| window.messages)
         })
     }
 
@@ -144,7 +164,13 @@ impl DeskDb {
             if !active || purge_queued(conn, "room", room_id)? {
                 return Ok(Vec::new());
             }
-            collect_newest_first(conn, ROOM_OWNER_MESSAGES_SQL, params![room_id])
+            collect_newest_first(
+                conn,
+                ROOM_OWNER_MESSAGES_SQL,
+                params![room_id],
+                MAX_CONVERSATION_SCAN_MESSAGES,
+            )
+            .map(|window| window.messages)
         })
     }
 

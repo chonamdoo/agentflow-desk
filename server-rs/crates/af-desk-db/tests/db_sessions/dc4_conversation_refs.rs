@@ -310,6 +310,9 @@ fn session_corpus_stops_at_message_and_byte_windows_newest_first() {
     }
     let corpus = db.session_owner_messages(&sid).expect("corpus");
     assert_eq!(corpus.len(), MAX_CONVERSATION_SCAN_MESSAGES);
+    let latest = db.recent_session_owner_messages(&sid, 8).expect("latest");
+    assert!(latest.omitted);
+    assert_eq!(latest.messages, corpus[..8]);
     assert_eq!(corpus[0].text, format!("owner message {total}"));
     assert_eq!(
         corpus[MAX_CONVERSATION_SCAN_MESSAGES - 1].text,
@@ -325,6 +328,11 @@ fn session_corpus_stops_at_message_and_byte_windows_newest_first() {
     append(&big, &bsid, &chunk, TurnOrigin::Owner);
     append(&big, &bsid, "tiny newest", TurnOrigin::Owner);
     let windowed = big.session_owner_messages(&bsid).expect("corpus");
+    assert!(
+        big.recent_session_owner_messages(&bsid, 8)
+            .expect("byte limit")
+            .omitted
+    );
     assert_eq!(
         windowed.iter().map(|m| m.text.len()).collect::<Vec<_>>(),
         vec!["tiny newest".len(), chunk.len()],

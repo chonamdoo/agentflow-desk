@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Pause, Play } from "lucide-react";
 import { useState } from "react";
+import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import { Button } from "@/components/ui/button";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
@@ -19,8 +20,7 @@ import {
   workTaskReadErrorMessageKo,
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
-import { isGeneralProject } from "@/lib/project-mode";
-import { useOptionalSnapshotData, useProject, useSession } from "@/lib/queries";
+import { useSession } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -253,9 +253,7 @@ function WorkTaskRow({
 export function PmWorkTasksPanel({ sessionId }: { sessionId: string }) {
   const enabled = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
   const session = useSession(sessionId);
-  const project = useProject(session?.projectId);
-  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
-  if (!enabled || isGeneralProject(project, capabilities)) return null;
+  if (!enabled || (session && (session.role !== "pm" || !session.projectId))) return null;
   return <PmWorkTasksPanelEnabled sessionId={sessionId} />;
 }
 
@@ -296,9 +294,27 @@ function PmWorkTasksPanelEnabled({ sessionId }: { sessionId: string }) {
     },
   });
 
-  if (!listQuery.data) return null;
-  const { tasks, pm } = listQuery.data;
-  if (tasks.length === 0) return null;
+  const failed = listQueryFailed(listQuery);
+  const data = listQuery.data;
+  if (!data || data.tasks.length === 0) {
+    if (!failed) return null;
+    return (
+      <section
+        aria-label="작업 세션"
+        className="shrink-0 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-2 sm:px-4"
+      >
+        <QueryErrorAlert
+          testId="pm-work-tasks-error"
+          title={workTaskReadErrorMessageKo(listQuery.error)}
+          hint="아래 버튼으로 목록을 다시 확인할 수 있어요."
+          retryLabel="작업 목록 다시 불러오기"
+          retrying={listQuery.isFetching}
+          onRetry={() => void listQuery.refetch()}
+        />
+      </section>
+    );
+  }
+  const { tasks, pm } = data;
   const summary = summarizeWorkTasks(tasks);
   const visibleError =
     actionError ?? (listQuery.isError ? workTaskReadErrorMessageKo(listQuery.error) : null);

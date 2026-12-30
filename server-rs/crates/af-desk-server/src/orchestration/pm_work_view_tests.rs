@@ -1,3 +1,4 @@
+use af_desk_db::conversation_quotes::ConversationMessage;
 use af_desk_db::{
     PAUSED_BY_RESTART, PmSwarmSlice, SliceMode, SliceProvenance, WorkMessage, WorkOption,
     WorkOwnerMessage, WorkRequest, WorkRequestType, WorkTurn,
@@ -468,8 +469,20 @@ fn talking_to_a_paused_task_reaches_the_pm_and_time_never_changes_the_revision()
     });
     let snapshot = snapshot(vec![task]);
     assert_eq!(
-        snapshot.digest(),
-        ["- poster [poster] status=running owner_said_in_task=\"더 밝게\""]
+        snapshot
+            .digest(|id, limit| {
+                assert_eq!(id, "session-poster");
+                assert_eq!(limit, 8);
+                Ok(ConversationWindow {
+                    messages: vec![ConversationMessage {
+                        message_id: "direct".to_string(),
+                        text: "더 밝게\n부탁해요".to_string(),
+                    }],
+                    omitted: false,
+                })
+            })
+            .expect("digest"),
+        [r#"- poster [poster] status=running owner_said_in_task="더 밝게\n부탁해요""#]
     );
     let early = snapshot.to_json(later());
     let late = snapshot.to_json(later() + chrono::Duration::seconds(30));
@@ -478,6 +491,32 @@ fn talking_to_a_paused_task_reaches_the_pm_and_time_never_changes_the_revision()
         early["tasks"][0]["elapsedMs"],
         late["tasks"][0]["elapsedMs"]
     );
+}
+
+#[test]
+fn pm_sees_the_last_constraint_without_treating_a_partial_message_as_complete() {
+    let token = ["ghp", "_", &"a1B2".repeat(9)].concat();
+    let mut digest = String::new();
+    append_direct_messages(
+        &mut digest,
+        ConversationWindow {
+            messages: vec![ConversationMessage {
+                message_id: "long".to_string(),
+                text: format!(
+                    "포스터 {token}\n{}\n게시하지 마세요",
+                    "구성".repeat(MAX_DIRECT_CHARS)
+                ),
+            }],
+            omitted: false,
+        },
+    );
+    assert!(digest.contains("owner_messages_incomplete=true"));
+    assert!(digest.contains("포스터") && digest.contains("게시하지 마세요"));
+    assert!(!digest.contains(&token) && !digest.contains('\n'));
+    assert!(digest.chars().count() < MAX_DIRECT_CHARS + 100);
+    digest.clear();
+    append_direct_messages(&mut digest, ConversationWindow::default());
+    assert_eq!(digest, " owner_messages_incomplete=true");
 }
 
 #[test]

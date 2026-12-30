@@ -930,8 +930,22 @@ fn four_slices() -> Value {
 #[tokio::test]
 async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
     let mut fx = Fx::start("journey").await;
-    fx.turn_on().await;
     fx.send_channel().await;
+    let snapshot = fx.ok(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(
+        snapshot["capabilities"]["items"]["sessions.pm_work_tasks"],
+        json!({ "state": "available" }),
+        "{snapshot}"
+    );
+    let settings_path = fx.root.join("data/settings.json");
+    if settings_path.exists() {
+        let raw: Value = serde_json::from_slice(&fs::read(&settings_path).expect("read settings"))
+            .expect("json");
+        assert!(
+            raw.pointer("/sessions/pmWorkTasks").is_none(),
+            "journey must not rely on pmWorkTasks opt-in: {raw}"
+        );
+    }
     let desk = fx.project("alpha").await;
     let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
         .into_client_request()
@@ -1212,6 +1226,11 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         )]),
     );
     let copy_session = copy["sessionId"].as_str().unwrap();
+    fx.rule("금요일", json!([]));
+    fx.say(copy_session, "금요일로 바꿔 줘\n게시하지 말고 검토용으로만 준비해 줘")
+        .await;
+    fx.until_status(&desk, &[("copy", "needs_review", Some("no_result"))])
+        .await;
     fx.say(copy_session, "더 짧게 써 줘").await;
     let review = fx
         .until_status(&desk, &[("copy", "needs_review", Some("result"))])
@@ -1227,8 +1246,11 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         pm_prompt.contains("status=needs_review reason=result"),
         "{pm_prompt}"
     );
+    let earlier = pm_prompt.find("금요일로 바꿔 줘");
+    let limit = pm_prompt.find("게시하지 말고 검토용으로만 준비해 줘");
+    let latest = pm_prompt.find("owner_said_in_task=\"더 짧게 써 줘\"");
     assert!(
-        pm_prompt.contains("owner_said_in_task=\"더 짧게 써 줘\""),
+        matches!((earlier, limit, latest), (Some(a), Some(b), Some(c)) if a < b && b < c),
         "{pm_prompt}"
     );
 
@@ -1341,6 +1363,12 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
 #[tokio::test]
 async fn the_flag_off_keeps_the_plan_tool_and_reads_as_before() {
     let fx = Fx::start("off").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
     let desk = fx.project("alpha").await;
     let refused = fx.plan(&desk, four_slices()).await;
     assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
@@ -4859,4 +4887,76 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
         json!([retry_id]),
         "{flag_off_dismiss}"
     );
+}
+
+#[tokio::test]
+async fn a_general_project_can_run_non_code_tasks_without_setup() {
+    let fx = Fx::start("general").await;
+    let created = fx
+        .ok(
+            Method::POST,
+            "/api/projects/empty",
+            Some(json!({
+                "name": "campaign",
+                "parentDir": fx.root.join("home"),
+                "projectMode": "general"
+            })),
+        )
+        .await;
+    assert_eq!(created["project"]["isGitRepo"], false);
+    let project_id = created["project"]["id"].as_str().unwrap();
+    let role = fx
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": project_id, "provider": "claude" })),
+        )
+        .await;
+    assert_eq!(role["session"]["role"], "pm", "{role}");
+    let desk = Desk {
+        pm: role["session"]["id"].as_str().unwrap().to_string(),
+        head: String::new(),
+        project_id: project_id.to_string(),
+        dir: created["project"]["path"].as_str().unwrap().into(),
+    };
+    for (task, content) in [("# one", "초안"), ("# two", "최종안")] {
+        fx.rule(
+            task,
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "확인해 주세요", "content": content })
+            )]),
+        );
+    }
+    let plan = fx.plan(&desk, one_then_two()).await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "not_started", Some("plan_not_approved")),
+            ("two", "not_started", Some("plan_not_approved")),
+        ],
+    )
+    .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    for name in ["one", "two"] {
+        let view = fx
+            .until_status(&desk, &[(name, "needs_review", Some("result"))])
+            .await;
+        let (status, answered) = fx
+            .answer(
+                &task(&view, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+    }
+    fx.until_status(&desk, &[("one", "done", None), ("two", "done", None)])
+        .await;
+    assert!(fx.af_calls("start").is_empty());
 }

@@ -116,8 +116,17 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
         return;
     };
     input["required"] = json!(["slices"]);
+    input["properties"]["baseOid"]["description"] =
+        json!("Base commit (required if any slice uses checks).");
     let item = &mut input["properties"]["slices"]["items"];
     item["required"] = json!(["ref", "task", "provider", "model"]);
+    item["properties"]["ownedPaths"]["description"] =
+        json!("Paths owned by a checks slice (omit for human_choice or human_approval).");
+    item["properties"]["acceptanceCommand"]["description"] =
+        json!("Acceptance command for a checks slice (omit for human_choice or human_approval).");
+    item["properties"]["task"]["description"] = json!(
+        "Self-contained worker instructions delivered verbatim (include path scope and acceptance command only for checks slices)."
+    );
     let text = |description: &str, max: usize| json!({ "type": "string", "description": description, "minLength": 1, "maxLength": max });
     item["properties"]["kind"] = text(
         "Short label shown to the owner, such as dev, design, or ad. It never changes behavior.",

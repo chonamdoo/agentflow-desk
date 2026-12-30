@@ -206,6 +206,26 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
     (
         "GET",
+        "/api/sessions/s-1/work-tasks",
+        "sessions.pm_work_tasks",
+    ),
+    (
+        "GET",
+        "/api/sessions/s-1/work-tasks/cap-probe",
+        "sessions.pm_work_tasks",
+    ),
+    (
+        "POST",
+        "/api/sessions/s-1/work-tasks/cap-probe/pause",
+        "sessions.pm_work_tasks",
+    ),
+    (
+        "POST",
+        "/api/sessions/s-1/work-tasks/cap-probe/resume",
+        "sessions.pm_work_tasks",
+    ),
+    (
+        "GET",
         "/api/projects/p-1/starter-issues",
         "sessions.starter_issues",
     ),
@@ -1306,5 +1326,57 @@ async fn t9_skills_sync_is_snapshot_only_and_follows_the_build_feature() {
         assert!(body["error"].get("reason").is_none(), "{body}");
         assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
     }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t10_pm_work_tasks_defaults_on_and_fails_closed_on_invalid_settings() {
+    let h = Harness::start("t10-pm-work-tasks").await;
+    let settings_path = h.data_dir.join("settings.json");
+    if settings_path.exists() {
+        let initial: Value =
+            serde_json::from_slice(&fs::read(&settings_path).expect("read initial settings"))
+                .expect("initial settings json");
+        assert!(
+            initial.pointer("/sessions/pmWorkTasks").is_none(),
+            "startup must not force-write sessions.pmWorkTasks: {initial}"
+        );
+    }
+
+    for raw in [
+        r#"{"sessions":{"pmWorkTasks":false}}"#,
+        r#"{"sessions":{"pmWorkTasks":"true"}}"#,
+    ] {
+        fs::write(&settings_path, raw).expect("write settings");
+        let items = h.snapshot_items().await;
+        assert_eq!(
+            items["sessions.pm_work_tasks"],
+            json!({ "state": "unavailable", "reason": "disabled" }),
+            "{raw}"
+        );
+        let (status, body) =
+            request(h.port(), Some(TOKEN), "GET", "/api/sessions/s-1/work-tasks").await;
+        assert_rejected(status, &body, "sessions.pm_work_tasks", "disabled", raw);
+    }
+
+    fs::write(&settings_path, r#"{invalid json"#).expect("write invalid json");
+    let (status, body) =
+        request(h.port(), Some(TOKEN), "GET", "/api/sessions/s-1/work-tasks").await;
+    assert_rejected(
+        status,
+        &body,
+        "sessions.pm_work_tasks",
+        "disabled",
+        "{invalid json",
+    );
+
+    fs::remove_file(&settings_path).expect("remove settings");
+    let items = h.snapshot_items().await;
+    assert_eq!(
+        items["sessions.pm_work_tasks"],
+        json!({ "state": "available" })
+    );
+    let (_, body) = request(h.port(), Some(TOKEN), "GET", "/api/sessions/s-1/work-tasks").await;
+    assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
     h.shutdown().await;
 }

@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { ServerToClientMessage, type Session, type Snapshot } from "@codeden/contracts";
+import {
+  type Project,
+  ServerToClientMessage,
+  type Session,
+  type Snapshot,
+} from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,25 +62,39 @@ const FIXTURE = JSON.parse(
   details: Record<string, unknown>;
 };
 
-function makeQueryClient(pmWorkTasksAvailable: boolean) {
+function makeQueryClient(
+  pmWorkTasksAvailable: boolean,
+  extra?: {
+    projects?: Project[];
+    sessions?: Session[];
+    projectsModesAvailable?: boolean;
+  },
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   client.setQueryData<Partial<Snapshot>>(["snapshot"], {
+    projects: extra?.projects,
+    sessions: extra?.sessions,
     capabilities: {
       schema: 1,
       items: {
         "sessions.pm_work_tasks": pmWorkTasksAvailable
           ? { state: "available" }
           : { state: "unavailable", reason: "disabled" },
+        ...(extra?.projectsModesAvailable ? { "projects.modes": { state: "available" } } : {}),
       },
     } as Snapshot["capabilities"],
   });
   return client;
 }
 
-function renderPanel(pmWorkTasksAvailable: boolean, sessionId = "session-pm") {
-  const qc = makeQueryClient(pmWorkTasksAvailable);
+function renderPanel(
+  pmWorkTasksAvailable: boolean,
+  sessionId = "session-pm",
+  extra?: Parameters<typeof makeQueryClient>[1],
+) {
+  const qc = makeQueryClient(pmWorkTasksAvailable, extra);
   return render(
     <QueryClientProvider client={qc}>
       <ClientProvider client={createMockClient()}>
@@ -381,5 +400,90 @@ describe("PM work tasks contracts and panel", () => {
     const attempts = await screen.findByTestId("pm-work-task-attempts-slice-poster");
     expect(attempts.textContent).toContain("1번째");
     expect(attempts.querySelector("a")?.getAttribute("href")).toBe("/sessions/session-poster-old");
+  });
+
+  it("renders work tasks for general and mixed project PM sessions without opening coding PR controls", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify(FIXTURE.list), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const mode of ["general", "mixed"] as const) {
+      const project = {
+        id: `p-${mode}`,
+        projectMode: mode,
+      } as Project;
+      const pmSession = {
+        id: `pm-${mode}`,
+        projectId: project.id,
+        role: "pm",
+      } as Session;
+      const view = renderPanel(true, pmSession.id, {
+        projects: [project],
+        sessions: [pmSession],
+        projectsModesAvailable: true,
+      });
+      const panel = await screen.findByTestId("pm-work-tasks-panel");
+      expect(panel.textContent).toContain("포스터 시안");
+      expect(panel.querySelector("a[href*='/pr']")).toBeNull();
+      view.unmount();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips fetches for non-PM and projectless sessions", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const agentSession = { id: "s-agent", projectId: "p-1", role: "agent" } as Session;
+    const projectlessPm = { id: "s-pm-no-proj", projectId: null, role: "pm" } as Session;
+
+    const view1 = renderPanel(true, agentSession.id, { sessions: [agentSession] });
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    view1.unmount();
+
+    renderPanel(true, projectlessPm.id, { sessions: [projectlessPm] });
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shows retryable error alert on initial fetch failure and hides quietly on empty success", async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { code: "http_500", message: "boom" } }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (calls === 2) {
+        return new Response(JSON.stringify(FIXTURE.list), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ ...FIXTURE.list, tasks: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = renderPanel(true, "session-pm-init-err");
+    const alert = await screen.findByTestId("pm-work-tasks-error");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain("작업 정보를 불러오지 못했어요. 다시 시도해 주세요.");
+    fireEvent.click(screen.getByTestId("pm-work-tasks-error-retry"));
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    view.unmount();
+
+    renderPanel(true, "session-pm-empty");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
+    expect(screen.queryByTestId("pm-work-tasks-error")).toBeNull();
   });
 });
