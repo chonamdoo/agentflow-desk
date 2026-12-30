@@ -487,6 +487,78 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     expect(readFileSpy.mock.calls.length).toBe(callsBeforeSibling);
   });
 
+  it("keeps selectedOrigin intact when cancelling the executable file alert", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: `content:${path}`,
+      sizeBytes: path.length + 8,
+      binary: false,
+      truncated: false,
+    }));
+    const entries: SessionFileEntry[] = [
+      { path: "back\\slash.txt", kind: "file", sizeBytes: 14, isExecutable: false },
+      { path: "scripts", kind: "dir", sizeBytes: 0 },
+      { path: "scripts/deploy.sh", kind: "file", sizeBytes: 24, isExecutable: true },
+    ];
+    const directSession: Session = {
+      ...WORKTREE_SESSION,
+      id: "s-direct-cancel-origin",
+      worktreePath: undefined,
+      cwd: "/repo/packages/api",
+    };
+    const client: CodeDenClient = {
+      ...makeClient([directSession], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "main",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          pathEncoding: "raw",
+          files: [
+            {
+              path: "packages/api/back\\slash.txt",
+              status: "??",
+              sessionPath: "back\\slash.txt",
+            },
+            {
+              path: "packages/api/scripts/deploy.sh",
+              status: "??",
+              sessionPath: "scripts/deploy.sh",
+              projectPath: "scripts/deploy.sh",
+            },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={directSession.id} />, client);
+    const card = await screen.findByTestId("changed-files-card");
+    const buttons = within(card).getAllByRole("button");
+    const bsBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/back\\slash.txt",
+    );
+    const shBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/scripts/deploy.sh",
+    );
+    fireEvent.click(bsBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(directSession.id, "back\\slash.txt");
+    });
+
+    fireEvent.click(shBtn as HTMLButtonElement);
+    const dialog = await screen.findByRole("alertdialog");
+    const closeBtn = within(dialog)
+      .getAllByRole("button", { name: /^(닫기|Close)$/ })
+      .at(-1);
+    fireEvent.click(closeBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
+    expect(await screen.findByText("content:back\\slash.txt")).toBeTruthy();
+  });
+
   it("clears stale selectedFile in layout store when switching sessions", () => {
     useLayoutStore.setState({
       selectedFile: { sessionId: WORKTREE_SESSION.id, path: "README.md", seq: 1 },

@@ -397,7 +397,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedOrigin, setSelectedOrigin] = useState<"project" | "session" | null>(null);
-  const [execGuardPath, setExecGuardPath] = useState<string | null>(null);
+  const [execGuard, setExecGuard] = useState<{
+    path: string;
+    origin: "project" | "session" | null;
+  } | null>(null);
   const [confirmedExecKey, setConfirmedExecKey] = useState<string | null>(null);
   const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
   const revealDir = (path: string) => {
@@ -761,8 +764,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       return;
     }
     if (isExecutableFile(path, serverExecByPath.get(path))) {
-      setSelectedOrigin(origin ?? null);
-      setExecGuardPath(path);
+      setExecGuard({ path, origin: origin ?? null });
       return;
     }
     openFilePreview(path, { origin: origin ?? null });
@@ -1275,15 +1277,17 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         onDownload={() => void viewerState.downloadCurrent()}
       />
       <ExecutableFileAlert
-        open={execGuardPath !== null}
-        fileName={execGuardPath ? literalBasename(execGuardPath) : null}
-        onClose={() => setExecGuardPath(null)}
+        open={execGuard !== null}
+        fileName={execGuard ? literalBasename(execGuard.path) : null}
+        onClose={() => setExecGuard(null)}
         onViewContent={() => {
-          if (execGuardPath) {
-            openFilePreview(execGuardPath, {
-              confirmExec: !effectiveProjectApi,
-              origin: selectedOrigin,
+          if (execGuard) {
+            const confirmExec = !(canUseProjectFilesApi && execGuard.origin !== "session");
+            openFilePreview(execGuard.path, {
+              confirmExec,
+              origin: execGuard.origin,
             });
+            setExecGuard(null);
           }
         }}
       />
