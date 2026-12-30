@@ -2310,12 +2310,45 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         expected_after_single
     );
 
+    let (st, bio_revoked) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({
+            "deviceId": phones[0].0,
+            "biometricPublicKey": "test-pub-key-new",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "bio_revoked: {bio_revoked}");
+    assert_eq!(bio_revoked["error"]["code"], "device_not_found");
+
+    let (st, bio_del_revoked) = send_http_with_headers(
+        port,
+        "DELETE",
+        "/api/mobile/biometric-key",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "deviceId": phones[0].0 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "bio_del_revoked: {bio_del_revoked}"
+    );
+    assert_eq!(bio_del_revoked["error"]["code"], "device_not_found");
+
     srv.shutdown().await;
     let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
     writable_dir.set_mode(0o755);
     fs::set_permissions(&data_dir, writable_dir).expect("chmod writable");
 
-    let persisted_before_restart: Value = serde_json::from_str(
+    let mut persisted_before_restart: Value = serde_json::from_str(
         &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access"),
     )
     .expect("parse remote-access");
@@ -2323,6 +2356,27 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         persisted_before_restart["devices"].as_array().map(Vec::len),
         Some(4)
     );
+
+    let legacy_id = "legacy-no-db-row".to_string();
+    let legacy_token = "cds_legacy_secret_token_no_db_row_0123456789".to_string();
+    let legacy_exp = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+    persisted_before_restart["devices"]
+        .as_array_mut()
+        .expect("devices array")
+        .push(json!({
+            "id": legacy_id,
+            "tokenHash": af_desk_db::write::sha256_lower_hex(legacy_token.as_bytes()),
+            "expiresAt": legacy_exp,
+            "scope": "mobile:standard",
+            "boundHost": format!("127.0.0.1:{port}"),
+            "label": "Legacy Phone",
+            "platform": "ios",
+        }));
+    fs::write(
+        data_dir.join("remote-access.json"),
+        serde_json::to_string_pretty(&persisted_before_restart).expect("serialize legacy"),
+    )
+    .expect("write remote-access with legacy");
 
     let mut restart_cfg = test_config(&data_dir, &lock_dir);
     restart_cfg.port = port;
@@ -2342,19 +2396,40 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     )
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
-    for (_, tok) in &phones[1..] {
+    for (_, tok) in phones[1..]
+        .iter()
+        .map(|(id, tok)| (id, tok))
+        .chain(std::iter::once((&legacy_id, &legacy_token)))
+    {
         let (st, _) =
             send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
         assert_eq!(st, StatusCode::OK);
     }
+
+    let mut expected_with_legacy = expected_after_single.clone();
+    expected_with_legacy.push(legacy_id.clone());
+    expected_with_legacy.sort();
     assert_eq!(
         listed_device_ids(port, "/api/network").await,
-        expected_after_single
+        expected_with_legacy
     );
     assert_eq!(
         listed_device_ids(port, "/api/mobile/devices").await,
-        expected_after_single
+        expected_with_legacy
     );
+
+    let persisted_after_boot_2: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 2"),
+    )
+    .expect("parse remote-access 2");
+    let mut persisted_ids_2: Vec<String> = persisted_after_boot_2["devices"]
+        .as_array()
+        .expect("devices array 2")
+        .iter()
+        .map(|d| d["id"].as_str().expect("id").to_string())
+        .collect();
+    persisted_ids_2.sort();
+    assert_eq!(persisted_ids_2, expected_with_legacy);
 
     let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
     let push_ids: Vec<String> = db
@@ -2363,6 +2438,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         .into_iter()
         .map(|entry| entry.device_id)
         .collect();
+    assert!(!push_ids.contains(&phones[0].0));
     assert!(push_ids.contains(&phones[1].0));
     drop(db);
 
@@ -2390,7 +2466,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    let mut expected_with_rereg = expected_after_single.clone();
+    let mut expected_with_rereg = expected_with_legacy.clone();
     expected_with_rereg.push(reregistered.0.clone());
     expected_with_rereg.sort();
     assert_eq!(
@@ -2419,7 +2495,11 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(revoke_all_err["error"]["code"], "storage_write_failed");
 
-    for (_, tok) in phones.iter().chain(std::iter::once(&reregistered)) {
+    for (_, tok) in phones
+        .iter()
+        .chain(std::iter::once(&reregistered))
+        .chain(std::iter::once(&(legacy_id.clone(), legacy_token.clone())))
+    {
         let (st, _) =
             send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -2432,9 +2512,35 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     );
 
     srv.shutdown().await;
+    let mut restart_cfg_ro = test_config(&data_dir, &lock_dir);
+    restart_cfg_ro.port = port;
+    let ro_boot_err = spawn_server(restart_cfg_ro, None)
+        .await
+        .err()
+        .expect("readonly data_dir blocks server.json write on restart");
+    assert_eq!(
+        ro_boot_err
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::PermissionDenied),
+        "unexpected readonly restart error: {ro_boot_err}"
+    );
+
     let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
     writable_dir.set_mode(0o755);
     fs::set_permissions(&data_dir, writable_dir).expect("chmod writable 2");
+
+    let persisted_before_restart_3: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 3"),
+    )
+    .expect("parse remote-access 3");
+    assert!(
+        persisted_before_restart_3["devices"]
+            .as_array()
+            .expect("devices 3")
+            .iter()
+            .any(|d| d["id"].as_str() == Some(legacy_id.as_str()))
+    );
 
     let mut restart_cfg_2 = test_config(&data_dir, &lock_dir);
     restart_cfg_2.port = port;
@@ -2443,7 +2549,11 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         .expect("spawn server 3");
     let port = srv.port();
 
-    for (_, tok) in phones.iter().chain(std::iter::once(&reregistered)) {
+    for (_, tok) in phones
+        .iter()
+        .chain(std::iter::once(&reregistered))
+        .chain(std::iter::once(&(legacy_id.clone(), legacy_token.clone())))
+    {
         let (st, _) =
             send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -2453,6 +2563,15 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         listed_device_ids(port, "/api/mobile/devices")
             .await
             .is_empty()
+    );
+
+    let persisted_after_boot_3: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 4"),
+    )
+    .expect("parse remote-access 4");
+    assert_eq!(
+        persisted_after_boot_3["devices"].as_array().map(Vec::len),
+        Some(0)
     );
 
     let fresh = pair_phone(port, "virt-phone-fresh", "Fresh Phone", None).await;
@@ -2473,7 +2592,51 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     );
     assert_eq!(
         listed_device_ids(port, "/api/mobile/devices").await,
-        vec![fresh.0]
+        vec![fresh.0.clone()]
+    );
+
+    let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    readonly_dir.set_mode(0o555);
+    fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly 3");
+    let (st, revoke_fresh_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{}", fresh.0),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_fresh_err["error"]["code"], "storage_write_failed");
+
+    let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    writable_dir.set_mode(0o755);
+    fs::set_permissions(&data_dir, writable_dir).expect("chmod writable 3");
+    let (st, put_net) = send_http_with_headers(
+        port,
+        "PUT",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT /api/network failed: {put_net}");
+    assert_eq!(put_net["devices"].as_array().map(Vec::len), Some(0));
+
+    let persisted_after_put: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 5"),
+    )
+    .expect("parse remote-access 5");
+    assert!(
+        persisted_after_put["devices"]
+            .as_array()
+            .expect("devices 5")
+            .iter()
+            .any(|d| d["id"].as_str() == Some(fresh.0.as_str()))
     );
 
     srv.shutdown().await;

@@ -1028,6 +1028,23 @@ impl ServerState {
                 if let Some(ref open_db) = db {
                     let revoked = open_db.list_revoked_mobile_device_ids()?;
                     batch2_state.drop_revoked_mobile_sessions(&revoked);
+                    if !revoked.is_empty() {
+                        let net = crate::network_config_file::read_network_json(dir, bound_port);
+                        let stale_revoked: Vec<String> = net
+                            .get("devices")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|d| d.get("id").and_then(serde_json::Value::as_str))
+                                    .filter(|id| revoked.contains(*id))
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !stale_revoked.is_empty() {
+                            batch2_state.record_revoked_cleanup_ids(stale_revoked);
+                        }
+                    }
                     if let Err(err) =
                         crate::routes_batch2::network_mobile_config::flush_expired_mobile_devices_detailed(
                             open_db,
@@ -1035,6 +1052,7 @@ impl ServerState {
                             dir,
                             bound_port,
                             Some(&batch4_state),
+                            false,
                         )
                         .await
                     {
@@ -4910,6 +4928,7 @@ async fn handle_http_request(
                             dir,
                             state.auth.port,
                             Some(&state.batch4_state),
+                            true,
                         )
                         .await
                 {

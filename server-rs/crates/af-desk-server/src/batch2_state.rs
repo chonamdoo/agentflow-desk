@@ -173,6 +173,8 @@ pub struct Batch2State {
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     pending_expired_devices: Mutex<std::collections::HashSet<String>>,
+    pending_revoked_cleanup: Mutex<std::collections::HashSet<String>>,
+    revoked_cleanup_retry_after: Mutex<Option<Instant>>,
     mobile_revoke_hook: Mutex<Option<MobileRevokeHook>>,
     pub personal: crate::personal_access::PersonalAccess,
     pub(crate) personal_device_queries: crate::personal_connections::device::DeviceQueryService,
@@ -477,6 +479,52 @@ impl Batch2State {
         for id in ids {
             pending.remove(id);
         }
+        drop(pending);
+        let mut cleanup = self
+            .pending_revoked_cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            cleanup.remove(id);
+        }
+    }
+
+    pub fn record_revoked_cleanup_ids(&self, ids: impl IntoIterator<Item = String>) {
+        let mut cleanup = self
+            .pending_revoked_cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            if !id.is_empty() {
+                cleanup.insert(id);
+            }
+        }
+    }
+
+    pub fn defer_revoked_cleanup_ids(&self, ids: impl IntoIterator<Item = String>) {
+        self.record_revoked_cleanup_ids(ids);
+        let mut retry_after = self
+            .revoked_cleanup_retry_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *retry_after = Some(Instant::now() + Duration::from_secs(5));
+    }
+
+    pub fn take_revoked_cleanup_ids(&self, respect_backoff: bool) -> Vec<String> {
+        let mut retry_after = self
+            .revoked_cleanup_retry_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if respect_backoff && retry_after.is_some_and(|until| Instant::now() < until) {
+            return Vec::new();
+        }
+        *retry_after = None;
+        drop(retry_after);
+        let mut cleanup = self
+            .pending_revoked_cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cleanup.drain().collect()
     }
 
     pub fn sweep_expired_mobile_device_ids(&self) -> Vec<String> {
