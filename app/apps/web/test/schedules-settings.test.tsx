@@ -824,12 +824,10 @@ describe("SchedulesSettings (#4288)", () => {
       />,
     );
     fireEvent.click(screen.getByTestId("routine-edit-btn-rt-legacy"));
-    expect(
-      (screen.getByTestId("routine-timezone-rule-select") as HTMLSelectElement).value,
-    ).toBe("legacy");
-    fireEvent.change(screen.getByTestId("routine-timezone-rule-select"), {
-      target: { value: "local" },
-    });
+    const ruleSelect = screen.getByTestId("routine-timezone-rule-select");
+    expect(ruleSelect.textContent).toContain("기존 규칙 유지");
+    fireEvent.keyDown(ruleSelect, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "지역 시간대로 통일" }));
     fireEvent.click(screen.getByTestId("routine-save-btn"));
     await waitFor(() => {
       const patchCall = fetchSpy.mock.calls.find(

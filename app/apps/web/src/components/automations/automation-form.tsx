@@ -72,6 +72,7 @@ export function AutomationForm({
   defaultAutonomy,
   docKey,
   defaultWorkKey,
+  showTimezoneRule = false,
 }: {
   draft: AutomationDraft;
   onChange: (d: AutomationDraft) => void;
@@ -81,6 +82,7 @@ export function AutomationForm({
   /** Recreates the prompt editor when a different automation is loaded. */
   docKey: string;
   defaultWorkKey: string;
+  showTimezoneRule?: boolean;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -131,6 +133,7 @@ export function AutomationForm({
           disabled={disabled}
           projectTimezone={projectTimezone}
           allowCron={action.type !== "triage"}
+          showTimezoneRule={showTimezoneRule}
         />
       </EditorSection>
 

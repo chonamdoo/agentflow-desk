@@ -2,7 +2,21 @@ import type { RoutineSafeDryRunResult } from "@codeden/contracts";
 import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { cronError, localTimezone, nextRuns, timezoneOffsetMinutes } from "@/lib/cron";
+import {
+  canonicalizeTimezoneAlias,
+  cronError,
+  localTimezone,
+  nextRuns,
+  timezoneOffsetMinutes,
+  zoneObservesDst,
+} from "@/lib/cron";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
@@ -98,18 +112,6 @@ const COMMON_TIMEZONES = [
   "Asia/Tokyo",
 ] as const;
 
-const TIMEZONE_ALIASES: Readonly<Record<string, string>> = {
-  "Asia/Calcutta": "Asia/Kolkata",
-  "Asia/Saigon": "Asia/Ho_Chi_Minh",
-  "Asia/Katmandu": "Asia/Kathmandu",
-  "Europe/Kiev": "Europe/Kyiv",
-};
-
-function canonicalizeTimezoneAlias(tz: string): string {
-  const trimmed = tz.trim();
-  return TIMEZONE_ALIASES[trimmed] ?? trimmed;
-}
-
 function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
   if (lang === "en") {
     switch (tz) {
@@ -137,12 +139,6 @@ function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
     default:
       return tz;
   }
-}
-
-function zoneObservesDst(intlTz: string): boolean {
-  const jan = timezoneOffsetMinutes(intlTz, new Date(Date.UTC(2026, 0, 15, 12, 0, 0)));
-  const jul = timezoneOffsetMinutes(intlTz, new Date(Date.UTC(2026, 6, 15, 12, 0, 0)));
-  return jan !== jul;
 }
 
 const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
@@ -648,21 +644,29 @@ export function RoutineDraftForm({
         </div>
 
         {mode === "edit" && needsPreview ? (
-          <label className="flex flex-col gap-1">
+          <div className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">시간대 계산 규칙</span>
-            <select
-              data-testid="routine-timezone-rule-select"
+            <Select
               value={timezoneRuleDraft}
-              onChange={(e) => setTimezoneRuleDraft(e.target.value as "legacy" | "local")}
-              className={AF_INPUT_CLASS}
+              disabled={writeLocked || busy}
+              onValueChange={(value) => setTimezoneRuleDraft(value as "legacy" | "local")}
             >
-              <option value="legacy">기존 규칙 유지</option>
-              <option value="local">지역 시간대로 통일</option>
-            </select>
+              <SelectTrigger
+                data-testid="routine-timezone-rule-select"
+                aria-label="시간대 계산 규칙"
+                className="h-8 w-full text-[length:var(--t-2xs)]"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="legacy">기존 규칙 유지</SelectItem>
+                <SelectItem value="local">지역 시간대로 통일</SelectItem>
+              </SelectContent>
+            </Select>
             <span className="text-[length:var(--t-2xs)] text-muted-foreground">
               바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다.
             </span>
-          </label>
+          </div>
         ) : null}
 
         {needsPreview && intlTimeZone && zoneObservesDst(intlTimeZone) ? (

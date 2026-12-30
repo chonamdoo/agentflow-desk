@@ -234,6 +234,7 @@ export function AutomationPage({
               defaultAutonomy={defaultAutonomy}
               docKey={a.id}
               defaultWorkKey={`automation:${a.templateId ?? "name"}`}
+              showTimezoneRule
             />
             {save.isPending && (
               <p className="text-2xs text-muted-foreground" role="status">

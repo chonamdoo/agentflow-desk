@@ -142,6 +142,24 @@ export function timezoneOffsetMinutes(timezone: string, at: Date = new Date()): 
   }
 }
 
+const TIMEZONE_ALIASES: Readonly<Record<string, string>> = {
+  "Asia/Calcutta": "Asia/Kolkata",
+  "Asia/Saigon": "Asia/Ho_Chi_Minh",
+  "Asia/Katmandu": "Asia/Kathmandu",
+  "Europe/Kiev": "Europe/Kyiv",
+};
+
+export function canonicalizeTimezoneAlias(timezone: string): string {
+  const trimmed = timezone.trim();
+  return TIMEZONE_ALIASES[trimmed] ?? trimmed;
+}
+
+export function zoneObservesDst(timezone: string): boolean {
+  const jan = timezoneOffsetMinutes(timezone, new Date(Date.UTC(2026, 0, 15, 12, 0, 0)));
+  const jul = timezoneOffsetMinutes(timezone, new Date(Date.UTC(2026, 6, 15, 12, 0, 0)));
+  return jan !== jul;
+}
+
 /** The machine's IANA timezone. */
 export function localTimezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";

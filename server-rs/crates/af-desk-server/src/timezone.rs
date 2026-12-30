@@ -2,6 +2,64 @@ use af_desk_db::budget_periods::BudgetPeriods;
 use af_desk_db::migrate::DbError;
 use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 
+pub const INVALID_TIMEZONE_MESSAGE: &str =
+    "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.";
+
+pub fn validate_local_cron_trigger_timezone(
+    trigger: &serde_json::Value,
+    existing_trigger: Option<&serde_json::Value>,
+    default_local: bool,
+) -> Result<(), (&'static str, String)> {
+    let Some(obj) = trigger.as_object() else {
+        return Ok(());
+    };
+    let is_cron = obj
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
+    if !is_cron {
+        return Ok(());
+    }
+    let effective_rule = match obj.get("timezoneRule") {
+        None | Some(serde_json::Value::Null) => {
+            if default_local {
+                af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
+            } else {
+                existing_trigger
+                    .and_then(|t| t.get("timezoneRule"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+                    .unwrap_or(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY)
+            }
+        }
+        Some(serde_json::Value::String(raw)) => {
+            af_desk_db::workflow_routine_webhook::parse_timezone_rule(raw).ok_or_else(|| {
+                (
+                    "invalid_timezone_rule",
+                    "timezoneRule must be 'legacy' or 'local'".to_string(),
+                )
+            })?
+        }
+        Some(_) => {
+            return Err((
+                "invalid_timezone_rule",
+                "timezoneRule must be 'legacy' or 'local'".to_string(),
+            ));
+        }
+    };
+    if effective_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
+        && let Some(tz_raw) = obj
+            .get("timezone")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && CronTimezone::resolve_local(Some(tz_raw)).is_none()
+    {
+        return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
+    }
+    Ok(())
+}
+
 pub fn budget_periods(tz_name: Option<&str>, now: DateTime<Utc>) -> Result<BudgetPeriods, DbError> {
     match CronTimezone::resolve(tz_name) {
         CronTimezone::Iana(tz) => BudgetPeriods::at(&tz, now),

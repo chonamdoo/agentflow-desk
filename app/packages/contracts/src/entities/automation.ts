@@ -34,6 +34,7 @@ export const AutomationTrigger = z.discriminatedUnion("type", [
     expression: z.string().min(1),
     /** IANA timezone; defaults to the project's timezone. */
     timezone: z.string().optional(),
+    timezoneRule: z.enum(["legacy", "local"]).optional(),
   }),
   z.object({
     type: z.literal("event"),

@@ -1484,6 +1484,18 @@ async fn handle_automations(
                             ));
                         }
                     };
+                if let Some(trig) = resolved.get("trigger")
+                    && let Err((code, msg)) =
+                        crate::timezone::validate_local_cron_trigger_timezone(trig, None, true)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let create_actor = ctx.actor.to_string();
                 let data_dir = ctx.data_dir.to_path_buf();
                 let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
@@ -2238,6 +2250,18 @@ async fn handle_automations(
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let mut body = body;
+                    if let Some(trig) = body.get("trigger") {
+                        let existing_auto = db.get_automation(&id)?;
+                        if let Err((code, msg)) =
+                            crate::timezone::validate_local_cron_trigger_timezone(
+                                trig,
+                                Some(&existing_auto.trigger),
+                                false,
+                            )
+                        {
+                            return Err(af_desk_db::DbError::InvalidInput { code, message: msg });
+                        }
+                    }
                     storage_automation_target(&aliases, &mut body);
                     if body.get("target").is_some() {
                         keep_automation_in_scope(db, &aliases, &scope, &mut body)?;

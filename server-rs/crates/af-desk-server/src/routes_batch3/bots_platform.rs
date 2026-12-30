@@ -8429,8 +8429,7 @@ async fn handle_bot_subroute(
                 {
                     return Err(af_desk_db::DbError::InvalidInput {
                         code: "invalid_timezone",
-                        message: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
-                            .to_string(),
+                        message: crate::timezone::INVALID_TIMEZONE_MESSAGE.to_string(),
                     });
                 }
                 db.create_bot_routine(&bid, &body)
@@ -8602,7 +8601,7 @@ async fn handle_bot_subroute(
                                 {
                                     return Err(af_desk_db::DbError::InvalidInput {
                                         code: "invalid_timezone",
-                                        message: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+                                        message: crate::timezone::INVALID_TIMEZONE_MESSAGE
                                             .to_string(),
                                     });
                                 }

@@ -9,7 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { formatAt, timezones } from "@/lib/cron";
+import { canonicalizeTimezoneAlias, formatAt, timezones, zoneObservesDst } from "@/lib/cron";
 import { useI18n } from "@/lib/i18n";
 import {
   DAY_NAMES,
@@ -233,11 +233,13 @@ export function SchedulePicker({
   onChange,
   disabled,
   projectTimezone,
+  showTimezoneRule = false,
 }: {
   trigger: CronTrigger;
   onChange: (t: CronTrigger) => void;
   disabled?: boolean;
   projectTimezone: string;
+  showTimezoneRule?: boolean;
 }) {
   const { lang, t } = useI18n();
   const id = useId();
@@ -280,7 +282,12 @@ export function SchedulePicker({
           value={trigger.timezone ?? ""}
           placeholder={projectTimezone}
           disabled={disabled}
-          onChange={(e) => onChange({ ...trigger, timezone: e.target.value.trim() || undefined })}
+          onChange={(e) =>
+            onChange({
+              ...trigger,
+              timezone: canonicalizeTimezoneAlias(e.target.value) || undefined,
+            })
+          }
           className="h-8 t-ui"
         />
         <datalist id={`${id}-tzs`}>
@@ -289,6 +296,42 @@ export function SchedulePicker({
           ))}
         </datalist>
       </Field>
+      {!preview.error && zoneObservesDst(tz) ? (
+        <p className="t-2xs ink3">
+          {lang === "en"
+            ? "DST transition: skipped times run at the first valid time after the gap; repeated times run once (first occurrence)."
+            : "서머타임 전환일: 사라진 시각은 전환 직후 첫 유효 시각에, 반복 시각은 첫 1회만 실행됩니다."}
+        </p>
+      ) : null}
+      {showTimezoneRule ? (
+        <Field
+          label={lang === "en" ? "Timezone rule" : "시간대 계산 규칙"}
+          help={
+            lang === "en"
+              ? "Switching resets the execution cursor without replaying missed runs."
+              : "바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다."
+          }
+          className="max-w-xs"
+        >
+          <Pick<"legacy" | "local">
+            label={lang === "en" ? "Timezone rule" : "시간대 계산 규칙"}
+            value={trigger.timezoneRule ?? "legacy"}
+            disabled={disabled}
+            className="w-full"
+            options={[
+              {
+                value: "legacy",
+                label: lang === "en" ? "Keep legacy rule" : "기존 규칙 유지",
+              },
+              {
+                value: "local",
+                label: lang === "en" ? "Local timezone rule" : "지역 시간대로 통일",
+              },
+            ]}
+            onChange={(timezoneRule) => onChange({ ...trigger, timezoneRule })}
+          />
+        </Field>
+      ) : null}
       <div
         className={cn(
           "well flex items-start gap-2.5 px-3 py-2 t-2xs",

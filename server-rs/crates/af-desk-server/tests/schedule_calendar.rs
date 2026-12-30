@@ -1867,3 +1867,319 @@ async fn a_run_left_running_is_released_when_the_server_starts_again() {
     wait_for_run_terminal_state(stopped.server.port(), &stopped.bot_id, again_id, "DONE").await;
     stopped.finish().await;
 }
+
+#[tokio::test]
+async fn timezone_rule_http_round_trip_and_unknown_zone_rejection() {
+    let root = temp_dir("tz-rule-http");
+    let server = spawn_test_server(&root, None).await;
+    let port = server.port();
+
+    let (st, bot_resp) = send_request(
+        port,
+        "POST",
+        "/api/bots",
+        Some(TEST_TOKEN),
+        Some(&json!({ "displayName": "시간대 HTTP 봇", "role": "ops" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (st, bad_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "bad-local",
+            "title": "잘못된 지역",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Missing/Zone",
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_rt}");
+    assert_eq!(bad_rt["error"]["code"], "invalid_timezone");
+
+    let (st, seoul_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "seoul-local",
+            "title": "한국 아침",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{seoul_rt}");
+    let seoul_rid = seoul_rt["routineId"]
+        .as_str()
+        .expect("seoul rid")
+        .to_string();
+    assert_eq!(seoul_rt["routine"]["timezoneRule"], "local");
+    assert_eq!(seoul_rt["routine"]["timezone"], "Asia/Seoul");
+
+    let (st, legacy_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "legacy-unknown",
+            "title": "기존 미전환",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Missing/Zone",
+            "timezoneRule": "legacy",
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{legacy_rt}");
+    let legacy_rid = legacy_rt["routineId"]
+        .as_str()
+        .expect("legacy rid")
+        .to_string();
+    assert_eq!(legacy_rt["routine"]["timezoneRule"], "legacy");
+
+    let (st, renamed_rt) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/{legacy_rid}"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "title": "제목만 변경" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{renamed_rt}");
+    assert_eq!(renamed_rt["routine"]["timezoneRule"], "legacy");
+    assert_eq!(renamed_rt["routine"]["timezone"], "Missing/Zone");
+
+    let (st, reject_switch_rt) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/{legacy_rid}"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "timezoneRule": "local" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{reject_switch_rt}");
+    assert_eq!(reject_switch_rt["error"]["code"], "invalid_timezone");
+
+    let (st, switched_rt) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/{legacy_rid}"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "timezone": "Asia/Kolkata", "timezoneRule": "local" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{switched_rt}");
+    assert_eq!(switched_rt["routine"]["timezoneRule"], "local");
+    assert_eq!(switched_rt["routine"]["timezone"], "Asia/Kolkata");
+
+    let (st, reverted_rt) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/{legacy_rid}"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "timezoneRule": "legacy" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reverted_rt}");
+    assert_eq!(reverted_rt["routine"]["timezoneRule"], "legacy");
+    assert_eq!(reverted_rt["routine"]["timezone"], "Asia/Kolkata");
+
+    let (st, dry) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/{seoul_rid}/run"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "dryRun": true, "tzOffsetMinutes": -480 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dry}");
+    assert_eq!(dry["dryRun"]["timezoneRule"], "local");
+    assert_eq!(dry["dryRun"]["timezone"], "Asia/Seoul");
+    assert_eq!(dry["dryRun"]["valid"], true);
+
+    let (st, bad_auto) = send_request(
+        port,
+        "POST",
+        "/api/automations",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "잘못된 지역 자동화",
+            "enabled": false,
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Missing/Zone"
+            },
+            "action": { "type": "message-pm", "prompt": "hi" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_auto}");
+    assert_eq!(bad_auto["error"]["code"], "invalid_timezone");
+
+    let (st, new_auto) = send_request(
+        port,
+        "POST",
+        "/api/automations",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "한국 아침 자동화",
+            "enabled": false,
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Asia/Seoul"
+            },
+            "action": { "type": "message-pm", "prompt": "hi" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{new_auto}");
+    assert_eq!(new_auto["trigger"]["timezoneRule"], "local");
+    assert_eq!(new_auto["trigger"]["timezone"], "Asia/Seoul");
+
+    let (st, legacy_auto) = send_request(
+        port,
+        "POST",
+        "/api/automations",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "기존 자동화",
+            "enabled": false,
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Missing/Zone",
+                "timezoneRule": "legacy"
+            },
+            "action": { "type": "message-pm", "prompt": "hi" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{legacy_auto}");
+    let legacy_auto_id = legacy_auto["id"].as_str().expect("auto id").to_string();
+    assert_eq!(legacy_auto["trigger"]["timezoneRule"], "legacy");
+
+    let (st, renamed_auto) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{legacy_auto_id}"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "이름만 변경" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{renamed_auto}");
+    assert_eq!(renamed_auto["trigger"]["timezoneRule"], "legacy");
+    assert_eq!(renamed_auto["trigger"]["timezone"], "Missing/Zone");
+
+    let (st, bad_switch_auto) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{legacy_auto_id}"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Missing/Zone",
+                "timezoneRule": "local"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_switch_auto}");
+    assert_eq!(bad_switch_auto["error"]["code"], "invalid_timezone");
+
+    let (st, switched_auto) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{legacy_auto_id}"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Asia/Kolkata",
+                "timezoneRule": "local"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{switched_auto}");
+    assert_eq!(switched_auto["trigger"]["timezoneRule"], "local");
+    assert_eq!(switched_auto["trigger"]["timezone"], "Asia/Kolkata");
+
+    let (st, reverted_auto) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{legacy_auto_id}"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Asia/Kolkata",
+                "timezoneRule": "legacy"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reverted_auto}");
+    assert_eq!(reverted_auto["trigger"]["timezoneRule"], "legacy");
+    assert_eq!(reverted_auto["trigger"]["timezone"], "Asia/Kolkata");
+
+    let (st, autos_list) =
+        send_request(port, "GET", "/api/automations", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "{autos_list}");
+    let items = autos_list["automations"]
+        .as_array()
+        .or_else(|| autos_list.as_array())
+        .expect("automations list");
+    assert!(
+        !items.iter().any(|a| a["name"] == "잘못된 지역 자동화"),
+        "rejected automation must not be persisted"
+    );
+
+    let (st, cal) = send_request(
+        port,
+        "GET",
+        "/api/schedules/calendar?tzOffsetMinutes=-480&upcomingLimit=10",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cal}");
+    let routines = cal["routines"].as_array().expect("routines");
+    assert!(
+        !routines.iter().any(|r| r["title"] == "잘못된 지역"),
+        "rejected routine must not be persisted"
+    );
+    let seoul_cal = routines
+        .iter()
+        .find(|r| r["routineId"] == seoul_rid)
+        .expect("seoul routine in calendar");
+    assert_eq!(seoul_cal["timezoneRule"], "local");
+    assert_eq!(seoul_cal["timezone"], "Asia/Seoul");
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
