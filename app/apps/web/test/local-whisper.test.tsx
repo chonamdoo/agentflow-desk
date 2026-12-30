@@ -1,7 +1,11 @@
-import { waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { WhisperTest } from "@/components/settings/local-whisper-test";
+import { createFetcher } from "@/lib/api/http";
+import { httpVoiceApi } from "@/lib/api/http-features";
 import { createMockClient } from "@/lib/api/mock";
 import { createCloudStt } from "@/lib/voice/cloud-stt";
+import { renderWithClient } from "./utils";
 
 const liveMic = vi.hoisted(() => ({
   feed: (_samples: Float32Array, _rate: number) => {},
@@ -27,6 +31,34 @@ const spokenPhrase = () =>
   );
 
 describe("local Whisper settings", () => {
+  it("sends a settings recording only to the explicit local engine", async () => {
+    const client = createMockClient();
+    const stt = vi.spyOn(client.voice, "stt");
+    renderWithClient(<WhisperTest language="en-US" />, client);
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    await screen.findByText(/Run the checkout tests again/);
+    expect(stt).toHaveBeenCalledTimes(1);
+    expect(stt.mock.calls[0]?.[1]).toEqual({ engine: "local", language: "en" });
+  });
+
+  it("rejects missing or invalid destinations before uploading any audio", async () => {
+    const fetcher = createFetcher("http://127.0.0.1:4318");
+    const send = vi
+      .spyOn(fetcher, "raw")
+      .mockImplementation(async () =>
+        Response.json({ text: "ok", language: "en", engine: "openai" }),
+      );
+    const voice = httpVoiceApi(fetcher);
+    const clip = new Blob(["RIFF"], { type: "audio/wav" });
+    for (const value of [{}, { engine: "browser" }, { engine: "" }]) {
+      await expect(Reflect.apply(voice.stt, voice, [clip, value])).rejects.toThrow();
+    }
+    expect(send).not.toHaveBeenCalled();
+    await voice.stt(clip, { engine: "openai", language: "en" });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]).toBe("/stt?engine=openai&language=en");
+  });
+
   it("dictates through local Whisper: each phrase goes as a 16 kHz WAV as soon as it ends", async () => {
     const client = createMockClient();
     const stt = vi.spyOn(client.voice, "stt");

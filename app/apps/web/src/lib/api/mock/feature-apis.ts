@@ -9,6 +9,7 @@ import {
   PROVIDER_SECRET_KEY_RE,
   type ProviderSecretKey,
   type SecretKey,
+  SttQuery,
 } from "@codeden/contracts";
 import type { CodeDenClient } from "../client";
 import type {
@@ -278,18 +279,24 @@ function mockVoice(): VoiceApi {
         ],
       }),
     tts: () => delay(new Blob([], { type: "audio/mpeg" })),
-    stt: (_audio, query) =>
-      delay(
-        query.engine === "local"
+    stt: (_audio, query) => {
+      const parsed = SttQuery.parse(query);
+      return delay(
+        parsed.engine === "local"
           ? {
               text: "Run the checkout tests again",
-              language: "en",
+              language: parsed.language ?? "en",
               engine: "local",
               elapsedMs: 640,
             }
-          : { text: "Run the checkout tests again", language: "en", engine: "elevenlabs" },
+          : {
+              text: "Run the checkout tests again",
+              language: parsed.language ?? "en",
+              engine: parsed.engine,
+            },
         600,
-      ),
+      );
+    },
   };
 }
 

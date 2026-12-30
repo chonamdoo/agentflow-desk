@@ -164,6 +164,26 @@ impl VoiceFixture {
         (status, headers, bytes)
     }
 
+    async fn check_stt(&self, path: &str, wav: &[u8], status: StatusCode, result: &str) {
+        let (actual, _, body) = self
+            .request_raw(
+                Method::POST,
+                path,
+                Some(TOKEN),
+                Some("audio/wav"),
+                wav.to_vec(),
+            )
+            .await;
+        assert_eq!(actual, status, "{path}");
+        let data: Value = serde_json::from_slice(&body).expect("STT response");
+        let field = if status.is_success() {
+            &data["engine"]
+        } else {
+            &data["error"]["code"]
+        };
+        assert_eq!(field.as_str(), Some(result), "{path}");
+    }
+
     async fn json_req(
         &self,
         method: Method,
@@ -314,6 +334,10 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
         json!({ "state": "available" })
     );
 
+    assert_eq!(
+        snap["capabilities"]["items"]["voice.stt_explicit_engine"],
+        snap["capabilities"]["items"]["voice.speech"]
+    );
     let whisper_log = f.root.join("whisper-invocations.log");
     let fake_whisper_script = format!(
         "#!/bin/sh\necho \"args:$*|vault=${{AFDESK_VAULT_KEY:-clean}}\" >> \"{}\"\nprintf \"[BLANK_AUDIO] hello local whisper (silence)\\n\"\n",
@@ -351,6 +375,32 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
         b"TAMPERED-BAD-SHA256-BYTES".to_vec(),
     );
 
+    let el = MockHttpServer::start().await;
+    let oa = MockHttpServer::start().await;
+    el.set_route(
+        "/v1/speech-to-text",
+        200,
+        "application/json",
+        br#"{"text":"sample","language_code":"en"}"#.to_vec(),
+    );
+    oa.set_route(
+        "/v1/audio/transcriptions",
+        200,
+        "application/json",
+        br#"{"text":"sample","language":"en"}"#.to_vec(),
+    );
+    let recipients = || {
+        (
+            el.seen_headers.lock().unwrap().len(),
+            oa.seen_headers.lock().unwrap().len(),
+        )
+    };
+    let vault = Arc::new(af_desk_server::vault::ServerVault::with_backends(
+        Some(f.data_dir.clone()),
+        Arc::new(af_desk_server::vault::InMemoryKeyStore::new()),
+        Arc::new(af_desk_server::vault::MapEnvLookup::empty()),
+    ));
+    f.server.replace_test_vault(vault.clone());
     let test_cfg = VoiceTestConfig {
         platform: Some("darwin-arm64".to_string()),
         unsupported_reason: None,
@@ -380,8 +430,8 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
         }]),
         say_bin: None,
         afconvert_bin: Some(fake_afconvert.clone()),
-        elevenlabs_base_url: None,
-        openai_base_url: None,
+        elevenlabs_base_url: Some(format!("http://127.0.0.1:{}", el.port)),
+        openai_base_url: Some(format!("http://127.0.0.1:{}", oa.port)),
         allow_test_http: true,
     };
     f.server.set_test_voice_config(Some(test_cfg.clone()));
@@ -441,6 +491,78 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     let err_json: Value = serde_json::from_slice(&stt_missing_model).expect("err json");
     assert_eq!(err_json["error"]["code"], "local_model_missing");
+    for provider in ["elevenlabs", "openai"] {
+        f.check_stt(
+            &format!("/api/stt?engine={provider}"),
+            &valid_wav,
+            StatusCode::CONFLICT,
+            "missing_api_key",
+        )
+        .await;
+        vault
+            .set_secret(
+                &format!("{provider}.apiKey"),
+                "mock-stt",
+                PersistenceMode::MemoryOnly,
+            )
+            .unwrap();
+    }
+    for engine in ["browser", "openai", "elevenlabs", "local"] {
+        let (st, _) = f
+            .json_req(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "voice": { "dictation": { "engine": engine } } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        if engine == "local" {
+            f.check_stt(
+                "/api/stt",
+                &valid_wav,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local_model_missing",
+            )
+            .await;
+        } else {
+            f.check_stt(
+                "/api/stt",
+                &valid_wav,
+                StatusCode::BAD_REQUEST,
+                "stt_engine_required",
+            )
+            .await;
+        }
+    }
+    for query in [
+        "engine=",
+        "engine=browser",
+        "engine=unknown",
+        "engine=local&%65ngine=openai",
+        "engine=openai&engine=openai",
+    ] {
+        f.check_stt(
+            &format!("/api/stt?{query}"),
+            &valid_wav,
+            StatusCode::BAD_REQUEST,
+            "invalid_engine",
+        )
+        .await;
+    }
+    let path = f.data_dir.join("settings.json");
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+    f.check_stt(
+        "/api/stt",
+        &valid_wav,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "settings_unreadable",
+    )
+    .await;
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    fs::write(&path, saved).unwrap();
+    assert_eq!(recipients(), (0, 0));
+
     assert!(!whisper_log.exists());
 
     mock.set_route(
@@ -485,6 +607,8 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
     assert_eq!(st, StatusCode::OK);
     let raw_stt: Value = serde_json::from_slice(&raw_stt_body).expect("stt json");
     assert_eq!(raw_stt["text"], json!("hello local whisper"));
+    f.check_stt("/api/stt", &valid_wav, StatusCode::OK, "local")
+        .await;
     assert_eq!(raw_stt["engine"], json!("local"));
     assert_eq!(raw_stt["language"], json!("en"));
     assert!(raw_stt["elapsedMs"].is_u64());
@@ -601,7 +725,7 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
             "/api/stt?engine=local",
             Some(TOKEN),
             Some("audio/wav"),
-            valid_wav,
+            valid_wav.clone(),
         )
         .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
@@ -614,6 +738,26 @@ async fn g55_local_whisper_sha256_fail_closed_and_stt_e2e() {
         fs::read_to_string(&whisper_log).unwrap().lines().count(),
         invocations_before
     );
+
+    assert_eq!(recipients(), (0, 0));
+    f.check_stt(
+        "/api/stt?engine=elevenlabs",
+        &valid_wav,
+        StatusCode::OK,
+        "elevenlabs",
+    )
+    .await;
+    assert_eq!(recipients(), (1, 0));
+    f.check_stt(
+        "/api/stt?engine=openai",
+        &valid_wav,
+        StatusCode::OK,
+        "openai",
+    )
+    .await;
+    assert_eq!(recipients(), (1, 1));
+    el.shutdown();
+    oa.shutdown();
 
     let (st, deleted) = f
         .json_req(Method::DELETE, "/api/voice/local/models/base.en", None)
