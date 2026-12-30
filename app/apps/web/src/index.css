@@ -4566,6 +4566,10 @@
       padding: var(--s1u) var(--s3u);
     }
 
+    .message-box[data-has-suggestion="true"] {
+      padding-top: var(--s2_5u);
+    }
+
     .message-body {
       min-height: 44px;
       max-height: min(132px, 24dvh);

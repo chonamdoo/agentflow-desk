@@ -26,7 +26,7 @@ export function FollowupSuggestionRow({
   const { t } = useI18n();
   const { prompt } = suggestion;
   return (
-    <div data-testid="composer-followup-suggestion" className="min-w-0">
+    <div data-testid="composer-followup-suggestion" className="mb-[var(--s2u)] min-w-0">
       <span role="status" className="sr-only">
         {t("composer.followup.status", { current: index + 1, total, prompt })}
       </span>
