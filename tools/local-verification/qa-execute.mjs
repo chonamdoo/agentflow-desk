@@ -113,6 +113,8 @@ const designInputs = [
 const catalogFiles = [
   'docs/design/nara/composer.css',
   'docs/design/nara/composer.js',
+  'docs/design/nara/thread-approvals.css',
+  'docs/design/nara/thread-approvals.js',
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',

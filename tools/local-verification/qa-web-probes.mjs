@@ -444,6 +444,9 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
         if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/composer\.(css|js)$/.test(file)))) {
           await run('sizes', signal)
         }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/thread-approvals\.(css|js)$/.test(file)))) {
+          await run('approvals', signal)
+        }
         return run('focused', signal)
       }
     },
