@@ -61,7 +61,7 @@
 }
 
 .naraGalleryDecision .naraApprovalCard[data-selected="true"] {
-  outline-color: var(--line-2);
+  outline-color: var(--edge);
 }
 
 .naraGalleryDecision .naraApprovalTitle {
@@ -139,6 +139,21 @@
   width: var(--s5u);
   height: var(--s5u);
   margin-top: var(--s0_5u);
+}
+
+.naraGalleryOptionBtn .nck svg {
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.naraGalleryOptionBtn .nck[data-checked="true"] {
+  background: var(--mine);
+  color: var(--mink);
+  box-shadow: none;
+}
+
+.naraGalleryOptionBtn .nck[data-checked="true"] svg {
+  visibility: visible;
 }
 
 .naraGalleryOptionMeta {
@@ -250,6 +265,7 @@
 }
 
 .naraGalleryAtts {
+  grid-area: 1 / 1 / 2 / -1;
   display: flex;
   flex-wrap: wrap;
   gap: var(--s1_5u);
@@ -274,36 +290,31 @@
   flex: none;
 }
 
-.naraGalleryScrim {
-  position: fixed;
-  inset: 0;
-  background: var(--scrim);
-  z-index: 40;
-}
-
-.naraGalleryDialog {
-  position: fixed;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+.naraGalleryDraftDialog {
   width: min(440px, calc(100% - 32px));
   max-height: calc(100% - 24px);
   overflow-y: auto;
-  z-index: 41;
   background: var(--card);
   border: var(--border-hairline) solid var(--line);
   border-radius: var(--r4);
   box-shadow: var(--sh2);
   padding: var(--s5u);
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3u);
   color: var(--fg);
   text-align: left;
   outline: none;
 }
 
-.naraGalleryDialog > b {
+.naraGalleryDraftDialog::backdrop {
+  background: var(--scrim);
+}
+
+.naraGalleryDraftInner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3u);
+}
+
+.naraGalleryDraftInner > b {
   font-size: var(--t5);
   line-height: 1.35;
   font-weight: 600;
@@ -311,7 +322,7 @@
   color: var(--fg);
 }
 
-.naraGalleryDialog > p {
+.naraGalleryDraftInner > p {
   margin: calc(-1 * var(--s1_5u)) 0 0;
   font-size: var(--t3);
   line-height: 1.5;
@@ -346,7 +357,7 @@
   overflow-y: auto;
 }
 
-.naraGalleryDialog .note0 {
+.naraGalleryDraftDialog .note0 {
   box-shadow: none;
   border: var(--border-hairline) solid var(--line);
   background: var(--s1);
@@ -355,17 +366,17 @@
   gap: var(--s2u);
 }
 
-.naraGalleryDialog .note0 b {
+.naraGalleryDraftDialog .note0 b {
   font-size: var(--t2);
   font-weight: 500;
   color: var(--fg2);
 }
 
-.naraGalleryDialog .note0 p {
+.naraGalleryDraftDialog .note0 p {
   display: none;
 }
 
-.naraGalleryDialog .note0 > .ld {
+.naraGalleryDraftDialog .note0 > .ld {
   width: 16px;
   height: 16px;
   align-self: center;
@@ -409,18 +420,25 @@
 }
 
 @media (max-width: 679px) {
-  .naraGalleryDialog {
+  .naraGalleryAtts {
+    padding: var(--s1u) var(--s1u) var(--s1u);
+  }
+
+  .naraGalleryDraftDialog {
     width: min(376px, calc(100% - 24px));
     max-height: calc(100% - 20px);
     padding: var(--s4u);
+  }
+
+  .naraGalleryDraftInner {
     gap: var(--s2_5u);
   }
 
-  .naraGalleryDialog > b {
+  .naraGalleryDraftInner > b {
     font-size: var(--t4);
   }
 
-  .naraGalleryDialog > p {
+  .naraGalleryDraftInner > p {
     font-size: var(--t2);
     margin-top: calc(-1 * var(--s1u));
   }
@@ -433,7 +451,7 @@
     max-height: 60px;
   }
 
-  .naraGalleryDialog .note0 {
+  .naraGalleryDraftDialog .note0 {
     padding: var(--s2u) var(--s2_5u);
   }
 

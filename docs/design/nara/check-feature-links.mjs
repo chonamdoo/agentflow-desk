@@ -16,6 +16,12 @@ const phonePrefixes = ["ios-", "android-", "web-"];
 const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
   "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
   "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
+const galleryScreens = [
+  ["gallerySwarm", "병렬 작업 묶음 (component.swarm-batches)", 1041, "swarm-batches-panel"],
+  ["galleryDraft", "초안 충돌 보호 (modal.project-home-draft)", 1042, "starter-overwrite-dialog"],
+  ["galleryFirstRun", "작업 도구 설정 안내 (component.first-run-af)", 1043, "first-run-af-banner"],
+  ["galleryDecision", "보관 방식 선택 (decision.room-card)", 1044, "decision-room-panel"],
+];
 const specialActions = ["action783", "action949", "action950", "action580", "action581", "action582", "action583"];
 const summarizeError = error => {
   if (error?.name === "AssertionError" && "actual" in error && "expected" in error) {
@@ -903,7 +909,8 @@ try {
     }
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
       : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".npg" : ".stage,.phone";
-    const content = frame.locator(selector).first();
+    const gallery = galleryScreens.find(([key]) => key === target);
+    const content = gallery ? frame.getByTestId(gallery[3]) : frame.locator(selector).first();
     await content.waitFor().catch(error => {
       throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
     });
@@ -1235,12 +1242,6 @@ try {
   };
   const verifyGallery = async () => {
     const target = new URL("Nara-설정-비교.html", catalog);
-    const keys = [
-      ["gallerySwarm", "병렬 작업 묶음 (component.swarm-batches)", 1041],
-      ["galleryDraft", "초안 충돌 보호 (modal.project-home-draft)", 1042],
-      ["galleryFirstRun", "작업 도구 설정 안내 (component.first-run-af)", 1043],
-      ["galleryDecision", "보관 방식 선택 (decision.room-card)", 1044],
-    ];
     let checks = 0;
     const menuPage = await context.newPage();
     try {
@@ -1249,12 +1250,12 @@ try {
         u.search = new URLSearchParams({ platform: plat, layout: "b", screen: plat === "phone" ? "paired" : "chat", ...extra }).toString();
         await menuPage.goto(u.href);
         const options = await menuPage.locator("#screen option").evaluateAll(els => els.map(e => e.value));
-        for (const [k] of keys) {
+        for (const [k] of galleryScreens) {
           assert.equal(options.includes(k), plat === "mac", `${plat}${extra.device || ""} menu ${k}`);
         }
         checks++;
       }
-      for (const [k] of keys) {
+      for (const [k] of galleryScreens) {
         await menuPage.setViewportSize({ width: 400, height: 380 });
         await menuPage.goto(new URL(`index.html?screen=${k}&dev=iPhone`, catalog).href);
         await menuPage.waitForURL(u => u.pathname === target.pathname && u.searchParams.get("screen") === k && u.searchParams.get("platform") === "mac");
@@ -1264,12 +1265,32 @@ try {
     } finally {
       await menuPage.close();
     }
+    let autoChromeOffset = null;
     const openGallery = async (page, screen, w, h, theme, extra = {}) => {
-      await page.setViewportSize({ width: Math.max(w + 120, 600), height: Math.max(h + 160, 560) });
+      const useAuto = !(w === 400 && h === 380);
+      if (useAuto) {
+        if (!autoChromeOffset) {
+          await page.setViewportSize({ width: w + 120, height: h + 160 });
+          const initUrl = new URL(target);
+          initUrl.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: "auto", ...extra }).toString();
+          await page.goto(initUrl.href);
+          const f0 = page.frameLocator("iframe");
+          const sz0 = await f0.locator("body").evaluate(() => ({ iw: window.innerWidth, ih: window.innerHeight }));
+          autoChromeOffset = { dx: (w + 120) - sz0.iw, dy: (h + 160) - sz0.ih };
+        }
+        await page.setViewportSize({ width: w + autoChromeOffset.dx, height: h + autoChromeOffset.dy });
+      } else {
+        await page.setViewportSize({ width: 600, height: 560 });
+      }
       const u = new URL(target);
-      u.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: `${w}x${h}`, ...extra }).toString();
+      u.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: useAuto ? "auto" : `${w}x${h}`, ...extra }).toString();
       await page.goto(u.href);
-      return page.frameLocator("iframe");
+      const frame = page.frameLocator("iframe");
+      await frame.locator("body").waitFor({ state: "attached" });
+      const real = await frame.locator("body").evaluate(() => ({ iw: window.innerWidth, ih: window.innerHeight }));
+      assert.equal(real.iw, w, `${screen} real innerWidth=${real.iw} expected=${w}`);
+      assert.equal(real.ih, h, `${screen} real innerHeight=${real.ih} expected=${h}`);
+      return frame;
     };
     const p = await context.newPage();
     try {
@@ -1287,6 +1308,10 @@ try {
             const dr = d.getBoundingClientRect();
             const hr = head.getBoundingClientRect();
             const cr = comp.getBoundingClientRect();
+            const btns = ["swarm-batch-approve", "swarm-batch-reject", "swarm-batch-revise"].map(id => {
+              const r = document.querySelector(`[data-testid='${id}']`).getBoundingClientRect();
+              return r.top >= dr.top - 1 && r.bottom <= cr.top + 1 && r.left >= dr.left - 1 && r.right <= dr.right + 1;
+            });
             return {
               themeLight: document.documentElement.classList.contains("light"),
               oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
@@ -1296,6 +1321,7 @@ try {
               paneH: pane.getBoundingClientRect().height,
               hitHead: dr.top < hr.bottom - 1,
               hitComp: dr.bottom > cr.top + 1,
+              btnsReachable: btns.every(Boolean),
               scrollH: sc.scrollHeight,
               clientH: sc.clientHeight,
             };
@@ -1306,6 +1332,7 @@ try {
           assert.equal(m.dockOx, false, `${tag} dock overflow`);
           assert.equal(m.hitHead, false, `${tag} hit head`);
           assert.equal(m.hitComp, false, `${tag} hit compose`);
+          assert.equal(m.btnsReachable, true, `${tag} btns`);
           assert.ok(m.dockH <= m.paneH * 0.45 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
           if (w === 400) {
             await f.locator("[data-testid='swarm-batches-panel'] .naraApprovalsScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -1314,12 +1341,26 @@ try {
           checks++;
         }
         const sf = await openGallery(p, "gallerySwarm", 1120, 720, theme);
-        await sf.getByTestId("swarm-batch-revise").click();
-        assert.match(await sf.locator(".naraApprovalsStatus").innerText(), /action97/);
-        await sf.getByTestId("swarm-batch-approve").click();
+        await sf.getByTestId("swarm-batch-revise").focus();
+        await p.keyboard.press("Enter");
+        const reviseMsg = await sf.locator(".naraApprovalsStatus").innerText();
+        assert.ok(!reviseMsg.includes("action97"), `swarm internal id leaked: ${reviseMsg}`);
+        assert.match(reviseMsg, /계획 수정/);
+        assert.equal(await sf.getByTestId("swarm-batch-revise").evaluate(el => document.activeElement === el), true, `swarm revise focus:${theme}`);
+        await sf.getByTestId("swarm-batch-approve").focus();
+        await p.keyboard.press("Enter");
         assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /실행 대기/);
-        await sf.getByTestId("swarm-batch-refresh").click();
+        assert.equal(await sf.getByTestId("swarm-batch-refresh").evaluate(el => document.activeElement === el), true, `swarm approve focus:${theme}`);
+        await p.keyboard.press("Enter");
         await sf.getByTestId("swarm-batch-reject").click();
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /거절됨/);
+        assert.equal(await sf.getByTestId("swarm-batch-refresh").evaluate(el => document.activeElement === el), true, `swarm reject focus:${theme}`);
+        await sf.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await sf.getByTestId("swarm-batches-panel").count(), 0, `swarm switch cleanup:${theme}`);
+        assert.equal(await sf.locator(".naraGalleryChat").count(), 0, `swarm chat class cleanup:${theme}`);
+        assert.equal(await sf.locator(".sidebar").evaluate(el => el.innerText.includes("갤러리 검사 정리")), false, `swarm sidebar restored:${theme}`);
+        await sf.locator(".sidebar button.conversation").first().click();
+        await sf.getByTestId("swarm-batches-panel").waitFor();
         assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /거절됨/);
         checks++;
 
@@ -1339,6 +1380,9 @@ try {
               }
             }
             return {
+              tagName: dlg.tagName,
+              parentTag: dlg.parentElement?.tagName,
+              isModal: dlg.open && dlg.matches(":modal"),
               themeLight: document.documentElement.classList.contains("light"),
               clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
               docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
@@ -1346,11 +1390,25 @@ try {
               overlap,
             };
           });
+          assert.equal(m.tagName, "DIALOG", tag);
+          assert.equal(m.parentTag, "BODY", `${tag} parent`);
+          assert.equal(m.isModal, true, `${tag} modal`);
           assert.equal(m.themeLight, theme === "light", tag);
           assert.equal(m.clip, false, tag);
           assert.equal(m.docOx, false, tag);
           assert.equal(m.chips, 2, tag);
           assert.equal(m.overlap, false, tag);
+          if (w === 400) {
+            await f.getByTestId("starter-overwrite-keep").click();
+            await f.getByTestId("starter-overwrite-dialog").waitFor({ state: "hidden" });
+            const hitTa = await f.locator("body").evaluate(() => {
+              const ta = document.querySelector('.compose textarea[aria-label="메시지"]');
+              const r = ta.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + Math.min(20, r.width / 2), r.top + Math.min(12, r.height / 2));
+              return hit === ta || (hit && ta.contains(hit));
+            });
+            assert.equal(hitTa, true, `${tag} textarea visible after close`);
+          }
           checks++;
         }
         const origDraft = "월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책을 정리해 주세요.";
@@ -1363,9 +1421,18 @@ try {
         ]) {
           const df = await openGallery(p, "galleryDraft", 1120, 720, theme);
           await df.getByTestId("starter-overwrite-dialog").waitFor();
-          if (act === "escape") await df.getByTestId("starter-overwrite-dialog").press("Escape");
-          else await df.locator(`[data-draft-action="${act}"]`).click();
-          await df.getByTestId("starter-overwrite-dialog").waitFor({ state: "detached" });
+          if (act === "escape") {
+            await p.keyboard.press("Shift+Tab");
+            const insideAfterTab = await df.locator("body").evaluate(() => {
+              const dlg = document.querySelector("[data-testid='starter-overwrite-dialog']");
+              return dlg.contains(document.activeElement);
+            });
+            assert.equal(insideAfterTab, true, `draft focus trap:${theme}`);
+            await p.keyboard.press("Escape");
+          } else {
+            await df.locator(`[data-draft-action="${act}"]`).click();
+          }
+          await df.getByTestId("starter-overwrite-dialog").waitFor({ state: "hidden" });
           const res = await df.locator("body").evaluate(() => {
             const ta = document.querySelector('.compose textarea[aria-label="메시지"]');
             return { val: ta.value, focused: document.activeElement === ta, chips: document.querySelectorAll("[data-testid='composer-attachment-chip']").length };
@@ -1373,6 +1440,13 @@ try {
           assert.equal(res.val, expected, `draft:${act}:${theme}`);
           assert.equal(res.focused, true, `draft:${act}:${theme} focus`);
           assert.equal(res.chips, 2, `draft:${act}:${theme} chips`);
+          if (act === "cancel") {
+            await df.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+            assert.equal(await df.getByTestId("composer-attachment-chip").count(), 0, `draft switch cleanup:${theme}`);
+            await df.locator(".sidebar button").filter({ hasText: "새 대화" }).first().click();
+            await df.getByTestId("composer-attachment-chip").first().waitFor();
+            assert.equal(await df.locator("dialog[open][data-testid='starter-overwrite-dialog']").count(), 0, `draft stays resolved:${theme}`);
+          }
           checks++;
         }
 
@@ -1401,24 +1475,66 @@ try {
           await f.locator("[data-open-details]").click();
           const dlg = f.getByTestId("first-run-af-dialog");
           await dlg.waitFor();
-          assert.equal(await dlg.evaluate(el => el.scrollWidth > el.clientWidth + 1), false, `${tag} dlg ox`);
-          await dlg.press("Escape");
+          const dm = await dlg.evaluate(el => {
+            const r = el.getBoundingClientRect();
+            const body = el.querySelector(".naraGalleryFirstRunBody");
+            return {
+              ox: el.scrollWidth > el.clientWidth + 1,
+              clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
+              bodyScrollable: body.scrollHeight >= body.clientHeight,
+            };
+          });
+          assert.equal(dm.ox, false, `${tag} dlg ox`);
+          assert.equal(dm.clip, false, `${tag} dlg clip`);
+          assert.equal(dm.bodyScrollable, true, `${tag} dlg scroll`);
+          await p.keyboard.press("Escape");
           await dlg.waitFor({ state: "hidden" });
           assert.equal(await f.locator("[data-open-details]").evaluate(el => document.activeElement === el), true, `${tag} esc focus`);
           checks++;
         }
+        const fd = await openGallery(p, "galleryFirstRun", 1120, 720, theme, { details: "1" });
+        await fd.getByTestId("first-run-af-dialog").waitFor();
+        await p.keyboard.press("Escape");
+        await fd.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        checks++;
+
         const ff = await openGallery(p, "galleryFirstRun", 1120, 720, theme);
         await ff.locator("[data-open-details]").click();
+        await ff.locator("body").evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.reject(new Error("denied")) },
+          });
+        });
         await ff.locator("dialog[open] [data-copy='path']").click();
-        assert.equal(await ff.locator("dialog[open] [data-copy='path']").innerText(), "복사됨");
-        await ff.locator("dialog[open] [data-recheck='scope']").click();
-        assert.equal(await ff.locator("dialog[open] [data-recheck='scope']").innerText(), "확인함");
+        await ff.locator("dialog[open] [data-copy='path']").filter({ hasText: "복사 실패" }).waitFor();
+        assert.equal(await ff.locator("dialog[open] [data-copy='path']").evaluate(el => document.activeElement === el), true, `firstRun copy fail focus:${theme}`);
+        await ff.locator("body").evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.resolve() },
+          });
+        });
+        await ff.locator("dialog[open] [data-copy='path']").click();
+        await ff.locator("dialog[open] [data-copy='path']").filter({ hasText: "복사됨" }).waitFor();
+        assert.equal(await ff.locator("dialog[open] [data-copy='path']").evaluate(el => document.activeElement === el), true, `firstRun copy ok focus:${theme}`);
         await ff.locator("dialog[open] [data-dismiss='tools']").click();
         assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 2개/);
         await ff.locator("dialog[open] [data-dismiss='path']").click();
         assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 1개/);
-        await ff.locator("dialog[open] [data-close-details]").click();
+        await p.keyboard.press("Escape");
         await ff.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        await ff.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await ff.getByTestId("first-run-af-banner").count(), 0, `firstRun switch cleanup:${theme}`);
+        assert.equal(await ff.locator("dialog[open][data-testid='first-run-af-dialog']").count(), 0, `firstRun dlg switch cleanup:${theme}`);
+        await ff.locator(".sidebar button.conversation").first().click();
+        await ff.getByTestId("first-run-af-banner").waitFor();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 1개/);
+        await ff.locator("[data-open-details]").click();
+        await ff.locator("dialog[open] [data-recheck='scope']").click();
+        await ff.getByTestId("first-run-af-banner").waitFor({ state: "detached" });
+        await ff.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        assert.equal(await ff.locator('.compose textarea[aria-label="메시지"]').evaluate(el => document.activeElement === el), true, `firstRun empty focus:${theme}`);
         checks++;
 
         for (const [w, h] of [[1120, 720], [400, 380]]) {
@@ -1428,6 +1544,7 @@ try {
           const m = await f.locator("body").evaluate(() => {
             const d = document.querySelector("[data-testid='decision-room-panel']");
             const sc = d.querySelector(".naraApprovalsScroll");
+            const pane = d.parentElement;
             const head = document.querySelector(".titlebar");
             const comp = document.querySelector(".chat > .compose");
             const mine = document.querySelector(".historyLog .mine");
@@ -1435,15 +1552,21 @@ try {
             const hr = head.getBoundingClientRect();
             const cr = comp.getBoundingClientRect();
             const mr = mine.getBoundingClientRect();
+            const selectedCard = d.querySelector("[data-testid='decision-option-auto-clean']");
+            const nestedInputs = d.querySelectorAll("button[role='radio'] input").length;
             return {
               themeLight: document.documentElement.classList.contains("light"),
               oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
               docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
               dockOx: d.scrollWidth > d.clientWidth + 1,
+              dockH: dr.height,
+              paneH: pane.getBoundingClientRect().height,
               svgCount: d.querySelectorAll("svg").length,
               hitHead: dr.top < hr.bottom - 1,
               hitComp: dr.bottom > cr.top + 1,
               mineVisible: mr.top >= hr.bottom - 1 && mr.bottom <= dr.top + 1,
+              outlineColor: getComputedStyle(selectedCard).outlineColor,
+              nestedInputs,
               scrollH: sc.scrollHeight,
               clientH: sc.clientHeight,
             };
@@ -1455,33 +1578,55 @@ try {
           assert.ok(m.svgCount >= 4, `${tag} svg=${m.svgCount}`);
           assert.equal(m.hitHead, false, `${tag} hit head`);
           assert.equal(m.hitComp, false, `${tag} hit compose`);
+          assert.equal(m.nestedInputs, 0, `${tag} nested radio input`);
+          if (theme === "dark") {
+            assert.equal(m.outlineColor, "rgba(255, 255, 255, 0.2)", `${tag} dark outline token`);
+          }
           if (w >= 860) {
             assert.equal(m.mineVisible, true, tag);
             assert.ok(m.scrollH <= m.clientH + 1, `${tag} scroll ${m.scrollH}/${m.clientH}`);
+          } else {
+            assert.ok(m.dockH <= m.paneH * 0.60 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
+            await f.locator("[data-testid='decision-room-panel'] .naraApprovalsScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+            assert.ok(await f.getByTestId("decision-unverified").isVisible(), `${tag} unverified scroll`);
           }
           checks++;
         }
         const dcf = await openGallery(p, "galleryDecision", 1120, 720, theme);
-        await dcf.locator("[data-testid='decision-option-keep-original'] [role='radio']").click();
+        await dcf.getByTestId("decision-radio-auto-clean").focus();
+        await p.keyboard.press("ArrowDown");
+        assert.equal(await dcf.getByTestId("decision-radio-keep-original").evaluate(el => document.activeElement === el && el.getAttribute("aria-checked") === "true" && el.tabIndex === 0), true, `decision arrow down:${theme}`);
+        assert.equal(await dcf.getByTestId("decision-radio-auto-clean").evaluate(el => el.tabIndex === -1), true, `decision roving tabindex:${theme}`);
         assert.match(await dcf.getByTestId("decision-approve-btn").innerText(), /원본 유지 승인/);
-        await dcf.getByTestId("decision-triangulate-btn").click();
+        await dcf.getByTestId("decision-triangulate-btn").focus();
+        await p.keyboard.press("Enter");
         assert.match(await dcf.getByTestId("decision-triangulation-note").innerText(), /같은 선택/);
+        assert.equal(await dcf.getByTestId("decision-triangulate-btn").evaluate(el => document.activeElement === el), true, `decision tri focus:${theme}`);
         assert.ok(await dcf.getByTestId("decision-unverified").isVisible());
-        await dcf.getByTestId("decision-approve-btn").click();
+        await dcf.getByTestId("decision-approve-btn").focus();
+        await p.keyboard.press("Enter");
         assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /실행됨/);
-        await dcf.getByTestId("decision-copy-prompt").click();
+        assert.equal(await dcf.getByTestId("decision-reopen-btn").evaluate(el => document.activeElement === el), true, `decision approve focus:${theme}`);
+        await dcf.getByTestId("decision-copy-prompt").focus();
+        await p.keyboard.press("Enter");
         assert.match(await dcf.locator('.compose textarea[aria-label="메시지"]').inputValue(), /파일 보관 방식 결정/);
+        assert.equal(await dcf.getByTestId("decision-copy-prompt").evaluate(el => document.activeElement === el), true, `decision copy focus:${theme}`);
         await dcf.getByTestId("decision-reopen-btn").click();
         await dcf.getByTestId("decision-dismiss-btn").click();
         assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /취소됨/);
         await dcf.getByTestId("decision-rerequest-btn").click();
         assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /선택 대기/);
+        await dcf.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await dcf.getByTestId("decision-room-panel").count(), 0, `decision switch cleanup:${theme}`);
+        assert.equal(await dcf.locator(".naraGalleryDecisionLog").count(), 0, `decision class cleanup:${theme}`);
+        await dcf.locator(".sidebar button.conversation").first().click();
+        await dcf.getByTestId("decision-room-panel").waitFor();
         checks++;
       }
     } finally {
       await p.close();
     }
-    await verifyFeatureMapLinks(keys.map(([k, title, row]) => [k, "mac", row, title, k]), true);
+    await verifyFeatureMapLinks(galleryScreens.map(([k, title, row]) => [k, "mac", row, title, k]), true);
     return checks;
   };
   await index.goto(new URL("index.html", import.meta.url).href);
@@ -3664,7 +3809,10 @@ try {
     for (const [key, count] of Object.entries(actionChecks)) {
       assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
     }
-    if (!mode) await verifyMenus();
+    if (!mode) {
+      await verifyMenus();
+      await verifyGallery();
+    }
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));
