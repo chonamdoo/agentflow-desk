@@ -644,6 +644,7 @@ public enum SessionUnsentDraftPolicy {
 
 public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
+    public let threadId: String?
     public let turnId: String?
     public let clientMessageId: String?
     public let role: BotChatRole
@@ -665,6 +666,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
 
     public init(
         id: String,
+        threadId: String? = nil,
         turnId: String? = nil,
         clientMessageId: String? = nil,
         role: BotChatRole,
@@ -680,6 +682,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         sideChatDeliveryStatus: SideChatDeliveryStatus? = nil
     ) {
         self.id = id
+        self.threadId = threadId
         self.turnId = turnId
         self.clientMessageId = clientMessageId
         self.role = role
@@ -697,6 +700,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
 
     private enum CodingKeys: String, CodingKey {
         case id
+        case threadId
         case turnId
         case clientMessageId
         case role
@@ -715,6 +719,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let id = try container.decode(String.self, forKey: .id)
+        let threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
         let turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
         let clientMessageId = try container.decodeIfPresent(String.self, forKey: .clientMessageId)
         let role = try container.decode(BotChatRole.self, forKey: .role)
@@ -730,6 +735,7 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         let sideChatDeliveryStatus = try container.decodeIfPresent(SideChatDeliveryStatus.self, forKey: .sideChatDeliveryStatus)
         self.init(
             id: id,
+            threadId: threadId,
             turnId: turnId,
             clientMessageId: clientMessageId,
             role: role,

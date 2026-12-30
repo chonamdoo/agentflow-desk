@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
+#[cfg(unix)]
+use af_desk_server::mcp_contract::{
+    MCP_TOOL_MATERIALIZE_SECRET_REF, MCP_TOOL_REQUEST_SECRET, MCP_TOOL_WORK_ITEMS_LIST,
+    MCP_TOOL_WORK_ITEMS_TRANSITION, MCP_TOOL_WORK_ITEMS_UPSERT, SECRET_REQUEST_MCP_SERVER_NAME,
+    SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+};
 use af_desk_server::server::spawn_server;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
@@ -381,6 +387,72 @@ fn build_sanitized_server_env(root: &Path, migrations_dir: &Path) -> BTreeMap<St
 }
 
 #[cfg(unix)]
+fn find_python3() -> PathBuf {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join("python3"))
+        .chain(
+            [
+                "/usr/bin/python3",
+                "/opt/homebrew/bin/python3",
+                "/usr/local/bin/python3",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        )
+        .find(|p| p.is_file())
+        .expect("missing python3")
+}
+
+#[cfg(unix)]
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(unix)]
+fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) {
+    let lower = raw.to_ascii_lowercase();
+    for bad in [
+        "http://",
+        "https://",
+        "bearer",
+        "authorization",
+        "headers",
+        "mcpservers",
+        "{",
+        "}",
+    ] {
+        assert!(!lower.contains(bad), "call log leaked '{bad}'");
+    }
+    let fields: BTreeMap<&str, &str> = raw
+        .lines()
+        .map(|line| line.split_once('=').expect("KEY=VALUE line"))
+        .collect();
+    assert_eq!(fields.get("ACCT"), Some(&acct), "{fields:?}");
+    assert_eq!(fields.get("STRICT_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("MCP_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("SECRET_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("TOKEN_UNIQUE"), Some(&"1"), "{fields:?}");
+    let actual_servers: Vec<&str> = fields
+        .get("MCP_SERVERS")
+        .copied()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(actual_servers, servers, "{fields:?}");
+    let actual_tools: Vec<&str> = fields
+        .get("MCP_TOOLS")
+        .copied()
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(actual_tools, mcp_tools, "{fields:?}");
+}
+
+#[cfg(unix)]
 fn read_call_log(logs_dir: &Path, stderr_path: &Path, call_index: usize, snap: &Value) -> String {
     let path = logs_dir.join(format!("call-{call_index}.txt"));
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -442,6 +514,166 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
     let count_file = root.join("logs/call-count.txt");
     let count_lock = root.join("logs/call-count.lock");
     let logs_dir = root.join("logs");
+    let main_port_file = root.join("main-port.txt");
+    let seen_bearers_file = root.join("logs/seen-bearers.txt");
+    let summarizer = root.join("summarize-mcp.py");
+    let python3 = find_python3();
+    let py = format!(
+        r#"import hashlib, json, os, re, stat, sys, urllib.parse
+port_file, seen_file, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+safe = re.compile(r"^[A-Za-z0-9_-]{{1,64}}$")
+safe_tool = re.compile(r"^mcp__[A-Za-z0-9_-]{{1,64}}$")
+secret_name = {secret_name:?}
+strict_count = 0
+strict_bad = False
+mcp_ok = True
+cfgs = []
+tools = set()
+def add_tools(raw):
+    global mcp_ok
+    if not raw:
+        mcp_ok = False
+        return
+    for item in (p.strip() for p in raw.split(",")):
+        if not item:
+            mcp_ok = False
+        elif item.startswith("mcp__"):
+            if safe_tool.match(item):
+                tools.add(item)
+            else:
+                mcp_ok = False
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        break
+    if a == "--strict-mcp-config":
+        strict_count += 1
+        i += 1
+    elif a.startswith("--strict-mcp-config="):
+        strict_bad = True
+        i += 1
+    elif a == "--mcp-config":
+        i += 1
+        start = i
+        while i < len(args) and not args[i].startswith("-"):
+            cfgs.append(args[i])
+            i += 1
+        if i == start:
+            mcp_ok = False
+    elif a.startswith("--mcp-config="):
+        v = a.split("=", 1)[1]
+        if v:
+            cfgs.append(v)
+        else:
+            mcp_ok = False
+        i += 1
+    elif a in ("--allowedTools", "--allowed-tools"):
+        i += 1
+        start = i
+        while i < len(args) and not args[i].startswith("-"):
+            add_tools(args[i])
+            i += 1
+        if i == start:
+            mcp_ok = False
+    elif a.startswith("--allowedTools=") or a.startswith("--allowed-tools="):
+        add_tools(a.split("=", 1)[1])
+        i += 1
+    else:
+        i += 1
+def no_dup(pairs):
+    global mcp_ok
+    obj = {{}}
+    for k, v in pairs:
+        if k in obj:
+            mcp_ok = False
+        obj[k] = v
+    return obj
+servers = set()
+secret_entry = None
+for p in cfgs:
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode):
+            mcp_ok = False
+            continue
+        with open(p, "r", encoding="utf-8") as fh:
+            doc = json.loads(fh.read(), object_pairs_hook=no_dup)
+    except (OSError, ValueError):
+        mcp_ok = False
+        continue
+    ms = doc.get("mcpServers") if isinstance(doc, dict) else None
+    if not isinstance(ms, dict):
+        mcp_ok = False
+        continue
+    for k, v in ms.items():
+        if not isinstance(k, str) or not safe.match(k) or k in servers:
+            mcp_ok = False
+            continue
+        servers.add(k)
+        if k == secret_name:
+            secret_entry = v
+try:
+    with open(port_file, "r", encoding="utf-8") as fh:
+        main_port = int(fh.read().strip())
+except (OSError, ValueError):
+    main_port = None
+secret_ok = False
+tok = None
+if isinstance(secret_entry, dict) and secret_entry.get("type") == "http":
+    try:
+        u = urllib.parse.urlsplit(secret_entry.get("url", ""))
+        port = u.port
+    except (AttributeError, ValueError):
+        u = None
+        port = None
+    hdrs = secret_entry.get("headers")
+    auth = hdrs.get("Authorization") if isinstance(hdrs, dict) else None
+    if (
+        u
+        and u.scheme == "http"
+        and u.hostname == "127.0.0.1"
+        and port is not None
+        and 1 <= port <= 65535
+        and main_port is not None
+        and port != main_port
+        and u.path == "/mcp"
+        and not u.query
+        and not u.fragment
+        and u.username is None
+        and u.password is None
+        and isinstance(auth, str)
+        and auth.startswith("Bearer ")
+    ):
+        cand = auth[7:]
+        if cand and not any(c.isspace() for c in cand):
+            secret_ok = True
+            tok = cand
+token_unique = False
+if tok is not None:
+    digest = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+    try:
+        seen = set()
+        if os.path.exists(seen_file):
+            with open(seen_file, "r", encoding="utf-8") as fh:
+                seen = set(fh.read().splitlines())
+        if digest not in seen:
+            with open(seen_file, "a", encoding="utf-8") as fh:
+                fh.write(digest + "\n")
+            token_unique = True
+    except OSError:
+        token_unique = False
+print(f"STRICT_OK={{1 if strict_count == 1 and not strict_bad else 0}}")
+print(f"MCP_OK={{1 if mcp_ok else 0}}")
+print(f"MCP_SERVERS={{','.join(sorted(servers))}}")
+print(f"SECRET_OK={{1 if secret_ok else 0}}")
+print(f"TOKEN_UNIQUE={{1 if token_unique else 0}}")
+print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
+"#,
+        secret_name = SECRET_REQUEST_MCP_SERVER_NAME,
+    );
+    fs::write(&summarizer, py).expect("write summarizer");
+    fs::set_permissions(&summarizer, fs::Permissions::from_mode(0o600)).expect("chmod summarizer");
     let fake_claude = bin_dir.join("claude");
     let script = format!(
         "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
@@ -461,46 +693,36 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
              ;;\n\
          esac\n\
          acct=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
-         mcp_seen=0\n\
-         strict_mcp=0\n\
-         mcp_cfg=\"\"\n\
-         prev=\"\"\n\
-         for arg in \"$@\"; do\n\
-           if [ \"$prev\" = \"--mcp-config\" ]; then mcp_cfg=\"$arg\"; fi\n\
-           if [ \"$arg\" = \"--mcp-config\" ]; then mcp_seen=1; fi\n\
-           if [ \"$arg\" = \"--strict-mcp-config\" ]; then strict_mcp=1; fi\n\
-           prev=\"$arg\"\n\
-         done\n\
-         trap 'rmdir \"{lock}\" 2>/dev/null || true' EXIT\n\
-         while ! mkdir \"{lock}\" 2>/dev/null; do\n\
+         trap 'rmdir {lock} 2>/dev/null || true' EXIT\n\
+         while ! mkdir {lock} 2>/dev/null; do\n\
            sleep 0.01\n\
          done\n\
          n=0\n\
-         if [ -f \"{count}\" ]; then\n\
-           n=$(cat \"{count}\")\n\
+         if [ -f {count} ]; then\n\
+           n=$(cat {count})\n\
          fi\n\
          n=$((n + 1))\n\
-         printf '%s' \"$n\" > \"{count}\"\n\
+         printf '%s' \"$n\" > {count}\n\
          {{\n\
            printf 'ACCT=%s\\n' \"$acct\"\n\
-           printf 'MCP_SEEN=%s\\n' \"$mcp_seen\"\n\
-           printf 'STRICT_MCP=%s\\n' \"$strict_mcp\"\n\
-           if [ -n \"$mcp_cfg\" ] && [ -f \"$mcp_cfg\" ]; then\n\
-             printf 'MCP_JSON=%s\\n' \"$(tr '\\n' ' ' < \"$mcp_cfg\")\"\n\
-           fi\n\
-         }} > \"{logs}/call-$n.txt.tmp\"\n\
-         mv \"{logs}/call-$n.txt.tmp\" \"{logs}/call-$n.txt\"\n\
-         rmdir \"{lock}\" 2>/dev/null || true\n\
-         if [ \"$acct\" = \"acc-t1\" ] && [ -f \"{lim}\" ]; then\n\
+           {py_bin} {sum} {port_file} {seen_file} \"$@\"\n\
+         }} > {logs}/call-$n.txt.tmp\n\
+         mv {logs}/call-$n.txt.tmp {logs}/call-$n.txt\n\
+         rmdir {lock} 2>/dev/null || true\n\
+         if [ \"$acct\" = \"acc-t1\" ] && [ -f {lim} ]; then\n\
            printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
            exit 0\n\
          fi\n\
          printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\"\n\
          printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok-%s-%s\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\" \"$acct\" \"$n\"\n",
-        lock = count_lock.display(),
-        count = count_file.display(),
-        logs = logs_dir.display(),
-        lim = limit_flag.display(),
+        lock = sh_quote(&count_lock.to_string_lossy()),
+        count = sh_quote(&count_file.to_string_lossy()),
+        logs = sh_quote(&logs_dir.to_string_lossy()),
+        lim = sh_quote(&limit_flag.to_string_lossy()),
+        py_bin = sh_quote(&python3.to_string_lossy()),
+        sum = sh_quote(&summarizer.to_string_lossy()),
+        port_file = sh_quote(&main_port_file.to_string_lossy()),
+        seen_file = sh_quote(&seen_bearers_file.to_string_lossy()),
     );
     fs::write(&fake_claude, script).expect("write fake claude");
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))
@@ -555,6 +777,7 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         child,
         root: root.clone(),
     };
+    fs::write(&main_port_file, port.to_string()).expect("write main port");
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -635,12 +858,35 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         .expect("think_sid")
         .to_string();
 
+    let secret_tools = [
+        format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_MATERIALIZE_SECRET_REF}"),
+        format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_REQUEST_SECRET}"),
+    ];
+    let secret_tool_refs: Vec<&str> = secret_tools.iter().map(String::as_str).collect();
+    let coding_tools = [
+        secret_tools[0].clone(),
+        secret_tools[1].clone(),
+        format!(
+            "mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__{}",
+            MCP_TOOL_WORK_ITEMS_LIST.replace('.', "_")
+        ),
+        format!(
+            "mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__{}",
+            MCP_TOOL_WORK_ITEMS_TRANSITION.replace('.', "_")
+        ),
+        format!(
+            "mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__{}",
+            MCP_TOOL_WORK_ITEMS_UPSERT.replace('.', "_")
+        ),
+    ];
+    let coding_tool_refs: Vec<&str> = coding_tools.iter().map(String::as_str).collect();
+
     let (st, _) = http_req(
         port,
         token,
         Method::POST,
         &format!("/api/sessions/{think_sid}/messages"),
-        Some(json!({ "text": "Primary think turn must have zero MCP." })),
+        Some(json!({ "text": "Primary think turn must allow only afdesk_secret MCP." })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -655,9 +901,12 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         "{snap_t1}"
     );
     let call1 = read_call_log(&logs_dir, &stderr_path, 1, &snap_t1);
-    assert!(call1.contains("ACCT=acc-t1"), "{call1}");
-    assert!(call1.contains("MCP_SEEN=0"), "{call1}");
-    assert!(call1.contains("STRICT_MCP=1"), "{call1}");
+    assert_call_mcp(
+        &call1,
+        "acc-t1",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
+    );
 
     fs::write(&limit_flag, "1").expect("set limit flag");
     let (st, _) = http_req(
@@ -665,7 +914,7 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         token,
         Method::POST,
         &format!("/api/sessions/{think_sid}/messages"),
-        Some(json!({ "text": "Limit think turn must not auto-rotate and must have zero MCP." })),
+        Some(json!({ "text": "Limit think turn must not auto-rotate and must allow only afdesk_secret MCP." })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -673,9 +922,12 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
     assert_eq!(snap_t2["turns"][1]["status"], "failed", "{snap_t2}");
     assert_eq!(snap_t2["session"]["accountId"], "acc-t1", "{snap_t2}");
     let call2 = read_call_log(&logs_dir, &stderr_path, 2, &snap_t2);
-    assert!(call2.contains("ACCT=acc-t1"), "{call2}");
-    assert!(call2.contains("MCP_SEEN=0"), "{call2}");
-    assert!(call2.contains("STRICT_MCP=1"), "{call2}");
+    assert_call_mcp(
+        &call2,
+        "acc-t1",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
+    );
 
     let (st, sw_out) = http_req(
         port,
@@ -692,7 +944,9 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         token,
         Method::POST,
         &format!("/api/sessions/{think_sid}/messages"),
-        Some(json!({ "text": "Manual switched think turn must also have zero MCP." })),
+        Some(
+            json!({ "text": "Manual switched think turn must also allow only afdesk_secret MCP." }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -708,9 +962,12 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         "{snap_t3}"
     );
     let call3 = read_call_log(&logs_dir, &stderr_path, 3, &snap_t3);
-    assert!(call3.contains("ACCT=acc-t2"), "{call3}");
-    assert!(call3.contains("MCP_SEEN=0"), "{call3}");
-    assert!(call3.contains("STRICT_MCP=1"), "{call3}");
+    assert_call_mcp(
+        &call3,
+        "acc-t2",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
+    );
 
     let (st, proj_created) = http_req(
         port,
@@ -769,8 +1026,20 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         "{snap_code}"
     );
     let call4 = read_call_log(&logs_dir, &stderr_path, 4, &snap_code);
-    assert!(call4.contains("ACCT=acc-c1"), "{call4}");
-    assert!(call4.contains("MCP_SEEN=1"), "{call4}");
-    assert!(call4.contains("STRICT_MCP=1"), "{call4}");
-    assert!(call4.contains("afdesk_qa"), "{call4}");
+    assert_call_mcp(
+        &call4,
+        "acc-c1",
+        &[
+            "afdesk_qa",
+            SECRET_REQUEST_MCP_SERVER_NAME,
+            SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+        ],
+        &coding_tool_refs,
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("read call count")
+            .trim(),
+        "4"
+    );
 }

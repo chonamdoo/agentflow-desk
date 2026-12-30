@@ -1,5 +1,6 @@
 app/apps/web/src/lib/api/index.tsx
 app/apps/web/src/lib/bot-profiles.ts
+experiments/desk-gpui/crates/desk-gpui/src/a2ui_card_view.rs
 experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/backend.rs
 experiments/desk-gpui/crates/desk-gpui/src/cli.rs
@@ -11,6 +12,7 @@ experiments/desk-gpui/crates/desk-gpui/src/gallery/mod.rs
 experiments/desk-gpui/crates/desk-gpui/src/gallery/registry.rs
 experiments/desk-gpui/crates/desk-gpui/src/gallery/selftest.rs
 experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs
+experiments/desk-gpui/crates/desk-gpui/src/inline_report_view.rs
 experiments/desk-gpui/crates/desk-gpui/src/mobile_pairing_view.rs
 experiments/desk-gpui/crates/desk-gpui/src/setup_recovery.rs
 experiments/desk-gpui/crates/desk-gpui/src/studios_think_pane.rs
@@ -24,12 +26,17 @@ server-rs/crates/af-desk-server/src/decision_grounding.rs
 server-rs/crates/af-desk-server/src/direct_api/mod.rs
 server-rs/crates/af-desk-server/src/factory/mod.rs
 server-rs/crates/af-desk-server/src/features/af_cli/conflict_inbox.rs
+server-rs/crates/af-desk-server/src/inline_report_mcp.rs
 server-rs/crates/af-desk-server/src/orchestration/pm_mcp.rs
 server-rs/crates/af-desk-server/src/project_materials.rs
+server-rs/crates/af-desk-server/src/providers/agy.rs
 server-rs/crates/af-desk-server/src/providers/claude.rs
+server-rs/crates/af-desk-server/src/providers/mod.rs
 server-rs/crates/af-desk-server/src/root_instruction_fallback.rs
+server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs
 server-rs/crates/af-desk-server/src/routes_batch3/work_tasks.rs
 server-rs/crates/af-desk-server/src/self_improvement/retro_proposals.rs
+server-rs/crates/af-desk-server/src/server.rs
 server-rs/crates/af-desk-server/src/session_genui.rs
 server-rs/crates/af-desk-server/src/setup_status.rs
 server-rs/crates/af-desk-server/src/workspace_isolation.rs

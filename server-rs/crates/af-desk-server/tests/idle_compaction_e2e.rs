@@ -107,12 +107,24 @@ fn launch(root: &Path, class_b_off: bool) -> (Child, u16) {
     )
     .env("HOME", root.join("home"))
     .env("PATH", "/usr/bin:/bin")
-    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
     .env("AFDESK_TEST_PROVIDER_BIN", root.join("provider.sh"))
-    .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", root.join("models.sh"))
     .env_remove("CLAUDE_CONFIG_DIR")
     .env_remove("AF_B_OFF")
     .env_remove("AFDESK_B_OFF");
+    let disabled_bin = root.join("disabled-discovery-bin");
+    for provider in SupportedProvider::ALL {
+        let key = format!(
+            "AFDESK_TEST_DISCOVERY_BIN_{}",
+            provider.id().to_ascii_uppercase()
+        );
+        let value = if provider == SupportedProvider::Claude {
+            root.join("models.sh")
+        } else {
+            disabled_bin.clone()
+        };
+        cmd.env(key, value);
+    }
     if class_b_off {
         cmd.env("AFDESK_B_OFF", "1");
     }

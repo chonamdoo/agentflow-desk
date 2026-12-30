@@ -1688,19 +1688,23 @@ exit 1\n",
         ),
     );
 
-    let cap_before = snapshot_value(&ProbeCtx::default());
+    let probe_ctx = ProbeCtx::default()
+        .with_live_ios_available(false)
+        .with_live_android_available(false)
+        .with_live_idb_available(false);
+    let cap_before = snapshot_value(&probe_ctx);
 
     let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(2))
         .with_agy_usage_probe(true)
         .with_class_b_off(false);
     let check_in = SupportedProvider::Agy.probe_setup(&env).await;
     assert_eq!(check_in.logged_in, Some(true));
-    let cap_after_in = snapshot_value(&ProbeCtx::default());
+    let cap_after_in = snapshot_value(&probe_ctx);
 
     fs::write(&state_file, "out").expect("state out");
     let check_out = SupportedProvider::Agy.probe_setup(&env).await;
     assert_eq!(check_out.logged_in, Some(false));
-    let cap_after_out = snapshot_value(&ProbeCtx::default());
+    let cap_after_out = snapshot_value(&probe_ctx);
 
     assert_eq!(cap_before, cap_after_in);
     assert_eq!(cap_before, cap_after_out);

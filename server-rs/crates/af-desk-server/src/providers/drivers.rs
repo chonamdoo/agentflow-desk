@@ -436,7 +436,7 @@ impl ProviderCli {
         })
     }
 
-    fn guarded_program(&self, spec: &ProcessSpec) -> Command {
+    fn guarded_program(&self, spec: &ProcessSpec) -> (Command, bool) {
         let mut args = spec.args.clone();
         let mut wrapper = None;
         if let Some(data_dir) = self.sandbox_host.data_dir.as_deref()
@@ -460,6 +460,7 @@ impl ProviderCli {
                 wrapper = dirs.wrapper_command();
             }
         }
+        let wrapped = wrapper.is_some();
         let mut cmd = match wrapper {
             Some((program, wrapper_args)) => {
                 let mut cmd = Command::new(program);
@@ -469,7 +470,7 @@ impl ProviderCli {
             None => Command::new(&self.binary),
         };
         cmd.args(args);
-        cmd
+        (cmd, wrapped)
     }
 
     pub fn without_ci_env(mut self) -> Self {
@@ -500,7 +501,11 @@ impl ProviderCli {
     }
 
     pub(crate) fn command_from_spec(&self, spec: &ProcessSpec) -> Command {
-        let mut cmd = self.guarded_program(spec);
+        self.command_from_spec_with_wrapper(spec).0
+    }
+
+    pub(crate) fn command_from_spec_with_wrapper(&self, spec: &ProcessSpec) -> (Command, bool) {
+        let (mut cmd, wrapped) = self.guarded_program(spec);
         #[cfg(any(test, feature = "test-support"))]
         let strip_prefixes: &[String] = match self.test_exec_env.as_ref() {
             Some(exec_env) => {
@@ -555,7 +560,7 @@ impl ProviderCli {
             cmd.process_group(0);
         }
         cmd.current_dir(&self.cwd);
-        cmd
+        (cmd, wrapped)
     }
 }
 
@@ -993,6 +998,31 @@ where
     .await
 }
 
+fn sandbox_exec_spawn_failure(
+    binary: &Path,
+    status_code: Option<i32>,
+    stdout: &str,
+    stderr_bytes: &[u8],
+) -> Option<CliTurnError> {
+    if status_code != Some(71) || !stdout.is_empty() {
+        return None;
+    }
+    let stderr_text = String::from_utf8_lossy(stderr_bytes);
+    let trimmed = stderr_text
+        .strip_suffix("\r\n")
+        .or_else(|| stderr_text.strip_suffix('\n'))
+        .unwrap_or(&stderr_text);
+    let prefix = format!("sandbox-exec: execvp() of '{}' failed: ", binary.display());
+    let reason = trimmed.strip_prefix(&prefix)?;
+    if reason.is_empty() || reason.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(CliTurnError::new(
+        "cli_spawn_failed",
+        format!("Failed to start {}: {reason}", binary.display()),
+    ))
+}
+
 pub(crate) async fn execute_managed_one_shot_with_evidence_and_approval<F>(
     cli: &ProviderCli,
     spawn: &ProcessSpec,
@@ -1008,7 +1038,7 @@ where
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
     let cli_process_tracker = control.cli_process_tracker.take();
-    let mut cmd = cli.command_from_spec(spawn);
+    let (mut cmd, wrapped_by_sandbox) = cli.command_from_spec_with_wrapper(spawn);
     if let Some(context) = &mut control.tool_approval {
         context.execution_cwd = cmd
             .as_std()
@@ -1170,6 +1200,13 @@ where
             return Err(cli_err);
         }
     };
+
+    if wrapped_by_sandbox
+        && let Some(err) =
+            sandbox_exec_spawn_failure(&cli.binary, status.code(), &stdout, &stderr_bytes)
+    {
+        return Err(err);
+    }
 
     let streamed_files = handles
         .file_sink

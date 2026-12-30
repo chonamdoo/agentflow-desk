@@ -428,6 +428,77 @@ pub struct SessionArtifactRecord {
     pub is_executable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactHtmlPreviewResponse {
+    pub artifact_id: String,
+    pub session_id: String,
+    pub item_id: String,
+    pub title: String,
+    pub raw_source: String,
+    pub html_preview: crate::bot_pages::HtmlResultPreview,
+}
+
+fn is_lower_hex_64(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_turn_result_id(raw: &str) -> bool {
+    raw.strip_prefix("tres-").is_some_and(is_lower_hex_64)
+}
+
+fn is_strict_preview_param(raw: &str) -> bool {
+    !raw.is_empty() && raw.trim() == raw && !raw.contains('\0')
+}
+
+fn normalize_artifact_mime_type(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub fn is_attributed_html_turn_artifact(
+    artifact: &SessionArtifactRecord,
+    session_id: &str,
+    expected_thread_id: Option<&str>,
+) -> bool {
+    if !is_strict_preview_param(session_id) || !is_turn_result_id(&artifact.id) {
+        return false;
+    }
+    if artifact.kind != "file" || artifact.is_executable {
+        return false;
+    }
+    if artifact.session_id.as_deref() != Some(session_id) {
+        return false;
+    }
+    let Some(thread_id) = artifact.thread_id.as_deref() else {
+        return false;
+    };
+    if !is_strict_preview_param(thread_id) {
+        return false;
+    }
+    if let Some(expected) = expected_thread_id
+        && thread_id != expected
+    {
+        return false;
+    }
+    let Some(item_id) = artifact.item_id.as_deref() else {
+        return false;
+    };
+    if !is_strict_preview_param(item_id) {
+        return false;
+    }
+    if normalize_artifact_mime_type(&artifact.media_type) != "text/html" {
+        return false;
+    }
+    artifact.sha256.as_deref().is_some_and(is_lower_hex_64)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionGithubIssueRef {
@@ -1553,11 +1624,53 @@ impl DeskClient {
             .append_pair("origin", "turn");
         let response = self
             .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         decode_json_response(response).await
+    }
+
+    pub async fn get_artifact_html_preview(
+        &self,
+        artifact_id: &str,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<ArtifactHtmlPreviewResponse, DeskError> {
+        if !is_turn_result_id(artifact_id)
+            || !is_strict_preview_param(session_id)
+            || !is_strict_preview_param(item_id)
+        {
+            return Err(DeskError::InvalidConfig(
+                "invalid html preview target".to_owned(),
+            ));
+        }
+        let mut url = self
+            .config()
+            .http_url(&format!("api/artifacts/{artifact_id}"))?;
+        url.query_pairs_mut()
+            .append_pair("view", "html-preview")
+            .append_pair("sessionId", session_id)
+            .append_pair("itemId", item_id);
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let parsed: ArtifactHtmlPreviewResponse = decode_json_response(response).await?;
+        if parsed.artifact_id != artifact_id
+            || parsed.session_id != session_id
+            || parsed.item_id != item_id
+            || parsed.html_preview.schema != crate::bot_pages::HTML_PREVIEW_SCHEMA
+            || parsed.raw_source.contains('\0')
+        {
+            return Err(DeskError::Protocol(
+                "html_preview_identity_mismatch".to_owned(),
+            ));
+        }
+        Ok(parsed)
     }
 
     pub async fn get_session_github(
@@ -6345,5 +6458,126 @@ mod tests {
         assert!(requests[0].starts_with("GET /api/sessions/sess-1/flow "));
         assert!(requests[1].starts_with("GET /api/artifacts?sessionId=sess-1&origin=turn "));
         assert!(requests[2].starts_with("GET /api/sessions/sess-1/github "));
+    }
+
+    #[tokio::test]
+    async fn session_html_preview_fetches_verifies_identity_and_rejects_bad_payloads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let html_id = format!("tres-{}", "a".repeat(64));
+        let ok_body = json!({
+            "artifactId": html_id,
+            "sessionId": "sess-1",
+            "itemId": "item-1",
+            "title": "summary.html",
+            "rawSource": "<h1>요약</h1><script>alert(1)</script>",
+            "htmlPreview": {
+                "schema": crate::bot_pages::HTML_PREVIEW_SCHEMA,
+                "supported": true,
+                "nodes": [{ "kind": "heading", "level": 1, "text": "요약" }],
+                "strippedCount": 1,
+                "truncated": false
+            }
+        });
+        let wrong_item = json!({
+            "artifactId": html_id,
+            "sessionId": "sess-1",
+            "itemId": "item-other",
+            "title": "summary.html",
+            "rawSource": "<p>x</p>",
+            "htmlPreview": {
+                "schema": crate::bot_pages::HTML_PREVIEW_SCHEMA,
+                "supported": true,
+                "nodes": [],
+                "strippedCount": 0
+            }
+        });
+        let wrong_schema = json!({
+            "artifactId": html_id,
+            "sessionId": "sess-1",
+            "itemId": "item-1",
+            "title": "summary.html",
+            "rawSource": "<p>x</p>",
+            "htmlPreview": {
+                "schema": "afdesk.inline-report/1",
+                "supported": true,
+                "nodes": [],
+                "strippedCount": 0
+            }
+        });
+        let responses = vec![
+            ("200 OK", ok_body.to_string()),
+            ("200 OK", wrong_item.to_string()),
+            ("200 OK", wrong_schema.to_string()),
+            (
+                "413 Payload Too Large",
+                json!({ "error": "preview_too_large" }).to_string(),
+            ),
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let config = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(config).unwrap();
+
+        assert!(
+            client
+                .get_artifact_html_preview("att-forged", "sess-1", "item-1")
+                .await
+                .is_err()
+        );
+
+        let preview = client
+            .get_artifact_html_preview(&html_id, "sess-1", "item-1")
+            .await
+            .unwrap();
+        assert_eq!(preview.title, "summary.html");
+        assert_eq!(preview.html_preview.stripped_count, 1);
+
+        assert!(matches!(
+            client
+                .get_artifact_html_preview(&html_id, "sess-1", "item-1")
+                .await,
+            Err(DeskError::Protocol(_))
+        ));
+        assert!(matches!(
+            client
+                .get_artifact_html_preview(&html_id, "sess-1", "item-1")
+                .await,
+            Err(DeskError::Protocol(_))
+        ));
+        assert!(matches!(
+            client
+                .get_artifact_html_preview(&html_id, "sess-1", "item-1")
+                .await,
+            Err(DeskError::HttpStatus { status: 413, .. })
+        ));
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with(&format!(
+            "GET /api/artifacts/{html_id}?view=html-preview&sessionId=sess-1&itemId=item-1 "
+        )));
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store")
+        );
     }
 }

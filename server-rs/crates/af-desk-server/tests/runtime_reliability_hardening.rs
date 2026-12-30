@@ -285,6 +285,7 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     let approved = init_temp_git_repo(&root, "approved-repo");
     let external = init_temp_git_repo(&root, "external-repo");
     let call_log = root.join("calls.log");
+    let calls_dir = root.join("calls");
     let gate_file = root.join("release.gate");
     let cli = root.join("fake-claude");
     write_fake_cli(
@@ -292,14 +293,37 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-             printf 'call\\n' >> \"{}\"\n\
+             call_log=\"{}\"\n\
+             calls_dir=\"{}\"\n\
+             gate_file=\"{}\"\n\
+             /bin/mkdir -p \"$calls_dir\"\n\
+             n=0\n\
+             if [ -f \"$call_log\" ]; then\n\
+               n=$(wc -l < \"$call_log\" | tr -d ' ')\n\
+             fi\n\
+             n=$((n + 1))\n\
+             printf 'call-%s\\n' \"$n\" >> \"$call_log\"\n\
+             has_input_format=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--input-format\" ]; then\n\
+                 has_input_format=1\n\
+                 break\n\
+               fi\n\
+             done\n\
+             if [ \"$has_input_format\" -eq 1 ]; then\n\
+               IFS= read -r payload || payload=''\n\
+             else\n\
+               payload=$(/bin/cat)\n\
+             fi\n\
+             printf '%s' \"$payload\" > \"$calls_dir/$n.txt\"\n\
              i=0\n\
-             while [ ! -f \"{}\" ] && [ \"$i\" -lt 150 ]; do\n\
+             while [ ! -f \"$gate_file\" ] && [ \"$i\" -lt 150 ]; do\n\
                /bin/sleep 0.02\n\
                i=$((i + 1))\n\
              done\n\
-             printf '%s\\n' '{{\"type\":\"result\",\"result\":\"turn done\"}}'\n",
+             printf '{{\"type\":\"result\",\"result\":\"reply-%s\"}}\\n' \"$n\"\n",
             call_log.display(),
+            calls_dir.display(),
             gate_file.display()
         ),
     );
@@ -395,19 +419,48 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
 
     let queue = format!("/api/sessions/{sid}/queue");
     let messages = format!("/api/sessions/{sid}/messages");
-    for body in [
-        json!({"text":"edit this","clientMessageId":"edit-me"}),
-        json!({"text":"edit this","clientMessageId":"edit-me"}),
-        json!({"text":"discard this","clientMessageId":"delete-me"}),
-    ] {
-        let (status, result) = http_req(port, Method::POST, &messages, Some(body)).await;
-        assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(result["status"], "queued");
-    }
+    let (edit_st, edit_first) = http_req(
+        port,
+        Method::POST,
+        &messages,
+        Some(json!({"text":"edit this","clientMessageId":"edit-me"})),
+    )
+    .await;
+    assert_eq!(edit_st, StatusCode::OK, "{edit_first}");
+    assert_eq!(edit_first["status"], "queued");
+    let (edit_dup_st, edit_dup) = http_req(
+        port,
+        Method::POST,
+        &messages,
+        Some(json!({"text":"edit this","clientMessageId":"edit-me"})),
+    )
+    .await;
+    assert_eq!(edit_dup_st, StatusCode::OK, "{edit_dup}");
+    assert_eq!(edit_dup["status"], "queued");
+    assert_eq!(edit_dup["duplicate"], true);
+    assert_eq!(edit_dup["turnId"], edit_first["turnId"]);
+    assert_eq!(edit_dup["itemId"], edit_first["itemId"]);
+    let (del_st, del_first) = http_req(
+        port,
+        Method::POST,
+        &messages,
+        Some(json!({"text":"discard this","clientMessageId":"delete-me"})),
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK, "{del_first}");
+    assert_eq!(del_first["status"], "queued");
     let (status, listed) = http_req(port, Method::GET, &queue, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let rows = listed["messages"].as_array().unwrap();
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    let queued_texts: Vec<&str> = rows
+        .iter()
+        .map(|row| row["input"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        queued_texts,
+        vec!["queued step", "edit this", "discard this"],
+        "{rows:?}"
+    );
     let path = |text: &str| {
         let row = rows
             .iter()
@@ -438,53 +491,119 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     let (removed_status, removed) = http_req(port, Method::DELETE, &delete, None).await;
     assert_eq!(removed_status, StatusCode::OK, "{removed}");
     assert_eq!(removed["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        http_req(port, Method::DELETE, &delete, None).await.0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        http_req(
-            port,
-            Method::POST,
-            &format!("{delete}/send-now"),
-            Some(json!({}))
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
+    let (dup_del_st, dup_del_err) = http_req(port, Method::DELETE, &delete, None).await;
+    assert_eq!(dup_del_st, StatusCode::CONFLICT, "{dup_del_err}");
+    assert_eq!(dup_del_err["error"]["code"], "already_sent");
+    let (del_send_st, del_send_err) = http_req(
+        port,
+        Method::POST,
+        &format!("{delete}/send-now"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(del_send_st, StatusCode::CONFLICT, "{del_send_err}");
+    assert_eq!(del_send_err["error"]["code"], "already_sent");
     let (_, pending) = http_req(port, Method::GET, &queue, None).await;
-    assert!(
-        pending["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["input"]["text"] == "edited text")
-    );
+    let pending_texts: Vec<&str> = pending["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["input"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(pending_texts, vec!["queued step", "edited text"]);
     fs::write(&gate_file, "go").expect("release turn");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (_, snap) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
-        if snap["session"]["status"] == "idle" {
-            break;
+    let snap = loop {
+        let (snap_st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(snap_st, StatusCode::OK, "{snap}");
+        if snap["session"]["status"] == "idle" && server.active_turn_count() == 0 {
+            break snap;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "turn did not finish"
+            "turn did not finish: {snap:#}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let call_count = fs::read_to_string(&call_log)
+    };
+    let call_lines: Vec<String> = fs::read_to_string(&call_log)
         .expect("read call log")
         .lines()
-        .count();
-    assert_eq!(call_count, 2);
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(call_lines, vec!["call-1", "call-2", "call-3"]);
+    let payloads: Vec<String> = (1..=3)
+        .map(|n| fs::read_to_string(calls_dir.join(format!("{n}.txt"))).expect("read payload"))
+        .collect();
+    assert!(payloads[0].contains("first turn"), "{payloads:?}");
+    assert!(payloads[1].contains("queued step"), "{payloads:?}");
+    assert!(payloads[2].contains("edited text"), "{payloads:?}");
+    for payload in &payloads {
+        assert!(!payload.contains("edit this"), "{payloads:?}");
+        assert!(!payload.contains("discard this"), "{payloads:?}");
+    }
+    let items = snap["items"].as_array().expect("items array");
+    let item_text = |turn: &Value, kind: &str, pointer: &str| {
+        items
+            .iter()
+            .find(|row| row["turnId"] == turn["id"] && row["item"]["kind"] == kind)
+            .and_then(|row| row["item"].pointer(pointer))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let turns_summary: Vec<(String, String, String)> = snap["turns"]
+        .as_array()
+        .expect("turns array")
+        .iter()
+        .map(|turn| {
+            (
+                item_text(turn, "user_message", "/input/text"),
+                turn["status"].as_str().unwrap_or_default().to_string(),
+                item_text(turn, "assistant_message", "/text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        turns_summary,
+        vec![
+            (
+                "first turn".to_string(),
+                "completed".to_string(),
+                "reply-1".to_string()
+            ),
+            (
+                "queued step".to_string(),
+                "completed".to_string(),
+                "reply-2".to_string()
+            ),
+            (
+                "edited text".to_string(),
+                "completed".to_string(),
+                "reply-3".to_string()
+            ),
+            ("".to_string(), "interrupted".to_string(), "".to_string()),
+        ]
+    );
     let (_, remaining) = http_req(port, Method::GET, &queue, None).await;
-    assert_eq!(remaining["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(remaining["messages"][0]["id"], q1["message"]["id"]);
+    assert_eq!(remaining["messages"].as_array().unwrap().len(), 0);
     let (late, conflict) = http_req(port, Method::PATCH, &edit, Some(json!({"text":"late"}))).await;
-    assert_eq!(late, StatusCode::CONFLICT);
+    assert_eq!(late, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["error"]["code"], "already_sent");
+    let (late_send_st, late_send_err) = http_req(
+        port,
+        Method::POST,
+        &format!("{delete}/send-now"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(late_send_st, StatusCode::CONFLICT, "{late_send_err}");
+    assert_eq!(late_send_err["error"]["code"], "already_sent");
 
     let db_for_wt = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
         .expect("open server db for worktree fixture");

@@ -24,16 +24,19 @@ function livePollInterval(opts: {
   readonly socketHealthy: boolean;
   readonly active: boolean;
   readonly hidden?: boolean;
+  readonly hostOriginExpired?: boolean;
 }): number | false {
-  if (opts.hidden) return false;
+  if (opts.hidden || opts.hostOriginExpired) return false;
   if (opts.socketHealthy && !opts.active) return false;
   return opts.baseMs;
 }
 
 export function useLivePollResolver(baseMs: number): (active: boolean) => number | false {
   const socketHealthy = useSocketHealthy();
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const hidden = useTabHidden();
-  return (active: boolean) => livePollInterval({ baseMs, socketHealthy, active, hidden });
+  return (active: boolean) =>
+    livePollInterval({ baseMs, socketHealthy, active, hidden, hostOriginExpired });
 }
 
 export function useLivePollInterval(baseMs: number, active: boolean): number | false {

@@ -89,17 +89,7 @@ pub(crate) fn clear_agy_account_state_in(
     account_id: &str,
 ) {
     let trimmed = account_id.trim();
-    let is_single_normal_segment = {
-        let mut comps = Path::new(trimmed).components();
-        matches!(
-            (comps.next(), comps.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        )
-    };
-    let has_isolated_profile_dir = is_single_normal_segment
-        && std::fs::symlink_metadata(data_dir.join("profiles").join(trimmed))
-            .is_ok_and(|meta| meta.file_type().is_dir());
-    if has_isolated_profile_dir {
+    if crate::agy_account::has_isolated_agy_profile_dir(data_dir, trimmed) {
         cache.bump_generation(trimmed);
         return;
     }
@@ -1702,7 +1692,7 @@ pub async fn discover_agy_models_for_isolated_path(
         extra: BTreeMap::new(),
         remove: Vec::new(),
         subscription_only: false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         clear_env: false,
     };
     discover_agy_models_with_options(bin_path, &child_env, extra_env, options).await
@@ -2844,6 +2834,51 @@ done\n"
 
         super::clear_agy_account_state_in(&cache, &data_dir, "..");
         assert_eq!(cache.current_generation(host_key), 4);
+
+        let nested_profile = data_dir.join("profiles/sub/agy-nested");
+        fs::create_dir_all(&nested_profile).unwrap();
+        let before_nested = cache.current_generation(host_key);
+        super::clear_agy_account_state_in(&cache, &data_dir, "sub/agy-nested");
+        assert_eq!(cache.current_generation("sub/agy-nested"), 1);
+        assert_eq!(cache.current_generation(host_key), before_nested + 1);
+
+        for normalized_id in [format!("{id_a}/"), format!("{id_a}/.")] {
+            let before_norm = cache.current_generation(host_key);
+            super::clear_agy_account_state_in(&cache, &data_dir, &normalized_id);
+            assert_eq!(cache.current_generation(&normalized_id), 1);
+            assert_eq!(cache.current_generation(host_key), before_norm + 1);
+        }
+        for invalid_dir in [
+            root.clone(),
+            data_dir.join("profiles/sub/../agy-iso-1"),
+            data_dir.join("profiles/./agy-iso-1"),
+            std::path::PathBuf::from(format!("{}/", profile.display())),
+            std::path::PathBuf::from(format!("{}/.", profile.display())),
+        ] {
+            assert!(!crate::agy_account::is_agy_dir_initialized(
+                &invalid_dir,
+                crate::agy_account::AgyDir::IsolatedProfileDir,
+            ));
+        }
+
+        let file_profile = data_dir.join("profiles/agy-file");
+        fs::write(&file_profile, "").unwrap();
+        let before_file = cache.current_generation(host_key);
+        super::clear_agy_account_state_in(&cache, &data_dir, "agy-file");
+        assert_eq!(cache.current_generation("agy-file"), 1);
+        assert_eq!(cache.current_generation(host_key), before_file + 1);
+
+        let gated_blocker = data_dir.join(crate::agy_account::REVIEW_HOME_DIR);
+        fs::write(&gated_blocker, "").unwrap();
+        let before_gated = cache.current_generation(host_key);
+        assert!(!crate::agy_account::is_agy_dir_initialized(
+            &profile,
+            crate::agy_account::AgyDir::IsolatedProfile,
+        ));
+        super::clear_agy_account_state_in(&cache, &data_dir, &id_a);
+        assert_eq!(cache.current_generation(&id_a), 2);
+        assert_eq!(cache.current_generation(host_key), before_gated);
+        fs::remove_file(&gated_blocker).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

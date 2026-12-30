@@ -1767,13 +1767,25 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
         );
 
         let legacy_art_id = format!("art-legacy-3224-{provider_id}");
-        db.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO artifacts (id, kind, name, media_type, path, size_bytes, session_id, thread_id, item_id, created_at)
-                 VALUES (?1, 'file', 'legacy.txt', 'text/plain', 'artifacts/legacy.txt', 1, ?2, NULL, NULL, '2026-12-01T00:00:00Z')",
-                [&legacy_art_id, &sid],
-            )?;
-            Ok(())
+        let legacy_bytes = format!("legacy attachment content for {provider_id}\n");
+        let legacy_rel_path = format!("chat-attachments/sessions/{sid}/legacy-{provider_id}.txt");
+        let legacy_abs_path = h.data_dir.join(&legacy_rel_path);
+        fs::create_dir_all(legacy_abs_path.parent().expect("legacy parent"))
+            .expect("create legacy attachment dir");
+        fs::write(&legacy_abs_path, legacy_bytes.as_bytes()).expect("write legacy attachment");
+        let legacy_sha256 = sha256_lower_hex(legacy_bytes.as_bytes());
+        db.register_artifact(&af_desk_db::write_sessions::RegisterArtifactParams {
+            id: &legacy_art_id,
+            kind: "file",
+            name: "legacy.txt",
+            media_type: "text/plain",
+            rel_path: &legacy_rel_path,
+            size_bytes: legacy_bytes.len() as i64,
+            sha256: Some(&legacy_sha256),
+            project_id: None,
+            session_id: Some(&sid),
+            thread_id: None,
+            item_id: None,
         })
         .expect("seed legacy artifact");
 
@@ -1832,6 +1844,37 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
             .as_str()
             .expect("followup item id")
             .to_string();
+
+        let (missing_status, missing_resp) = send_req(
+            port,
+            TOKEN,
+            "POST",
+            &format!("/api/sessions/{sid}/queue"),
+            Some(
+                &json!({
+                    "input": {
+                        "text": "missing artifact queue message",
+                        "attachments": [{
+                            "type": "file",
+                            "mediaType": "text/plain",
+                            "name": "missing.txt",
+                            "source": { "type": "artifact", "artifactId": format!("art-missing-4589-{provider_id}") }
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            missing_status,
+            StatusCode::CONFLICT,
+            "{provider_id}: {missing_resp}"
+        );
+        assert_eq!(
+            missing_resp["error"]["code"], "attachment_unavailable",
+            "{provider_id}: {missing_resp}"
+        );
 
         let (status, queued) = send_req(
             port,
@@ -1969,7 +2012,17 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{provider_id}: {patched}");
-        let patched_art_id = patched["input"]["attachments"][3]["source"]["artifactId"]
+        let patched_atts = patched["input"]["attachments"]
+            .as_array()
+            .expect("patched attachments");
+        assert_eq!(patched_atts.len(), 4, "{provider_id}: {patched}");
+        assert!(
+            patched_atts
+                .iter()
+                .all(|att| att["source"]["artifactId"].as_str() != Some(removed_art_id.as_str())),
+            "{provider_id}: removed attachment still queued: {patched}"
+        );
+        let patched_art_id = patched_atts[3]["source"]["artifactId"]
             .as_str()
             .expect("patched artifactId")
             .to_string();
@@ -2041,6 +2094,22 @@ async fn session_artifacts_bind_thread_and_item_without_rewriting_legacy_rows() 
                 rec.item["input"]["text"].as_str() == Some("patched queued artifact message")
             })
             .expect("promoted queued user item");
+        let promoted_art_ids: Vec<&str> = promoted_item.item["input"]["attachments"]
+            .as_array()
+            .expect("promoted attachments")
+            .iter()
+            .filter_map(|att| att["source"]["artifactId"].as_str())
+            .collect();
+        assert_eq!(
+            promoted_art_ids,
+            vec![
+                queued_art_id.as_str(),
+                legacy_art_id.as_str(),
+                initial_art_id.as_str(),
+                patched_art_id.as_str(),
+            ],
+            "{provider_id}: {promoted_item:?}"
+        );
         let promoted_item_id = promoted_item.item["id"].as_str().expect("promoted item id");
         let sent_flag_count: i64 = db
             .with_conn(|conn| {

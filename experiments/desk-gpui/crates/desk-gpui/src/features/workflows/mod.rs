@@ -6,4 +6,3 @@ pub mod review_slots_panel;
 pub(crate) mod workflow_edit;
 pub mod workflow_modal;
 pub mod workflow_progress;
-mod workflow_save;

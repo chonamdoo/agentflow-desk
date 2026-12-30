@@ -163,11 +163,15 @@ pub fn populate_posix_allowlist_bin(bin_dir: &Path) {
     }
 }
 
-struct TempRootGuard(PathBuf);
+struct TempRootGuard {
+    root: PathBuf,
+    data_dir: PathBuf,
+}
 
 impl Drop for TempRootGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        af_desk_server::features::af_cli::cli::set_test_af_exec_env(self.data_dir.clone(), None);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -219,6 +223,17 @@ impl SandboxHarness {
         Self::start_with_mode_and_env(label, HostMode::Normal, &[], attach).await
     }
 
+    pub async fn start_with_attach_and_setup<F>(
+        label: &str,
+        attach: AfAttachConfig,
+        setup: F,
+    ) -> Self
+    where
+        F: FnOnce(&Path, &Path, &Path),
+    {
+        Self::start_with_mode_env_and_setup(label, HostMode::Normal, &[], attach, setup).await
+    }
+
     pub async fn start_with_mode(label: &str, host_mode: HostMode) -> Self {
         Self::start_with_mode_and_env(label, host_mode, &[], AfAttachConfig::default()).await
     }
@@ -242,6 +257,26 @@ impl SandboxHarness {
         extra_parent_env: &[(&str, &str)],
         attach: AfAttachConfig,
     ) -> Self {
+        Self::start_with_mode_env_and_setup(
+            label,
+            host_mode,
+            extra_parent_env,
+            attach,
+            |_, _, _| {},
+        )
+        .await
+    }
+
+    async fn start_with_mode_env_and_setup<F>(
+        label: &str,
+        host_mode: HostMode,
+        extra_parent_env: &[(&str, &str)],
+        attach: AfAttachConfig,
+        setup: F,
+    ) -> Self
+    where
+        F: FnOnce(&Path, &Path, &Path),
+    {
         let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -258,6 +293,10 @@ impl SandboxHarness {
             root.join("bin"),
             root.join("repo"),
         );
+        let root_guard = TempRootGuard {
+            root: root.clone(),
+            data_dir: data_dir.clone(),
+        };
         for dir in [&lock_home, &data_dir, &home_dir, &repo_dir] {
             fs::create_dir_all(dir).expect("create sandbox subdir");
         }
@@ -296,6 +335,7 @@ impl SandboxHarness {
             child_env,
             stripped_env_prefixes,
         };
+        setup(&root, &home_dir, &data_dir);
         let server = launch(&config, &exec_env, attach.clone()).await;
         Self {
             root: root.clone(),
@@ -307,7 +347,7 @@ impl SandboxHarness {
             exec_env,
             attach,
             server: Some(server),
-            _root_guard: TempRootGuard(root),
+            _root_guard: root_guard,
         }
     }
 

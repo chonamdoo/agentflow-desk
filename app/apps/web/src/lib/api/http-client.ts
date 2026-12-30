@@ -256,6 +256,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       useSessionReadStore.getState().clearForAuthLoss();
     } else {
       useTranscriptsStore.getState().clearSubagentControls();
+      if (code === "forbidden_host" && useConnectionStore.getState().hostOriginExpired) {
+        socket?.stop();
+      }
     }
   };
   const http = createFetcher(origin, {
@@ -279,8 +282,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       }
       revokeContinuity();
     },
+    isStopped: () => useConnectionStore.getState().hostOriginExpired,
     checkRevoked: async () => {
-      const locked = () => useConnectionStore.getState().auth === "unauthorized";
+      const locked = () => {
+        const conn = useConnectionStore.getState();
+        return conn.auth === "unauthorized" || conn.hostOriginExpired;
+      };
       if (!locked()) await get("/host/status", HostStatusResponse.parse).catch(() => undefined);
       return locked();
     },

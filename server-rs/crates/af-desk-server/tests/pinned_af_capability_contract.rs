@@ -10,15 +10,17 @@ pub mod sandbox_env;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
-    build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
-    resolve_af_executable_with_env,
+    TestAfExecEnv, build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
+    resolve_af_executable_with_env, set_test_af_exec_env,
 };
 use af_desk_server::features::af_cli::compositions::CUSTOM_WORKFLOW_CAPABILITY;
 use af_desk_server::features::af_cli::review::{
@@ -40,12 +42,121 @@ const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
 
-async fn start_without_background_af(label: &str) -> SandboxHarness {
+const BLOCKED_PROVIDERS: [&str; 5] = ["claude", "codex", "agy", "omp", "pi"];
+
+fn blocked_provider_path(root: &Path) -> PathBuf {
+    let blocked = root.join("blocked-providers");
+    fs::create_dir_all(&blocked).expect("create blocked providers dir");
+    for name in BLOCKED_PROVIDERS {
+        let path = blocked.join(name);
+        if !path.exists() {
+            let script =
+                format!("#!/bin/sh\nprintf 'blocked provider cli: %s\\n' {name} >&2\nexit 97\n");
+            fs::write(&path, script).expect("write blocked provider script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod blocked provider script");
+        }
+    }
+    PathBuf::from(format!("{}:/usr/bin:/bin", blocked.display()))
+}
+
+async fn start_pinned_harness(
+    label: &str,
+    attach: AfAttachConfig,
+) -> (SandboxHarness, PathBuf, String, String) {
+    let resolved = Mutex::new(None);
+    let h =
+        SandboxHarness::start_with_attach_and_setup(label, attach, |root, home_dir, data_dir| {
+            let (af, digest, version) = verified_af(root);
+            let state_root = home_dir.join(".local/state/agent-flow");
+            fs::create_dir_all(&state_root).expect("create isolated state root");
+            let path = blocked_provider_path(root);
+            set_test_af_exec_env(
+                data_dir.to_path_buf(),
+                Some(TestAfExecEnv {
+                    home_dir: home_dir.to_path_buf(),
+                    state_root,
+                    path,
+                    tmp_dir: root.to_path_buf(),
+                }),
+            );
+            fs::write(
+                data_dir.join("tools.lock.json"),
+                json!({
+                    "schema": 1,
+                    "af": { "path": af, "sha256": digest, "version": version }
+                })
+                .to_string(),
+            )
+            .expect("write isolated tools.lock.json");
+            *resolved.lock().expect("resolved lock") = Some((af, digest, version));
+        })
+        .await;
+    let (af, digest, version) = resolved
+        .into_inner()
+        .expect("resolved lock")
+        .expect("verified af");
+    (h, af, digest, version)
+}
+
+async fn start_without_background_af(label: &str) -> (SandboxHarness, PathBuf, String, String) {
     let attach = AfAttachConfig {
         poll_interval: Duration::from_secs(300),
         ..AfAttachConfig::default()
     };
-    SandboxHarness::start_with_attach(label, attach).await
+    start_pinned_harness(label, attach).await
+}
+
+fn normalize_macos_system_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for (link, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            if let Ok(rest) = path.strip_prefix(link) {
+                return Path::new(real).join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn reject_any_symlink_ancestor(path: &Path, expect_dir: bool) {
+    assert!(
+        path.is_absolute(),
+        "path must be absolute: {}",
+        path.display()
+    );
+    let normalized = normalize_macos_system_prefix(path);
+    let mut cur = PathBuf::new();
+    for component in normalized.components() {
+        assert!(
+            !matches!(component, Component::ParentDir),
+            "path must not contain '..': {}",
+            path.display()
+        );
+        cur.push(component);
+        let meta = fs::symlink_metadata(&cur)
+            .unwrap_or_else(|err| panic!("missing {}: {err}", cur.display()));
+        assert!(
+            !meta.file_type().is_symlink(),
+            "path must not traverse a symlink: {}",
+            cur.display()
+        );
+    }
+    let meta = fs::symlink_metadata(&normalized)
+        .unwrap_or_else(|err| panic!("missing {}: {err}", normalized.display()));
+    assert!(
+        if expect_dir {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        },
+        "unexpected file type at {}",
+        normalized.display()
+    );
+}
+
+fn isolated_state_root(h: &SandboxHarness) -> PathBuf {
+    h.home_dir.join(".local/state/agent-flow")
 }
 
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
@@ -59,12 +170,19 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
             .expect("pinned af requires tools.lock.json in the agent-flow state root")
             .into()
         });
+    assert!(
+        state.is_absolute(),
+        "AGENT_FLOW_STATE_ROOT must be absolute: {}",
+        state.display()
+    );
+    reject_any_symlink_ancestor(&state, true);
+    let lock_path = state.join("tools.lock.json");
+    reject_any_symlink_ancestor(&lock_path, false);
     let path = resolve_af_executable_with_env(&state, None, None, None).expect("locked af.path");
-    let lock: Value =
-        serde_json::from_slice(&fs::read(state.join("tools.lock.json")).unwrap()).unwrap();
-    let copy = dir.join("af");
-    fs::copy(path, &copy).expect("copy pinned af");
-    let digest = format!("{:x}", Sha256::digest(fs::read(&copy).unwrap()));
+    reject_any_symlink_ancestor(&path, false);
+    let lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    let bytes = fs::read(&path).expect("read pinned af");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
     assert_eq!(
         lock["af"]["sha256"], digest,
         "tools.lock.json af digest mismatch"
@@ -75,6 +193,9 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     );
     let version = lock["af"]["version"].as_str().expect("locked af.version");
     assert_eq!(version, PINNED_VERSION, "unexpected locked af.version");
+    let copy = dir.join("af");
+    fs::write(&copy, bytes).expect("copy pinned af");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).expect("chmod pinned af");
     (copy, digest, version.to_owned())
 }
 
@@ -82,8 +203,10 @@ fn run(h: &SandboxHarness, program: impl AsRef<OsStr>, args: &[&str], code: i32)
     let output = command_std_without_git_env(program)
         .env_clear()
         .env("HOME", &h.home_dir)
+        .env("XDG_STATE_HOME", h.home_dir.join(".local/state"))
+        .env("AGENT_FLOW_STATE_ROOT", isolated_state_root(h))
         .env("TMPDIR", &h.root)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", blocked_provider_path(&h.root))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -222,8 +345,8 @@ async fn assert_desk_claims(
 
 #[tokio::test]
 async fn installed_kit_matches_desk() {
-    let h = SandboxHarness::start("pinned-kit").await;
-    let (af, digest, version) = verified_af(&h.root);
+    let (h, af, digest, version) =
+        start_pinned_harness("pinned-kit", AfAttachConfig::default()).await;
     run(&h, "git", &["init", "-q"], 0);
     let actual_version = run(&h, &af, &["--version"], 0);
     assert_eq!(actual_version.trim(), format!("af {version}"));
@@ -276,8 +399,7 @@ async fn installed_kit_matches_desk() {
 
 #[tokio::test]
 async fn pinned_cli_advertises_desk_commands_and_flags() {
-    let h = SandboxHarness::start("pinned-help").await;
-    let (af, _, _) = verified_af(&h.root);
+    let (h, af, _, _) = start_pinned_harness("pinned-help", AfAttachConfig::default()).await;
     run(&h, "git", &["init", "-q"], 0);
     let help = run(&h, &af, &["--help"], 0);
     for (command, flags) in [
@@ -466,8 +588,7 @@ async fn pinned_cli_advertises_desk_commands_and_flags() {
 }
 
 async fn registered_project(label: &str) -> (SandboxHarness, String) {
-    let h = start_without_background_af(label).await;
-    let (af, _, _) = verified_af(&h.root);
+    let (h, af, _, _) = start_without_background_af(label).await;
     run(&h, "git", &["init", "-q"], 0);
     let registration: Value =
         serde_json::from_str(&run(&h, &af, &["project", "add", "."], 0)).unwrap();
@@ -479,11 +600,6 @@ async fn registered_project(label: &str) -> (SandboxHarness, String) {
             .unwrap()
             .is_complete()
     );
-    fs::write(
-        h.data_dir.join("tools.lock.json"),
-        json!({"schema":1,"af":{"path":af}}).to_string(),
-    )
-    .unwrap();
     (h, id.to_owned())
 }
 
@@ -551,7 +667,7 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
 #[tokio::test]
 async fn desk_reconcile_matches_aliases_once_and_rejects_duplicate_registered_roots() {
     let (h, id) = registered_project("pinned-reconcile-alias").await;
-    let (af, _, _) = verified_af(&h.root);
+    let af = h.root.join("af");
     let mut board: Value =
         serde_json::from_str(&run(&h, &af, &["status", "--all", "--board"], 0)).unwrap();
     let repo = h.repo_dir.canonicalize().unwrap();
@@ -671,20 +787,9 @@ fn count_af_calls(data_dir: &Path) -> usize {
 
 #[tokio::test]
 async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_computed_inbox() {
-    let h = start_without_background_af("pinned-act-inbox").await;
-    let (af, _, _) = verified_af(&h.root);
+    let (h, _, _, _) = start_without_background_af("pinned-act-inbox").await;
     run(&h, "git", &["init", "-q"], 0);
     let repo_path = h.repo_dir.canonicalize().unwrap();
-    let state_root_dir = h.home_dir.join(".local/state/agent-flow");
-    fs::write(
-        h.data_dir.join("tools.lock.json"),
-        json!({
-            "schema": 1,
-            "af": { "path": af, "stateRoot": state_root_dir }
-        })
-        .to_string(),
-    )
-    .unwrap();
     let (st, added) = h
         .request(
             Method::POST,
@@ -1293,7 +1398,7 @@ fn is_review_or_floor_af_call(call: &Value) -> bool {
 #[tokio::test]
 async fn pinned_kit_refuses_review_policy_writes_as_kit_too_old_without_af_review_set() {
     let (h, id) = registered_project("pinned-review-policy").await;
-    let (af, _, _) = verified_af(&h.root);
+    let af = h.root.join("af");
     run(&h, &af, &["install"], 0);
     let kit: Value =
         serde_json::from_slice(&fs::read(h.repo_dir.join(".git/agent-flow/kit/kit.json")).unwrap())

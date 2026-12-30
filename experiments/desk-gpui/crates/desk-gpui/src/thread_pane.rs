@@ -2660,6 +2660,8 @@ pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub question_dock_focus_handle: FocusHandle,
     pub question_dock_input_focus_handle: FocusHandle,
+    pub session_html_expanded_focus: FocusHandle,
+    pub session_html_expanded_button_focuses: [FocusHandle; 3],
     pub question_dock_composer: ComposerBuffer,
     question_dock_input_focused: bool,
     question_dock_focus_bound: bool,
@@ -2716,6 +2718,10 @@ pub struct ThreadPane {
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
     collapsed_inline_reports: HashSet<String>,
+    pub(crate) session_html: crate::session_html_view::SessionHtmlPreviewState,
+    suppress_session_html_close_enter_repeat: bool,
+    pub on_load_session_html_preview:
+        Option<crate::session_html_view::SessionHtmlPreviewRequestHandler>,
     pub composer: ComposerBuffer,
     pub(crate) inline_composer: crate::composer_ux::ComposerInlineState,
     pub(crate) effort_cycle: crate::composer_ux::EffortCycleState,
@@ -2978,6 +2984,12 @@ impl ThreadPane {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_input_focus_handle = cx.focus_handle().tab_stop(true);
+        let session_html_expanded_focus = cx.focus_handle().tab_stop(true);
+        let session_html_expanded_button_focuses = [
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+        ];
         let secret_requests = {
             let return_focus = focus_handle.clone();
             cx.new(|cx| SecretRequestCard::new(return_focus, cx))
@@ -3019,6 +3031,8 @@ impl ThreadPane {
             focus_handle,
             question_dock_focus_handle,
             question_dock_input_focus_handle,
+            session_html_expanded_focus,
+            session_html_expanded_button_focuses,
             question_dock_composer: ComposerBuffer::new(),
             question_dock_input_focused: false,
             question_dock_focus_bound: false,
@@ -3075,6 +3089,9 @@ impl ThreadPane {
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
             collapsed_inline_reports: HashSet::new(),
+            session_html: crate::session_html_view::SessionHtmlPreviewState::default(),
+            suppress_session_html_close_enter_repeat: false,
+            on_load_session_html_preview: None,
             composer: ComposerBuffer::new(),
             inline_composer: crate::composer_ux::ComposerInlineState::new(),
             effort_cycle: crate::composer_ux::EffortCycleState::new(),
@@ -5608,6 +5625,7 @@ impl ThreadPane {
         self.inbox_notice = None;
         self.cancel_queue_edit();
         self.clear_queue_state();
+        self.wipe_session_html();
     }
 
     pub fn approval_cards(&self) -> Vec<ToolApprovalCard> {
@@ -5897,6 +5915,7 @@ impl ThreadPane {
         self.items.clear();
         self.followup_state.clear();
         self.collapsed_inline_reports.clear();
+        self.wipe_session_html();
         self.list_state.reset(0);
         self.login_again.clear_sessions();
         self.reset_working_tracking();
@@ -5911,6 +5930,7 @@ impl ThreadPane {
         {
             self.suspend_send();
         }
+        self.wipe_session_html_if_connection_scope_changed(Some(server.as_ref()));
         self.send_ready = true;
         if self.outbox.generation != generation {
             self.dictation = None;
@@ -8087,6 +8107,7 @@ impl ThreadPane {
         self.displayed_session_id = None;
         self.items.clear();
         self.collapsed_inline_reports.clear();
+        self.wipe_session_html();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
         self.work_items.clear();
@@ -9067,6 +9088,7 @@ impl ThreadPane {
             self.clear_queue_state();
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
+            self.wipe_session_html();
             self.work_items.clear();
             self.work_items_session_id = None;
             self.reset_work_items_session_ui_state();
@@ -9360,12 +9382,32 @@ impl ThreadPane {
         (self.active_list_state(), self.unread_message_id.as_deref())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn dispatch_key_down_for_test(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_key_down(event, window, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn dispatch_key_up_for_test(&mut self, event: &gpui::KeyUpEvent) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+            self.suppress_session_html_close_enter_repeat = false;
+        }
+        self.effort_cycle.on_key_up(event.keystroke.key.as_str());
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
         if !was_same_session {
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
+            let (_, wiped_items) = self.session_html.wipe_if_session_changed(Some(sid.as_str()));
+            self.invalidate_session_html_rows(&wiped_items);
             self.unread_message_id = None;
             self.rail_highlight_item_id = None;
             self.rail_highlight_task = None;
@@ -9480,10 +9522,332 @@ impl ThreadPane {
             self.list_state.reset(self.visible_item_count());
         }
         self.apply_pending_jump_anchor();
+        self.reconcile_session_html();
     }
 
     pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
         self.item_thread_ids = map;
+        let (reqs, changed_items) = self
+            .session_html
+            .reconcile(&self.items, &self.item_thread_ids);
+        self.invalidate_session_html_rows(&changed_items);
+        self.dispatch_session_html_requests(reqs);
+    }
+
+    pub(crate) fn apply_session_html_artifacts(
+        &mut self,
+        connection_scope: &str,
+        session_id: &str,
+        expected_epoch: u64,
+        list_seq: u64,
+        result: Result<Vec<desk_protocol::SessionArtifactRecord>, Option<u16>>,
+    ) {
+        let (reqs, changed_items) = self.session_html.apply_artifact_list(
+            connection_scope,
+            session_id,
+            expected_epoch,
+            list_seq,
+            result,
+            &self.items,
+            &self.item_thread_ids,
+        );
+        self.invalidate_session_html_rows(&changed_items);
+        self.dispatch_session_html_requests(reqs);
+    }
+
+    pub(crate) fn apply_session_html_preview_result(
+        &mut self,
+        request: &crate::session_html_view::SessionHtmlPreviewRequest,
+        result: Result<desk_protocol::ArtifactHtmlPreviewResponse, Option<u16>>,
+    ) -> bool {
+        let changed_items = self.session_html.apply_preview_result(request, result);
+        if changed_items.is_empty() {
+            return false;
+        }
+        self.invalidate_session_html_rows(&changed_items);
+        true
+    }
+
+    pub(crate) fn wipe_session_html(&mut self) {
+        let changed = self.session_html.wipe();
+        self.invalidate_session_html_rows(&changed);
+    }
+
+    pub(crate) fn wipe_session_html_if_connection_scope_changed(
+        &mut self,
+        next: Option<&str>,
+    ) -> bool {
+        let (changed, items) = self.session_html.wipe_if_connection_scope_changed(next);
+        self.invalidate_session_html_rows(&items);
+        changed
+    }
+
+    fn has_session_html_expanded_focus(&self, window: &Window) -> bool {
+        self.session_html_expanded_focus.is_focused(window)
+            || self
+                .session_html_expanded_button_focuses
+                .iter()
+                .any(|h| h.is_focused(window))
+    }
+
+    fn focused_session_html_expanded_button(&self, window: &Window) -> Option<usize> {
+        self.session_html_expanded_button_focuses
+            .iter()
+            .position(|h| h.is_focused(window))
+    }
+
+    pub(crate) fn reconcile_session_html(&mut self) {
+        let (reqs, changed_items) = self
+            .session_html
+            .reconcile(&self.items, &self.item_thread_ids);
+        self.invalidate_session_html_rows(&changed_items);
+        self.dispatch_session_html_requests(reqs);
+    }
+
+    fn invalidate_session_html_rows(&mut self, item_ids: &[String]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        for item_id in item_ids {
+            let Some(orig_ix) = self.items.iter().position(|it| &it.id == item_id) else {
+                continue;
+            };
+            if self.is_search_filtering() {
+                if let Some(search_ix) = self
+                    .search_match_indices
+                    .iter()
+                    .position(|&ix| ix == orig_ix)
+                    && let Some(search_state) = &self.search_list_state
+                {
+                    let anchor = search_state.logical_scroll_top();
+                    search_state.splice(search_ix..search_ix + 1, 1);
+                    if anchor.item_ix == search_ix {
+                        search_state.scroll_to(anchor);
+                    }
+                }
+            }
+            let visible_ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
+            let scroll_top = self.list_state.logical_scroll_top();
+            self.list_state.splice(visible_ix..visible_ix + 1, 1);
+            if scroll_top.item_ix == visible_ix {
+                self.list_state.scroll_to(scroll_top);
+            }
+        }
+    }
+
+    fn dispatch_session_html_requests(
+        &self,
+        reqs: Vec<crate::session_html_view::SessionHtmlPreviewRequest>,
+    ) {
+        if !reqs.is_empty()
+            && let Some(handler) = self.on_load_session_html_preview.as_ref()
+        {
+            handler(reqs);
+        }
+    }
+
+    fn render_session_html_cards_for_item(
+        &self,
+        item_id: &str,
+        palette: &'static ThemePalette,
+        pane_entity: &Entity<ThreadPane>,
+    ) -> Option<Div> {
+        let ids = self.session_html.card_ids_for_item(item_id);
+        if ids.is_empty() {
+            return None;
+        }
+        let mut group = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
+        for artifact_id in ids {
+            let Some(card) = self.session_html.card(artifact_id) else {
+                continue;
+            };
+            let el = match &card.load_state {
+                crate::session_html_view::SessionHtmlLoadState::Loading => {
+                    crate::session_html_view::render_session_html_status_note(
+                        card.slot_id,
+                        "HTML 결과를 확인하고 있어요…",
+                        None,
+                        palette,
+                    )
+                    .into_any_element()
+                }
+                crate::session_html_view::SessionHtmlLoadState::Failed { status } => {
+                    let retry = (*status != Some(413)).then(|| {
+                        let target = pane_entity.clone();
+                        let aid = artifact_id.clone();
+                        Box::new(move |_: &mut Window, cx: &mut App| {
+                            target.update(cx, |pane, cx| {
+                                if let Some(req) = pane.session_html.retry_card(&aid) {
+                                    let item_id = req.item_id.clone();
+                                    pane.invalidate_session_html_rows(&[item_id]);
+                                    pane.dispatch_session_html_requests(vec![req]);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                            as crate::session_html_view::HtmlCardActionHandler
+                    });
+                    crate::session_html_view::render_session_html_status_note(
+                        card.slot_id,
+                        crate::session_html_view::session_html_error_message(*status),
+                        retry,
+                        palette,
+                    )
+                    .into_any_element()
+                }
+                crate::session_html_view::SessionHtmlLoadState::Ready(preview) => {
+                    let aid_preview = artifact_id.clone();
+                    let aid_raw = artifact_id.clone();
+                    let aid_expand = artifact_id.clone();
+                    let t_preview = pane_entity.clone();
+                    let t_raw = pane_entity.clone();
+                    let t_expand = pane_entity.clone();
+                    crate::session_html_view::render_html_result_card(
+                        crate::session_html_view::HtmlResultCardIds::SessionArtifact(card.slot_id),
+                        &preview.title,
+                        &preview.raw_source,
+                        Some(&preview.html_preview),
+                        card.show_raw,
+                        false,
+                        palette,
+                        crate::session_html_view::HtmlResultCardActions {
+                            button_focuses: None,
+                            on_show_preview: Box::new(move |_, cx| {
+                                t_preview.update(cx, |pane, cx| {
+                                    if pane.session_html.set_show_raw(&aid_preview, false) {
+                                        if let Some(item_id) = pane
+                                            .session_html
+                                            .card(&aid_preview)
+                                            .map(|c| c.item_id.clone())
+                                        {
+                                            pane.invalidate_session_html_rows(&[item_id]);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                            on_show_raw: Box::new(move |_, cx| {
+                                t_raw.update(cx, |pane, cx| {
+                                    if pane.session_html.set_show_raw(&aid_raw, true) {
+                                        if let Some(item_id) = pane
+                                            .session_html
+                                            .card(&aid_raw)
+                                            .map(|c| c.item_id.clone())
+                                        {
+                                            pane.invalidate_session_html_rows(&[item_id]);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                            on_toggle_expand: Box::new(move |window, cx| {
+                                t_expand.update(cx, |pane, cx| {
+                                    if pane.session_html.set_expanded(&aid_expand, true) {
+                                        pane.session_html_expanded_focus.focus(window);
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        },
+                    )
+                    .into_any_element()
+                }
+            };
+            group = group.child(el);
+        }
+        Some(group)
+    }
+
+    fn render_session_html_expanded_overlay(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let (artifact_id, card) = self.session_html.expanded_card()?;
+        let crate::session_html_view::SessionHtmlLoadState::Ready(preview) = &card.load_state
+        else {
+            return None;
+        };
+        let ids = crate::session_html_view::HtmlResultCardIds::SessionArtifact(card.slot_id);
+        let aid_preview = artifact_id.to_owned();
+        let aid_raw = artifact_id.to_owned();
+        let aid_close = artifact_id.to_owned();
+        let e_preview = cx.weak_entity();
+        let e_raw = cx.weak_entity();
+        let e_close = cx.weak_entity();
+        let e_escape = cx.weak_entity();
+        let card_el = crate::session_html_view::render_html_result_card(
+            ids,
+            &preview.title,
+            &preview.raw_source,
+            Some(&preview.html_preview),
+            card.show_raw,
+            true,
+            palette,
+            crate::session_html_view::HtmlResultCardActions {
+                button_focuses: Some(self.session_html_expanded_button_focuses.clone()),
+                on_show_preview: Box::new(move |window, cx| {
+                    let _ = e_preview.update(cx, |pane, cx| {
+                        pane.session_html_expanded_button_focuses[0].focus(window);
+                        if pane.session_html.set_show_raw(&aid_preview, false) {
+                            if let Some(item_id) = pane
+                                .session_html
+                                .card(&aid_preview)
+                                .map(|c| c.item_id.clone())
+                            {
+                                pane.invalidate_session_html_rows(&[item_id]);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_show_raw: Box::new(move |window, cx| {
+                    let _ = e_raw.update(cx, |pane, cx| {
+                        pane.session_html_expanded_button_focuses[1].focus(window);
+                        if pane.session_html.set_show_raw(&aid_raw, true) {
+                            if let Some(item_id) =
+                                pane.session_html.card(&aid_raw).map(|c| c.item_id.clone())
+                            {
+                                pane.invalidate_session_html_rows(&[item_id]);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_expand: Box::new(move |window, cx| {
+                    let _ = e_close.update(cx, |pane, cx| {
+                        if pane.session_html.set_expanded(&aid_close, false) {
+                            pane.focus_handle.focus(window);
+                            cx.notify();
+                        }
+                    });
+                }),
+            },
+        );
+        Some(
+            crate::session_html_view::render_html_result_expanded_overlay(
+                ids,
+                card_el,
+                palette,
+                Some(self.session_html_expanded_focus.clone()),
+                Box::new(move |window, cx| {
+                    let _ = e_escape.update(cx, |pane, cx| {
+                        if pane.session_html.dismiss_expanded_on_escape() {
+                            pane.focus_handle.focus(window);
+                            cx.notify();
+                        }
+                    });
+                }),
+            ),
+        )
     }
 
     pub fn set_rail_meta(
@@ -10098,6 +10462,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if let Some(selected) = self.text_selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             return;
@@ -10129,6 +10496,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -10231,6 +10601,9 @@ impl ThreadPane {
     }
 
     fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -10259,6 +10632,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         self.open_search(window, cx);
     }
 
@@ -10582,6 +10958,84 @@ impl ThreadPane {
         ) {
             cx.stop_propagation();
             return;
+        }
+        if self.session_html.has_expanded() {
+            match crate::session_html_view::expanded_overlay_key_action(
+                event.keystroke.key.as_str(),
+                event.keystroke.modifiers.shift,
+                event.keystroke.modifiers.platform,
+                event.keystroke.modifiers.control,
+            ) {
+                crate::session_html_view::ExpandedOverlayKeyAction::Close => {
+                    if self.session_html.dismiss_expanded_on_escape() {
+                        self.focus_handle.focus(window);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::CycleFocus { reverse } => {
+                    let current = self.focused_session_html_expanded_button(window);
+                    let next =
+                        crate::session_html_view::cycle_expanded_button_index(current, reverse);
+                    self.session_html_expanded_button_focuses[next].focus(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::ActivateFocused => {
+                    if event.is_held {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some((aid, _)) = self.session_html.expanded_card() {
+                        let aid = aid.to_owned();
+                        match self.focused_session_html_expanded_button(window) {
+                            Some(0) => {
+                                if self.session_html.set_show_raw(&aid, false)
+                                    && let Some(item_id) =
+                                        self.session_html.card(&aid).map(|c| c.item_id.clone())
+                                {
+                                    self.invalidate_session_html_rows(&[item_id]);
+                                }
+                            }
+                            Some(1) => {
+                                if self.session_html.set_show_raw(&aid, true)
+                                    && let Some(item_id) =
+                                        self.session_html.card(&aid).map(|c| c.item_id.clone())
+                                {
+                                    self.invalidate_session_html_rows(&[item_id]);
+                                }
+                            }
+                            Some(2) => {
+                                if self.session_html.set_expanded(&aid, false) {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+                                        self.suppress_session_html_close_enter_repeat = true;
+                                    }
+                                    self.focus_handle.focus(window);
+                                }
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::Block => {
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::Pass => {}
+            }
+        }
+        if self.suppress_session_html_close_enter_repeat {
+            let is_enter = matches!(event.keystroke.key.as_str(), "enter" | "return");
+            if is_enter && event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.suppress_session_html_close_enter_repeat = false;
         }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
@@ -11335,6 +11789,9 @@ impl ThreadPane {
     }
 
     fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -11449,6 +11906,13 @@ impl ThreadPane {
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            if !self.has_session_html_expanded_focus(window) {
+                self.session_html_expanded_focus.focus(window);
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.context_menu = None;
         self.work_item_menu = None;
         self.model_picker.close();
@@ -11589,6 +12053,9 @@ impl EntityInputHandler for ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if self.in_work_item_form() {
             if self.can_mutate_work_items() && !self.work_item_create_in_flight {
                 self.active_composer_mut()
@@ -11643,6 +12110,9 @@ impl EntityInputHandler for ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if self.in_work_item_form() {
             if self.can_mutate_work_items() && !self.work_item_create_in_flight {
                 self.active_composer_mut().replace_and_mark_text_in_range(
@@ -13208,8 +13678,17 @@ impl Render for ThreadPane {
             .on_action(cx.listener(Self::on_cut_selection))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_find_in_chat))
+            .on_action(cx.listener(|this, _: &crate::FocusSearch, _, cx| {
+                if this.session_html.has_expanded() {
+                    return;
+                }
+                cx.propagate();
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+                    this.suppress_session_html_close_enter_repeat = false;
+                }
                 this.effort_cycle.on_key_up(event.keystroke.key.as_str());
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -14131,6 +14610,15 @@ impl Render for ThreadPane {
                                         })),
                                     )
                                 });
+                            let html_artifact_cards = (item.role_kind == ThreadRoleKind::Assistant)
+                                .then(|| {
+                                    pane_entity.read(cx).render_session_html_cards_for_item(
+                                        &item.id,
+                                        row_palette,
+                                        &pane_entity,
+                                    )
+                                })
+                                .flatten();
                             let row_el = render_thread_item(
                                 orig_ix,
                                 &item,
@@ -14145,6 +14633,7 @@ impl Render for ThreadPane {
                                 &streaming_md_cache,
                                 evidence_row,
                                 report_group,
+                                html_artifact_cards,
                                 layout_probe.as_ref(),
                                 display_lang,
                                 completion_check_usage.as_ref(),
@@ -16120,6 +16609,12 @@ impl Render for ThreadPane {
             ));
         }
 
+        if let Some(overlay) = self.render_session_html_expanded_overlay(palette, cx) {
+            out = out.child(div().absolute().inset_0().child(overlay));
+        } else if self.has_session_html_expanded_focus(window) {
+            self.focus_handle.focus(window);
+        }
+
         out
     }
 }
@@ -16172,6 +16667,7 @@ fn render_thread_item(
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
     report_group: Option<Div>,
+    html_artifact_cards: Option<Div>,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
     display_lang: crate::ui_components::nara::NaraDisplayLang,
     completion_check_usage: Option<&desk_protocol::SessionCheckUsageSummary>,
@@ -16202,6 +16698,7 @@ fn render_thread_item(
             streaming_md_cache,
             evidence_row,
             report_group,
+            html_artifact_cards,
         ),
         ThreadRoleKind::HookSummary => div().into_any_element(),
         ThreadRoleKind::Tool => render_tool_row(
@@ -16542,6 +17039,7 @@ fn render_assistant_message(
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     evidence_row: Option<Div>,
     report_group: Option<Div>,
+    html_artifact_cards: Option<Div>,
 ) -> AnyElement {
     let is_streaming_item = item.meta.as_deref() == Some("작성 중…");
     let blocks: Arc<Vec<MessageBlock>> = if is_streaming_item {
@@ -17115,6 +17613,9 @@ fn render_assistant_message(
     }
     if let Some(evidence) = evidence_row {
         content = content.child(evidence);
+    }
+    if let Some(html_cards) = html_artifact_cards {
+        content = content.child(html_cards);
     }
 
     let ctx_body = item.body.clone();

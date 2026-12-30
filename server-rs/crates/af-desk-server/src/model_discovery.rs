@@ -283,7 +283,7 @@ pub struct ModelDiscoveryCache {
     home_override: Option<PathBuf>,
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     isolated_bin_dir: Option<PathBuf>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
@@ -325,15 +325,15 @@ impl ModelDiscoveryCache {
             home_override,
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             isolated_bin_dir: None,
             revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_updated: Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
-    fn new_with_isolated_live_enabled(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_isolated_live_enabled(
         data_dir: &Path,
         home_override: PathBuf,
         bin_dir: &Path,
@@ -353,7 +353,7 @@ impl ModelDiscoveryCache {
         if self.live_discovery_disabled.load(Ordering::Relaxed) {
             return true;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.isolated_bin_dir.is_some() {
             return false;
         }
@@ -366,7 +366,7 @@ impl ModelDiscoveryCache {
         home_dir: Option<&Path>,
         env_path: Option<&str>,
     ) -> Option<PathBuf> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
             return resolve_binary_in_dir(provider, bin_dir);
         }
@@ -374,7 +374,7 @@ impl ModelDiscoveryCache {
     }
 
     fn child_discovery_env(&self, home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
             return isolated_child_discovery_env(home_dir, bin_dir);
         }
@@ -389,7 +389,7 @@ impl ModelDiscoveryCache {
         provider: &str,
         account: Option<&Value>,
     ) -> Option<ChildDiscoveryEnv> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
             return isolated_subscription_child_env(data, home, bin_dir, provider, account);
         }
@@ -397,7 +397,7 @@ impl ModelDiscoveryCache {
     }
 
     fn env_agy_home(&self) -> Option<String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.isolated_bin_dir.is_some() {
             return None;
         }
@@ -1145,7 +1145,7 @@ impl ModelDiscoveryCache {
             return None;
         }
         let (home, path) = self.effective_env(data_dir);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
             return provider
                 .probe_quota_isolated(data_dir, &home, bin_dir, account)
@@ -1650,7 +1650,7 @@ pub struct ChildDiscoveryEnv {
     pub(crate) extra: BTreeMap<String, String>,
     pub(crate) remove: Vec<String>,
     pub(crate) subscription_only: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) clear_env: bool,
 }
 
@@ -1675,12 +1675,12 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
         extra: BTreeMap::new(),
         remove: Vec::new(),
         subscription_only: false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         clear_env: false,
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn isolated_child_discovery_env(home_dir: &Path, bin_dir: &Path) -> ChildDiscoveryEnv {
     let user = home_dir
         .file_name()
@@ -1734,7 +1734,7 @@ pub(crate) fn subscription_child_env(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn isolated_subscription_child_env(
     data: &Path,
     home: &Path,
@@ -1750,7 +1750,7 @@ pub(crate) fn isolated_subscription_child_env(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn resolve_binary_in_dir(
     provider: SupportedProvider,
     bin_dir: &Path,
@@ -1778,7 +1778,7 @@ pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<S
 }
 
 pub(crate) fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if env.clear_env {
         cmd.env_clear();
     }

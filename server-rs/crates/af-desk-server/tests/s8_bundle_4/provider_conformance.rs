@@ -1489,18 +1489,8 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
                 missing_snap["items"][1]["item"]["kind"], "error",
                 "{pid} missing item"
             );
-            let expected_missing_code = if cfg!(target_os = "macos")
-                && matches!(
-                    provider.descriptor().login_dir_rule,
-                    af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools
-                        | af_desk_server::providers::login_dirs::LoginDirRule::ArgvWithWrapper(_)
-                ) {
-                "cli_exit_nonzero"
-            } else {
-                "cli_spawn_failed"
-            };
             assert_eq!(
-                missing_snap["items"][1]["item"]["error"]["code"], expected_missing_code,
+                missing_snap["items"][1]["item"]["error"]["code"], "cli_spawn_failed",
                 "{pid} missing error code"
             );
             assert_eq!(srv.active_turn_count(), 0, "{pid} missing active turns");

@@ -518,6 +518,7 @@ async fn supervised_agy_turn_runs_in_server_review_home_and_asks_owner_before_wr
                 format!("read_file({})", data_root.join("vault.enc.json").display()),
                 format!("read_file({})", data_root.join("direct-api-keys.vault").display()),
                 format!("read_file({})", data_root.join("profiles").display()),
+                format!("read_file({})", data_root.join("synthetic-gated").display()),
             ] },
         })
     );

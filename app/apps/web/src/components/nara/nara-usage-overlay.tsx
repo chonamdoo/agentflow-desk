@@ -29,6 +29,8 @@ import {
 import { useClient } from "@/lib/api";
 import { probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
+import { enShell } from "@/lib/i18n/messages/en-shell";
+import { koShell } from "@/lib/i18n/messages/ko-shell";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useCachedProviders } from "@/lib/queries";
@@ -1120,6 +1122,7 @@ export interface NaraUsageOverlayProps {
   activeAccountId?: string | null;
   offline?: boolean;
   connectionLost?: boolean;
+  hostOriginExpired?: boolean;
   hasShellConnectionBanner?: boolean;
   onRetryConnection?: () => void;
   retryingConnection?: boolean;
@@ -1162,6 +1165,7 @@ export function NaraUsageOverlay({
   activeAccountId,
   offline = false,
   connectionLost = false,
+  hostOriginExpired = false,
   hasShellConnectionBanner = false,
   onRetryConnection,
   retryingConnection = false,
@@ -1296,7 +1300,7 @@ export function NaraUsageOverlay({
     return null;
   }, [accountReport.cards, selectedAccountKey, selectedLimitAccount]);
 
-  const disconnected = offline || connectionLost;
+  const disconnected = offline || connectionLost || hostOriginExpired;
   const showConnectionNotice = hasShellConnectionBanner ? false : disconnected;
   const suppressStaleForConnection = disconnected;
   const staleTargets = useMemo(
@@ -2097,22 +2101,27 @@ export function NaraUsageOverlay({
             <div
               role="status"
               data-testid="usage-connection-notice"
+              data-state={hostOriginExpired ? "reauth-required" : undefined}
               className="mb-4 flex items-center gap-2 text-[length:var(--t-2xs)] text-[var(--fg3)]"
             >
               <span className="min-w-0 flex-1">
-                {offline && !retryingConnection
+                {hostOriginExpired
                   ? lang === "ko"
-                    ? lastSyncedAt
-                      ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
-                      : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
-                    : "Offline. Showing the last received values until reconnected."
-                  : lang === "ko"
-                    ? lastSyncedAt
-                      ? `다시 연결하는 중이에요. ${formatShortClock(lastSyncedAt, lang)} 값을 보여 줘요.`
-                      : "다시 연결하는 중이에요. 마지막으로 받은 값을 보여 줘요."
-                    : "Reconnecting. Showing the last received values."}
+                    ? koShell["hostReconnect.expired"]
+                    : enShell["hostReconnect.expired"]
+                  : offline && !retryingConnection
+                    ? lang === "ko"
+                      ? lastSyncedAt
+                        ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
+                        : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
+                      : "Offline. Showing the last received values until reconnected."
+                    : lang === "ko"
+                      ? lastSyncedAt
+                        ? `다시 연결하는 중이에요. ${formatShortClock(lastSyncedAt, lang)} 값을 보여 줘요.`
+                        : "다시 연결하는 중이에요. 마지막으로 받은 값을 보여 줘요."
+                      : "Reconnecting. Showing the last received values."}
               </span>
-              {offline && onRetryConnection && (
+              {offline && !hostOriginExpired && onRetryConnection && (
                 <button
                   type="button"
                   data-testid="usage-connection-retry"
@@ -2223,8 +2232,9 @@ export function NaraUsageOverlayHost() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const offline = useClientDisconnected();
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const connectionLost = useLiveConnectionLost();
-  const disconnected = offline || connectionLost;
+  const disconnected = offline || connectionLost || hostOriginExpired;
   const hostName = useConnectionStore((s) => s.hostResources?.hostName?.trim());
   const providers = useCachedProviders() ?? [];
   const [tab, setTab] = useState<UsageOverlayTab>("limits");
@@ -2350,12 +2360,12 @@ export function NaraUsageOverlayHost() {
   }, [disconnected, reportQuery]);
 
   const handleRetryConnection = useCallback(() => {
-    if (checkingConnection) return;
+    if (checkingConnection || hostOriginExpired) return;
     setCheckingConnection(true);
     void probeHostHealth(client, queryClient).finally(() => {
       setCheckingConnection(false);
     });
-  }, [checkingConnection, client, queryClient]);
+  }, [checkingConnection, client, hostOriginExpired, queryClient]);
 
   const handleRefresh = useCallback(() => {
     if (disconnected) return;
@@ -2454,6 +2464,7 @@ export function NaraUsageOverlayHost() {
       onProviderFilterChange={setProviderFilter}
       offline={offline}
       connectionLost={connectionLost}
+      hostOriginExpired={hostOriginExpired}
       hasShellConnectionBanner={false}
       onRetryConnection={handleRetryConnection}
       retryingConnection={checkingConnection}

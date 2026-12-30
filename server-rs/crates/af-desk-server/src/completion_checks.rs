@@ -2378,7 +2378,6 @@ mod tests {
         use af_desk_db::project_config::ProjectCheckConfig;
         use af_desk_db::write_sessions::TurnOrigin;
         use af_desk_db::{DeskDb, UsageInitiatorKind};
-        use std::process::Command;
 
         let base = std::env::temp_dir().join(format!(
             "af-check-fp-test-{}",
@@ -2387,7 +2386,7 @@ mod tests {
         let repo = base.join("repo");
         std::fs::create_dir_all(repo.join(".agentflow")).expect("mkdir .agentflow");
         let run_git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .args(args)
                 .current_dir(&repo)
                 .env("GIT_AUTHOR_NAME", "t")

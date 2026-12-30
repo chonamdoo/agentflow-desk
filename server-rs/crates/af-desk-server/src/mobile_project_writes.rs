@@ -196,6 +196,36 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
         MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
+        "/api/workers",
+        "/api/workers",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/workers/**",
+        "/api/workers/register",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/cloud-web",
+        "/api/cloud-web",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/cloud-web/**",
+        "/api/cloud-web/register",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/remote-work",
+        "/api/remote-work",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/remote-work/**",
+        "/api/remote-work/leases/sweep",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
         "/api/qa-evidence",
         "/api/qa-evidence",
         MobileWriteScopePolicy::DeniedForMobile,
@@ -304,6 +334,16 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
         "/api/providers/*/history/hide",
         "/api/providers/sample-provider/history/hide",
         MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/providers/runtime-settings",
+        "/api/providers/runtime-settings",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/providers/runtime-settings/**",
+        "/api/providers/runtime-settings/validate",
+        MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
         "/api/providers/**",

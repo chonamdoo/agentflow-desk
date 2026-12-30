@@ -349,6 +349,15 @@ public enum DeskRealtimeFrameParser {
                     hasNonActiveSessionUpdate = true
                     signals.append(.sessionNonActiveTerminal)
                 }
+            case "artifact.created":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["artifact"]?.objectValue?["sessionId"]?.stringValue
+                    ?? obj["sessionId"]?.stringValue
+                guard eventSessionId == sessionId,
+                      cursor.accept(envelope.seq, ephemeral: false) else {
+                    continue
+                }
+                signals.append(.resyncSignal)
             case "session.archived":
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue

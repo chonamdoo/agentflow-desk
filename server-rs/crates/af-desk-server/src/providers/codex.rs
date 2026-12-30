@@ -1512,7 +1512,7 @@ impl QuotaProbe for CodexAdapter {
         probe_codex_quota_with(bin, env).await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn probe_quota_isolated(
         &self,
         data_dir: &Path,

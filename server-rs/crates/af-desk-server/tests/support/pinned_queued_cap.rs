@@ -26,8 +26,9 @@ impl Repo {
         let output = command_std_without_git_env(&self.af)
             .env_clear()
             .env("HOME", &self.h.home_dir)
+            .env("XDG_STATE_HOME", self.h.home_dir.join(".local/state"))
             .env("TMPDIR", &self.h.root)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", blocked_provider_path(&self.h.root))
             .env("AGENT_FLOW_STATE_ROOT", &self.state_root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&self.path)
@@ -97,8 +98,7 @@ impl Repo {
 
 #[tokio::test]
 async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
-    let h = SandboxHarness::start("pinned-queued-cap").await;
-    let (af, _, _) = verified_af(&h.root);
+    let (h, af, _, _) = start_pinned_harness("pinned-queued-cap", AfAttachConfig::default()).await;
     run(&h, "git", &["init", "-q", "-b", "main"], 0);
     run(
         &h,
@@ -116,14 +116,7 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         ],
         0,
     );
-    let state_root = env::var_os("AGENT_FLOW_STATE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| h.home_dir.join(".local/state/agent-flow"));
-    fs::write(
-        h.data_dir.join("tools.lock.json"),
-        json!({"schema": 1, "af": {"path": af, "stateRoot": state_root}}).to_string(),
-    )
-    .unwrap();
+    let state_root = isolated_state_root(&h);
     let path = h.repo_dir.canonicalize().unwrap();
     let repo = Repo {
         h,
@@ -249,4 +242,54 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
     repo.screen_start("lost", "claude").await;
     assert_eq!(repo.recorded("lost").len(), 2);
     assert_ne!(repo.card("lost")["card_state"], "CANCELLED");
+    let board = repo.board();
+    assert_eq!(
+        board["project"]["state_root"],
+        json!(repo.state_root),
+        "queue scenario must use isolated per-test state root"
+    );
+    let calls = read_af_calls(&repo.h.data_dir);
+    assert!(!calls.is_empty(), "expected recorded af calls");
+    let expected_exe = repo.af.display().to_string();
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["exe"] == expected_exe.as_str()),
+        "server executed unexpected af binary: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| {
+            call["argv"]
+                .as_array()
+                .is_some_and(|argv| argv.first().and_then(Value::as_str) == Some("start"))
+        }),
+        "expected at least one af start call: {calls:?}"
+    );
+    let forbidden_root = env::var_os("AGENT_FLOW_STATE_ROOT")
+        .map(PathBuf::from)
+        .map(|p| p.display().to_string());
+    assert!(
+        calls.iter().all(|call| {
+            let Some(argv) = call["argv"].as_array() else {
+                return false;
+            };
+            let has_forbidden_root = forbidden_root.as_deref().is_some_and(|root| {
+                argv.iter()
+                    .filter_map(Value::as_str)
+                    .any(|arg| arg.contains(root))
+            });
+            let is_external_scope_exec = argv.windows(2).any(|w| w[0] == "scope" && w[1] == "exec")
+                && argv
+                    .iter()
+                    .position(|a| a == "--")
+                    .and_then(|idx| argv.get(idx + 1))
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| {
+                        Path::new(cmd).is_absolute() && !Path::new(cmd).starts_with(&repo.h.root)
+                    });
+            !has_forbidden_root && !is_external_scope_exec
+        }),
+        "af argv leaked external state root or provider path: {calls:?}"
+    );
+    repo.h.shutdown().await;
 }

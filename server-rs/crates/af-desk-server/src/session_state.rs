@@ -40,6 +40,20 @@ pub type WorkTasksViewFuture<'a> = std::pin::Pin<
 pub type WorkDigestFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
 
+pub type SideChatDeliverFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<serde_json::Value, (String, String)>> + Send + 'a>,
+>;
+
+pub type SideChatParentDeliverer = for<'a> fn(
+    &'a Arc<DeskDb>,
+    &'a Arc<SessionRuntimeState>,
+    &'a Arc<crate::event_hub::Batch4State>,
+    &'a Path,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+) -> SideChatDeliverFuture<'a>;
+
 pub trait WorkTasksHost: Send + Sync {
     fn nudge(&self);
     fn load_session_view<'a>(
@@ -77,6 +91,7 @@ pub struct SessionRuntimeState {
     pub report_mcp_host: Option<Arc<dyn ReportServerStarter>>,
     pub server_token: Option<String>,
     pub pm_turn_starter: std::sync::OnceLock<crate::session_runner::PmTurnStarter>,
+    pub side_chat_parent_deliverer: std::sync::OnceLock<SideChatParentDeliverer>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
     pub secret_requests: Arc<crate::secret_requests::SecretRequestBroker>,
@@ -114,6 +129,7 @@ impl SessionRuntimeState {
             report_mcp_host: None,
             server_token: None,
             pm_turn_starter: Default::default(),
+            side_chat_parent_deliverer: Default::default(),
             local_mcp_endpoint: Mutex::default(),
             tool_approvals: Arc::default(),
             secret_requests: Arc::default(),

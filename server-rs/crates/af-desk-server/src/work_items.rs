@@ -226,6 +226,11 @@ pub async fn test_prepare_session_work_items_mcp(
     .await
 }
 
+fn supports_scoped_session_mcp(provider: SupportedProvider) -> bool {
+    provider.skill_transport() != SkillTransport::Host
+        && provider.todo_tracking_capability().scoped_mcp
+}
+
 /// Issues a per-turn session-scoped MCP token and provider attachment when the host `/mcp` listener is active.
 pub(crate) async fn maybe_prepare_session_work_items_mcp(
     db: &Arc<DeskDb>,
@@ -236,6 +241,9 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     provider: SupportedProvider,
     scope: SessionMcpScope,
 ) -> Option<ActiveSessionWorkItemsMcp> {
+    if !supports_scoped_session_mcp(provider) {
+        return None;
+    }
     let sid = session_id.trim().to_string();
     if sid.is_empty() {
         return None;
@@ -3171,7 +3179,17 @@ mod tests {
             r#"{"providers":{"agyReadOnlySandbox":true}}"#,
         )
         .expect("write settings");
+        let total_token_count = || -> i64 {
+            db.with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM mcp_tokens", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })
+            .expect("count mcp_tokens")
+        };
+        let mut supported_count = 0usize;
+        let mut unsupported_count = 0usize;
         for provider in SupportedProvider::ALL {
+            let tokens_before = total_token_count();
             let active = super::maybe_prepare_session_work_items_mcp(
                 &db,
                 &dir,
@@ -3181,24 +3199,54 @@ mod tests {
                 provider,
                 super::SessionMcpScope::SideChatDeliver,
             )
-            .await
-            .expect("side chat active mcp");
-            assert_ne!(
-                active.attachment.url, desk_url,
-                "side chat MCP must use dedicated ephemeral loopback port, not main desk port"
-            );
-            assert_eq!(
-                active.attachment.server_name,
-                super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
-            );
-            assert_eq!(
-                active.attachment.token_env_var,
-                super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR
-            );
-            assert_eq!(
-                active.attachment.allowed_tool_names,
-                vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
-            );
+            .await;
+            let supports_scoped_mcp = super::supports_scoped_session_mcp(provider);
+            let attachment = if supports_scoped_mcp {
+                supported_count += 1;
+                let active = active.expect("side chat active mcp");
+                assert_ne!(
+                    active.attachment.url, desk_url,
+                    "side chat MCP must use dedicated ephemeral loopback port, not main desk port"
+                );
+                assert_eq!(
+                    active.attachment.server_name,
+                    super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+                );
+                assert_eq!(
+                    active.attachment.token_env_var,
+                    super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR
+                );
+                assert_eq!(
+                    active.attachment.allowed_tool_names,
+                    vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
+                );
+                (active.attachment.clone(), Some(active))
+            } else {
+                unsupported_count += 1;
+                assert!(
+                    active.is_none(),
+                    "provider {} without scoped MCP transport must not prepare side chat MCP",
+                    provider.id()
+                );
+                assert_eq!(
+                    total_token_count(),
+                    tokens_before,
+                    "provider {} without scoped MCP transport must not issue MCP token",
+                    provider.id()
+                );
+                (
+                    crate::providers::SessionWorkItemsMcpAttachment {
+                        url: "http://127.0.0.1:1/mcp".to_string(),
+                        token: "sentinel-side-chat-token-never-expose".to_string(),
+                        server_name: super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME.to_string(),
+                        token_env_var: super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR.to_string(),
+                        allowed_tool_names: vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()],
+                        mcp_config_path: None,
+                    },
+                    None,
+                )
+            };
+            let (probe_attachment, active_guard) = attachment;
             let req = TurnRequest {
                 prompt: "deliver approval",
                 resume_token: None,
@@ -3212,7 +3260,7 @@ mod tests {
                 account_env: &account_env,
                 routing: None,
                 readonly_mcp: None,
-                session_work_items_mcp: Some(active.attachment.clone()),
+                session_work_items_mcp: Some(probe_attachment.clone()),
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
@@ -3234,37 +3282,107 @@ mod tests {
                 TurnTransport::OneShotCli { spawn, .. } => {
                     let debug = format!("{spawn:?}");
                     assert!(
-                        !debug.contains(&active.attachment.token),
+                        !debug.contains(&probe_attachment.token),
                         "token must be redacted"
                     );
+                    assert!(
+                        !spawn
+                            .input
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains(&probe_attachment.token),
+                        "provider {} stdin must not expose side chat MCP token",
+                        provider.id()
+                    );
                     let joined = spawn.args.join(" ");
-                    assert!(
-                        joined.contains(super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME),
-                        "provider {} args missing side chat MCP: {joined}",
-                        provider.id()
-                    );
-                    assert!(
-                        joined.contains(super::MCP_TOOL_DELIVER_TO_PARENT),
-                        "provider {} args missing deliver_to_parent: {joined}",
-                        provider.id()
-                    );
+                    if supports_scoped_mcp {
+                        assert!(
+                            joined.contains(super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME),
+                            "provider {} args missing side chat MCP: {joined}",
+                            provider.id()
+                        );
+                        assert!(
+                            joined.contains(super::MCP_TOOL_DELIVER_TO_PARENT),
+                            "provider {} args missing deliver_to_parent: {joined}",
+                            provider.id()
+                        );
+                    } else {
+                        assert!(
+                            !spawn
+                                .env
+                                .contains_key(super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR)
+                                && !spawn
+                                    .env
+                                    .values()
+                                    .any(|v| v.contains(&probe_attachment.token)),
+                            "provider {} env must not expose side chat MCP token",
+                            provider.id()
+                        );
+                        assert!(
+                            !joined.contains(&probe_attachment.token),
+                            "provider {} args must not expose side chat MCP token",
+                            provider.id()
+                        );
+                        assert!(
+                            !joined.contains(super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME),
+                            "provider {} without scoped MCP transport must not inject side chat MCP: {joined}",
+                            provider.id()
+                        );
+                        assert!(
+                            !joined.contains(super::MCP_TOOL_DELIVER_TO_PARENT),
+                            "provider {} without scoped MCP transport must not inject deliver_to_parent: {joined}",
+                            provider.id()
+                        );
+                    }
                 }
-                TurnTransport::AcpSession { plan, .. } => {
-                    let attached = plan
-                        .session_work_items_mcp
-                        .expect("ACP plan must carry side chat MCP");
-                    assert_eq!(
-                        attached.server_name,
-                        super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
-                    );
-                    assert_eq!(
-                        attached.allowed_tool_names,
-                        vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
-                    );
+                TurnTransport::AcpSession { spawn, plan } => {
+                    if supports_scoped_mcp {
+                        let attached = plan
+                            .session_work_items_mcp
+                            .expect("ACP plan must carry side chat MCP");
+                        assert_eq!(
+                            attached.server_name,
+                            super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+                        );
+                        assert_eq!(
+                            attached.allowed_tool_names,
+                            vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
+                        );
+                    } else {
+                        assert!(
+                            plan.session_work_items_mcp.is_none(),
+                            "provider {} without scoped MCP transport must not carry side chat MCP",
+                            provider.id()
+                        );
+                        let debug = format!("{spawn:?}");
+                        assert!(
+                            !debug.contains(&probe_attachment.token),
+                            "provider {} debug must not expose token",
+                            provider.id()
+                        );
+                        assert!(
+                            !spawn
+                                .env
+                                .contains_key(super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR)
+                                && !spawn
+                                    .env
+                                    .values()
+                                    .any(|v| v.contains(&probe_attachment.token)),
+                            "provider {} env must not expose side chat MCP token",
+                            provider.id()
+                        );
+                    }
                 }
             }
-            active.close().await;
+            if let Some(active) = active_guard {
+                active.close().await;
+            }
         }
+        assert!(supported_count > 0);
+        assert_eq!(
+            supported_count + unsupported_count,
+            SupportedProvider::ALL.len()
+        );
 
         let tmp_dir = dir.join("tmp");
         std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");

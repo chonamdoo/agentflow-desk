@@ -1756,8 +1756,8 @@ fn render_handoff_summary_block_with_focus_preserves_bare_and_sanitizes_focus() 
     assert_eq!(injected.lines().count(), 2, "{injected}");
 
     let fake_secret = format!(
-        "keep {}{}{} safe",
-        "sk-", "ant-api03-", "abcdefghijklmnopqrstuvwxyz0123456789"
+        "keep {}api03-abcdefghijklmnopqrstuvwxyz0123456789 safe",
+        af_redact::ANTHROPIC_KEY_PREFIX
     );
     let with_secret = super::render_handoff_summary_block_with_focus(&[], "", Some(&fake_secret));
     assert!(inspect_text_clean(&with_secret).is_ok(), "{with_secret}");

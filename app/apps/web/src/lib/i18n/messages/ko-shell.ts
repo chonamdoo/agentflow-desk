@@ -415,7 +415,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.unavailable.nonLoopback":
     "원격 작업 제어(/api/remote-work/*)는 정본 호스트 loopback에서만 허용돼요.",
   "executionComputer.unavailable.disabled":
-    "서버에서 암호화 원격 진입이 비활성 상태예요 (encrypted_remote_disabled).",
+    "서버에서 암호화 원격 진입이 비활성 상태예요 (capability_unavailable · remote.encrypted).",
   "executionComputer.unavailable.notMounted":
     "현재 서버에는 /api/remote-work/* 경로가 아직 연결되지 않았어요.",
   "executionComputer.unavailable.unauthorized":

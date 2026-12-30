@@ -31,16 +31,22 @@ export interface RemoteWorkApi {
   sweepExpiredLeases(): Promise<RemoteWorkSweepResponse>;
 }
 
+const REMOTE_ENCRYPTED_CAPABILITY_ID = "remote.encrypted";
+
 export function classifyRemoteWorkUnavailableError(error: unknown): RemoteWorkUnavailableKind {
   if (error instanceof ApiRequestError) {
     if (error.status === 0 || error.code === "network") {
       return "network_error";
     }
-    if (
-      error.code === "encrypted_remote_disabled" ||
-      error.code === "capability_unavailable" ||
-      error.status === 503
-    ) {
+    if (error.code === "encrypted_remote_disabled") {
+      return "disabled";
+    }
+    if (error.code === "capability_unavailable") {
+      return !error.capability || error.capability === REMOTE_ENCRYPTED_CAPABILITY_ID
+        ? "disabled"
+        : "request_error";
+    }
+    if (error.status === 503) {
       return "disabled";
     }
     if (error.status === 404) {
@@ -104,8 +110,12 @@ export function httpRemoteWorkApi(http: Fetcher): RemoteWorkApi {
 function disabledError(): ApiRequestError {
   return new ApiRequestError(
     503,
-    "encrypted_remote_disabled",
+    "capability_unavailable",
     "Encrypted remote ingress is disabled.",
+    {
+      capability: REMOTE_ENCRYPTED_CAPABILITY_ID,
+      capabilityReason: "disabled",
+    },
   );
 }
 

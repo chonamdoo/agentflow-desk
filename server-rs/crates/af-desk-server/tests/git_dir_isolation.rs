@@ -641,13 +641,33 @@ fn source_scan_forbids_raw_git_command_outside_git_env_helper() {
     );
 }
 
-#[test]
-fn source_scan_forbids_unstripped_server_binary_spawn_in_tests() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    collect_rs_files(&manifest_dir.join("tests"), &mut files);
-    files.sort();
+fn push_pattern_violations(
+    violations: &mut Vec<String>,
+    rel: &str,
+    text: &str,
+    compact: &str,
+    pattern: &str,
+    label: &str,
+) {
+    if !compact.contains(pattern) {
+        return;
+    }
+    let mut matched_lines = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if strip_whitespace(line).contains(pattern) {
+            matched_lines.push(idx + 1);
+        }
+    }
+    if matched_lines.is_empty() {
+        violations.push(format!("{rel}: {label}"));
+    } else {
+        for line_no in matched_lines {
+            violations.push(format!("{rel}:{line_no}: {label}"));
+        }
+    }
+}
 
+fn find_unstripped_server_binary_spawns(rel: &str, text: &str) -> Vec<String> {
     let direct_server_spawn = concat!(
         "Command::new(",
         "env!(\"CARGO_BIN_EXE_af-desk-server\")",
@@ -655,12 +675,85 @@ fn source_scan_forbids_unstripped_server_binary_spawn_in_tests() {
     );
     let indirect_spawns = [
         concat!("Command::new(", "bin", ")"),
+        concat!("Command::new(", "&bin", ")"),
         concat!("Command::new(", "bin_path", ")"),
         concat!("Command::new(", "server_bin", ")"),
+        concat!("Command::new(", "&server_bin", ")"),
+        concat!("Command::new(", "server_bin()", ")"),
+        concat!("Command::new(", "&server_bin()", ")"),
         concat!("Command::new(", "&bundled_server", ")"),
     ];
     let mut violations = Vec::new();
+    let compact = strip_whitespace(text);
+    push_pattern_violations(
+        &mut violations,
+        rel,
+        text,
+        &compact,
+        direct_server_spawn,
+        "unstripped af-desk-server binary spawn",
+    );
+    let spawns_server =
+        text.contains("CARGO_BIN_EXE_af-desk-server") || text.contains("resolve_server_binary");
+    if spawns_server {
+        for pattern in indirect_spawns {
+            let label = format!("unstripped server spawn ({pattern})");
+            push_pattern_violations(&mut violations, rel, text, &compact, pattern, &label);
+        }
+    }
+    violations
+}
 
+#[test]
+fn server_binary_spawn_scan_catches_ref_and_call_variants_only() {
+    let cmd_ctor = "Command::new";
+    let marker = "env!(\"CARGO_BIN_EXE_af-desk-server\")";
+    for arg in ["&bin", "server_bin()", "&server_bin", "&server_bin()"] {
+        let src = format!("let bin = {marker};\nlet _ = {cmd_ctor}({arg});\n");
+        let found = find_unstripped_server_binary_spawns("sample.rs", &src);
+        assert!(
+            found
+                .iter()
+                .any(|v| v.contains("sample.rs:2:") && v.contains(arg)),
+            "expected violation for {arg}, got {found:?}"
+        );
+    }
+
+    let multiline = format!("let bin = {marker};\nlet _ = {cmd_ctor}(\n    &bin\n);\n");
+    let multiline_found = find_unstripped_server_binary_spawns("multi.rs", &multiline);
+    assert_eq!(multiline_found.len(), 1, "{multiline_found:?}");
+
+    let unrelated_file = format!(
+        "let bin = env!(\"CARGO_BIN_EXE_af-desk-host\");\nlet _ = {cmd_ctor}(&bin);\nlet _ = {cmd_ctor}(server_bin());\n"
+    );
+    assert!(
+        find_unstripped_server_binary_spawns("unrelated.rs", &unrelated_file).is_empty(),
+        "non-server tests must remain allowed"
+    );
+
+    let unrelated_cmds = format!(
+        "let _ = {marker};\n\
+         let _ = {cmd_ctor}(&bin_dir);\n\
+         let _ = {cmd_ctor}(&cli_bin);\n\
+         let _ = {cmd_ctor}(\"/bin/ps\");\n\
+         let _ = {cmd_ctor}(server_bin_helper());\n\
+         let _ = af_desk_server::git_env::command_std_without_git_env(&bin);\n\
+         let _ = af_desk_server::git_env::command_tokio_without_git_env(server_bin());\n"
+    );
+    assert!(
+        find_unstripped_server_binary_spawns("safe.rs", &unrelated_cmds).is_empty(),
+        "unrelated and git_env-wrapped commands must remain allowed"
+    );
+}
+
+#[test]
+fn source_scan_forbids_unstripped_server_binary_spawn_in_tests() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_dir.join("tests"), &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
     for file in &files {
         let rel = file
             .strip_prefix(&manifest_dir)
@@ -668,33 +761,7 @@ fn source_scan_forbids_unstripped_server_binary_spawn_in_tests() {
             .display()
             .to_string();
         let text = fs::read_to_string(file).expect("read test source");
-        let compact = strip_whitespace(&text);
-        if compact.contains(direct_server_spawn) {
-            for (idx, line) in text.lines().enumerate() {
-                if strip_whitespace(line).contains(direct_server_spawn) {
-                    violations.push(format!(
-                        "{rel}:{}: unstripped af-desk-server binary spawn",
-                        idx + 1
-                    ));
-                }
-            }
-        }
-        let spawns_server =
-            text.contains("CARGO_BIN_EXE_af-desk-server") || text.contains("resolve_server_binary");
-        if spawns_server {
-            for pattern in indirect_spawns {
-                if compact.contains(pattern) {
-                    for (idx, line) in text.lines().enumerate() {
-                        if strip_whitespace(line).contains(pattern) {
-                            violations.push(format!(
-                                "{rel}:{}: unstripped server spawn ({pattern})",
-                                idx + 1
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        violations.extend(find_unstripped_server_binary_spawns(&rel, &text));
     }
 
     assert!(

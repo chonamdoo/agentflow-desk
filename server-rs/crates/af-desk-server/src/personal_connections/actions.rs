@@ -42,7 +42,7 @@ pub(crate) enum ActionRoute<'a> {
 
 pub(crate) fn parse_action_route<'a>(method: &Method, path: &'a str) -> Option<ActionRoute<'a>> {
     if path == ACTIONS_ROOT {
-        return (*method == Method::GET).then_some(ActionRoute::List);
+        return matches!(*method, Method::GET | Method::HEAD).then_some(ActionRoute::List);
     }
     let rest = path.strip_prefix("/api/personal-connections/actions/")?;
     if rest == "propose" {
@@ -58,7 +58,7 @@ pub(crate) fn parse_action_route<'a>(method: &Method, path: &'a str) -> Option<A
             (&Method::POST, "reject") => Some(ActionRoute::Reject(id)),
             (&Method::POST, "execute") => Some(ActionRoute::Execute(id)),
             (&Method::POST, "reconcile") => Some(ActionRoute::Reconcile(id)),
-            (&Method::GET, "audit") => Some(ActionRoute::Audit(id)),
+            (&Method::GET | &Method::HEAD, "audit") => Some(ActionRoute::Audit(id)),
             _ => None,
         };
     }
@@ -66,7 +66,7 @@ pub(crate) fn parse_action_route<'a>(method: &Method, path: &'a str) -> Option<A
         return None;
     }
     match *method {
-        Method::GET => Some(ActionRoute::Get(rest)),
+        Method::GET | Method::HEAD => Some(ActionRoute::Get(rest)),
         Method::PUT => Some(ActionRoute::Edit(rest)),
         _ => None,
     }

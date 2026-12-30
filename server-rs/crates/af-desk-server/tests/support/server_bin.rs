@@ -137,7 +137,7 @@ impl Drop for ScratchDir {
 }
 
 fn git_command(repo_root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = af_desk_server::git_env::git_std_command();
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(|n| n.starts_with("GIT_")) {
             cmd.env_remove(name);

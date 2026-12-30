@@ -555,6 +555,11 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: live_remote_control_state,
     },
+    Row {
+        capability: Capability::RemoteEncrypted,
+        routes: &[],
+        state: disabled,
+    },
 ];
 
 fn direct_api_state(

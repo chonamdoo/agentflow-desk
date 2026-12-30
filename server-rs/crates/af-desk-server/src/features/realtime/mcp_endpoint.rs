@@ -1980,17 +1980,24 @@ async fn handle_tool_call(
                         );
                     }
                 };
-                let res =
-                    crate::routes_batch3::sessions_inbox_orch::deliver_side_chat_message_to_parent(
-                        ctx.db,
-                        ctx.batch3,
-                        ctx.realtime,
-                        data_dir,
-                        session_id,
-                        message,
-                        idempotency_key,
-                    )
-                    .await;
+                let res = match ctx.batch3.session.side_chat_parent_deliverer.get() {
+                    Some(deliver) => {
+                        deliver(
+                            ctx.db,
+                            &ctx.batch3.session,
+                            ctx.realtime,
+                            data_dir,
+                            session_id,
+                            message,
+                            idempotency_key,
+                        )
+                        .await
+                    }
+                    None => Err((
+                        "server_unavailable".to_string(),
+                        "Side chat delivery is unavailable".to_string(),
+                    )),
+                };
                 let tool_result = match res {
                     Ok(data) => crate::mcp_contract::ok_tool_call_result(
                         crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,

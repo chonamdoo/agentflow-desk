@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -191,8 +192,37 @@ impl DerivedHarness {
             .to_string()
     }
 
+    async fn create_repo_project(&self, name: &str) -> (PathBuf, String) {
+        let repo_dir = self.root.join("repos").join(name);
+        init_git_repo(&repo_dir);
+        let (status, project) = self
+            .call(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": name, "path": repo_dir })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{project}");
+        let project_id = project["project"]["id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+        (repo_dir, project_id)
+    }
+
     async fn start_chat(&self, project_id: &str, provider: &str, autonomy: &str) -> String {
-        self.start_chat_as(TEST_TOKEN, project_id, provider, autonomy)
+        self.start_chat_in(project_id, &self.repo_dir, provider, autonomy)
+            .await
+    }
+
+    async fn start_chat_in(
+        &self,
+        project_id: &str,
+        cwd: &Path,
+        provider: &str,
+        autonomy: &str,
+    ) -> String {
+        self.start_chat_as_in(TEST_TOKEN, project_id, cwd, provider, autonomy)
             .await
     }
 
@@ -200,6 +230,18 @@ impl DerivedHarness {
         &self,
         token: &str,
         project_id: &str,
+        provider: &str,
+        autonomy: &str,
+    ) -> String {
+        self.start_chat_as_in(token, project_id, &self.repo_dir, provider, autonomy)
+            .await
+    }
+
+    async fn start_chat_as_in(
+        &self,
+        token: &str,
+        project_id: &str,
+        cwd: &Path,
         provider: &str,
         autonomy: &str,
     ) -> String {
@@ -213,7 +255,7 @@ impl DerivedHarness {
                     "role": "agent",
                     "provider": provider,
                     "autonomy": autonomy,
-                    "cwd": self.repo_dir,
+                    "cwd": cwd,
                     "text": "Look at the code",
                 })),
             )
@@ -317,19 +359,21 @@ fn session_id(created: &Value) -> String {
 
 #[tokio::test]
 async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
-    let (harness, project_id, phone) =
+    let (harness, _project_id, phone) =
         DerivedHarness::start_with_permission_answers("read-only-chats").await;
     let setup_sem = Arc::new(Semaphore::new(6));
 
     let prepared = join_all(SupportedProvider::ALL.into_iter().map(|provider| {
         let harness = &harness;
-        let project_id = &project_id;
         let setup_sem = Arc::clone(&setup_sem);
         async move {
             let _permit = setup_sem.acquire().await.expect("semaphore");
             let is_read_only_supported = read_only_supported(Some(&harness.data_dir), provider);
             let provider = provider.id();
-            let source = harness.start_chat(project_id, provider, "auto").await;
+            let (repo_dir, project_id) = harness.create_repo_project(provider).await;
+            let source = harness
+                .start_chat_in(&project_id, &repo_dir, provider, "auto")
+                .await;
             if !is_read_only_supported {
                 for (action, body) in [
                     ("side-chat", json!({ "question": "What is this?" })),
@@ -342,7 +386,9 @@ async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
                 return Vec::new();
             }
 
-            let normal = harness.start_chat(project_id, provider, "read_only").await;
+            let normal = harness
+                .start_chat_in(&project_id, &repo_dir, provider, "read_only")
+                .await;
             let read_only = harness.ask(TEST_TOKEN, &normal).await;
             let mut full = String::new();
             for level in ["auto", "full"] {
@@ -494,13 +540,12 @@ async fn review_and_side_chats_answer_read_only_whatever_permission_is_saved() {
 
 #[tokio::test]
 async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
-    let (harness, project_id, phone) =
+    let (harness, _project_id, phone) =
         DerivedHarness::start_with_permission_answers("fork-permission").await;
     let setup_sem = Arc::new(Semaphore::new(6));
 
     let prepared = join_all(SupportedProvider::ALL.into_iter().map(|provider| {
         let harness = &harness;
-        let project_id = &project_id;
         let phone = &phone;
         let setup_sem = Arc::clone(&setup_sem);
         async move {
@@ -508,30 +553,48 @@ async fn a_fork_with_an_unknown_permission_follows_the_chat_it_came_from() {
             let is_read_only_supported = read_only_supported(Some(&harness.data_dir), provider);
             let provider = provider.id();
             let mut sources = Vec::new();
-            let chat = harness.start_chat(project_id, provider, "full").await;
-            sources.push((chat, "full", false));
-            if is_read_only_supported {
-                let origin = sources[0].0.clone();
-                let chat = harness.start_chat(project_id, provider, "read_only").await;
+            let (full_repo, full_project) = harness
+                .create_repo_project(&format!("{provider}-full"))
+                .await;
+            let origin = harness
+                .start_chat_in(&full_project, &full_repo, provider, "full")
+                .await;
+            sources.push((origin.clone(), "full", false));
+            let untouched = if is_read_only_supported {
+                let (ro_repo, ro_project) = harness
+                    .create_repo_project(&format!("{provider}-read-only"))
+                    .await;
+                let (side_repo, side_project) = harness
+                    .create_repo_project(&format!("{provider}-side-chat"))
+                    .await;
+                let chat = harness
+                    .start_chat_in(&ro_project, &ro_repo, provider, "read_only")
+                    .await;
                 sources.push((chat, "read_only", false));
-                for (action, body) in [
-                    ("side-chat", json!({ "question": "What is this?" })),
-                    ("review", json!({ "provider": provider })),
+                let read_only = harness
+                    .start_chat_in(&ro_project, &ro_repo, provider, "read_only")
+                    .await;
+                let side_origin = harness
+                    .start_chat_in(&side_project, &side_repo, provider, "full")
+                    .await;
+                let full_answer = harness.ask(TEST_TOKEN, &side_origin).await;
+                let owner_read_only = harness.ask(TEST_TOKEN, &read_only).await;
+                let phone_read_only = harness.ask(phone.as_str(), &read_only).await;
+                for (source_chat, action, body) in [
+                    (
+                        &side_origin,
+                        "side-chat",
+                        json!({ "question": "What is this?" }),
+                    ),
+                    (&origin, "review", json!({ "provider": provider })),
                 ] {
-                    let (status, opened) = harness.open_from(&origin, action, body).await;
+                    let (status, opened) = harness.open_from(source_chat, action, body).await;
                     assert!(status.is_success(), "{provider} {action}: {opened}");
                     let chat = session_id(&opened);
                     harness.last_answer(&chat).await;
                     harness.save_permission(&chat, "full");
                     sources.push((chat, "read_only", true));
                 }
-            }
-            let untouched = if is_read_only_supported {
-                let read_only = harness.start_chat(project_id, provider, "read_only").await;
-                let full = harness.start_chat(project_id, provider, "full").await;
-                let full_answer = harness.ask(TEST_TOKEN, &full).await;
-                let owner_read_only = harness.ask(TEST_TOKEN, &read_only).await;
-                let phone_read_only = harness.ask(phone.as_str(), &read_only).await;
                 Some(Arc::new((owner_read_only, phone_read_only, full_answer)))
             } else {
                 None

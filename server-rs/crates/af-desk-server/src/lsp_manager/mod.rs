@@ -1128,6 +1128,11 @@ impl LspManager {
         self.ensure_operational().await?;
         let root = CanonicalWorktreeRoot::parse(&req.worktree_root)?;
         let identity = capture_worktree_identity(&root)?;
+        if let Some(raw_path) = req.path.as_deref()
+            && !matches!(req.operation, ReadQueryKind::WorkspaceSymbols)
+        {
+            let _ = root.resolve_document(raw_path)?;
+        }
         let key = InstanceKey {
             language: req.language,
             worktree_root: root.path().to_path_buf(),

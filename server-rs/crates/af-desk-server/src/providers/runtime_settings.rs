@@ -70,19 +70,6 @@ const SECRET_ENV_SUBSTRINGS: &[&str] = &[
     "WEBHOOK",
 ];
 
-const SECRET_VALUE_PREFIXES_LOWER: &[&str] = &[
-    "-----begin ",
-    "aiza",
-    "bearer ",
-    "gho_",
-    "ghp_",
-    "github_pat_",
-    "sk-",
-    "xai-",
-    "xoxb-",
-    "xoxp-",
-];
-
 const FORBIDDEN_COMMAND_CHARS: &[char] = &[';', '|', '&', '`', '$', '<', '>'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,10 +434,7 @@ pub fn is_secret_env_value(key: &str, value: &str) -> bool {
     if af_redact::spans::is_sensitive_key_value(key, trimmed) {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    SECRET_VALUE_PREFIXES_LOWER
-        .iter()
-        .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!(" {prefix}")))
+    af_redact::has_runtime_secret_value_prefix(trimmed)
         || af_redact::redact_sensitive_text(trimmed) != trimmed
 }
 
@@ -1896,6 +1880,7 @@ mod tests {
             "authorization: bearer verysecret".to_string(),
         );
         env.insert("SAFE_FLAG".to_string(), "enabled".to_string());
+        env.insert("SHORT_NOTE".to_string(), "note ghs_ab".to_string());
         let cfg = ProviderRuntimeConfig {
             env,
             ..ProviderRuntimeConfig::default()
@@ -1936,6 +1921,44 @@ mod tests {
             i.key.as_deref() == Some("MY_NOTE") && i.code == "secret_env_value_forbidden"
         }));
         assert!(!issues.iter().any(|i| i.key.as_deref() == Some("SAFE_FLAG")));
+        assert!(
+            !issues
+                .iter()
+                .any(|i| i.key.as_deref() == Some("SHORT_NOTE"))
+        );
+        for rule in af_redact::KNOWN_PLAINTEXT_SECRET_PREFIX_RULES {
+            if rule.runtime_value {
+                assert!(is_secret_env_value("", &format!("{}abc123", rule.prefix)));
+                assert!(is_secret_env_value(
+                    "",
+                    &format!("note {}abc123", rule.prefix.to_ascii_lowercase())
+                ));
+                assert!(is_secret_env_value(
+                    "",
+                    &format!("note {}abc123", rule.prefix.to_ascii_uppercase())
+                ));
+            } else {
+                let covered_by_runtime_prefix = af_redact::KNOWN_PLAINTEXT_SECRET_PREFIX_RULES
+                    .iter()
+                    .any(|other| other.runtime_value && rule.prefix.starts_with(other.prefix));
+                assert_eq!(
+                    is_secret_env_value("MY_NOTE", &format!("note {}ab", rule.prefix)),
+                    covered_by_runtime_prefix,
+                    "prefix={}",
+                    rule.prefix
+                );
+                assert!(is_secret_env_value(
+                    "MY_NOTE",
+                    &format!("note {}{}", rule.prefix, "0123456789abcdef")
+                ));
+            }
+        }
+        for sample in ["-----BEGIN key", "bearer tok", "note xai-abc123"] {
+            assert!(is_secret_env_value("", sample), "sample={sample:?}");
+        }
+        for benign in ["enabled", "never", "disk-cleanup", "note ghs_ab"] {
+            assert!(!is_secret_env_value("SAFE_FLAG", benign));
+        }
         let serialized = serde_json::to_string(&issues).unwrap();
         assert!(!serialized.contains("super-secret-value-123"));
         assert!(!serialized.contains("verysecret"));

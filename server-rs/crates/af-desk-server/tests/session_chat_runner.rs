@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
+use af_desk_server::chat_attachments::encode_base64;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
@@ -1163,10 +1164,23 @@ done
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
     let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
+    let expected_att_dir = fs::canonicalize(root.join("data"))
+        .expect("canonical data dir")
+        .join("chat-attachments")
+        .join("sessions-v2")
+        .join(af_desk_db::write::sha256_lower_hex(sid.as_bytes()));
+    assert_eq!(
+        af_desk_server::chat_attachments::session_attachments_dir_if_exists(
+            &root.join("data"),
+            &sid
+        ),
+        Some(expected_att_dir.clone())
+    );
     assert_eq!(
         args.trim(),
         format!(
-            "acp --stdio --process-per-session --gemini-dir {} --app-data-dir review",
+            "acp --stdio --process-per-session --add-dir {} --gemini-dir {} --app-data-dir review",
+            expected_att_dir.display(),
             af_desk_server::agy_account::isolated_acp_home(&agy_profile)
                 .unwrap()
                 .display()
@@ -1340,11 +1354,14 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     fs::create_dir_all(&repo_dir).expect("repo");
 
     let calls_log = root.join("calls.log");
+    let count_log = root.join("count.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
         "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+         echo invoked >> \"{}\"\n\
          echo \"$@\" >> \"{}\"\n\
          echo '{{\"result\":\"첨부 확인 완료\",\"session_id\":\"att-sess-1\"}}'\n",
+        count_log.display(),
         calls_log.display()
     );
     write_executable(&fake_cli, &script);
@@ -1405,6 +1422,43 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(blank_err["error"]["code"], "empty_message");
 
+    let (st, incomplete_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "",
+                "attachments": [{ "name": "trace.log", "kind": "file" }]
+            }
+        })),
+    )
+    .await
+    .expect("incomplete attachment message");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(incomplete_err["error"]["code"], "empty_message");
+
+    let (st, missing_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "",
+                "attachments": [{
+                    "type": "file",
+                    "mediaType": "text/plain",
+                    "name": "missing.log",
+                    "source": { "type": "artifact", "artifactId": "art-missing-4589" }
+                }]
+            }
+        })),
+    )
+    .await
+    .expect("missing artifact reference");
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(missing_err["error"]["code"], "attachment_unavailable");
+
     let (st, snap_after_err) = http_req(
         port,
         Method::GET,
@@ -1421,7 +1475,10 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
             .expect("turns")
             .is_empty()
     );
+    assert!(!count_log.exists());
 
+    let trace_bytes = b"trace line 1\ntrace line 2\n";
+    let trace_b64 = encode_base64(trace_bytes);
     let (st, att_resp) = http_req(
         port,
         Method::POST,
@@ -1429,7 +1486,12 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
         Some(json!({
             "input": {
                 "text": "",
-                "attachments": [{ "name": "trace.log", "kind": "file" }]
+                "attachments": [{
+                    "type": "file",
+                    "mediaType": "text/plain",
+                    "name": "trace.log",
+                    "source": { "type": "base64", "data": trace_b64 }
+                }]
             }
         })),
     )
@@ -1440,12 +1502,21 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
 
     let snap = wait_for_session_idle(port, &sid, 1).await;
     assert_eq!(snap["session"]["status"], "idle");
+    assert_eq!(snap["turns"].as_array().expect("turns").len(), 1);
     assert_eq!(snap["turns"][0]["status"], "completed");
     assert_eq!(snap["items"][0]["item"]["kind"], "user_message");
+    assert!(
+        snap["items"][0]["item"]["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(snap["items"][1]["item"]["kind"], "assistant_message");
     assert_eq!(snap["items"][1]["item"]["text"], "첨부 확인 완료");
+    let count_text = fs::read_to_string(&count_log).expect("read invocation count");
+    assert_eq!(count_text.lines().count(), 1);
     let log_text = fs::read_to_string(&calls_log).expect("read calls");
     assert!(log_text.contains("trace.log"));
+    assert!(log_text.contains(&format!("{} bytes", trace_bytes.len())));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1556,16 +1627,40 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn assert_switch_alternatives(msg: &str, current: &str, expected: &[&str]) {
+    let prefix = "하단 모델 선택에서 다른 프로바이더(";
+    let suffix = ")나 계정으로 전환";
+    let rest = msg
+        .split_once(prefix)
+        .unwrap_or_else(|| panic!("missing switch hint prefix in: {msg}"))
+        .1;
+    let raw = rest
+        .split_once(suffix)
+        .unwrap_or_else(|| panic!("missing switch hint suffix in: {msg}"))
+        .0;
+    let actual: Vec<&str> = raw.split(", ").filter(|s| !s.is_empty()).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &actual {
+        assert_ne!(
+            *id, current,
+            "current provider {current} must be excluded: {actual:?}"
+        );
+        assert!(seen.insert(*id), "duplicate provider {id} in: {actual:?}");
+    }
+    assert_eq!(actual, expected, "unexpected switch alternatives in: {msg}");
+}
+
 #[test]
 fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let claude_429 = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":12,"duration_api_ms":10,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-secret-1","usage":{"input_tokens":5},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
     let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
     assert_eq!(code, "usage_limit_reached");
     assert!(msg.contains("You've hit your weekly limit"));
-    assert!(msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+    assert_switch_alternatives(&msg, "claude", &["codex", "agy", "grok"]);
     assert!(!msg.contains("credential_expires_at"));
     assert!(!msg.contains("duration_api_ms"));
     assert!(!msg.contains("session_id"));
+    assert!(!msg.contains("sess-secret-1"));
     assert!(!msg.contains('{'));
     assert!(!msg.contains('}'));
 
@@ -1586,7 +1681,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (codex_rl_code, codex_rl_msg) = extract_cli_error("codex", codex_rate_limit, "", Some(1));
     assert_eq!(codex_rl_code, "usage_limit_reached");
     assert!(codex_rl_msg.contains("Rate limit reached for requests"));
-    assert!(codex_rl_msg.contains("claude, agy"));
+    assert_switch_alternatives(&codex_rl_msg, "codex", &["claude", "agy", "grok"]);
 
     let agy_auth = r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
     let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
@@ -1692,11 +1787,25 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
         assert_eq!(items[1]["item"]["status"], "failed");
         assert_eq!(items[1]["item"]["error"]["code"], "usage_limit_reached");
 
+        let (st_api_snap, api_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+            .await
+            .expect("get snapshot");
+        assert_eq!(st_api_snap, StatusCode::OK);
+        let snapshot_alternatives: Vec<&str> = api_snap["providers"]
+            .as_array()
+            .expect("snapshot providers")
+            .iter()
+            .filter(|p| p["enabled"] == true)
+            .filter_map(|p| p["id"].as_str())
+            .filter(|id| *id != "claude")
+            .collect();
+        assert_eq!(snapshot_alternatives, vec!["codex", "agy", "grok"]);
+
         let err_msg = items[1]["item"]["error"]["message"]
             .as_str()
             .expect("error message");
         assert!(err_msg.contains("You've hit your weekly limit"));
-        assert!(err_msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+        assert_switch_alternatives(err_msg, "claude", &["codex", "agy", "grok"]);
         assert!(!err_msg.contains("credential_expires_at"));
         assert!(!err_msg.contains("duration_api_ms"));
         assert!(!err_msg.contains("sess-429-leak"));
@@ -1937,11 +2046,13 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
+    let tmp_dir = root.join("tmp");
     let bin_dir = root.join("bin");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&lock_home).expect("lock");
     fs::create_dir_all(&data_dir).expect("data");
     fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&tmp_dir).expect("tmp");
     fs::create_dir_all(&bin_dir).expect("bin");
     fs::create_dir_all(&repo_dir).expect("repo");
 
@@ -1949,54 +2060,79 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
         &bin_dir.join("claude"),
         "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"free\"}'; exit 0; fi\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
     );
-    write_executable(
-        &bin_dir.join("codex"),
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\",\"codexHome\":\"%s\"}}\\n' \"$CODEX_HOME\" ;;\n    *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+    let calls_log = root.join("calls.log");
+    let codex_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"app-server\" ]; then\n\
+           while IFS= read -r line; do\n\
+             case \"$line\" in\n\
+               *\"\\\"initialize\\\"\"*) printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"codex-mock\",\"codexHome\":\"%s\"}}}}\\n' \"$CODEX_HOME\" ;;\n\
+               *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}}}}' ;;\n\
+               *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\"}},{{\"reasoningEffort\":\"medium\"}},{{\"reasoningEffort\":\"high\"}}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n\
+             esac\n\
+           done\n\
+           exit 0\n\
+         fi\n\
+         case \" $* \" in\n\
+           *\" exec \"*)\n\
+             afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+             echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{log}\"\n\
+             echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exit 1\n",
+        log = calls_log.display()
     );
+    write_executable(&bin_dir.join("codex"), &codex_script);
     write_executable(
         &bin_dir.join("agy"),
         "#!/bin/sh\necho 'Fetching available models...'\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
     );
-
-    let calls_log = root.join("calls.log");
-    let fake_cli = root.join("fake-codex-logger");
-    let script = format!(
-        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
-         echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{}\"\n\
-         echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
-         echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
-        calls_log.display()
+    write_executable(
+        &bin_dir.join("grok"),
+        "#!/bin/sh\necho 'unexpected grok invocation' >&2\nexit 1\n",
     );
-    write_executable(&fake_cli, &script);
 
     let token_path = root.join("token.txt");
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-    let mut child =
-        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
-            .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
-            .env("OPENAI_API_KEY", "synthetic-api-key")
-            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-            .env("HOME", &home_dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--token-file",
-                token_path.to_str().expect("utf8 token path"),
-                "--lock-home",
-                lock_home.to_str().expect("utf8 lock path"),
-                "--data-dir",
-                data_dir.to_str().expect("utf8 data path"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn af-desk-server subprocess");
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env_clear()
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", bin_dir.join("claude"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", bin_dir.join("codex"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", bin_dir.join("agy"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_GROK", root.join("missing-grok"))
+        .env("OPENAI_API_KEY", "synthetic-api-key")
+        .env("HOME", &home_dir)
+        .env("TMPDIR", &tmp_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
+    let mut child = cmd
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("utf8 token path"),
+            "--lock-home",
+            lock_home.to_str().expect("utf8 lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8 data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server subprocess");
 
     let stdout = child.stdout.take().expect("stdout pipe");
     let mut srv = ChildServer { child, port: 0 };
@@ -2141,6 +2277,10 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert!(first_line.contains("--skip-git-repo-check"));
     assert!(first_line.contains("-m gpt-5.4"));
     assert!(first_line.contains("-c model_reasoning_effort=high"));
+    assert!(
+        first_line.contains("apiKey=present"),
+        "expected synthetic OPENAI_API_KEY on host turn, got: {first_line}"
+    );
 
     let (status, bot) = http_req(
         port,
@@ -2224,19 +2364,26 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["error"]["code"], "model_unavailable");
     let mut subscription_id = String::new();
-    for mode in ["api_key", "subscription_cli"] {
+    for (mode, profile_dir) in [
+        ("api_key", "profiles/api-key"),
+        ("subscription_cli", "profiles/paid"),
+    ] {
         let (status, response) = http_req(
             port,
             Method::POST,
             "/api/provider-accounts",
             Some(json!({
                 "label": mode, "providerKind": "codex", "authMode": mode,
-                "profileIsolation": "isolated_dir", "profileDir": "profiles/paid"
+                "profileIsolation": "isolated_dir", "profileDir": profile_dir
             })),
         )
         .await
         .unwrap();
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create provider account ({mode}) failed: {response}"
+        );
         if mode == "subscription_cli" {
             subscription_id = response["id"].as_str().unwrap().to_owned();
         }

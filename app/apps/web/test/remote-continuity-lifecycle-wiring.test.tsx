@@ -162,4 +162,39 @@ describe("RemoteContinuityLifecycle wiring regressions", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
     unsubscribe();
   });
+
+  it("stops RealtimeSocket reconnect and checkRevoked once hostOriginExpired is set without clearing auth", async () => {
+    vi.useFakeTimers();
+    const checkRevoked = vi.fn(async () => false);
+    const created: FakeSocket[] = [];
+    const socket = new RealtimeSocket("wss://host-r2.example/ws", {
+      isStopped: () => useConnectionStore.getState().hostOriginExpired,
+      checkRevoked,
+      createSocket: () => {
+        const ws: FakeSocket = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        };
+        created.push(ws);
+        return ws as unknown as WebSocket;
+      },
+    });
+    const unsubscribe = socket.subscribe(0, () => undefined);
+    expect(created).toHaveLength(1);
+    useConnectionStore.getState().markHostOriginExpired(Date.now());
+    created[0]?.onclose?.({ code: 1006, reason: "" });
+    window.dispatchEvent(new Event("online"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(checkRevoked).toHaveBeenCalledTimes(0);
+    expect(created).toHaveLength(1);
+    expect(useConnectionStore.getState().auth).toBe("ok");
+    unsubscribe();
+    useConnectionStore.getState().resetHostConnection();
+    vi.useRealTimers();
+  });
 });

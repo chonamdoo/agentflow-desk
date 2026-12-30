@@ -60,10 +60,19 @@ impl ChildFixture {
     }
 
     async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
-        Self::start_with_setup(tag, extra_env, |_| {}).await
+        Self::start_with_setup(tag, extra_env, false, |_| {}).await
     }
 
-    async fn start_with_setup<F>(tag: &str, extra_env: &[(&str, &str)], setup: F) -> Self
+    async fn start_with_isolated_claude_model_cache(tag: &str) -> Self {
+        Self::start_with_setup(tag, &[], true, Self::seed_claude_model_cache_in).await
+    }
+
+    async fn start_with_setup<F>(
+        tag: &str,
+        extra_env: &[(&str, &str)],
+        isolate_claude_discovery: bool,
+        setup: F,
+    ) -> Self
     where
         F: FnOnce(&Path),
     {
@@ -90,6 +99,24 @@ impl ChildFixture {
         )
         .env_remove("AFDESK_TEST_PROVIDER_BIN")
         .env_remove("AFDESK_B_OFF");
+        if isolate_claude_discovery {
+            let claude_bin = root.join("bin").join("claude");
+            let disabled_bin = root.join("disabled-discovery-bin");
+            cmd.env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
+                .env_remove("CLAUDE_CONFIG_DIR");
+            for provider in af_desk_server::providers::SupportedProvider::ALL {
+                let key = format!(
+                    "AFDESK_TEST_DISCOVERY_BIN_{}",
+                    provider.id().to_ascii_uppercase()
+                );
+                let value = if provider == af_desk_server::providers::SupportedProvider::Claude {
+                    &claude_bin
+                } else {
+                    &disabled_bin
+                };
+                cmd.env(key, value);
+            }
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -274,8 +301,7 @@ impl ChildFixture {
         let d = root.display().to_string();
         let script = format!(
             "#!/bin/sh\n\
-afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac\n\
-if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
 set -eu\n\
 id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
 printf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\n\
@@ -327,8 +353,7 @@ printf '{{\"type\":\"result\",\"result\":\"claude-%s-ok\",\"session_id\":\"s-%s\
 if [ \"${{1:-}}\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\n\
 if [ \"${{1:-}}\" = \"auth\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"oauth\",\"subscriptionType\":\"pro\"}}'; exit 0; fi\n\
 case \" $* \" in *\" --input-format stream-json \"*) echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{{\"models\":[{{\"value\":\"claude-sonnet-4-6\",\"displayName\":\"Sonnet 4.6\",\"description\":\"Sonnet\"}}]}}}}}}'; exit 0 ;; esac\n\
-afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac\n\
-if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
 set -eu\n\
 id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
 printf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\n\
@@ -1982,12 +2007,7 @@ async fn owner_opt_in_round_robin_b_to_c_preserves_backup_file_evidence() {
 
 #[tokio::test]
 async fn owner_opt_in_explicit_model_selection_account_skips_proactive_switch() {
-    let fx = ChildFixture::start_with_setup(
-        "owner-exp-pro",
-        &[],
-        ChildFixture::seed_claude_model_cache_in,
-    )
-    .await;
+    let fx = ChildFixture::start_with_isolated_claude_model_cache("owner-exp-pro").await;
     for id in ["acc-c1", "acc-c2"] {
         fx.create_account(id, "claude", id, false).await;
         fx.seed_verified_probe(id, 1);
@@ -2134,12 +2154,7 @@ async fn owner_opt_in_backup_auth_failure_only_marks_backup_needs_login() {
 #[tokio::test]
 async fn owner_opt_in_reseed_pending_with_explicit_model_selection_account_does_not_fail_model_unavailable()
  {
-    let fx = ChildFixture::start_with_setup(
-        "owner-reseed-exp",
-        &[],
-        ChildFixture::seed_claude_model_cache_in,
-    )
-    .await;
+    let fx = ChildFixture::start_with_isolated_claude_model_cache("owner-reseed-exp").await;
     for id in ["acc-c1", "acc-c2"] {
         fx.create_account(id, "claude", id, false).await;
         fx.seed_verified_probe(id, 1);

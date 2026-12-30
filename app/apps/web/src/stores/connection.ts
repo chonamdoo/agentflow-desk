@@ -25,6 +25,7 @@ interface ConnectionState {
   runner: RunnerConnectionStatus | null;
   runners: RunnerRecord[];
   disconnected: boolean;
+  hostOriginExpired: boolean;
   disconnectedAt: number | null;
   lastHealthyAt: number | null;
   missedHeartbeats: number;
@@ -50,6 +51,7 @@ interface ConnectionState {
   markHealthy: (timestampMs: number, health?: Partial<HealthResponse>) => void;
   recordHeartbeatMiss: (timestampMs: number, missThreshold?: number) => void;
   markDisconnected: (timestampMs: number) => void;
+  markHostOriginExpired: (timestampMs: number) => void;
   setHostMode: (mode: HostMode, instanceId?: string) => void;
   setHostStatus: (status: HostStatusResponse) => void;
   setHostResources: (payload: HostResourcesChangedPayload) => void;
@@ -67,6 +69,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   runner: null,
   runners: [],
   disconnected: false,
+  hostOriginExpired: false,
   disconnectedAt: null,
   lastHealthyAt: null,
   missedHeartbeats: 0,
@@ -100,6 +103,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   setAuth: (auth) =>
     set((state) => ({
       auth,
+      hostOriginExpired: false,
       ...(auth === "ok"
         ? { accountScope: state.accountScope }
         : {
@@ -121,6 +125,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   markHealthy: (timestampMs, health) =>
     set((state) => ({
       disconnected: false,
+      hostOriginExpired: false,
       disconnectedAt: null,
       lastHealthyAt: timestampMs,
       missedHeartbeats: 0,
@@ -147,6 +152,12 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
     }),
   markDisconnected: (timestampMs) =>
     set((state) => ({
+      disconnected: true,
+      disconnectedAt: state.disconnectedAt ?? state.lastHealthyAt ?? timestampMs,
+    })),
+  markHostOriginExpired: (timestampMs) =>
+    set((state) => ({
+      hostOriginExpired: true,
       disconnected: true,
       disconnectedAt: state.disconnectedAt ?? state.lastHealthyAt ?? timestampMs,
     })),
@@ -177,6 +188,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   resetHostConnection: () =>
     set((state) => ({
       disconnected: false,
+      hostOriginExpired: false,
       disconnectedAt: null,
       lastHealthyAt: null,
       missedHeartbeats: 0,

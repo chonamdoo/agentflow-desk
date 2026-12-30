@@ -44,6 +44,7 @@ import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/q
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useResolvedTheme } from "@/stores/theme";
 
@@ -429,9 +430,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     selected && (selectedServerExec === true || isExecutableFile(selected, selectedServerExec)),
   );
   const useRichViewer = Boolean(
-    selected &&
-      canUseProjectFilesApi &&
-      (isSelectedRichExt || !isSelectedConfirmedNonExecutable),
+    selected && canUseProjectFilesApi && (isSelectedRichExt || !isSelectedConfirmedNonExecutable),
   );
   const needsWorktreeExecGate = Boolean(
     selected &&
@@ -521,15 +520,18 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   if (lightboxOpen && lightboxBlocked) {
     setLightboxOpen(false);
   }
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const gitPollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   const git = useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
+    enabled: !hostOriginExpired,
     staleTime: 10_000,
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: "always",
+    refetchOnWindowFocus: () =>
+      useConnectionStore.getState().hostOriginExpired ? false : "always",
   });
 
   const prevSessionRef = useRef(sessionId);
@@ -990,20 +992,23 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
-            {canAttach && attachableFile && !attachableFile.truncated && attachableFile.sizeBytes > 0 && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                className="shrink-0"
-                disabled={attaching}
-                onClick={attachPreview}
-                aria-label={`${selected} 첨부`}
-              >
-                <Paperclip className="size-3.5" />
-                첨부
-              </Button>
-            )}
+            {canAttach &&
+              attachableFile &&
+              !attachableFile.truncated &&
+              attachableFile.sizeBytes > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="shrink-0"
+                  disabled={attaching}
+                  onClick={attachPreview}
+                  aria-label={`${selected} 첨부`}
+                >
+                  <Paperclip className="size-3.5" />
+                  첨부
+                </Button>
+              )}
             {isMarkdownPath(selected) && (
               <fieldset
                 aria-label="마크다운 보기 전환"
@@ -1174,10 +1179,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             </EmptyState>
           ) : file.data ? (
             showMarkdownPreview ? (
-              <div
-                className="flex min-h-0 flex-1 flex-col"
-                data-testid="files-markdown-preview"
-              >
+              <div className="flex min-h-0 flex-1 flex-col" data-testid="files-markdown-preview">
                 <FileViewer
                   status="ready"
                   hideHeader

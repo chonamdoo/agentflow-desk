@@ -1574,12 +1574,16 @@ function useLiveSurfaceQuery(sessionId: string, enabled: boolean, queryEnabled: 
     "live.remote_control",
   );
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const listQuery = useQuery({
     queryKey: liveSurfacesQueryKey(sessionId),
     queryFn: () => listLiveSurfaces(sessionId),
-    enabled: queryEnabled && enabled && sessionId.length > 0,
+    enabled: queryEnabled && enabled && sessionId.length > 0 && !hostOriginExpired,
     retry: false,
     refetchInterval: (query) => {
+      if (useConnectionStore.getState().hostOriginExpired) {
+        return false;
+      }
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
         return false;
       }

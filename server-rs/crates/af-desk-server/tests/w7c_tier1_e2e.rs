@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::session_runner::{CliInvocation, resolve_workflow_step_invocation};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -238,6 +239,7 @@ struct ChildServerFixture {
     lock_home: PathBuf,
     token_path: PathBuf,
     class_b_off: bool,
+    discovery_bins: Option<Vec<(SupportedProvider, PathBuf)>>,
     child: Option<Child>,
     port: u16,
 }
@@ -272,6 +274,7 @@ impl ChildServerFixture {
             lock_home,
             token_path,
             class_b_off,
+            discovery_bins: None,
             child: None,
             port: 0,
         }
@@ -307,6 +310,15 @@ impl ChildServerFixture {
         .expect("write tools.lock.json");
     }
 
+    fn isolate_mock_discovery(&mut self, providers: &[(SupportedProvider, &Path)]) {
+        self.discovery_bins = Some(
+            providers
+                .iter()
+                .map(|(provider, path)| (*provider, (*path).to_path_buf()))
+                .collect(),
+        );
+    }
+
     fn spawn(&mut self) {
         let stderr_file = fs::File::create(self.root.join("server.stderr")).expect("stderr log");
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
@@ -339,6 +351,28 @@ impl ChildServerFixture {
             cmd.env("AFDESK_B_OFF", "1");
         } else {
             cmd.env_remove("AFDESK_B_OFF");
+        }
+        if let Some(allowed) = &self.discovery_bins {
+            let disabled_bin = self.root.join("disabled-discovery-bin");
+            cmd.env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .env_remove("GROK_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("XDG_DATA_HOME");
+            for provider in SupportedProvider::ALL {
+                let key = format!(
+                    "AFDESK_TEST_DISCOVERY_BIN_{}",
+                    provider.id().to_ascii_uppercase()
+                );
+                let value = allowed
+                    .iter()
+                    .find(|(p, _)| *p == provider)
+                    .map(|(_, path)| path.as_path())
+                    .unwrap_or(disabled_bin.as_path());
+                cmd.env(key, value);
+            }
         }
         let mut child = cmd.spawn().expect("spawn af-desk-server");
         let stdout = child.stdout.take().expect("stdout pipe");
@@ -559,6 +593,11 @@ esac"#,
         af_state_dir.join("tools.lock.json"),
     )
     .expect("copy tools.lock.json");
+    fx.isolate_mock_discovery(&[
+        (SupportedProvider::Claude, &claude_bin),
+        (SupportedProvider::Agy, &agy_bin),
+        (SupportedProvider::Codex, &codex_bin),
+    ]);
     fx.spawn();
 
     let port = fx.port;

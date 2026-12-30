@@ -411,7 +411,7 @@ export const enShell = {
   "executionComputer.unavailable.nonLoopback":
     "Owner orchestration (/api/remote-work/*) is allowed only on the local canonical host loopback.",
   "executionComputer.unavailable.disabled":
-    "Encrypted remote ingress is disabled on the server (encrypted_remote_disabled).",
+    "Encrypted remote ingress is disabled on the server (capability_unavailable · remote.encrypted).",
   "executionComputer.unavailable.notMounted":
     "This server build does not expose /api/remote-work/* yet.",
   "executionComputer.unavailable.unauthorized":

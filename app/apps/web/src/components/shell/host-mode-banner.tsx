@@ -42,14 +42,15 @@ export function HostDisconnectBanner() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const offline = useClientDisconnected();
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const lost = useLiveConnectionLost();
   const lastHealthyAt = useConnectionStore((s) => s.lastHealthyAt);
   const hostName = useConnectionStore((s) => s.hostResources?.hostName?.trim());
   const [checking, setChecking] = useState(false);
 
-  if (!lost) return null;
+  if (!lost && !hostOriginExpired) return null;
 
-  const failed = offline && !checking;
+  const failed = (offline || hostOriginExpired) && !checking;
   const onRetry = async () => {
     if (checking) return;
     setChecking(true);
@@ -65,7 +66,7 @@ export function HostDisconnectBanner() {
       role="status"
       data-testid="host-disconnect-banner"
       data-m="off"
-      data-state={failed ? "failed" : "reconnecting"}
+      data-state={hostOriginExpired ? "reauth-required" : failed ? "failed" : "reconnecting"}
       className="rm-mode shrink-0 gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-[var(--fg3)] md:px-[var(--s4u)]"
     >
       <span className="g">
@@ -77,17 +78,21 @@ export function HostDisconnectBanner() {
       </span>
       <div className="flex min-w-0 flex-wrap items-center gap-x-[var(--s3u)]">
         <span className={failed ? "wrap-anywhere" : "min-w-0 truncate"}>
-          {failed
-            ? t("hostConnection.lost")
-            : t("hostConnection.reconnecting", { host: hostName || t("hostConnection.computer") })}
+          {hostOriginExpired
+            ? t("hostReconnect.expired")
+            : failed
+              ? t("hostConnection.lost")
+              : t("hostConnection.reconnecting", {
+                  host: hostName || t("hostConnection.computer"),
+                })}
         </span>
-        {lastHealthyAt !== null && (
+        {!hostOriginExpired && lastHealthyAt !== null && (
           <span data-testid="host-disconnect-last" className="text-[var(--fg4)] tabular-nums">
             {t("hostConnection.last", { time: formatDisconnectClock(lastHealthyAt) })}
           </span>
         )}
       </div>
-      {offline && (
+      {offline && !hostOriginExpired && (
         <button
           type="button"
           data-testid="host-disconnect-retry"
@@ -216,6 +221,7 @@ export function HostModeBanner() {
   const client = useClient();
   const { t } = useI18n();
   const auth = useConnectionStore((s) => s.auth);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const snapshotHostMode = useSnapshotData((s) => s.hostMode, undefined);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const storeCanResume = useConnectionStore((s) => s.hostCanResume);
@@ -223,6 +229,7 @@ export function HostModeBanner() {
 
   const shouldQueryHostStatus =
     client.kind === "http" &&
+    !hostOriginExpired &&
     (auth === "ok" || snapshotHostMode !== undefined || storeHostMode !== "normal");
 
   const hostStatusQuery = useQuery({
