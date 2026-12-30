@@ -207,6 +207,8 @@ export function ProjectlessNewSessionPage() {
           <button
             type="button"
             data-testid="new-chat-thread-toggle"
+            aria-label={threadLabel}
+            title={threadLabel}
             aria-pressed={threadOpen}
             onClick={toggleThread}
             className={cn(

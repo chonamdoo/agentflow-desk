@@ -271,6 +271,32 @@ describe("mobile web drawer layout invariants (#4313)", () => {
       expect(list.className).toContain("max-h-45");
       expect(list.className).toContain("overflow-y-auto");
     }
+
+    const filterBtn = within(aside).getByTestId("sidebar-project-filter-btn");
+    fireEvent.click(filterBtn);
+    const filterInput = await within(aside).findByTestId("sidebar-filter-input");
+    expect(document.activeElement).toBe(filterInput);
+
+    const emptyMouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    filterBtn.dispatchEvent(emptyMouseDown);
+    expect(emptyMouseDown.defaultPrevented).toBe(true);
+    fireEvent.click(filterBtn);
+    expect(within(aside).queryByTestId("sidebar-filter-input")).toBeNull();
+
+    fireEvent.click(filterBtn);
+    const spaceInput = await within(aside).findByTestId("sidebar-filter-input");
+    fireEvent.change(spaceInput, { target: { value: "   " } });
+    const spaceMouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    filterBtn.dispatchEvent(spaceMouseDown);
+    expect(spaceMouseDown.defaultPrevented).toBe(true);
+    fireEvent.click(filterBtn);
+    expect(within(aside).queryByTestId("sidebar-filter-input")).toBeNull();
+
+    window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
+    const reopenedInput = await within(aside).findByTestId("sidebar-filter-input");
+    expect(document.activeElement).toBe(reopenedInput);
+    fireEvent.keyDown(reopenedInput, { key: "Escape" });
+    expect(within(aside).queryByTestId("sidebar-filter-input")).toBeNull();
   });
 
   it("hides drawer runner status when connection is lost and renders icon-only bottom tabs with accessible names", async () => {

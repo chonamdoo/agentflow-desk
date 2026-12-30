@@ -455,7 +455,10 @@ export function Sidebar({
               filter={filter}
               setFilter={setFilter}
               inputRef={bindFilterInput}
-              onBlurEmpty={() => setFilterOpen(false)}
+              onBlurEmpty={() => {
+                setFilterOpen(false);
+                if (filter) setFilter("");
+              }}
             />
           )}
         </>
@@ -553,7 +556,10 @@ export function Sidebar({
                     setFilter={setFilter}
                     hideShortcut
                     inputRef={bindFilterInput}
-                    onBlurEmpty={() => setFilterOpen(false)}
+                    onBlurEmpty={() => {
+                      setFilterOpen(false);
+                      if (filter) setFilter("");
+                    }}
                   />
                 )}
               </div>
@@ -828,10 +834,14 @@ export function Sidebar({
                             ? "opacity-100"
                             : "opacity-0 group-hover/projects-header:opacity-100 group-focus-within/projects-header:opacity-100",
                         )}
+                        onMouseDown={(event) => {
+                          if (filterOpen && !filter.trim()) event.preventDefault();
+                        }}
                         onClick={() => {
-                          if (filterOpen && !filter.length) {
+                          if (filterOpen && !filter.trim()) {
                             filterFocusRef.current = false;
                             setFilterOpen(false);
+                            if (filter) setFilter("");
                             return;
                           }
                           const existing = document.querySelector<HTMLInputElement>(
