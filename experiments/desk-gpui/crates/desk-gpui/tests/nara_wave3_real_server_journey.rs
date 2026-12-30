@@ -2752,6 +2752,89 @@ pub fn run() {
                     "[pin_order] before={before_pin_order:?} after_server_settle={order_after_settle:?} lower_sid={lower_sid}"
                 );
 
+                app.update(cx, |app, cx| {
+                    let pin_view = |app: &DeskApp, cx: &gpui::App, sid: &str| {
+                        let tasks = &app
+                            .projects
+                            .iter()
+                            .find(|p| p.id == project_id_for_pin)
+                            .expect("project for local pin rollback")
+                            .tasks;
+                        let row_pin = app
+                            .task_pane
+                            .read(cx)
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .expect("visible session row")
+                            .pinned_at
+                            .clone();
+                        let task_pin = tasks
+                            .iter()
+                            .find(|t| t.id == sid)
+                            .expect("visible project task")
+                            .pinned_at
+                            .clone();
+                        let order: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+                        (row_pin, task_pin, order)
+                    };
+                    let visible_sid = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .and_then(|p| p.tasks.last())
+                        .expect("visible task to pin")
+                        .id
+                        .clone();
+                    let baseline = pin_view(app, cx, &visible_sid);
+                    assert_eq!((&baseline.0, &baseline.1), (&None, &None));
+                    assert_ne!(baseline.2[0], visible_sid);
+
+                    let slot = app.session_slot.clone();
+                    let client_slot = app.backend.shared_client_slot();
+                    let client = client_slot.lock().expect("client slot").take();
+                    assert!(client.is_some());
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: visible_sid.clone(),
+                            pinned: true,
+                        },
+                        &slot,
+                        cx,
+                    );
+                    *client_slot.lock().expect("client slot") = client;
+                    let optimistic = pin_view(app, cx, &visible_sid);
+                    assert!(optimistic.0.is_some() && optimistic.1.is_some());
+                    assert_eq!(optimistic.2[0], visible_sid);
+
+                    let pending = app
+                        .pending_pin_states
+                        .get(&visible_sid)
+                        .expect("pending pin");
+                    let (connection, seq) = (pending.connection, pending.latest_seq);
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::SessionPinUpdated {
+                            session_id: visible_sid.clone(),
+                            connection,
+                            seq,
+                            pinned: true,
+                            result: Err("pin rejected".to_string()),
+                        },
+                        &slot,
+                        cx,
+                    );
+                    assert_eq!(
+                        pin_view(app, cx, &visible_sid),
+                        baseline,
+                        "failed pin must restore the local baseline before any refetch"
+                    );
+                    assert_eq!(
+                        app.action_notice.take(),
+                        Some(("pin rejected".to_string(), true))
+                    );
+                })
+                .expect("roll back failed pin on a visible session");
+
                 let (arch_create_st, arch_create_resp) = http_json(
                     &server_url,
                     "POST",
