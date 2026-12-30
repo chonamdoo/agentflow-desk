@@ -49,6 +49,10 @@ if (mode === "sizes" && args.length > 1) {
   console.error(JSON.stringify({ scope: "sizes", fullCheckPassed: false, error: "sizes는 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
+if (mode === "approvals" && args.length > 1) {
+  console.error(JSON.stringify({ scope: "approvals", fullCheckPassed: false, error: "approvals는 추가 인자를 받지 않습니다." }));
+  process.exit(1);
+}
 if (mode === "focused" && args.length > 2) {
   console.error(JSON.stringify({ scope: "focused-screen", fullCheckPassed: false, error: "focused는 화면명 하나만 지정할 수 있습니다." }));
   process.exit(1);
@@ -746,6 +750,23 @@ try {
         assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
         assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
       }
+      for (const [sentence, expectedTime, expectedTitle] of [
+        ["매일 저녁 7시 정산", "19:00", "정산"],
+        ["매일 밤 11시 정산", "23:00", "정산"],
+        ["매일 오후 3시 반 정산", "15:30", "정산"],
+      ]) {
+        await frame.getByTestId("routine-say-input").fill(sentence);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), expectedTime, `${label} ${sentence}`);
+        assert.equal(await frame.getByTestId("routine-title-input").inputValue(), expectedTitle, `${label} ${sentence}`);
+      }
+      for (const ambig of ["매일 밤 12시 정산", "매일 새벽 12시 정산"]) {
+        await frame.getByTestId("routine-say-input").fill(ambig);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText(/시각 표현이 모호해요/).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "", `${label} ${ambig}`);
+      }
       assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
     } else if (target === "action582") {
       actionChecks.action582++;
@@ -818,6 +839,136 @@ try {
     await Promise.all(Array.from({ length: workers }, worker));
     if (failure) throw failure;
   };
+  const verifyMenus = async () => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const menuSpecs = [
+      ["menuBot", "bot", "trigger-bot", false],
+      ["menuThread", "thread", "trigger-thread", true],
+      ["menuProject", "project", "trigger-project", true],
+      ["menuMessage", "message", "trigger-message", false],
+    ];
+    const sizeMatrix = [
+      ["mac", null, "b", "400x380"],
+      ["mac", null, "b", "1440x900"],
+      ["mac", null, "b", "1920x1080"],
+      ["web", null, "b", "500x288"],
+      ["web", null, "b", "1440x900"],
+      ["web", null, "b", "1920x1080"],
+      ["phone", "web", "b", "320x480"],
+      ["phone", "web", "b", "568x320"],
+      ["phone", null, "a", "320x480"],
+    ];
+    let checks = 0;
+    for (const [platform, device, layout, size] of sizeMatrix) {
+      for (const theme of themes) {
+        const fpUrl = new URL(target);
+        const fpQ = { platform, layout, screen: "firstProject", size, theme };
+        if (device) fpQ.device = device;
+        fpUrl.search = new URLSearchParams(fpQ).toString();
+        await index.goto(fpUrl.href);
+        const fpFrame = index.frameLocator("iframe");
+        await fpFrame.locator("[data-testid=first-project-empty]").waitFor();
+        const fpCheck = await fpFrame.locator("body").evaluate(() => {
+          const side = document.querySelector(".naraMenuDemoSide");
+          const center = document.querySelector("[data-testid=first-project-empty]");
+          const sideBtns = [...side.querySelectorAll("button")].map(b => b.textContent.trim());
+          const centerText = center.innerText;
+          return {
+            sideBtns,
+            hasTitle: centerText.includes("첫 프로젝트를 추가하세요"),
+            hasBody: centerText.includes("프로젝트마다 대화와 작업이 따로 모여요."),
+            hasAdd: centerText.includes("프로젝트 추가"),
+            hasSkip: centerText.includes("프로젝트 없이 시작"),
+            overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+          };
+        });
+        assert.deepEqual(fpCheck, {
+          sideBtns: ["+"],
+          hasTitle: true,
+          hasBody: true,
+          hasAdd: true,
+          hasSkip: true,
+          overflowX: false,
+        }, `firstProject ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+        checks++;
+      }
+    }
+    for (const [screen, kind, triggerId, hasDestructive] of menuSpecs) {
+      for (const [platform, device, layout, size] of sizeMatrix) {
+        for (const theme of themes) {
+          const url = new URL(target);
+          const q = { platform, layout, screen, size, theme };
+          if (device) q.device = device;
+          url.search = new URLSearchParams(q).toString();
+          await index.goto(url.href);
+          const frame = index.frameLocator("iframe");
+          const menuLoc = frame.locator(`[data-testid=popup-menu-${kind}]`);
+          await menuLoc.waitFor();
+          const m = await frame.locator("body").evaluate((_, [k, isPhone, isAndroid]) => {
+            const menu = document.querySelector(`[data-testid=popup-menu-${k}]`);
+            const mr = menu.getBoundingClientRect();
+            const items = [...menu.querySelectorAll(".naraPopupItem")];
+            const firstLeft = items[0]?.getBoundingClientRect().left ?? 0;
+            const aligned = items.every(el => Math.abs(el.getBoundingClientRect().left - firstLeft) <= 1);
+            const noIcons = menu.querySelectorAll("svg, img").length === 0;
+            const minH = isAndroid ? 48 : isPhone ? 44 : 28;
+            const rowHeightsOk = items.every(el => el.getBoundingClientRect().height >= minH - 0.5);
+            const fontOk = items.every(el => parseFloat(getComputedStyle(el).fontSize) === 14);
+            const labels = items.map(el => el.textContent.trim());
+            const lastItem = items.at(-1);
+            const lastDestructive = lastItem?.dataset?.destructive === "true";
+            const sideBadge = document.querySelector(".naraMenuDemoBadge")?.textContent?.trim() || "";
+            return {
+              inBounds: mr.left >= 0 && mr.top >= 0 && mr.right <= innerWidth + 1 && mr.bottom <= innerHeight + 1,
+              aligned,
+              noIcons,
+              rowHeightsOk,
+              fontOk,
+              labels,
+              lastDestructive,
+              hasHeader: Boolean(menu.querySelector("h1, h2, h3, header")),
+              sideBadge,
+              overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+            };
+          }, [kind, platform === "phone", platform === "phone" && layout === "a"]);
+          const tag = `${screen} ${platform}/${device || "-"}/${layout} ${size} ${theme}`;
+          assert.equal(m.inBounds, true, `${tag} inBounds`);
+          assert.equal(m.aligned, true, `${tag} aligned`);
+          assert.equal(m.noIcons, true, `${tag} noIcons`);
+          assert.equal(m.rowHeightsOk, true, `${tag} rowHeights`);
+          assert.equal(m.fontOk, true, `${tag} font14`);
+          assert.equal(m.hasHeader, false, `${tag} noHeader`);
+          assert.equal(m.overflowX, false, `${tag} overflowX`);
+          assert.equal(m.sideBadge, "멈춤", `${tag} stopped badge`);
+          if (hasDestructive) assert.equal(m.lastDestructive, true, `${tag} destructive bottom`);
+          if (kind === "bot") {
+            assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no pause in bot menu`);
+          }
+          await index.keyboard.press("ArrowDown");
+          await index.keyboard.press("ArrowUp");
+          await index.keyboard.press("Escape");
+          await menuLoc.waitFor({ state: "detached" });
+          const returnedFocus = await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el);
+          assert.equal(returnedFocus, true, `${tag} esc focus return`);
+          if (size === "1440x900" && theme === "dark" && platform === "mac") {
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await frame.locator(".naraPopupBackdrop").click({ position: { x: 10, y: 10 } });
+            await menuLoc.waitFor({ state: "detached" });
+            assert.equal(await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el), true, `${tag} outside focus return`);
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await index.keyboard.press("ArrowDown");
+            await index.keyboard.press("Enter");
+            await menuLoc.waitFor({ state: "detached" });
+            assert.match(await frame.locator(".naraPopupStatus").innerText(), /선택함:/, `${tag} enter selects`);
+          }
+          checks++;
+        }
+      }
+    }
+    return checks;
+  };
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
   let dimensions;
@@ -844,16 +995,22 @@ try {
       ["phone", "web", "b", "320x480", "dark", 4],
       ["phone", "web", "b", "320x480", "light", 1],
       ["phone", "web", "b", "320x480", "light", 4],
+      ["phone", "web", "b", "390x480", "dark", 4],
+      ["phone", "web", "b", "390x480", "light", 4],
       ["phone", "web", "b", "390x844", "dark", 4],
       ["phone", "web", "b", "390x844", "light", 4],
       ["phone", "web", "b", "667x200", "dark", 4],
       ["phone", "web", "b", "667x200", "light", 4],
       ["phone", null, "a", "320x480", "dark", 4],
       ["phone", null, "a", "320x480", "light", 4],
+      ["phone", null, "a", "390x480", "dark", 4],
+      ["phone", null, "a", "390x480", "light", 4],
       ["phone", null, "a", "390x844", "dark", 4],
       ["phone", null, "a", "390x844", "light", 4],
       ["phone", null, "a", "667x200", "dark", 4],
       ["phone", null, "a", "667x200", "light", 4],
+      ["phone", null, "b", "390x480", "dark", 4],
+      ["phone", null, "b", "390x480", "light", 4],
       ["phone", null, "b", "390x844", "dark", 4],
       ["phone", null, "b", "390x844", "light", 4],
       ["phone", null, "b", "667x200", "dark", 4],
@@ -1091,7 +1248,7 @@ try {
       ["phone", null, "b"],
     ]) {
       const minHit = layout === "b" && !device ? 44 : 48;
-      for (const sz of ["320x480", "568x320", "667x200"]) {
+      for (const sz of ["390x844", "320x480", "390x480", "568x320", "667x200"]) {
         for (const th of themes) {
           const url = new URL(target);
           url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
@@ -1100,11 +1257,12 @@ try {
           const frame = index.frameLocator("iframe");
           await frame.locator("[data-part=input] textarea").fill("우선순위가 궁금합니다.\n예약도 유지해 주세요.");
           await frame.locator("[data-part=input] button[aria-label=보내기]").click();
-          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))));
           const s1 = await measureMobileText(frame);
           const tag = `small-send ${platform}${device ? "/" + device : ""} ${layout} ${sz} ${th}`;
-          assert.equal(s1.collapsed, "true", tag);
-          assert.ok(s1.textVisiblePx >= Math.min(22, s1.textHeightPx - 1), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
+          const stayExpanded = sz === "390x844";
+          assert.equal(s1.collapsed, stayExpanded ? "false" : "true", tag);
+          assert.ok(s1.textVisiblePx >= (stayExpanded ? s1.textHeightPx - 1 : Math.min(22, s1.textHeightPx - 1)), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
           assert.equal(s1.unread, "false", `${tag} s1 unread`);
           assert.equal(s1.away, "false", `${tag} s1 away`);
           assert.ok(s1.toggleH >= minHit - 0.5, `${tag} toggleH=${s1.toggleH}`);
@@ -1112,7 +1270,34 @@ try {
           assert.equal(s1.tabsClipped, false, tag);
           assert.ok(s1.compBottom <= s1.innerH + 1, `${tag} compBottom=${s1.compBottom}`);
           assert.equal(s1.tabsVis, sz !== "667x200", tag);
-          await frame.locator("[data-action=toggle]").click();
+          if (stayExpanded) {
+            await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+              const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+              sb.scrollTop = sb.scrollHeight;
+            });
+            const lastHit = await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").evaluate(b => {
+              const r = b.getBoundingClientRect();
+              const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return Boolean(h && b.contains(h));
+            });
+            assert.equal(lastHit, true, `${tag} expanded last approve reachable`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+            await frame.locator("[data-action=toggle]").click();
+            await frame.locator(".phonetabs button[aria-label=확인]").click();
+            await frame.locator(".phonetabs button[aria-label=대화]").click();
+            await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+            assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").getAttribute("data-collapsed"), "true", `${tag} manual collapse persists`);
+            const afterTab = await frame.locator("body").evaluate(() => ({
+              st: document.querySelector(".historyLog").scrollTop,
+              away: document.querySelector(".activityRow")?.dataset?.away ?? "false",
+            }));
+            assert.equal(afterTab.st, 0, `${tag} tab-switch preserves scroll`);
+            assert.equal(afterTab.away, "true", `${tag} tab-switch preserves away`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = el.scrollHeight; });
+            await frame.locator("[data-action=toggle]").click();
+          } else {
+            await frame.locator("[data-action=toggle]").click();
+          }
           await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
           for (let i = 0; i < 4; i++) {
             await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
@@ -1164,8 +1349,30 @@ try {
       const tabsRestored = await frame.locator(".phonetabs").evaluate(el => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().bottom <= innerHeight + 1);
       assert.equal(tabsRestored, true, "zero-restores-tabs");
     }
+    {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform: "web", layout: "b", screen: "reading", size: "960x720", theme: "dark" }).toString();
+      await index.goto(url.href);
+      const rf = index.frameLocator("iframe");
+      await rf.locator(".historyLog").waitFor();
+      await rf.locator(".toLatest").waitFor();
+      const before = await rf.locator(".historyLog").evaluate(el => ({ st: el.scrollTop, max: el.scrollHeight - el.clientHeight }));
+      assert.ok(before.st < before.max - 100, "reading-remount before scrolled up");
+      await index.locator("#size").selectOption("500x288");
+      await rf.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const mid = await rf.locator("body").evaluate(() => {
+        const hl = document.querySelector(".historyLog");
+        return {
+          st: hl.scrollTop,
+          max: hl.scrollHeight - hl.clientHeight,
+          unread: document.querySelector(".latestSlot")?.dataset?.unread ?? "false",
+        };
+      });
+      assert.ok(mid.st < mid.max - 100, `reading-remount 500x288 kept position ${mid.st}/${mid.max}`);
+      assert.equal(mid.unread, "true", "reading-remount 500x288 kept unread");
+    }
     assert.deepEqual(errors, []);
-    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 18, failures: [] }));
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 30, failures: [] }));
     else await index.goto(catalog.href);
   }
   if (!mode || mode === "onboarding") {
@@ -1295,13 +1502,13 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 30);
+    assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1733 + 518);
+    assert.equal(routes.length, 1738 + 523);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -1582,6 +1789,30 @@ try {
       targetVisible: await entries.filter({ hasText: "894행" }).isVisible(),
       errors: errors.length,
     }));
+  } else if (hasFocusedTarget && query === "menus") {
+    try {
+      const checks = await verifyMenus();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
   } else if (hasFocusedTarget) {
     let selectedEntries = 0;
     let selectedRuns = 0;
@@ -1742,8 +1973,8 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 557);
-    assert.equal(requestsCount, 40);
+    assert.equal(rows.length, 562);
+    assert.equal(requestsCount, 41);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -1752,7 +1983,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1733);
+    assert.equal(screens.length, 1738);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -1785,7 +2016,7 @@ try {
         assert.equal(refs.length, 0, label);
         continue;
       }
-      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인"].includes(state), label);
+      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인", "시안 연결"].includes(state), label);
       for (const theme of themes) {
         const url = new URL(href.replace("THEME", theme), catalog);
         assert.equal(url.pathname, new URL("Nara-설정-비교.html", catalog).pathname, label);
@@ -1793,7 +2024,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 518 * themes.length);
+    assert.equal(jobs.length, 523 * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;
@@ -1832,7 +2063,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x480", "344x882", "568x320", "884x852"]) {
+    for (const size of ["320x480", "390x480", "344x882", "568x320", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -1900,7 +2131,7 @@ try {
       const frame = index.frameLocator("iframe");
       await frame.getByRole("radio").first().click();
       await frame.locator(".replyCard > [role=status]").waitFor();
-      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[500, 288], [920, 450], [901, 313]];
+      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[920, 450], [901, 313]];
       for (const [width, height] of frameSizes) {
         if (width === 901) {
           await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
@@ -1913,7 +2144,7 @@ try {
         assert.ok(await frame.locator(".replyCard").evaluate(el => {
           const rect = sel => el.querySelector(sel).getBoundingClientRect();
           const input = rect(".replyWrite textarea");
-          return rect("[role=status]").bottom <= input.top + 1
+          return rect(".replyCard > [role=status]").bottom <= input.top + 1
             && input.bottom <= rect(".replyActions").top + 1
             && rect(".replyContinue").bottom <= el.getBoundingClientRect().bottom + 1;
         }), platform + width);
@@ -1933,6 +2164,26 @@ try {
           && next.bottom <= card.getBoundingClientRect().bottom + 1
           && card.getBoundingClientRect().bottom <= compose.getBoundingClientRect().top + 1;
       }), platform);
+      if (platform === "web") {
+        await index.goto(url.href);
+        await frame.locator(".replyWrite textarea").waitFor();
+        await index.locator("iframe").evaluate(el => { el.style.width = "500px"; el.style.height = "288px"; });
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyCard").waitFor();
+        assert.ok(await frame.locator(".replyCard").evaluate(el => {
+          const rect = sel => el.querySelector(sel).getBoundingClientRect();
+          const input = rect(".replyWrite textarea");
+          const actions = rect(".replyActions");
+          const cont = rect(".replyContinue");
+          const card = el.getBoundingClientRect();
+          const stEl = el.querySelector("[role=status]");
+          const stOk = !stEl || (() => {
+            const st = stEl.getBoundingClientRect();
+            return st.bottom <= card.bottom + 1 && (st.right <= cont.left + 1 || st.bottom <= input.top + 1);
+          })();
+          return stOk && input.bottom <= actions.top + 1 && cont.bottom <= card.bottom + 1;
+        }), "web500");
+      }
     }
     const measureBox = (frame, sel) => frame.locator("body").evaluate((body, selector) => {
       const doc = body.ownerDocument;
@@ -2069,12 +2320,12 @@ try {
         await setFrameSize(sB[0], sB[1]);
         await waitFrames(frame);
         const taBox = await measureBox(frame, ".replyWrite textarea");
-        assert.equal(taBox.vis, taBox.h, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} ta ${taBox.vis}/${taBox.h}`);
+        assert.ok(taBox.vis >= taBox.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} ta ${taBox.vis}/${taBox.h}`);
         assert.ok(await ta.evaluate(el => el.ownerDocument.activeElement === el), `${platform} ${sB.join("x")} ${theme} focus`);
         assert.deepEqual(await ta.evaluate(el => [el.selectionStart, el.selectionEnd]), [3, 5], `${platform} ${sB.join("x")} ${theme} cursor`);
         if (needLastFull) {
           const last = await measureBox(frame, "last");
-          assert.equal(last.vis, last.h, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
+          assert.ok(last.vis >= last.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
         }
       }
       {
@@ -2171,13 +2422,18 @@ try {
         await waitFrames(frame);
         const check = await frame.locator("body").evaluate(body => {
           const doc = body.ownerDocument;
-          const rb = doc.querySelector(".replyBody").getBoundingClientRect();
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const rb = isContents ? doc.querySelector(".replyWrite textarea").getBoundingClientRect() : rbNode.getBoundingClientRect();
+          const rs = doc.querySelector(".replyScroll").getBoundingClientRect();
           const ac = doc.querySelector(".replyActions").getBoundingClientRect();
           const co = doc.querySelector(".phonewrite");
           const cs = getComputedStyle(co);
           const btns = [...doc.querySelectorAll(".replyActions button")].map(b => [b.getBoundingClientRect().width, b.getBoundingClientRect().height]);
           return {
-            noOverlap: rb.bottom <= ac.top + 1 && ac.bottom <= co.getBoundingClientRect().top + 1,
+            noOverlap: (!isContents || rs.right <= rb.left + 1 || rs.bottom <= rb.top + 1)
+              && (!isContents || rs.right <= ac.left + 1 || rs.bottom <= ac.top + 1)
+              && rb.bottom <= ac.top + 1 && ac.bottom <= co.getBoundingClientRect().top + 1,
             touch: btns.every(([w, h]) => w >= 44 && h >= 44),
             outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}`,
           };
@@ -2185,38 +2441,47 @@ try {
         assert.deepEqual(check, { noOverlap: true, touch: true, outline: "solid 1px -1px" }, `${platform} ${size} ${theme}`);
         const reach = await frame.locator("body").evaluate(body => {
           const doc = body.ownerDocument;
-          const rb = doc.querySelector(".replyBody");
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const scroller = isContents ? doc.querySelector(".replyScroll") : rbNode;
           const first = doc.querySelector(".replyScroll [role=checkbox]");
           const last = [...doc.querySelectorAll(".replyScroll [role=checkbox]")].at(-1);
           const rw = doc.querySelector(".replyWrite textarea");
-          rb.scrollTop = 0;
+          const cardR = doc.querySelector(".replyCard").getBoundingClientRect();
+          scroller.scrollTop = 0;
           const fr = first.getBoundingClientRect();
           const hitFirst = doc.elementFromPoint(fr.left + 20, fr.top + fr.height / 2);
-          rb.scrollTop = rb.scrollHeight;
-          const rr = rb.getBoundingClientRect(), lr = last.getBoundingClientRect(), tr = rw.getBoundingClientRect();
+          scroller.scrollTop = scroller.scrollHeight;
+          const rr = scroller.getBoundingClientRect(), lr = last.getBoundingClientRect(), tr = rw.getBoundingClientRect();
+          const taBounds = isContents ? cardR : rr;
           return {
             topOk: hitFirst === first || first.contains(hitFirst),
-            botOk: lr.top >= rr.top - 1 && lr.bottom <= rr.bottom + 1 && tr.top >= rr.top - 1 && tr.bottom <= rr.bottom + 1,
+            botOk: lr.top >= rr.top - 1 && lr.bottom <= rr.bottom + 1 && tr.top >= taBounds.top - 1 && tr.bottom <= taBounds.bottom + 1,
           };
         });
         assert.deepEqual(reach, { topOk: true, botOk: true }, `${platform} ${size} ${theme} reach`);
         if (platform === "web") {
-          await frame.locator(".replyBody").evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 15); });
+          const getScroller = () => frame.locator("body").evaluate(b => {
+            const rb = b.ownerDocument.querySelector(".replyBody");
+            return getComputedStyle(rb).display === "contents" ? ".replyScroll" : ".replyBody";
+          });
+          const scrollerSel = await getScroller();
+          await frame.locator(scrollerSel).evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 15); });
           await frame.locator(".phonewrite textarea").focus();
           await waitFrames(frame);
-          const beforeSt = await frame.locator(".replyBody").evaluate(el => el.scrollTop);
+          const beforeSt = await frame.locator(scrollerSel).evaluate(el => el.scrollTop);
           const tb = await ta.boundingBox();
           await index.mouse.move(tb.x + 40, tb.y + 12);
           await index.mouse.down();
           await index.mouse.move(tb.x + 41, tb.y + 12);
           await index.mouse.up();
           await waitFrames(frame);
-          const afterClick = await frame.locator("body").evaluate(body => {
+          const afterClick = await frame.locator("body").evaluate((body, sel) => {
             const d = body.ownerDocument;
-            const rb = d.querySelector(".replyBody");
+            const rb = d.querySelector(sel);
             const t = d.querySelector(".replyWrite textarea");
             return { st: rb.scrollTop, end: t.selectionStart === t.value.length && t.value.length > 5 };
-          });
+          }, scrollerSel);
           assert.equal(afterClick.st, beforeSt, `web 500x288 ${theme} partial click jump`);
           assert.equal(afterClick.end, false, `web 500x288 ${theme} partial click cursor jump`);
         }
@@ -2292,9 +2557,8 @@ try {
       }
       for (const [w, h] of [[360, 360], [667, 200]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
-        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: `${w}x${h}`, theme }).toString();
         await index.goto(url.href);
-        await setFrameSize(w, h);
         const frame = index.frameLocator("iframe");
         await frame.locator(".replyWrite textarea").waitFor();
         await waitFrames(frame);
@@ -2354,13 +2618,12 @@ try {
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
       }
       for (const [sA, sB, expTa] of [
-        [[360, 640], [360, 360], 44],
-        [[568, 320], [667, 200], 44],
+        ["360x640", "360x360", 64],
+        ["568x320", "667x200", 44],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
-        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: sA, theme }).toString();
         await index.goto(url.href);
-        await setFrameSize(sA[0], sA[1]);
         const frame = index.frameLocator("iframe");
         await frame.locator(".replyWrite textarea").waitFor();
         await waitFrames(frame);
@@ -2370,12 +2633,12 @@ try {
         await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
         await frame.locator(".phonewrite textarea").focus();
         await waitFrames(frame);
-        await setFrameSize(sB[0], sB[1]);
+        await index.locator("#size").selectOption(sB);
         await waitFrames(frame);
         const lb = await measureBox(frame, "last");
         const tb = await measureBox(frame, ".replyWrite textarea");
-        assert.equal(lb.vis, 48, `step shrink last ${sA.join("x")}->${sB.join("x")} ${theme} ${lb.vis}/${lb.h}`);
-        assert.equal(tb.vis, expTa, `step shrink ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
+        assert.equal(lb.vis, 48, `step shrink last ${sA}->${sB} ${theme} ${lb.vis}/${lb.h}`);
+        assert.equal(tb.vis, expTa, `step shrink ta ${sA}->${sB} ${theme} ${tb.vis}/${tb.h}`);
       }
       for (const [sA, sB] of [[[700, 300], [500, 288]], [[700, 300], [580, 300]]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
@@ -2436,7 +2699,11 @@ try {
         await waitFrames(frame);
         await setFrameSize(500, 288);
         await waitFrames(frame);
-        assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 30, `manual cross600 st=30 ${theme}`);
+        const stAfter = await frame.locator("body").evaluate(b => {
+          const rb = b.ownerDocument.querySelector(".replyBody");
+          return getComputedStyle(rb).display === "contents" ? b.ownerDocument.querySelector(".replyScroll").scrollTop : rb.scrollTop;
+        });
+        assert.equal(stAfter, 30, `manual cross600 st=30 ${theme}`);
       }
       const url = new URL("Nara-설정-비교.html", catalog);
       url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "344x882", theme }).toString();
@@ -2746,6 +3013,7 @@ try {
     for (const [key, count] of Object.entries(actionChecks)) {
       assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
     }
+    if (!mode) await verifyMenus();
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));

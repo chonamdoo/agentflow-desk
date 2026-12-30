@@ -278,10 +278,7 @@
       make("div", "onbNav",
         button("이전", "onbQuiet", () => go(state.step - 1), { id: "back", disabled: state.step === 0 || state.saving }),
         make("span", "grow"),
-        !reopened && button("건너뛰기", "onbQuiet", () => {
-          state.project = "";
-          finish();
-        }, { id: "skip", disabled: state.saving }),
+        !reopened && button("건너뛰기", "onbQuiet", finish, { id: "skip", disabled: state.saving }),
         next));
     root.replaceChildren(bar, scroll, footer);
     if (focus === "title") title.focus({ preventScroll: true });
