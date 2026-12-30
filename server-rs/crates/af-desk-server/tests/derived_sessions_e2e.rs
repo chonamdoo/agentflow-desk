@@ -4787,6 +4787,18 @@ async fn fork_from_turn_skips_a_busy_folder_only_while_head_is_on_a_branch() {
         "busy folder, no turnId: {latest}"
     );
 
+    run_git_sync(&repo, &["branch", "docs/site"]);
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/docs"]);
+    let (st, unborn) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(
+        (st, unborn["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, HEAD on a branch without commits next to docs/site: {unborn}"
+    );
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
     run_git_sync(&repo, &["checkout", "--detach"]);
     let (st, detached) = harness
         .call(Method::POST, &fork_path, Some(from_turn.clone()))

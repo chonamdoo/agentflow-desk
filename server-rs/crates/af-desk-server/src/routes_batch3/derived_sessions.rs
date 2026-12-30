@@ -869,7 +869,7 @@ async fn run_fork_git_branch_head(workdir: &Path) -> Option<(String, String)> {
     if !head.status.success() || !full_ref.starts_with("refs/heads/") {
         return None;
     }
-    let format = "--format=%(objectname) %(refname:short)";
+    let format = "--format=%(refname) %(objectname) %(refname:short)";
     let out = run_fork_git_env(workdir, &["for-each-ref", format, &full_ref], &[], None)
         .await
         .ok()?;
@@ -877,7 +877,11 @@ async fn run_fork_git_branch_head(workdir: &Path) -> Option<(String, String)> {
         return None;
     }
     let listed = String::from_utf8_lossy(&out.stdout);
-    let (commit, branch) = listed.trim().split_once(' ')?;
+    let (_, head) = listed
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, _)| *name == full_ref)?;
+    let (commit, branch) = head.split_once(' ')?;
     Some((branch.to_string(), commit.to_string()))
 }
 
