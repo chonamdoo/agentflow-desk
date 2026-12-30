@@ -31,7 +31,7 @@ struct AgentFlowApp: App {
                         router.openQaAnchor(anchor)
                         return
                     }
-                    router.handleDeepLink(url)
+                    router.handleDeepLink(url, currentPairingStage: stores.connection.state.stage)
                     if let pending = router.pendingDeepLinkURI {
                         stores.connection.send(.receiveDeepLinkURI(pending))
                         stores.connection.send(.confirmPendingPairing)

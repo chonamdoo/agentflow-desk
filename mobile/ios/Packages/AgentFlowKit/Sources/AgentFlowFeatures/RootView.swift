@@ -75,6 +75,7 @@ public struct RootView: View {
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
+    @State private var suppressPairingCancelOnDismiss = false
     private enum SidebarProjectAction: Identifiable {
         case work
         case newSession
@@ -747,7 +748,7 @@ public struct RootView: View {
 
     private var linkNoticeAlertPresented: Binding<Bool> {
         Binding(
-            get: { router.linkNotice != nil },
+            get: { !router.isPairingPresented && router.linkNotice != nil },
             set: { if !$0 { router.linkNotice = nil } }
         )
     }
@@ -869,17 +870,34 @@ public struct RootView: View {
         }
         #endif
         .sheet(isPresented: $router.isPairingPresented, onDismiss: {
+            if suppressPairingCancelOnDismiss {
+                suppressPairingCancelOnDismiss = false
+                return
+            }
             stores.connection.send(.cancelPendingPairing)
             if stores.connection.state.activeProfile != nil {
+                router.markDeviceRegistered()
                 stores.refreshAll()
+            } else if router.isFirstRunPairingActive {
+                router.skipFirstRunPairing()
             }
+            openPendingAppLink()
         }) {
             PairingFlowView(
                 connection: stores.connection,
                 hardwareSecureEnclaveAvailable: stores.isHardwareSecureEnclaveAvailable,
+                showsLaterAction: router.isFirstRunPairingActive,
+                onSkipForNow: {
+                    router.skipFirstRunPairing()
+                },
                 onRegisterBiometrics: stores.registerBiometrics,
                 onRequestNotifications: stores.requestNotificationPermission,
                 onClose: {
+                    if stores.connection.state.activeProfile != nil {
+                        router.markDeviceRegistered()
+                    } else if router.isFirstRunPairingActive {
+                        router.skipFirstRunPairing()
+                    }
                     router.isPairingPresented = false
                     stores.refreshAll()
                 }
@@ -899,12 +917,29 @@ public struct RootView: View {
         .onChange(of: router.linkNavigationEpoch) { _, _ in
             projectDrawerPresented = false
             #if canImport(UIKit)
+            let reopenPairing = router.isPairingPresented
+            var scheduledPairingReopen = false
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
                 for window in windowScene.windows where window.isKeyWindow {
                     if let presented = window.rootViewController?.presentedViewController,
                        !(presented is UIAlertController) {
-                        window.rootViewController?.dismiss(animated: false)
+                        if reopenPairing && !scheduledPairingReopen {
+                            scheduledPairingReopen = true
+                            let dismissedEpoch = router.linkNavigationEpoch
+                            suppressPairingCancelOnDismiss = true
+                            router.isPairingPresented = false
+                            window.rootViewController?.dismiss(animated: false) {
+                                Task { @MainActor in
+                                    suppressPairingCancelOnDismiss = false
+                                    if router.linkNavigationEpoch == dismissedEpoch {
+                                        router.isPairingPresented = true
+                                    }
+                                }
+                            }
+                        } else {
+                            window.rootViewController?.dismiss(animated: false)
+                        }
                     }
                 }
             }
@@ -914,9 +949,10 @@ public struct RootView: View {
             router.activeHostId = stores.connection.state.activeProfile?.id
             openPendingAppLink()
         }
-        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in
+        .onChange(of: stores.connection.state.hasLoadedProfiles, initial: true) { _, _ in
             router.activeHostId = stores.connection.state.activeProfile?.id
             openPendingAppLink()
+            router.evaluateFirstRunPairing(connection: stores.connection.state)
         }
         .alert(
             "링크를 열 수 없습니다",
@@ -949,6 +985,9 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
             router.activeHostId = nextProfileId
+            if nextProfileId != nil {
+                router.markDeviceRegistered()
+            }
             if previousProfileId != nil, previousProfileId != nextProfileId {
                 router.leavePreviousComputer()
                 router.resetStartupRestore(for: nextProfileId)
