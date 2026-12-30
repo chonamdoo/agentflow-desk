@@ -3166,7 +3166,7 @@ pub struct BotsPane {
     room_list_preamble_count: std::cell::Cell<usize>,
     bot_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
     room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
-    bot_rail_return_scroll: Option<gpui::ListOffset>,
+    rail_return_scroll: Option<RailReturnPosition>,
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     turn_rail_auth_revoked: bool,
@@ -3371,13 +3371,26 @@ impl BotsPane {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        let prev = pane.bot_list_state.logical_scroll_top();
+                        let scope_key = rail_scope_key_for_scope(&entry.scope);
+                        let is_room = matches!(
+                            entry.scope,
+                            crate::turn_bookmarks::BookmarkScope::Room { .. }
+                        );
+                        let prev = if is_room {
+                            pane.room_list_state.logical_scroll_top()
+                        } else {
+                            pane.bot_list_state.logical_scroll_top()
+                        };
                         if pane
                             .scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx)
                             .is_some()
-                            && pane.bot_rail_return_scroll.is_none()
                         {
-                            pane.bot_rail_return_scroll = Some(prev);
+                            record_rail_return_position(
+                                &mut pane.rail_return_scroll,
+                                scope_key,
+                                is_room,
+                                prev,
+                            );
                             pane.turn_rail
                                 .update(cx, |r, _| r.set_return_position_available(true));
                         }
@@ -3391,7 +3404,7 @@ impl BotsPane {
             );
             rail.set_return_handler(Arc::new(move |_window, cx| {
                 let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_bot_rail_return_scroll(cx);
+                    pane.restore_rail_return_scroll(cx);
                 });
             }));
         });
@@ -3488,7 +3501,7 @@ impl BotsPane {
             room_list_preamble_count: std::cell::Cell::new(0),
             bot_pending_anchor: std::cell::RefCell::new(None),
             room_pending_anchor: std::cell::RefCell::new(None),
-            bot_rail_return_scroll: None,
+            rail_return_scroll: None,
             turn_bookmarks,
             turn_rail,
             turn_rail_auth_revoked: false,
@@ -4119,13 +4132,26 @@ impl BotsPane {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        let prev = pane.bot_list_state.logical_scroll_top();
+                        let scope_key = rail_scope_key_for_scope(&entry.scope);
+                        let is_room = matches!(
+                            entry.scope,
+                            crate::turn_bookmarks::BookmarkScope::Room { .. }
+                        );
+                        let prev = if is_room {
+                            pane.room_list_state.logical_scroll_top()
+                        } else {
+                            pane.bot_list_state.logical_scroll_top()
+                        };
                         if pane
                             .scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx)
                             .is_some()
-                            && pane.bot_rail_return_scroll.is_none()
                         {
-                            pane.bot_rail_return_scroll = Some(prev);
+                            record_rail_return_position(
+                                &mut pane.rail_return_scroll,
+                                scope_key,
+                                is_room,
+                                prev,
+                            );
                             pane.turn_rail
                                 .update(cx, |r, _| r.set_return_position_available(true));
                         }
@@ -4139,24 +4165,53 @@ impl BotsPane {
             );
             rail.set_return_handler(Arc::new(move |_window, cx| {
                 let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_bot_rail_return_scroll(cx);
+                    pane.restore_rail_return_scroll(cx);
                 });
             }));
         });
     }
 
-    fn restore_bot_rail_return_scroll(&mut self, cx: &mut Context<Self>) {
-        if let Some(offset) = self.bot_rail_return_scroll.take() {
-            *self.bot_pending_anchor.borrow_mut() = None;
-            self.bot_list_state.scroll_to(offset);
+    fn current_rail_scope_key(&self) -> Option<String> {
+        if let Some(room_id) = self.selection.active_room_id() {
+            return Some(format!("room:{room_id}"));
+        }
+        let bot_id = self.selection.selected_bot_id()?;
+        let active_conv = self
+            .active_conversation_id_by_bot
+            .get(bot_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        Some(format!("bot:{bot_id}:{active_conv}"))
+    }
+
+    fn restore_rail_return_scroll(&mut self, cx: &mut Context<Self>) {
+        let Some(active_scope) = self.current_rail_scope_key() else {
+            self.rail_return_scroll = None;
+            self.turn_rail
+                .update(cx, |r, _| r.set_return_position_available(false));
+            return;
+        };
+        if let Some((is_room, offset)) =
+            take_matching_rail_return_position(&mut self.rail_return_scroll, &active_scope)
+        {
+            if is_room {
+                *self.room_pending_anchor.borrow_mut() = None;
+                self.room_list_state.scroll_to(offset);
+            } else {
+                *self.bot_pending_anchor.borrow_mut() = None;
+                self.bot_list_state.scroll_to(offset);
+            }
             self.turn_rail
                 .update(cx, |r, _| r.set_return_position_available(false));
             cx.notify();
+        } else {
+            self.turn_rail
+                .update(cx, |r, _| r.set_return_position_available(false));
         }
     }
 
     pub fn clear_turn_rail_state(&mut self, cx: &mut Context<Self>) {
-        self.bot_rail_return_scroll = None;
+        self.rail_return_scroll = None;
         self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
     }
 
@@ -14676,6 +14731,10 @@ impl BotsPane {
                 );
                 let active_id =
                     self.active_bot_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
+                let has_return = self
+                    .rail_return_scroll
+                    .as_ref()
+                    .is_some_and(|saved| saved.scope_key == scope_key);
                 self.turn_rail.update(cx, |rail, _| {
                     rail.sync_data_quiet(
                         Some(&scope_key),
@@ -14683,6 +14742,7 @@ impl BotsPane {
                         paging.has_more,
                         active_id,
                     );
+                    rail.set_return_position_available(has_return);
                 });
                 let raw_viewport = self.bot_list_state.viewport_bounds();
                 let usable_viewport = Bounds::new(
@@ -17376,7 +17436,7 @@ impl BotsPane {
         messages: &[RoomMessage],
         composer_focus: RoomComposerFocus,
         palette: &'static ThemePalette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let RoomComposerFocus {
@@ -18276,6 +18336,55 @@ impl BotsPane {
         let room_id_for_wheel = room.room_id.clone();
         let pane_for_list = cx.entity().clone();
         let pane_for_anchor = cx.entity().clone();
+        let (room_rail_header_bar, room_rail_overlay) = if !self
+            .is_turn_rail_suppressed(Some(&room.room_id))
+            && self.context_menu.is_none()
+            && !self.room_reply_picker_open
+        {
+            let scope_key = format!("room:{}", room.room_id);
+            let rail_entries = build_room_rail_entries(
+                &room.room_id,
+                messages,
+                &self.bots,
+                is_running,
+                &self.turn_bookmarks,
+            );
+            let active_id =
+                self.active_room_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
+            let has_return = self
+                .rail_return_scroll
+                .as_ref()
+                .is_some_and(|saved| saved.scope_key == scope_key);
+            self.turn_rail.update(cx, |rail, _| {
+                rail.sync_data_quiet(Some(&scope_key), rail_entries, paging.has_more, active_id);
+                rail.set_return_position_available(has_return);
+            });
+            let raw_viewport = self.room_list_state.viewport_bounds();
+            let usable_viewport = Bounds::new(
+                raw_viewport.origin,
+                size(
+                    raw_viewport.size.width,
+                    (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX)).max(px(0.0)),
+                ),
+            );
+            let header_bar = crate::ui_components::turn_jump_rail::render_turn_jump_rail_header_bar(
+                &self.turn_rail,
+                self.theme_mode,
+                usable_viewport,
+                cx,
+            );
+            let overlay = crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                &self.turn_rail,
+                self.theme_mode,
+                usable_viewport,
+                self.measured_rail_column_left.get(),
+                window,
+                cx,
+            );
+            (header_bar, overlay)
+        } else {
+            (None, None)
+        };
         let measured_room_col_probe = self.measured_rail_column_left.clone();
         let room_list_for_measure = self.room_list_state.clone();
         let room_reading_column_probe = div()
@@ -18341,132 +18450,159 @@ impl BotsPane {
                     this.request_load_older_room_messages(&room_id_for_wheel, cx);
                 }
             }))
+            .when_some(room_rail_header_bar, |el, bar| el.child(bar))
             .child(
-                list(self.room_list_state.clone(), move |row_ix, _window, cx| {
-                    let pane = pane_for_list.read(cx);
-                    let row_palette = ThemePalette::for_mode(pane.theme_mode);
-                    if has_load_older && row_ix == 0 {
-                        let loading = pane
-                            .room_paging_by_room
-                            .get(&room_id_for_list)
-                            .is_some_and(|p| p.loading_older);
-                        let pane_click = pane_for_list.clone();
-                        let rid_click = room_id_for_list.clone();
-                        return centered_bots_feed_row(
-                            render_load_older_messages_row(
-                                "room-load-older-btn",
-                                loading,
-                                row_palette,
-                                move |cx| {
-                                    let rid = rid_click.clone();
-                                    pane_click.update(cx, |this, cx| {
-                                        this.request_load_older_room_messages(&rid, cx);
-                                    });
-                                },
-                            )
-                            .into_any_element(),
-                        )
-                        .pt(px(space::S3U))
-                        .pb(px(space::S1_5U))
-                        .into_any_element();
-                    }
-                    if row_ix >= preamble_count && row_ix < tail_row_ix {
-                        let msg_ix = row_ix - preamble_count;
-                        if let Some((active_room, active_msgs)) =
-                            pane.active_room_and_messages_ref()
-                            && active_room.room_id == room_id_for_list
-                            && let Some(msg) = active_msgs.get(msg_ix)
-                        {
-                            let room_card = pane.render_room_message_card_item(
-                                active_room,
-                                msg_ix,
-                                msg,
-                                row_palette,
-                                pane_for_list.clone(),
-                            );
-                            let probe_key = if msg_ix == 0 {
-                                Some("bots-room-msg-first")
-                            } else if msg_ix == 1
-                                || (msg_ix + 1 == active_msgs.len() && !msg.is_user_sender())
-                            {
-                                Some("bots-room-msg-card")
-                            } else {
-                                None
-                            };
-                            let row_content = div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .when_some(
-                                    probe_key.and_then(|key| {
-                                        pane.layout_probe.clone().map(|probe| (key, probe))
-                                    }),
-                                    |el, (key, probe)| {
-                                        el.on_children_prepainted(move |children, _, _| {
-                                            if let Ok(mut map) = probe.lock()
-                                                && let Some(b) = children.first().copied()
-                                            {
-                                                map.insert(key, b);
-                                            }
-                                        })
-                                    },
-                                )
-                                .child(room_card)
-                                .children(
-                                    pane.replies_for(active_room)
-                                        .into_iter()
-                                        .flat_map(|progress| &progress.pairs)
-                                        .filter(|pair| pair.origin_message_id == msg.message_id)
-                                        .map(|pair| {
-                                            let name = pane
-                                                .bot_display_name(&pair.recipient_id)
-                                                .unwrap_or_else(|| pair.recipient_id.clone());
-                                            let mut parts = vec![name.as_str()];
-                                            if pair.executed {
-                                                parts.push("실행 확인");
-                                            }
-                                            if pair.handed_off {
-                                                parts.push("인계 확인");
-                                            }
-                                            parts.push(if pair.reply_message_id.is_some() {
-                                                "답장 확인"
-                                            } else {
-                                                "답장 미확인"
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        list(self.room_list_state.clone(), move |row_ix, _window, cx| {
+                            let pane = pane_for_list.read(cx);
+                            let row_palette = ThemePalette::for_mode(pane.theme_mode);
+                            if has_load_older && row_ix == 0 {
+                                let loading = pane
+                                    .room_paging_by_room
+                                    .get(&room_id_for_list)
+                                    .is_some_and(|p| p.loading_older);
+                                let pane_click = pane_for_list.clone();
+                                let rid_click = room_id_for_list.clone();
+                                return centered_bots_feed_row(
+                                    render_load_older_messages_row(
+                                        "room-load-older-btn",
+                                        loading,
+                                        row_palette,
+                                        move |cx| {
+                                            let rid = rid_click.clone();
+                                            pane_click.update(cx, |this, cx| {
+                                                this.request_load_older_room_messages(&rid, cx);
                                             });
-                                            div()
-                                                .w_full()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .text_color(rgb(row_palette.fg2))
-                                                .child(parts.join(" · "))
-                                        }),
-                                );
-                            return centered_bots_feed_row(row_content.into_any_element())
-                                .py(px(space::S1_5U))
+                                        },
+                                    )
+                                    .into_any_element(),
+                                )
+                                .pt(px(space::S3U))
+                                .pb(px(space::S1_5U))
                                 .into_any_element();
-                        }
-                        return div().into_any_element();
-                    }
-                    if let Some((active_room, active_msgs)) = pane.active_room_and_messages_ref()
-                        && active_room.room_id == room_id_for_list
-                    {
-                        return centered_bots_feed_row(
-                            pane.render_room_tail_section(
-                                active_room,
-                                active_msgs,
-                                row_palette,
-                                pane_for_list.clone(),
-                            )
-                            .into_any_element(),
+                            }
+                            if row_ix >= preamble_count && row_ix < tail_row_ix {
+                                let msg_ix = row_ix - preamble_count;
+                                if let Some((active_room, active_msgs)) =
+                                    pane.active_room_and_messages_ref()
+                                    && active_room.room_id == room_id_for_list
+                                    && let Some(msg) = active_msgs.get(msg_ix)
+                                {
+                                    let room_card = pane.render_room_message_card_item(
+                                        active_room,
+                                        msg_ix,
+                                        msg,
+                                        row_palette,
+                                        pane_for_list.clone(),
+                                    );
+                                    let probe_key = if msg_ix == 0 {
+                                        Some("bots-room-msg-first")
+                                    } else if msg_ix == 1
+                                        || (msg_ix + 1 == active_msgs.len()
+                                            && !msg.is_user_sender())
+                                    {
+                                        Some("bots-room-msg-card")
+                                    } else {
+                                        None
+                                    };
+                                    let row_content = div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .when_some(
+                                            probe_key.and_then(|key| {
+                                                pane.layout_probe.clone().map(|probe| (key, probe))
+                                            }),
+                                            |el, (key, probe)| {
+                                                el.on_children_prepainted(move |children, _, _| {
+                                                    if let Ok(mut map) = probe.lock()
+                                                        && let Some(b) = children.first().copied()
+                                                    {
+                                                        map.insert(key, b);
+                                                    }
+                                                })
+                                            },
+                                        )
+                                        .child(room_card)
+                                        .children(
+                                            pane.replies_for(active_room)
+                                                .into_iter()
+                                                .flat_map(|progress| &progress.pairs)
+                                                .filter(|pair| {
+                                                    pair.origin_message_id == msg.message_id
+                                                })
+                                                .map(|pair| {
+                                                    let name = pane
+                                                        .bot_display_name(&pair.recipient_id)
+                                                        .unwrap_or_else(|| {
+                                                            pair.recipient_id.clone()
+                                                        });
+                                                    let mut parts = vec![name.as_str()];
+                                                    if pair.executed {
+                                                        parts.push("실행 확인");
+                                                    }
+                                                    if pair.handed_off {
+                                                        parts.push("인계 확인");
+                                                    }
+                                                    parts.push(
+                                                        if pair.reply_message_id.is_some() {
+                                                            "답장 확인"
+                                                        } else {
+                                                            "답장 미확인"
+                                                        },
+                                                    );
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(type_scale::legacy::T12))
+                                                        .text_color(rgb(row_palette.fg2))
+                                                        .child(parts.join(" · "))
+                                                }),
+                                        );
+                                    return centered_bots_feed_row(row_content.into_any_element())
+                                        .py(px(space::S1_5U))
+                                        .into_any_element();
+                                }
+                                return div().into_any_element();
+                            }
+                            if let Some((active_room, active_msgs)) =
+                                pane.active_room_and_messages_ref()
+                                && active_room.room_id == room_id_for_list
+                            {
+                                return centered_bots_feed_row(
+                                    pane.render_room_tail_section(
+                                        active_room,
+                                        active_msgs,
+                                        row_palette,
+                                        pane_for_list.clone(),
+                                    )
+                                    .into_any_element(),
+                                )
+                                .pt(px(space::S1_5U))
+                                .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+                                .into_any_element();
+                            }
+                            div().into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .child(room_reading_column_probe)
+                    .when_some(room_rail_overlay, |el, rail| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
+                                .left_0()
+                                .right_0()
+                                .child(rail),
                         )
-                        .pt(px(space::S1_5U))
-                        .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
-                        .into_any_element();
-                    }
-                    div().into_any_element()
-                })
-                .size_full(),
-            )
-            .child(room_reading_column_probe);
+                    }),
+            );
 
         let current_text = self.composer.text().to_string();
         let can_submit = !disabled
@@ -26950,6 +27086,61 @@ fn resolve_active_room_and_messages<'a>(
     Some((room, room.messages.as_slice()))
 }
 
+fn rail_scope_key_for_scope(scope: &crate::turn_bookmarks::BookmarkScope) -> String {
+    match scope {
+        crate::turn_bookmarks::BookmarkScope::Room { room_id } => format!("room:{room_id}"),
+        crate::turn_bookmarks::BookmarkScope::Bot {
+            bot_id,
+            conversation_id,
+        } => format!("bot:{bot_id}:{conversation_id}"),
+        crate::turn_bookmarks::BookmarkScope::Session {
+            session_id,
+            thread_id,
+        } => format!("session:{session_id}:{thread_id}"),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RailReturnPosition {
+    scope_key: String,
+    is_room: bool,
+    offset: gpui::ListOffset,
+}
+
+fn record_rail_return_position(
+    slot: &mut Option<RailReturnPosition>,
+    scope_key: String,
+    is_room: bool,
+    offset: gpui::ListOffset,
+) {
+    if slot
+        .as_ref()
+        .is_some_and(|saved| saved.scope_key == scope_key)
+    {
+        return;
+    }
+    *slot = Some(RailReturnPosition {
+        scope_key,
+        is_room,
+        offset,
+    });
+}
+
+fn take_matching_rail_return_position(
+    slot: &mut Option<RailReturnPosition>,
+    active_scope_key: &str,
+) -> Option<(bool, gpui::ListOffset)> {
+    let matches = slot
+        .as_ref()
+        .is_some_and(|saved| saved.scope_key == active_scope_key);
+    if !matches {
+        *slot = None;
+        return None;
+    }
+    let saved = slot.take()?;
+    Some((saved.is_room, saved.offset))
+}
+
 fn resolve_room_rail_target_row_index(
     active_room_id: Option<&str>,
     room_details: &HashMap<String, RoomDetail>,
@@ -33664,6 +33855,37 @@ mod bot_tone_picker_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn room_rail_return_position_restores_same_room_and_isolates_room_switch() {
+        let mut slot: Option<RailReturnPosition> = None;
+        let start = gpui::ListOffset {
+            item_ix: 4,
+            offset_in_item: px(12.0),
+        };
+        let second = gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: px(0.0),
+        };
+        let room_a = rail_scope_key_for_scope(&crate::turn_bookmarks::BookmarkScope::Room {
+            room_id: "room-a".to_string(),
+        });
+        let room_b = rail_scope_key_for_scope(&crate::turn_bookmarks::BookmarkScope::Room {
+            room_id: "room-b".to_string(),
+        });
+
+        record_rail_return_position(&mut slot, room_a.clone(), true, start);
+        record_rail_return_position(&mut slot, room_a.clone(), true, second);
+        let restored = take_matching_rail_return_position(&mut slot, &room_a).expect("room a");
+        assert!(restored.0);
+        assert_eq!(restored.1.item_ix, start.item_ix);
+        assert_eq!(restored.1.offset_in_item, start.offset_in_item);
+        assert!(slot.is_none());
+
+        record_rail_return_position(&mut slot, room_a, true, start);
+        assert!(take_matching_rail_return_position(&mut slot, &room_b).is_none());
+        assert!(slot.is_none());
     }
 
     #[test]
