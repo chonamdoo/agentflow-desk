@@ -1283,7 +1283,7 @@ pub fn nara_connection_line(
     };
     let icon = match state {
         NaraConnectionLineState::Reconnecting { .. } => IconName::Refresh,
-        NaraConnectionLineState::Disconnected { .. } => IconName::Alert,
+        NaraConnectionLineState::Disconnected { .. } => IconName::WifiOff,
     };
     let mut row = div()
         .relative()
@@ -1291,7 +1291,8 @@ pub fn nara_connection_line(
         .h(px(nara_layout::CONNECTION_LINE_HEIGHT_PX))
         .flex_shrink_0()
         .px(px(space::S6U))
-        .bg(rgb(palette.bg))
+        .bg(rgb(palette.s1))
+        .border_t_1()
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
@@ -1365,8 +1366,15 @@ pub fn nara_toggle_switch(
 ) -> gpui::Stateful<Div> {
     let track_bg = if checked {
         palette.nara_mine()
-    } else {
+    } else if enabled {
         palette.s3
+    } else {
+        palette.s2
+    };
+    let knob_bg = if enabled {
+        palette.action_fg
+    } else {
+        palette.fg2
     };
     div()
         .id(id)
@@ -1380,14 +1388,13 @@ pub fn nara_toggle_switch(
         .items_center()
         .when(checked, |d| d.justify_end())
         .when(!checked, |d| d.justify_start())
-        .when(!enabled, |d| d.opacity(crate::theme::opacity::DISABLED))
         .when(enabled, |d| d.cursor_pointer())
         .child(
             div()
                 .flex_shrink_0()
                 .size(px(nara_layout::SWITCH_KNOB_PX))
                 .rounded_full()
-                .bg(rgb(palette.action_fg))
+                .bg(rgb(knob_bg))
                 .shadow(palette.lift_1()),
         )
 }

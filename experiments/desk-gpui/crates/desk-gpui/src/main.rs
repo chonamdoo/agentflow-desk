@@ -33005,6 +33005,10 @@ impl Render for DeskApp {
                 cx,
             );
         });
+        let app_connected = self.surface_state.connection.connected;
+        self.thread_pane.update(cx, |pane, _| {
+            pane.connected = app_connected;
+        });
         let palette = ThemePalette::for_mode(self.theme_mode);
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();

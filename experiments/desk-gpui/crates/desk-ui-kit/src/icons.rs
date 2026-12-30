@@ -46,6 +46,10 @@ pub enum IconName {
     PanelLeft,
     PanelRight,
     BarChart,
+    WifiOff,
+    Laptop,
+    Clipboard,
+    SquarePen,
     Alert,
     Sparkles,
     Pencil,
@@ -71,7 +75,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 57] = [
+    pub const ALL: [IconName; 61] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -107,6 +111,10 @@ impl IconName {
         IconName::PanelLeft,
         IconName::PanelRight,
         IconName::BarChart,
+        IconName::WifiOff,
+        IconName::Laptop,
+        IconName::Clipboard,
+        IconName::SquarePen,
         IconName::Alert,
         IconName::Sparkles,
         IconName::Pencil,
@@ -178,6 +186,10 @@ impl IconName {
             IconName::PanelLeft => "icons/panel-left.svg",
             IconName::PanelRight => "icons/panel-right.svg",
             IconName::BarChart => "icons/bar-chart.svg",
+            IconName::WifiOff => "icons/wifi-off.svg",
+            IconName::Laptop => "icons/laptop.svg",
+            IconName::Clipboard => "icons/clipboard.svg",
+            IconName::SquarePen => "icons/square-pen.svg",
             IconName::Alert => "icons/alert.svg",
             IconName::Sparkles => "icons/sparkles.svg",
             IconName::Pencil => "icons/pencil.svg",
@@ -242,6 +254,10 @@ impl IconName {
             IconName::PanelLeft => include_bytes!("../../../assets/icons/panel-left.svg"),
             IconName::PanelRight => include_bytes!("../../../assets/icons/panel-right.svg"),
             IconName::BarChart => include_bytes!("../../../assets/icons/bar-chart.svg"),
+            IconName::WifiOff => include_bytes!("../../../assets/icons/wifi-off.svg"),
+            IconName::Laptop => include_bytes!("../../../assets/icons/laptop.svg"),
+            IconName::Clipboard => include_bytes!("../../../assets/icons/clipboard.svg"),
+            IconName::SquarePen => include_bytes!("../../../assets/icons/square-pen.svg"),
             IconName::Alert => include_bytes!("../../../assets/icons/alert.svg"),
             IconName::Sparkles => include_bytes!("../../../assets/icons/sparkles.svg"),
             IconName::Pencil => include_bytes!("../../../assets/icons/pencil.svg"),

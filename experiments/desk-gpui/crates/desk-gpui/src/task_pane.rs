@@ -2052,7 +2052,7 @@ impl TaskListPane {
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > nara_layout::ZERO_PX {
-            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S0_5U
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S3_5U
         } else {
             space::S2U
         };
@@ -2467,7 +2467,7 @@ impl TaskListPane {
             .child(
                 render_primary_sidebar_row_with_shortcut(
                     "sidebar-nav-new",
-                    IconName::Pencil,
+                    IconName::SquarePen,
                     UiCopyKey::SidebarNewChat.text(lang),
                     false,
                     None,

@@ -1238,10 +1238,6 @@ impl DeskApp {
                         div()
                             .id("overview-session-status")
                             .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s2))
                             .flex()
                             .items_center()
                             .gap(px(space::S1U))
@@ -1396,7 +1392,7 @@ impl DeskApp {
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-work-items-btn",
-                    IconName::Check,
+                    IconName::Clipboard,
                     lang.text("할 일", "Tasks"),
                     false,
                     Some((format_work_items_progress_badge(done, total), tone)),
@@ -1425,7 +1421,7 @@ impl DeskApp {
                             .items_center()
                             .gap(px(space::S2U))
                             .child(icon_svg(
-                                IconName::Check,
+                                IconName::Clipboard,
                                 component_size::ICON_SM,
                                 Hsla::from(rgb(palette.fg3)),
                             ))
@@ -1549,6 +1545,12 @@ impl DeskApp {
                     .child(lang.text("결과가 나오면 여기에 모여요.", "Results will appear here.")),
             );
         }
+        content = content.child(
+            div()
+                .w_full()
+                .h(px(nara_layout::ONE_PX))
+                .bg(rgba(palette.line)),
+        );
         let (pin_checked, pin_enabled, pin_target_sid) = match pin_info {
             Some((sid, pinned)) => (pinned, true, Some(sid)),
             None => (false, false, None),
@@ -1681,11 +1683,21 @@ pub(crate) fn host_row_for_lang(
     lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
+    let single_line = place
+        .strip_prefix("로컬 · ")
+        .or_else(|| place.strip_prefix("원격 · "))
+        .unwrap_or(&place)
+        .to_string();
+    let tip = format!(
+        "{}: {single_line}",
+        lang.text("실행 컴퓨터", "Execution host")
+    );
+    let palette_static = ThemePalette::for_mode(palette.mode);
     div()
         .id("overview-host-btn")
         .tab_index(0)
         .w_full()
-        .min_h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .min_h(px(component_size::CONTROL_MD))
         .px(px(space::S2_5U))
         .rounded(px(radius::MD))
         .flex()
@@ -1695,11 +1707,15 @@ pub(crate) fn host_row_for_lang(
         .when(open, |row| row.bg(rgba(palette.sel)))
         .hover(|s| s.bg(rgba(palette.hov)))
         .focus(|s| s.bg(rgba(palette.sel)))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            tip,
+            palette_static,
+        ))
         .child(icon_svg(
             if remote {
                 IconName::BotCloud
             } else {
-                IconName::Terminal
+                IconName::Laptop
             },
             component_size::ICON_MD,
             Hsla::from(rgb(palette.fg2)),
@@ -1708,25 +1724,12 @@ pub(crate) fn host_row_for_lang(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg3))
-                        .child(place),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg4))
-                        .child(lang.text("실행 컴퓨터", "Execution host")),
-                ),
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .child(single_line),
         )
         .child(icon_svg(
             IconName::ChevronRight,

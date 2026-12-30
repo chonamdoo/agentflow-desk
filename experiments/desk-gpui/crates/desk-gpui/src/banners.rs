@@ -106,7 +106,8 @@ pub fn render_disconnect_banner(
         .h(px(crate::theme::nara_layout::CONNECTION_LINE_HEIGHT_PX))
         .flex_shrink_0()
         .px(px(space::S6U))
-        .bg(rgb(palette.bg))
+        .bg(rgb(palette.s1))
+        .border_t_1()
         .border_b_1()
         .border_color(rgba(palette.line))
         .flex()
@@ -116,7 +117,7 @@ pub fn render_disconnect_banner(
         .gap(px(space::S2U))
         .overflow_hidden()
         .child(div().flex_shrink_0().child(icon_svg(
-            IconName::Alert,
+            IconName::WifiOff,
             crate::theme::component_size::ICON_SM,
             Hsla::from(rgb(palette.fg3)),
         )))
