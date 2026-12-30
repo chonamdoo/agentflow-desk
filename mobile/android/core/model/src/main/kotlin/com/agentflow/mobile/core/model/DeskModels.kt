@@ -590,15 +590,8 @@ data class ChatModelOption(
 data class FavoriteModel(val provider: String, val model: String)
 
 @Immutable
-data class CustomModelEntry(
-    val id: String,
-    val label: String? = null,
-)
-
-@Immutable
 data class ModelPreferences(
     val hidden: Map<String, List<String>> = emptyMap(),
-    val custom: Map<String, List<CustomModelEntry>> = emptyMap(),
 ) {
     companion object {
         val EMPTY = ModelPreferences()

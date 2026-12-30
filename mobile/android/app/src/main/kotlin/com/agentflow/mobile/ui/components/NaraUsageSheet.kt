@@ -778,7 +778,7 @@ internal fun computeUsageReportSection(
         null
     }
 
-    val (accountCard, accountEmptyMessage) = computeAccountBreakdown(
+    val (accountCard, accountEmptyMessage, accountHasPartialUnpriced) = computeAccountBreakdown(
         snapshot = snapshot,
         isCost = isCost,
         selectedProviderId = selectedProviderId,
@@ -792,7 +792,7 @@ internal fun computeUsageReportSection(
         totalValueText = totalValueText,
         comparisonText = comparisonText,
         allUnpriced = allUnpriced,
-        hasPartialUnpriced = hasPartialUnpriced,
+        hasPartialUnpriced = hasPartialUnpriced || accountHasPartialUnpriced,
         dailyPoints = dailyPoints,
         firstDayLabel = dailyPoints.firstOrNull()?.label.orEmpty(),
         lastDayLabel = dailyPoints.lastOrNull()?.label.orEmpty(),
@@ -806,6 +806,12 @@ internal fun computeUsageReportSection(
         tokenCacheText = periodTotals?.let { formatTokenCountKo(it.third) },
     )
 }
+
+private data class AccountBreakdownResult(
+    val card: UsageProviderBreakdownData?,
+    val emptyMessage: String?,
+    val hasPartialUnpriced: Boolean = false,
+)
 
 private data class AccountAggregateEntry(
     val provider: String,
@@ -825,7 +831,7 @@ private fun computeAccountBreakdown(
     hasAllDays: Boolean,
     isFullRange: Boolean,
     providers: ProviderDirectory,
-): Pair<UsageProviderBreakdownData?, String?> {
+): AccountBreakdownResult {
     fun matchesProvider(provider: String): Boolean =
         selectedProviderId == null || provider.equals(selectedProviderId, ignoreCase = true)
 
@@ -849,7 +855,10 @@ private fun computeAccountBreakdown(
     val summaryBuckets = snapshot.byAccount
 
     if (dailyRows == null && summaryBuckets == null) {
-        return null to if (hasMultipleAccounts) "계정별 집계 정보가 없어요." else null
+        return AccountBreakdownResult(
+            card = null,
+            emptyMessage = if (hasMultipleAccounts) "계정별 집계 정보가 없어요." else null,
+        )
     }
 
     val aggregates = linkedMapOf<String, AccountAggregateEntry>()
@@ -888,32 +897,39 @@ private fun computeAccountBreakdown(
         }
     }
 
-    if (dailyRows != null) {
-        dailyRows.filter { row ->
+    val hasDailyRows = !dailyRows.isNullOrEmpty()
+    if (hasDailyRows) {
+        dailyRows!!.filter { row ->
             matchesProvider(row.provider) && (!hasAllDays || row.date in currDayStrings)
         }.forEach { row ->
             record(row.provider, row.accountId, row.label, row.totals)
         }
-    } else if (summaryBuckets != null && isFullRange) {
+    } else if (!summaryBuckets.isNullOrEmpty() && isFullRange) {
         summaryBuckets.filter { bucket -> matchesProvider(bucket.provider) }.forEach { bucket ->
             record(bucket.provider, bucket.accountId, bucket.label, bucket.totals)
         }
     }
 
     if (aggregates.isEmpty()) {
+        val hasSummaryFallback = !summaryBuckets.isNullOrEmpty()
         val emptyMsg = when {
-            dailyRows == null && !isFullRange -> "이 기간의 계정별 집계 정보가 없어요."
+            !hasDailyRows && !isFullRange && hasSummaryFallback -> "이 기간의 계정별 집계 정보가 없어요."
             hasMultipleAccounts -> "이 기간의 계정별 사용 기록이 없어요."
             else -> null
         }
-        return null to emptyMsg
+        return AccountBreakdownResult(card = null, emptyMessage = emptyMsg)
     }
 
-    val rows = aggregates.values.map { entry ->
+    val entries = aggregates.values.toList()
+    val rows = entries.map { entry ->
         val valueText: String
         val muted: Boolean
         if (isCost) {
             when {
+                entry.hasKnownCost && entry.hasUnpriced -> {
+                    valueText = "${UiFormat.usd(entry.knownCost)} (일부)"
+                    muted = false
+                }
                 entry.hasKnownCost -> {
                     valueText = UiFormat.usd(entry.knownCost)
                     muted = false
@@ -938,13 +954,31 @@ private fun computeAccountBreakdown(
         )
     }
 
-    return UsageProviderBreakdownData(
-        providerId = "by-account",
-        displayName = "계정별",
-        headlineText = null,
-        shareRatio = null,
-        rows = rows,
-    ) to null
+    val anyKnown = entries.any { it.hasKnownCost }
+    val anyUnpriced = entries.any { it.hasUnpriced }
+    val partialUnpriced = isCost && anyKnown && anyUnpriced
+    val headlineText = if (isCost) {
+        when {
+            partialUnpriced -> "확인된 비용 ${UiFormat.usd(entries.sumOf { it.knownCost })}"
+            anyKnown -> UiFormat.usd(entries.sumOf { it.knownCost })
+            anyUnpriced -> "가격을 몰라요"
+            else -> "기록 없음"
+        }
+    } else {
+        formatTokenCountKo(entries.sumOf { it.tokens })
+    }
+
+    return AccountBreakdownResult(
+        card = UsageProviderBreakdownData(
+            providerId = "by-account",
+            displayName = "계정별",
+            headlineText = headlineText,
+            shareRatio = null,
+            rows = rows,
+        ),
+        emptyMessage = null,
+        hasPartialUnpriced = partialUnpriced,
+    )
 }
 
 private fun shortDayLabel(isoDate: String): String =
@@ -1290,7 +1324,8 @@ internal fun NaraUsageSheet(
                                 headlineValue = card.headlineText,
                                 shareRatio = card.shareRatio,
                                 rows = card.rows,
-                                modifier = Modifier.testTag("nara-usage-account-breakdown"),
+                                showBadge = false,
+                                testTag = "nara-usage-account-breakdown",
                             )
                         }
                     }

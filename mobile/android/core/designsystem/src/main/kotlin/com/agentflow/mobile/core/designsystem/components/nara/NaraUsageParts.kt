@@ -1005,6 +1005,8 @@ fun NaraUsageBreakdownCard(
     shareRatio: Float?,
     rows: List<NaraUsageBreakdownRow>,
     modifier: Modifier = Modifier,
+    showBadge: Boolean = true,
+    testTag: String = "nara-usage-breakdown-$providerId",
 ) {
     val tokens = AgentFlowTokens.colors
     Column(
@@ -1013,14 +1015,16 @@ fun NaraUsageBreakdownCard(
             .clip(RoundedCornerShape(AgentFlowRadius.lg))
             .background(tokens.lift)
             .padding(AgentFlowSpacing.s4u)
-            .testTag("nara-usage-breakdown-$providerId"),
+            .testTag(testTag),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NaraUsageProviderBadge(providerId = providerId, displayName = displayName)
+            if (showBadge) {
+                NaraUsageProviderBadge(providerId = providerId, displayName = displayName)
+            }
             Text(
                 text = displayName,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),

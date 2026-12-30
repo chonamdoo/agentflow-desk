@@ -3421,23 +3421,11 @@ public struct FollowupsSettingsDTO: Codable, Sendable {
     }
 }
 
-public struct CustomModelDTO: Codable, Sendable {
-    public let id: String
-    public let label: String?
-
-    public init(id: String, label: String? = nil) {
-        self.id = id
-        self.label = label
-    }
-}
-
 public struct ModelsSettingsDTO: Codable, Sendable {
     public let hidden: [String: [String]]?
-    public let custom: [String: [CustomModelDTO]]?
 
-    public init(hidden: [String: [String]]? = nil, custom: [String: [CustomModelDTO]]? = nil) {
+    public init(hidden: [String: [String]]? = nil) {
         self.hidden = hidden
-        self.custom = custom
     }
 
     public var domain: ModelPreferences {
@@ -3451,21 +3439,7 @@ public struct ModelsSettingsDTO: Codable, Sendable {
                 cleanHidden[key] = values
             }
         }
-        var cleanCustom: [String: [CustomModelEntry]] = [:]
-        for (provider, entries) in custom ?? [:] {
-            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            var seen = Set<String>()
-            let values: [CustomModelEntry] = entries.compactMap { entry in
-                let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !id.isEmpty, seen.insert(id).inserted else { return nil }
-                let label = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return CustomModelEntry(id: id, label: (label?.isEmpty == false) ? label : nil)
-            }
-            if !key.isEmpty && !values.isEmpty {
-                cleanCustom[key] = values
-            }
-        }
-        return ModelPreferences(hidden: cleanHidden, custom: cleanCustom)
+        return ModelPreferences(hidden: cleanHidden)
     }
 }
 

@@ -278,9 +278,8 @@ internal fun ChatModelPickerContent(
     var pickedTab by remember { mutableStateOf<String?>(null) }
     val rawChoices = result?.getOrNull().orEmpty()
     val choices = remember(rawChoices, modelPreferences, selected, currentModel, currentProvider, currentAccountId) {
-        val withCustom = applyCustomModels(rawChoices, modelPreferences.custom)
         filterHiddenModels(
-            models = withCustom,
+            models = rawChoices,
             hidden = modelPreferences.hidden,
             selected = selected,
             currentModel = currentModel,

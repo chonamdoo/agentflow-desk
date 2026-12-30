@@ -572,25 +572,6 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                                 if (cleanProvider.isEmpty() || cleanIds.isEmpty()) null else cleanProvider to cleanIds
                             }
                             .toMap(),
-                        custom = snapBody.settings?.models?.custom.orEmpty().entries
-                            .mapNotNull { (provider, entries) ->
-                                val cleanProvider = provider.trim().lowercase()
-                                val cleanEntries = entries
-                                    .mapNotNull { dto ->
-                                        val id = dto.id.trim()
-                                        if (id.isEmpty()) {
-                                            null
-                                        } else {
-                                            com.agentflow.mobile.core.model.CustomModelEntry(
-                                                id = id,
-                                                label = dto.label?.trim()?.takeIf { it.isNotEmpty() },
-                                            )
-                                        }
-                                    }
-                                    .distinctBy { it.id }
-                                if (cleanProvider.isEmpty() || cleanEntries.isEmpty()) null else cleanProvider to cleanEntries
-                            }
-                            .toMap(),
                     ),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,

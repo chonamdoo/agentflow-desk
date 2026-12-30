@@ -529,6 +529,7 @@ struct ComposerModelPicker: View {
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @State private var presented = false
     @State private var models: [ComposerModel]?
+    @State private var lastPreferences: ModelPreferences = .empty
     @State private var error: String?
 
     var body: some View {
@@ -576,18 +577,30 @@ struct ComposerModelPicker: View {
             .presentationContentInteraction(.scrolls)
             .task(id: realtimeSignals.providersRevision) {
                 do {
-                    let loaded = try await repository.fetchComposerModels(for: target)
-                    let preferences = (try? await repository.fetchModelPreferences()) ?? .empty
-                    let withCustom = preferences.applyingCustomModels(to: loaded)
-                    let visible = preferences.filteringHiddenModels(
-                        in: withCustom,
+                    async let modelsTask = repository.fetchComposerModels(for: target)
+                    async let preferencesTask: ModelPreferences? = {
+                        do {
+                            return try await repository.fetchModelPreferences()
+                        } catch {
+                            return nil
+                        }
+                    }()
+                    let loaded = try await modelsTask
+                    let fetchedPreferences = await preferencesTask
+                    guard !Task.isCancelled else { return }
+                    let activePreferences = fetchedPreferences ?? lastPreferences
+                    if let fetchedPreferences {
+                        lastPreferences = fetchedPreferences
+                    }
+                    let visible = activePreferences.filteringHiddenModels(
+                        in: loaded,
                         selected: selection,
                         currentModel: currentModel,
                         currentProvider: currentProvider,
                         currentAccountId: currentAccountId
                     )
                     models = visible
-                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: withCustom) {
+                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded) {
                         selection = reconciled
                     }
                 } catch DomainError.serverRefused(let code, _) where code == "http_404" {

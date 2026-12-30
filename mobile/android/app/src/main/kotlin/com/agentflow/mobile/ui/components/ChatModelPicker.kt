@@ -150,45 +150,6 @@ internal fun groupModelsByProvider(
         .map { (provider, items) -> provider to items }
 }
 
-internal fun applyCustomModels(
-    models: List<ChatModelOption>,
-    custom: Map<String, List<com.agentflow.mobile.core.model.CustomModelEntry>>,
-): List<ChatModelOption> {
-    if (custom.isEmpty() || models.isEmpty()) return models
-    val normalizedCustom = custom.entries
-        .associate { (provider, entries) -> provider.trim().lowercase() to entries }
-    val seenAccounts = LinkedHashMap<Pair<String, String>, ChatModelOption>()
-    val listedIdsByAccount = HashMap<Pair<String, String>, MutableSet<String>>()
-    models.forEach { option ->
-        val key = option.provider.trim().lowercase() to option.accountId
-        seenAccounts.putIfAbsent(key, option)
-        listedIdsByAccount.getOrPut(key) { mutableSetOf() }.add(option.model)
-    }
-    val appended = mutableListOf<ChatModelOption>()
-    seenAccounts.forEach { (key, base) ->
-        val extras = normalizedCustom[key.first].orEmpty()
-        if (extras.isEmpty()) return@forEach
-        val existingIds = listedIdsByAccount[key].orEmpty()
-        extras.forEach { entry ->
-            val id = entry.id.trim()
-            if (id.isEmpty() || id in existingIds) return@forEach
-            val label = entry.label?.trim()?.takeIf { it.isNotEmpty() } ?: id
-            appended.add(
-                ChatModelOption(
-                    accountId = base.accountId,
-                    provider = base.provider,
-                    model = id,
-                    label = label,
-                    providerLabel = base.providerLabel,
-                    efforts = base.efforts,
-                    defaultEffort = base.defaultEffort,
-                ),
-            )
-        }
-    }
-    return if (appended.isEmpty()) models else models + appended
-}
-
 internal fun filterHiddenModels(
     models: List<ChatModelOption>,
     hidden: Map<String, List<String>>,
@@ -199,26 +160,27 @@ internal fun filterHiddenModels(
 ): List<ChatModelOption> {
     if (hidden.isEmpty() || models.isEmpty()) return models
     val normalizedHidden = hidden.entries
-        .associate { (provider, ids) -> provider.trim().lowercase() to ids.map { it.trim() }.toSet() }
-    val matchedCurrent = currentModel?.trim()?.takeIf { it.isNotEmpty() }?.let { target ->
-        resolveScopedModelOption(
-            choices = models,
-            targetModel = target,
-            targetProvider = currentProvider,
-            targetAccountId = currentAccountId,
-            matchLabel = true,
-        )
-    }
+        .groupBy({ it.key.trim().lowercase() }) { it.value }
+        .mapValues { (_, lists) ->
+            lists.flatten().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        }
+    val cleanCurrentModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCurrentProvider = currentProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCurrentAccount = currentAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    val selectedProvider = selected?.provider?.trim()?.takeIf { it.isNotEmpty() }
     return models.filter { option ->
         val hiddenIds = normalizedHidden[option.provider.trim().lowercase()].orEmpty()
-        if (option.model !in hiddenIds) return@filter true
+        if (option.model.trim().lowercase() !in hiddenIds) return@filter true
         val isSelected = selected != null &&
             selected.accountId == option.accountId &&
-            selected.model == option.model
-        val isMatchedCurrent = matchedCurrent != null &&
-            matchedCurrent.accountId == option.accountId &&
-            matchedCurrent.model == option.model
-        isSelected || isMatchedCurrent
+            selected.model.equals(option.model, ignoreCase = true) &&
+            (selectedProvider == null || option.provider.equals(selectedProvider, ignoreCase = true))
+        val isCurrent = cleanCurrentModel != null &&
+            (option.model.equals(cleanCurrentModel, ignoreCase = true) ||
+                option.label.equals(cleanCurrentModel, ignoreCase = true)) &&
+            (cleanCurrentProvider == null || option.provider.equals(cleanCurrentProvider, ignoreCase = true)) &&
+            (cleanCurrentAccount == null || option.accountId == cleanCurrentAccount)
+        isSelected || isCurrent
     }
 }
 

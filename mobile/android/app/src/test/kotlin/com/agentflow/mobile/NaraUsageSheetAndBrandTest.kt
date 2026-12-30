@@ -1367,7 +1367,33 @@ class NaraUsageSheetAndBrandTest {
             listOf("개인" to "$2.00", "업무" to "가격 모름"),
             costComputed.accountCard?.rows?.map { it.label to it.valueText },
         )
+        assertEquals("확인된 비용 $2.00", costComputed.accountCard?.headlineText)
+        assertTrue(costComputed.hasPartialUnpriced)
         assertNull(costComputed.accountEmptyMessage)
+
+        val emptyDailyFallback = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            dailyByAccount = emptyList(),
+            byAccount = listOf(
+                UsageAccountBucket(
+                    key = "claude:acc-a",
+                    provider = "claude",
+                    accountId = "acc-a",
+                    label = "개인",
+                    totals = UsageTokenTotals(totalTokens = 3_000L, resolvedCostUsd = 1.25, costStatus = "partial", unpricedTurns = 1, turns = 2),
+                ),
+            ),
+        )
+        val fallbackCost = computeUsageReportSection(
+            snapshot = emptyDailyFallback,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(listOf("개인" to "$1.25 (일부)"), fallbackCost.accountCard?.rows?.map { it.label to it.valueText })
+        assertEquals("확인된 비용 $1.25", fallbackCost.accountCard?.headlineText)
+        assertTrue(fallbackCost.hasPartialUnpriced)
 
         val oldServerSnapshot = multiAccountSnapshot().copy(
             allDays = listOf("2026-12-24"),

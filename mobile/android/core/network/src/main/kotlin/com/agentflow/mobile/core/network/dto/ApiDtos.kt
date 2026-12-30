@@ -651,16 +651,9 @@ data class FollowupsSettingsDto(
 )
 
 @Serializable
-data class CustomModelDto(
-    val id: String = "",
-    val label: String? = null,
-)
-
-@Serializable
 data class ModelsSettingsDto(
     val favorites: List<JsonObject> = emptyList(),
     val hidden: Map<String, List<String>> = emptyMap(),
-    val custom: Map<String, List<CustomModelDto>> = emptyMap(),
 )
 
 @Serializable

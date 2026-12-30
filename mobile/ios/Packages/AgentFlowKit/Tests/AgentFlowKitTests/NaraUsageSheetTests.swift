@@ -586,6 +586,41 @@ final class NaraUsageSheetTests: XCTestCase {
             .init(label: "개인", value: "$2.00"),
             .init(label: "업무", value: "가격 모름")
         ])
+        XCTAssertEqual(costResult.totalLabel, "확인된 비용 $2.00")
+        XCTAssertTrue(costResult.hasPartialUnpriced)
+
+        let emptyDailyReportJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 1.25, "totalTokens": 3000},
+          "series": {},
+          "billing": {},
+          "byAccount": [
+            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":3000,"resolvedCostUsd":1.25,"costStatus":"partial","unpricedTurns":1,"turns":2}}
+          ],
+          "dailyByAccount": []
+        }
+        """.data(using: .utf8)!
+        let fallbackOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: emptyDailyReportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[],"summary":{"entries":[]}}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let directory = ProviderDirectory([ProviderEntry(id: ProviderId("claude"), displayName: "Claude")])
+        let fallbackCost = NaraUsageAccountBreakdown.compute(
+            overview: fallbackOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true,
+            providers: directory
+        )
+        XCTAssertEqual(fallbackCost.rows, [.init(label: "Claude · 개인", value: "$1.25 (일부)")])
+        XCTAssertEqual(fallbackCost.totalLabel, "확인된 비용 $1.25")
+        XCTAssertTrue(fallbackCost.hasPartialUnpriced)
 
         let oldReportJSON = #"{"timezone":"UTC","days":["2026-12-24"],"totals":{"costUsd":0,"totalTokens":0},"series":{},"billing":{}}"#.data(using: .utf8)!
         let oldOverview = SurfaceMapper.usage(
@@ -608,46 +643,77 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(oldResult.emptyMessage, "계정별 집계 정보가 없어요.")
     }
 
-    func testModelPreferencesDecodeAndApplyCustomAndHiddenRules() throws {
+    func testHiddenModelsParityMatrixMatchesCrossPlatformRules() throws {
         let settingsJSON = """
         {
           "models": {
-            "hidden": {"Codex": ["gpt-5.4-mini", " "]},
-            "custom": {"Codex": [{"id": "gpt-5.4", "label": "Ignore"}, {"id": "gpt-custom", "label": "My Custom"}]}
+            "hidden": {"Codex": ["GPT-5.4-MINI", " "]}
           }
         }
         """.data(using: .utf8)!
         let preferences = try XCTUnwrap(try JSONDecoder().decode(DeskSettingsDTO.self, from: settingsJSON).models).domain
-        let listedA = ComposerModel(
+        let modelKeep = ComposerModel(
             accountId: "acc-1",
             provider: "codex",
             model: "gpt-5.4",
-            label: "GPT-5.4",
-            providerLabel: "Codex",
-            efforts: ["low", "high"],
-            defaultEffort: "high"
+            label: "GPT-5.4"
         )
-        let listedB = ComposerModel(
+        let modelA1 = ComposerModel(
             accountId: "acc-1",
             provider: "codex",
             model: "gpt-5.4-mini",
-            label: "GPT-5.4 Mini",
-            providerLabel: "Codex"
+            label: "GPT-5.4 Mini"
         )
-        let withCustom = preferences.applyingCustomModels(to: [listedA, listedB])
-        XCTAssertEqual(withCustom.map(\.model), ["gpt-5.4", "gpt-5.4-mini", "gpt-custom"])
-        XCTAssertEqual(withCustom.first?.label, "GPT-5.4")
-        XCTAssertEqual(withCustom.last?.label, "My Custom")
-        XCTAssertEqual(withCustom.last?.efforts, ["low", "high"])
-        XCTAssertEqual(withCustom.last?.defaultEffort, "high")
+        let modelA2 = ComposerModel(
+            accountId: "acc-2",
+            provider: "codex",
+            model: "gpt-5.4-mini",
+            label: "GPT-5.4 Mini"
+        )
+        let catalog = [modelKeep, modelA1, modelA2]
 
-        XCTAssertEqual(
-            preferences.filteringHiddenModels(in: withCustom).map(\.model),
-            ["gpt-5.4", "gpt-custom"]
-        )
-        XCTAssertEqual(
-            preferences.filteringHiddenModels(in: withCustom, selected: listedB).map(\.model),
-            ["gpt-5.4", "gpt-5.4-mini", "gpt-custom"]
-        )
+        struct Case {
+            var selected: ComposerModel? = nil
+            var currentModel: String? = nil
+            var currentProvider: String? = nil
+            var currentAccountId: String? = nil
+            let expected: [String]
+        }
+
+        let cases: [Case] = [
+            Case(expected: ["acc-1:gpt-5.4"]),
+            Case(selected: modelA1, expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini"]),
+            Case(
+                currentModel: "gpt-5.4-mini",
+                currentProvider: "CODEX",
+                currentAccountId: "acc-2",
+                expected: ["acc-1:gpt-5.4", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "gpt-5.4-mini",
+                currentProvider: "codex",
+                expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "gpt-5.4 mini",
+                expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "GPT-5.4-MINI",
+                currentProvider: "other",
+                expected: ["acc-1:gpt-5.4"]
+            )
+        ]
+
+        for entry in cases {
+            let actual = preferences.filteringHiddenModels(
+                in: catalog,
+                selected: entry.selected,
+                currentModel: entry.currentModel,
+                currentProvider: entry.currentProvider,
+                currentAccountId: entry.currentAccountId
+            ).map { "\($0.accountId):\($0.model)" }
+            XCTAssertEqual(actual, entry.expected)
+        }
     }
 }
