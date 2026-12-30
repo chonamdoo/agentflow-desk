@@ -2,6 +2,7 @@ import { act, fireEvent, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComposerBox, type DraftComposerBoxProps } from "@/components/composer/composer-box";
+import { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -287,8 +288,38 @@ describe("browser speech recognition in the composer", () => {
     fireEvent.pointerMove(micButton);
     fireEvent.focus(micButton);
     expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
-    fireEvent.click(micButton);
+    fireEvent.keyDown(window, { key: "m", code: "KeyM", ctrlKey: true, shiftKey: true });
     expect(screen.getByTestId("dictation-toolbar")).toBeTruthy();
+    expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+  });
+
+  it("keeps a controlled tooltip closed after TooltipDisabledProvider re-enables", () => {
+    function ControlledProbe() {
+      const [disabled, setDisabled] = useState(false);
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setDisabled((d) => !d)}>
+            Toggle disabled
+          </button>
+          <TooltipProvider>
+            <TooltipDisabledProvider disabled={disabled}>
+              <Tooltip open={open} onOpenChange={setOpen}>
+                <TooltipTrigger asChild>
+                  <button type="button">Trigger</button>
+                </TooltipTrigger>
+                <TooltipContent>Tip text</TooltipContent>
+              </Tooltip>
+            </TooltipDisabledProvider>
+          </TooltipProvider>
+        </>
+      );
+    }
+    renderWithClient(<ControlledProbe />);
+    expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
+    expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
   });
 });

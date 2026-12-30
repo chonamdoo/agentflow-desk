@@ -5914,39 +5914,58 @@
     }
   }
 
-  @media (max-height: 479.98px) {
+  [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
+    [data-thread-empty-scroll="true"] {
+    container: thread-empty / size;
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]:has(
+      [data-testid="thread-body-below-header"]
+    )
+    [data-thread-empty-scroll="true"] {
+    min-height: 0;
+  }
+
+  @container thread-empty (height < 160px) {
+    [data-empty-state] {
+      gap: var(--s1u);
+      padding: var(--s2u) var(--s3u);
+    }
+
+    [data-empty-state-icon] {
+      display: none;
+    }
+
+    [data-empty-state-body] {
+      max-width: none;
+    }
+  }
+
+  @container thread-empty (height < 80px) {
+    [data-empty-state] {
+      gap: 0;
+      padding: var(--s0_5u) var(--s3u);
+    }
+
+    [data-empty-state-title] {
+      line-height: var(--lh-ui);
+    }
+  }
+
+  @container thread-empty (height < 40px) {
+    [data-empty-state] {
+      padding-block: 0;
+    }
+  }
+
+  @media (max-height: 480px) {
     [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
       [data-thread-empty-scroll="true"] {
       min-height: 0;
-      container: thread-empty / size;
     }
+  }
 
-    @container thread-empty (height < 160px) {
-      [data-empty-state] {
-        gap: var(--s1u);
-        padding: var(--s2u) var(--s3u);
-      }
-
-      [data-empty-state-icon] {
-        display: none;
-      }
-
-      [data-empty-state-body] {
-        max-width: none;
-      }
-    }
-
-    @container thread-empty (height < 80px) {
-      [data-empty-state] {
-        gap: 0;
-        padding: var(--s0_5u) var(--s3u);
-      }
-
-      [data-empty-state-title] {
-        line-height: var(--lh-ui);
-      }
-    }
-
+  @media (max-height: 479.98px) {
     [data-e810-shell="true"]:has([data-testid="role-chat-start"])
       [data-testid="role-chat-starters"] {
       min-height: var(--sz-control-lg);
