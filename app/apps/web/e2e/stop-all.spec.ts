@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("stopping everything says what is on and what stops, on a phone too", async ({
+test("a phone can only release an existing emergency stop after confirmation", async ({
   page,
 }, info) => {
   const server = await startE2eServer();
@@ -89,7 +89,7 @@ if (args[0] === "--version") {
 }
 `;
 
-test("an answer in progress and a running factory are named, then the answer stops", async ({
+test("stopping the current answer remains available without a global stop action", async ({
   page,
 }, info) => {
   const server = await startE2eServer({
@@ -154,7 +154,7 @@ test("an answer in progress and a running factory are named, then the answer sto
   }
 });
 
-test("command palette opens the shared stop-all dialog and reflects stopped state", async ({
+test("the palette offers recovery only while an emergency stop is active", async ({
   page,
 }) => {
   const server = await startE2eServer();

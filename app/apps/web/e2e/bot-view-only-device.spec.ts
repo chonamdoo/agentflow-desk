@@ -212,6 +212,7 @@ async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileI
 }
 
 async function expectLocked(page: Page, width = 1440) {
+  await expect(page.getByTestId("estop-toggle-btn")).toHaveCount(0);
   const cards = page.getByTestId("bot-genui-mount");
   const mainControls = [
     composer(page),
@@ -245,6 +246,7 @@ async function expectLocked(page: Page, width = 1440) {
     );
     await expect(notice(page)).toHaveText(SEND_REASON);
     await openSettings(page);
+    await expect(page.getByTestId("estop-toggle-btn")).toHaveCount(0);
     for (const control of settingsControls) {
       await expect(control).toBeVisible();
       await expect(control).toBeDisabled();

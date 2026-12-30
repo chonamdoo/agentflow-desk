@@ -1670,9 +1670,7 @@ pub(crate) enum PendingDeleteConfirm {
         bot_id: String,
         bot_name: String,
     },
-    StopAll {
-        stop: bool,
-    },
+    ReleaseStop,
 }
 
 fn count_project_workspaces(project: &ProjectOverview) -> usize {
@@ -1718,9 +1716,7 @@ enum DeleteConfirmBackendAction {
     PauseBot {
         bot_id: String,
     },
-    StopAll {
-        stop: bool,
-    },
+    ReleaseStop,
 }
 
 fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirmBackendAction {
@@ -1747,7 +1743,7 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         PendingDeleteConfirm::PauseBot { bot_id, .. } => {
             DeleteConfirmBackendAction::PauseBot { bot_id }
         }
-        PendingDeleteConfirm::StopAll { stop } => DeleteConfirmBackendAction::StopAll { stop },
+        PendingDeleteConfirm::ReleaseStop => DeleteConfirmBackendAction::ReleaseStop,
     }
 }
 
@@ -1830,6 +1826,12 @@ pub(crate) fn render_delete_confirm_modal<T: 'static>(
         title: copy.title,
         submit: copy.confirm_label,
         enabled: true,
+        kind: match confirm {
+            PendingDeleteConfirm::PauseBot { .. } | PendingDeleteConfirm::ReleaseStop => {
+                ui_components::decision::DecisionKind::Confirm
+            }
+            _ => ui_components::decision::DecisionKind::Destructive,
+        },
     }
     .render(body, focus, palette, finish, window, cx)
 }
@@ -1916,23 +1918,14 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
                 confirm_label: "봇 일시 정지",
             }
         }
-        PendingDeleteConfirm::StopAll { stop } => {
+        PendingDeleteConfirm::ReleaseStop => {
             const TARGET: &str = "모든 봇의 자동 실행";
-            let (title, suffix, confirm_label) = if *stop {
-                (
-                    "모두 멈출까요?",
-                    "을 바로 멈춰요. 다시 켤 때까지 쉬어요.",
-                    "모두 멈추기",
-                )
-            } else {
-                ("모두 다시 켤까요?", "을 다시 허용해요.", "다시 켜기")
-            };
             DeleteConfirmDialogCopy {
-                title,
-                body: format!("{TARGET}{suffix}"),
+                title: "모두 다시 켤까요?",
+                body: format!("{TARGET}을 다시 허용해요."),
                 secondary_body: None,
                 highlight_range: 0..TARGET.len(),
-                confirm_label,
+                confirm_label: "다시 켜기",
             }
         }
     }
@@ -1960,7 +1953,7 @@ fn prune_pending_delete_confirm(
         Some(
             PendingDeleteConfirm::Bot { .. }
             | PendingDeleteConfirm::PauseBot { .. }
-            | PendingDeleteConfirm::StopAll { .. },
+            | PendingDeleteConfirm::ReleaseStop,
         ) => true,
     };
     if keep {
@@ -8094,7 +8087,7 @@ impl DeskApp {
             return;
         }
         if self.surface_state.can_mutate() {
-            self.pending_delete_confirm = Some(PendingDeleteConfirm::StopAll { stop: false });
+            self.pending_delete_confirm = Some(PendingDeleteConfirm::ReleaseStop);
             self.pending_delete_confirm_focus = true;
         } else {
             self.action_notice = Some((
@@ -8126,16 +8119,14 @@ impl DeskApp {
         };
         self.action_notice = None;
         match resolve_delete_confirm_action(confirm) {
-            DeleteConfirmBackendAction::StopAll { stop } => {
-                if !stop {
-                    if self.surface_state.can_mutate() {
-                        self.backend.toggle_bots_estop(false);
-                    } else {
-                        self.action_notice = Some((
-                            "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
-                            true,
-                        ));
-                    }
+            DeleteConfirmBackendAction::ReleaseStop => {
+                if self.bots_estop && self.surface_state.can_mutate() {
+                    self.backend.toggle_bots_estop(false);
+                } else if self.bots_estop {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
                 }
             }
             DeleteConfirmBackendAction::PauseBot { bot_id } => {
@@ -28674,8 +28665,8 @@ impl DeskApp {
                         &self.project_tasks_scroll,
                         body_col,
                     );
-                    let project_ctx_menu =
-                        self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
+                    let project_ctx_menu = self.project_detail_context_menu.clone().map(
+                        |(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
@@ -28713,18 +28704,20 @@ impl DeskApp {
                                 action,
                             )
                             .track_focus(&self.project_detail_context_menu_focus)
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                if ev.keystroke.key.as_str() == "escape" {
-                                    cx.stop_propagation();
-                                    this.project_detail_context_menu = None;
-                                    if let Some(ret) =
-                                        this.project_detail_context_menu_return_focus.take()
-                                    {
-                                        ret.focus(window);
+                            .on_key_down(cx.listener(
+                                |this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key.as_str() == "escape" {
+                                        cx.stop_propagation();
+                                        this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }));
+                                },
+                            ));
                             let popover = crate::selectable_text::context_menu_scroll_container(
                                 "project-detail-context-menu",
                                 viewport_height,
@@ -28757,7 +28750,8 @@ impl DeskApp {
                                     .child(popover),
                             )
                             .with_priority(1)
-                        });
+                        },
+                    );
 
                     render_fill_column_clip()
                         .relative()
@@ -30962,9 +30956,15 @@ impl DeskApp {
                                     lang.text("예약 일정 열기", "Open schedules"),
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.switch_session_submode(
+                                            CenterMode::Schedule,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 ui_components::render_secondary_button(
@@ -30972,13 +30972,15 @@ impl DeskApp {
                                     lang.text("자동화와 예약 작업", "Automations and schedules"),
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_session_submode(
-                                        CenterMode::Automations,
-                                        window,
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.switch_session_submode(
+                                            CenterMode::Automations,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             ),
                     )
             })

@@ -71,7 +71,15 @@ impl DecisionFocus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionKind {
+    Standard,
+    Confirm,
+    Destructive,
+}
+
 pub(crate) struct Decision {
+    pub kind: DecisionKind,
     pub title: &'static str,
     pub submit: &'static str,
     pub enabled: bool,
@@ -113,6 +121,13 @@ impl Decision {
             )
             .child(
                 render_primary_button("decision-submit", self.submit, palette, self.enabled)
+                    .when(
+                        self.enabled && self.kind == DecisionKind::Destructive,
+                        |button| {
+                            let (fg, bg) = palette.danger_solid_colors();
+                            button.bg(bg).border_color(bg).text_color(fg)
+                        },
+                    )
                     .track_focus(&focus.submit)
                     .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                     .when(self.enabled, |button| {
@@ -201,7 +216,11 @@ impl Decision {
         });
         let handle = focus.root.clone();
         let controls = focus.clone();
-        let overlay = render_modal_scrim(palette, card.id("decision-card"));
+        let dismiss_outside = self.kind != DecisionKind::Standard;
+        let card = card.id("decision-card").when(dismiss_outside, |card| {
+            card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        });
+        let overlay = render_modal_scrim(palette, card);
         #[cfg(any(test, feature = "test-support"))]
         let overlay = overlay.when_some(overlay_probe, |d, probe| {
             d.on_children_prepainted(move |children, window, _| {
@@ -218,10 +237,17 @@ impl Decision {
         let overlay = overlay
             .id("decision-overlay")
             .track_focus(&focus.root)
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                handle.focus(window);
-                cx.stop_propagation();
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if dismiss_outside {
+                        finish(this, false, window, cx);
+                    } else {
+                        handle.focus(window);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 cx.stop_propagation();
                 window.prevent_default();

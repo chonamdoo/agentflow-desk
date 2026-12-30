@@ -1959,7 +1959,7 @@ pub(crate) fn bot_pause_impact_copy(bot_name: &str) -> String {
         bot_name.trim()
     };
     format!(
-        "{target}의 새 실행과 예약을 멈춥니다. 대기 중인 승인과 문서 초안은 취소되고 대기 요청은 거절됩니다. 이미 진행 중인 답변은 답변 멈추기 버튼으로 멈춰야 하며, 다른 봇과 그룹방은 그대로 유지됩니다."
+        "{target}의 새 실행을 멈춥니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 진행 중인 답변은 대화에서 답변 멈추기를 눌러 멈추세요. 다른 봇과 예약 설정은 유지됩니다."
     )
 }
 
@@ -1970,7 +1970,7 @@ pub(crate) fn bot_archive_impact_copy(bot_name: &str) -> String {
         bot_name.trim()
     };
     format!(
-        "{target}을(를) 보관 처리해 활성 목록과 멘션 후보에서 숨깁니다. 대화와 기억은 보존됩니다. 대기 중인 승인과 문서 초안은 취소되고, 이 봇이 현재 차례를 맡은 그룹방 실행만 멈춥니다."
+        "{target}을(를) 보관 처리해 활성 목록과 멘션 후보에서 숨깁니다. 대화와 기억은 보존됩니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇이 현재 차례를 맡은 그룹방 실행만 멈춥니다."
     )
 }
 
@@ -13479,6 +13479,7 @@ impl Render for BotsPane {
                     .child(bot_pause_impact_copy(display_bot_title(bot)));
                 root = root.child(
                     crate::ui_components::decision::Decision {
+                        kind: crate::ui_components::decision::DecisionKind::Standard,
                         title: "봇 일시 정지",
                         submit: "봇 일시 정지",
                         enabled: true,
@@ -21209,10 +21210,9 @@ impl BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let paused = is_bot_paused(bot);
         let archived = is_bot_archived(bot);
-        let can_mutate =
-            crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
-                && !self.busy
-                && !archived;
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
+            && !self.busy
+            && !archived;
         let can_resume = crate::surface_state::can_resume_bot_in_host(
             self.connected,
             self.host_mode,
@@ -21260,7 +21260,13 @@ impl BotsPane {
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .hover(|s| if !toggle_enabled { s } else { s.bg(rgb(palette.s3)) })
+                    .hover(|s| {
+                        if !toggle_enabled {
+                            s
+                        } else {
+                            s.bg(rgb(palette.s3))
+                        }
+                    })
                     .focus(|s| s.bg(rgba(palette.sel)))
                     .flex()
                     .items_center()
@@ -21274,8 +21280,8 @@ impl BotsPane {
                     })
                     .when(!toggle_enabled, |d| d.opacity(opacity::MUTED))
                     .when(toggle_enabled, |d| {
-                        d.cursor_pointer().on_click(cx.listener(
-                            move |this, _, window, cx| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.busy
                                     || toggle_target.trim().is_empty()
                                     || !this.active_bot().is_some_and(|b| {
@@ -21295,8 +21301,7 @@ impl BotsPane {
                                     this.pause_focus.root.focus(window);
                                     cx.notify();
                                 }
-                            },
-                        ))
+                            }))
                     })
                     .child(if paused {
                         "봇 재개"
@@ -21314,8 +21319,20 @@ impl BotsPane {
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .hover(|s| if !can_mutate { s } else { s.shadow(palette.lift_2()) })
-                    .active(|s| if !can_mutate { s } else { s.shadow(palette.lift_1()) })
+                    .hover(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_2())
+                        }
+                    })
+                    .active(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_1())
+                        }
+                    })
                     .shadow(palette.lift_1())
                     .flex()
                     .items_center()
@@ -21330,7 +21347,11 @@ impl BotsPane {
                             on_delete_bot(bot_id.clone());
                         })
                     })
-                    .child(icon_svg(IconName::Trash, component_size::ICON_SM, danger_fg.into()))
+                    .child(icon_svg(
+                        IconName::Trash,
+                        component_size::ICON_SM,
+                        danger_fg.into(),
+                    ))
                     .child("봇 삭제"),
             )
     }

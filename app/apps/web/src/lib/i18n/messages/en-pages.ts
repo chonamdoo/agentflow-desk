@@ -27,11 +27,11 @@ export const enPages = {
     "Could not read the schedule sentence. Try again, or fill in the fields below yourself.",
   "bots.pauseTitle": "Pause bot",
   "bots.pauseScope":
-    "Stops future runs for {name}. Pending approvals and requests will be voided or denied. To stop an in-progress reply, use Stop reply in the conversation. Other bots and schedules stay unchanged.",
+    "Stops future runs for {name}. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. To stop an in-progress reply, use Stop reply in the conversation. Other bots and schedules stay unchanged.",
   "bots.pauseAction": "Pause bot",
   "bots.archiveTitle": "Delete bot",
   "bots.archiveScope":
-    "Archives {name} and hides it from the list. Chat history and memory are kept, and pending approvals and requests will be voided or denied. Only group rooms where this bot holds the current turn are halted; membership and other bots' turns stay unchanged.",
+    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. Only group rooms where this bot holds the current turn are halted; membership and other bots' turns stay unchanged.",
   "bots.archiveAction": "Delete bot",
   "bots.stoppedRun":
     "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",

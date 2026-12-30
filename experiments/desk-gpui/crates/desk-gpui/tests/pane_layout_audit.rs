@@ -34,8 +34,8 @@ use desk_protocol::{
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render,
-    Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, size,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -8700,6 +8700,14 @@ fn measure_bot_controls(
                         *finished.lock().expect("m5_fin")
                     ));
                 }
+                press_and_release(window, cx, point(px(4.0), px(4.0)));
+                if *drawer_hit.lock().expect("m5_dh")
+                    || finished.lock().expect("m5_fin").as_slice() != [false, false]
+                {
+                    failures.push(format!(
+                        "M5 scrim 400x380 ({theme:?}): outside click must only cancel"
+                    ));
+                }
                 window.remove_window();
             })
             .expect("m5 draw");
@@ -8893,7 +8901,10 @@ impl Render for AuditRoot {
                     }
                     return;
                 }
-                if std::env::args().skip(1).any(|arg| arg == "bot_controls_only") {
+                if std::env::args()
+                    .skip(1)
+                    .any(|arg| arg == "bot_controls_only")
+                {
                     return;
                 }
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_audit(window, cx)));
@@ -8922,7 +8933,10 @@ impl Render for AuditRoot {
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
-        if std::env::args().skip(1).any(|arg| arg == "bot_controls_only") {
+        if std::env::args()
+            .skip(1)
+            .any(|arg| arg == "bot_controls_only")
+        {
             let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
             let handle = cx
                 .open_window(
@@ -8938,7 +8952,9 @@ pub fn run() {
             let any: gpui::AnyWindowHandle = handle.into();
             let mut failures = Vec::new();
             let deferred_check = any
-                .update(cx, |_, window, cx| measure_bot_controls(window, cx, &mut failures))
+                .update(cx, |_, window, cx| {
+                    measure_bot_controls(window, cx, &mut failures)
+                })
                 .expect("measure");
             cx.defer(move |cx| {
                 if let Some(res) = deferred_check {
