@@ -1714,7 +1714,12 @@ fn said_rows(id: &str) -> String {
               '{{\"text\":\"SEARCHWORD unindexed in {id}\"}}',
               '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
          INSERT INTO item_search (session_id, item_id, text)
-             VALUES ('{id}', 'item-said', 'SEARCHWORD said in {id}');"
+             VALUES ('{id}', 'item-said', 'SEARCHWORD said in {id}');
+         UPDATE item_search_bigram_state
+             SET unindexed_upper_rowid = COALESCE((SELECT MAX(rowid) FROM items), 0),
+                 target_rowid = COALESCE((SELECT MAX(rowid) FROM items), 0),
+                 done = 0
+             WHERE id = 1;"
     )
 }
 

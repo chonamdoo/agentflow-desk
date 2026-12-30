@@ -12,7 +12,7 @@ use crate::{
     CenterMode, ConfirmedSessionModelPatch, EmptyProjectSessionFallback, PendingDeleteConfirm,
     ProjectOverview, ProjectSelectionTarget, ProjectTaskItem, SessionModelMeta,
     apply_session_model_patch_confirmed, apply_session_model_patch_failed,
-    build_delete_confirm_copy, build_sidebar_project_items, home_start_fresh_button_label,
+    build_delete_confirm_copy, build_sidebar_project_items,
     next_session_for_project, resolve_active_session_selection_with_source,
     resolve_empty_project_session_fallback, resolve_project_selection_target,
     resolve_session_model_patch, should_enter_workspace_empty_on_project_remove,
@@ -463,10 +463,7 @@ fn deep_drill_mentions_match_the_name_and_insert_the_registered_slug() {
 }
 
 #[test]
-fn home_start_fresh_and_theme_tokens_comply_with_adr0008_and_zero_external_brands() {
-    assert_eq!(home_start_fresh_button_label(false), "새 대화");
-    assert_eq!(home_start_fresh_button_label(true), "초기화 중…");
-
+fn theme_tokens_comply_with_adr0008_and_zero_external_brands() {
     let dark = ThemePalette::for_mode(ThemeMode::Dark);
     let light = ThemePalette::for_mode(ThemeMode::Light);
     assert_ne!(dark.bg, light.bg);
@@ -492,8 +489,6 @@ fn home_start_fresh_and_theme_tokens_comply_with_adr0008_and_zero_external_brand
     });
 
     let ui_strings = [
-        home_start_fresh_button_label(false),
-        home_start_fresh_button_label(true),
         workspace_empty_subtitle(false),
         workspace_empty_subtitle(true),
         project_delete_copy.title,

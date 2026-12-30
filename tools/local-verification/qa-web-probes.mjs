@@ -430,7 +430,9 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
       check(realpathSync(join(folder, path)).startsWith(base + sep), 'design_path_escape')
     }
     const temp = scratchFor ? scratchFor('design-catalog-' + mode) : scratch
-    const { stdout } = await execFileAsync(process.execPath, [join(folder, 'check-feature-links.mjs'), mode, query], {
+    const argv = [join(folder, 'check-feature-links.mjs'), mode]
+    if (query !== '') argv.push(query)
+    const { stdout } = await execFileAsync(process.execPath, argv, {
       cwd: base, env: playwrightEnv(temp), signal, timeout: 360_000
     })
     return JSON.parse(stdout)
@@ -443,6 +445,15 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
       run: async signal => {
         if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/composer\.(css|js)$/.test(file)))) {
           await run('sizes', signal)
+        }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/thread-approvals\.(css|js)$/.test(file)))) {
+          await run('approvals', signal)
+        }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:onboarding\.js|common-parts\.(?:css|js)|icons\.js)$/.test(file)))) {
+          await run('onboarding', signal)
+        }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/popup-menus\.(css|js)$/.test(file)))) {
+          await run('focused', signal, 'menus')
         }
         return run('focused', signal)
       }
@@ -464,17 +475,18 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const checker = 'docs/design/nara/check.mjs'
   const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
+  const commonChanged = changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:common-parts\.(?:css|js)|icons\.js|parts\.js)$/.test(file)))
   return {
     focused: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
       run: async signal => {
-        if (checkChanged || composerChanged) {
+        if (checkChanged || composerChanged || commonChanged) {
           const base = realpathSync(root)
           const script = realpathSync(join(base, checker))
           check(script.startsWith(base + sep), 'design_path_escape')
-          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : [])]
+          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : []), ...(commonChanged ? ['common'] : [])]
           await execFileAsync(process.execPath, [script, ...modes], {
             cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
           })

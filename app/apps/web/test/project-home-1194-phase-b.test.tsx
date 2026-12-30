@@ -662,7 +662,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<OrchestratorChat />, client, { withRouter: true });
-    await screen.findByTestId("starter-writing");
+    await screen.findByTestId("role-chat-start");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지");
@@ -906,7 +906,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<OrchestratorChat />, client, { withRouter: true });
-    await screen.findByTestId("starter-writing");
+    await screen.findByTestId("role-chat-start");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지");
@@ -1021,7 +1021,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     };
 
     renderWithClient(<OrchestratorChat />, client, { withRouter: true });
-    await screen.findByTestId("starter-writing");
+    await screen.findByTestId("role-chat-start");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
     const box = screen.getByLabelText("메시지");

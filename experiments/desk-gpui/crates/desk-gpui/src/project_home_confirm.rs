@@ -242,7 +242,7 @@ impl PreSendReadiness {
                 "앞선 요청의 대상을 확인하거나 요청을 취소한 뒤 보내 주세요. 새 초안은 그대로 유지돼요.",
             ),
             Self::BlockedOffline => {
-                Some("오프라인 상태예요. 다시 연결한 뒤 보내 주세요. 초안은 그대로 유지돼요.")
+                Some(crate::ui_components::nara::UiCopyKey::ComposerOfflineKeepDraft.ko())
             }
             Self::BlockedEstop => {
                 Some("전체 정지 상태에서는 새 요청을 보낼 수 없어요. 초안은 그대로 유지돼요.")
@@ -479,7 +479,9 @@ pub(crate) fn render_pre_send_target_bar(
         card = card.child(suggestion_row);
     }
 
-    if let Some(notice) = readiness.notice_message() {
+    if let Some(notice) = readiness.notice_message()
+        && readiness != PreSendReadiness::BlockedOffline
+    {
         let (warn_fg, warn_bg, warn_border) = palette.badge_colors(StatusTone::Needs);
         card = card.child(
             div()

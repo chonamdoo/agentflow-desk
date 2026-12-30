@@ -50,83 +50,106 @@ pub fn format_disconnect_header_line(connection: &ConnectionHealth) -> Option<St
     Some(format!("{headline} · {detail}"))
 }
 
-pub fn render_disconnect_banner(
+pub fn render_connection_status_line(
     connection: &ConnectionHealth,
+    host_name: Option<&str>,
+    reconnecting: bool,
     palette: &'static ThemePalette,
-    on_reconnect: impl Fn() + 'static,
+    on_reconnect: impl Fn() + Send + Sync + 'static,
 ) -> Option<Div> {
-    let headline = connection.disconnect_banner_text()?;
-    let detail = disconnect_banner_detail(connection);
-
-    Some(
-        div()
-            .relative()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_nowrap()
-            .gap(px(space::S2U))
-            .px(px(space::S4U))
-            .py(px(space::S1_5U))
-            .bg(rgb(palette.s1))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .overflow_hidden()
-                    .child(div().flex_shrink_0().child(icon_svg(
-                        IconName::Alert,
-                        14.0,
-                        Hsla::from(rgb(palette.text_secondary)),
-                    )))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_primary))
-                            .child(headline),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.text_secondary))
-                            .child(format!("· {detail}")),
-                    ),
-            )
-            .child(
-                div()
-                    .id("disconnect-banner-reconnect-btn")
-                    .relative()
-                    .flex_shrink_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_color(rgb(palette.text_primary))
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| on_reconnect())
-                    .child("다시 연결"),
-            ),
+    render_connection_status_line_for_lang(
+        connection,
+        host_name,
+        reconnecting,
+        NaraDisplayLang::Ko,
+        palette,
+        on_reconnect,
     )
+}
+
+pub fn render_connection_status_line_for_lang(
+    connection: &ConnectionHealth,
+    host_name: Option<&str>,
+    reconnecting: bool,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    on_reconnect: impl Fn() + Send + Sync + 'static,
+) -> Option<Div> {
+    if connection.connected {
+        return None;
+    }
+    let received_until = Some(connection.last_connected_at_hms.clone());
+    let state = if reconnecting {
+        crate::ui_components::nara::NaraConnectionLineState::Reconnecting {
+            host_name: host_name.map(str::to_string),
+            received_until,
+        }
+    } else {
+        crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+            received_until,
+            reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+                .text(lang)
+                .to_string(),
+        }
+    };
+    Some(crate::ui_components::nara::nara_connection_line_for_lang(
+        &state,
+        lang,
+        palette,
+        Some(std::sync::Arc::new(on_reconnect)),
+    ))
+}
+
+pub fn is_plain_disconnect_error(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "realtime disconnected" | "heartbeat timeout" | "offline" | "not connected" | "not connected to nara server"
+    ) {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버 응답이 없어 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요."
+            | "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요."
+            | "연결이 끊겨 새 작업을 시작할 수 없습니다."
+    ) {
+        return true;
+    }
+    let is_refused_or_reset = (lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("econnrefused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("without closing handshake")
+        || lower.contains("os error 54")
+        || lower.contains("os error 32")
+        || lower.contains("channel closed")
+        || lower.contains("connection aborted")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host"))
+        && !is_local_server_startup_diagnostic(&lower)
+        && !lower.contains("address already in use")
+        && !lower.contains("os error 48")
+        && !has_http_status_token(&lower, "401")
+        && !has_http_status_token(&lower, "403")
+        && !has_http_status_token(&lower, "426");
+    is_refused_or_reset
+}
+
+pub fn is_actionable_connection_error(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !is_plain_disconnect_error(trimmed)
 }
 
 pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
@@ -1119,10 +1142,21 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
             "서버 응답 시간이 초과됐습니다. 네트워크와 서버 상태를 확인한 뒤 다시 시도해 주세요.",
         );
     }
+    if has_http_status_token(&lower, "426")
+        || lower.contains("version mismatch")
+        || lower.contains("incompatible")
+        || lower.contains("upgrade required")
+    {
+        return Some(
+            "앱과 서버 버전이 맞지 않습니다. 앱이나 서버를 최신 버전으로 업데이트해 주세요.",
+        );
+    }
     if has_http_status_token(&lower, "401")
         || lower.contains("unauthorized")
         || lower.contains("revoked")
         || lower.contains("sign_in_required")
+        || lower.contains("session_expired")
+        || lower.contains("token_expired")
     {
         return Some("인증이 만료됐거나 거부됐습니다. 다시 로그인하거나 연결을 재설정해 주세요.");
     }
@@ -1553,7 +1587,7 @@ mod tests {
         assert!(detail.contains("실시간 연결이 끊겼습니다"));
         assert!(!detail.contains("realtime disconnected"));
         let line = format_disconnect_header_line(&conn).expect("single line header");
-        assert!(line.contains("연결 끊김 — 12:00:00 기준 · "));
+        assert!(line.contains("연결이 끊겼어요 · 12:00까지 받음"));
         assert!(!line.contains('\n'));
 
         conn.disconnect_reason = Some("IO error: Connection refused (os error 61)".to_string());
@@ -1567,5 +1601,55 @@ mod tests {
 
         conn.disconnect_reason = None;
         assert_eq!(disconnect_banner_detail(&conn), "연결을 확인해 주세요.");
+    }
+
+    #[test]
+    fn actionable_connection_error_classifies_auth_identity_and_startup_failures() {
+        for raw in [
+            "HTTP error 401 unauthorized",
+            "HTTP error 403 forbidden",
+            "HTTP error 426 upgrade required",
+            "bind Address already in use (os error 48)",
+            "session_expired",
+            "token_expired",
+            "incompatible protocol",
+            "instance mismatch with remote host",
+            "version mismatch",
+            "Host key verification failed.",
+            "Permission denied (publickey).",
+            "local nara server failed to start (log: /tmp/nara.log)",
+            "af-desk-server binary not found",
+            "AFDESK_SERVER_BIN is not an executable file",
+            "orphaned Nara server pid 1234 refused to exit during recovery",
+            "인증이 만료됐습니다",
+            "서버 접근 권한이 없습니다",
+            "로그: /tmp/nara.log",
+            "로그 경로를 확인해 주세요",
+            "앱을 다시 설치해 주세요",
+            "카탈로그를 불러오지 못했습니다",
+        ] {
+            assert!(
+                super::is_actionable_connection_error(raw),
+                "expected actionable: {raw}"
+            );
+        }
+        assert!(format_connection_error_ko("version mismatch").contains("버전"));
+        assert!(format_connection_error_ko("HTTP error 426 upgrade required").contains("버전"));
+        assert!(format_connection_error_ko("session_expired").contains("인증"));
+        assert!(format_connection_error_ko("token_expired").contains("인증"));
+        for raw in [
+            "",
+            "realtime disconnected",
+            "heartbeat timeout",
+            "IO error: Connection refused (os error 61)",
+            "connection reset by peer",
+            "not connected to nara server",
+            "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
+        ] {
+            assert!(
+                !super::is_actionable_connection_error(raw),
+                "expected plain disconnect: {raw}"
+            );
+        }
     }
 }

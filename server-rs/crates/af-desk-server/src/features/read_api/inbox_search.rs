@@ -289,6 +289,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 session_id: q.get("sessionId").map(String::as_str),
                 role: q.get("role").map(String::as_str),
                 exclude_archived,
+                restricted_scope: recall_scope.is_restricted(),
             };
             db.search_transcripts_scoped(query_text.trim(), scope, limit, cursor, |project_id| {
                 !recall_scope.is_restricted()

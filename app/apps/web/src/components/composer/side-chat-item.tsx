@@ -19,10 +19,12 @@ export function SideChatMenuItem({
   entry,
   turnId,
   label,
+  showIcon = false,
 }: {
   entry: SideChatEntry;
   turnId?: string;
   label: "sideChat.ask" | "sideChat.askAside";
+  showIcon?: boolean;
 }) {
   const { t } = useI18n();
   return (
@@ -30,7 +32,7 @@ export function SideChatMenuItem({
       disabled={entry.reason !== null || entry.pending}
       onSelect={() => entry.start(turnId)}
     >
-      <MessageSquareText aria-hidden="true" />
+      {showIcon && <MessageSquareText aria-hidden="true" />}
       <span className="flex min-w-0 flex-col">
         {t(label)}
         {entry.reason ? (

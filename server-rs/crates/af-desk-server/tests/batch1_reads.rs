@@ -189,6 +189,7 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
                  VALUES ('s1', 'it1', 'th1', 'tu1', 0, 'tool_call', 'completed', '{\"id\":\"it1\",\"kind\":\"tool_call\",\"toolKind\":\"bash\",\"output\":{\"text\":\"unique-b1-match\",\"truncated\":false}}', '2026-11-28T00:01:02Z', '2026-11-28T00:01:02Z')",
                 [],
             )?;
+            af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, "s1", "it1")?;
             conn.execute(
                 "INSERT INTO inbox_items (id, kind, status, title, project_id, session_id, created_at, updated_at)
                  VALUES ('in1', 'question', 'open', 'Confirm', 'p1', 's1', '2026-11-28T00:01:03Z', '2026-11-28T00:01:03Z')",
@@ -428,6 +429,9 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
                    ('s1','cyc-b-it','cyc-b','cyc-b-turn',0,'assistant_message','completed','{"id":"cyc-b-it","kind":"assistant_message"}','now','now'),
                    ('s1','cyc-self-it','cyc-self','cyc-self-turn',0,'assistant_message','completed','{"id":"cyc-self-it","kind":"assistant_message"}','now','now');
         "#)?;
+        for id in ["deep", "fallback-deep", "cyc-a-it"] {
+            af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, "s1", id)?;
+        }
         Ok(())
     }).expect("seed transcript windows");
     let (status, _, body) = send_get(
@@ -620,6 +624,7 @@ async fn check_transcript_windows(port: u16, db: &af_desk_db::DeskDb) {
             ));
         }
         conn.execute_batch(&sql)?;
+        af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, "s51", "s51-it01")?;
         Ok(())
     })
     .expect("seed 51-turn http session");
@@ -690,11 +695,14 @@ async fn check_search_scope(port: u16, db: &af_desk_db::DeskDb) {
                INSERT INTO turns (session_id,id,thread_id,status,started_at) SELECT 's2',id,thread_id,status,started_at FROM turns WHERE session_id='s1';"#,
         )?;
         for n in 1..=22 {
+            let sid = if n % 2 == 0 { "s2" } else { "s1" };
+            let iid = format!("hit{n}");
             conn.execute(
                 "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at)
                  SELECT ?1,?2,thread_id,turn_id,?3,kind,status,data,created_at,updated_at FROM items WHERE session_id='s1' AND id='it1'",
-                (if n % 2 == 0 { "s2" } else { "s1" }, format!("hit{n}"), n),
+                (sid, &iid, n),
             )?;
+            af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, sid, &iid)?;
         }
         Ok(())
     }).expect("seed equal times");

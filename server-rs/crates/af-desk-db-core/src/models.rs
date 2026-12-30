@@ -1013,6 +1013,7 @@ pub struct TranscriptSearchScope<'a> {
     pub session_id: Option<&'a str>,
     pub role: Option<&'a str>,
     pub exclude_archived: bool,
+    pub restricted_scope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
