@@ -26,7 +26,9 @@ use crate::agent_instructions::{
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
 use crate::event_hub::Batch4State;
-pub use crate::network_config_file::read_network_json_for_update;
+pub use crate::network_config_file::{
+    filter_revoked_network_devices, read_network_json_for_update,
+};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_read_config_target, resolve_path_for_guard,
@@ -58,6 +60,11 @@ pub async fn handle(
         return match *method {
             Method::GET => {
                 let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
+                let revoked = match run_db(ctx.db, |db| db.list_revoked_mobile_device_ids()).await {
+                    Ok(ids) => ids,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                filter_revoked_network_devices(&mut net, &revoked);
                 if let Some(ssh_attach) = ctx.ssh_attach {
                     let current_id = ctx.attach_session.map(|s| s.session_id.as_str());
                     let attach_devices = ssh_attach.list_active_device_records(current_id);
@@ -4239,12 +4246,25 @@ fn remove_devices_from_network_json(
     persist_network_json(data_dir, &net)
 }
 
+pub(crate) enum FlushExpiredError {
+    Hold(String),
+    Persist(String),
+}
+
+impl FlushExpiredError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Hold(msg) | Self::Persist(msg) => msg,
+        }
+    }
+}
+
 fn flush_expired_mobile_devices_with_report(
     db: &DeskDb,
     state: &Batch2State,
     data_dir: &Path,
     port: u16,
-) -> (bool, Option<String>) {
+) -> (bool, Option<FlushExpiredError>) {
     let expired_ids = state.sweep_expired_mobile_device_ids();
     if expired_ids.is_empty() {
         return (false, None);
@@ -4256,16 +4276,46 @@ fn flush_expired_mobile_devices_with_report(
                 state.record_expired_mobile_device_ids(expired_ids.clone());
                 return (
                     false,
-                    Some(format!("Failed to hold expired mobile device turns: {err}")),
+                    Some(FlushExpiredError::Hold(format!(
+                        "Failed to hold expired mobile device turns: {err}"
+                    ))),
                 );
             }
         };
-        let persist_err = remove_devices_from_network_json(data_dir, port, &expired_ids).err();
+        let persist_err = remove_devices_from_network_json(data_dir, port, &expired_ids)
+            .err()
+            .map(FlushExpiredError::Persist);
         if persist_err.is_some() {
             state.record_expired_mobile_device_ids(expired_ids.clone());
         }
         (changed, persist_err)
     })
+}
+
+pub(crate) async fn flush_expired_mobile_devices_detailed(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch2State>,
+    data_dir: &Path,
+    port: u16,
+    realtime: Option<&Arc<Batch4State>>,
+) -> Result<bool, FlushExpiredError> {
+    let db_cl = Arc::clone(db);
+    let state_cl = Arc::clone(state);
+    let dir = data_dir.to_path_buf();
+    let (changed, err) = tokio::task::spawn_blocking(move || {
+        flush_expired_mobile_devices_with_report(&db_cl, &state_cl, &dir, port)
+    })
+    .await
+    .map_err(|err| {
+        FlushExpiredError::Hold(format!("Expired mobile device sweep task failed: {err}"))
+    })?;
+    if changed && let Some(rt) = realtime {
+        crate::event_hub::sync_db_events_and_notify(db, rt).await;
+    }
+    if let Some(err) = err {
+        return Err(err);
+    }
+    Ok(changed)
 }
 
 pub(crate) async fn flush_expired_mobile_devices(
@@ -4275,21 +4325,9 @@ pub(crate) async fn flush_expired_mobile_devices(
     port: u16,
     realtime: Option<&Arc<Batch4State>>,
 ) -> Result<bool, String> {
-    let db_cl = Arc::clone(db);
-    let state_cl = Arc::clone(state);
-    let dir = data_dir.to_path_buf();
-    let (changed, err) = tokio::task::spawn_blocking(move || {
-        flush_expired_mobile_devices_with_report(&db_cl, &state_cl, &dir, port)
-    })
-    .await
-    .map_err(|err| format!("Expired mobile device sweep task failed: {err}"))?;
-    if changed && let Some(rt) = realtime {
-        crate::event_hub::sync_db_events_and_notify(db, rt).await;
-    }
-    if let Some(err) = err {
-        return Err(err);
-    }
-    Ok(changed)
+    flush_expired_mobile_devices_detailed(db, state, data_dir, port, realtime)
+        .await
+        .map_err(FlushExpiredError::into_message)
 }
 
 async fn revoke_devices_and_hold_atomic(
@@ -4850,8 +4888,19 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         .or(env.as_deref())
         .unwrap_or(server_env_id.as_str())
         .to_string();
-    let conflicting_ids = ctx.state.with_remote_access_lock(|| {
-        let net = read_network_json(ctx.data_dir, ctx.port);
+    let net_snapshot = ctx
+        .state
+        .with_remote_access_lock(|| read_network_json(ctx.data_dir, ctx.port));
+    let revoked = match run_db(ctx.db, |db| db.list_revoked_mobile_device_ids()).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            let b1 = ctx.as_batch1();
+            return db_error_response(err, &b1);
+        }
+    };
+    let mut net = net_snapshot;
+    filter_revoked_network_devices(&mut net, &revoked);
+    let conflicting_ids = {
         let identity = PairingIdentity {
             device_id: device_id.as_deref(),
             host_id: &effective_host_id,
@@ -4860,7 +4909,7 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
             platform: platform.as_deref(),
         };
         find_conflicting_key_session_ids(&net, &identity, biometric_public_key.as_deref())
-    });
+    };
     if !conflicting_ids.is_empty() {
         return match revoke_conflicting_sessions(&conflicting_ids, ctx).await {
             Ok(revoked) => pairing_key_changed_response(&revoked, ctx),
@@ -5880,6 +5929,44 @@ mod tests {
             super::forbidden_config_message(&base.join("loop-a"), false, "general"),
             "general"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flush_expired_mobile_devices_classifies_readonly_config_as_persist_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("af-flush-ro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&base.join("agentflow.db"), Some(&migrations))
+                .expect("open db"),
+        );
+        let state = std::sync::Arc::new(super::Batch2State::default());
+        let expired_id = "expired-ro-dev".to_string();
+        db.register_mobile_device_state(&expired_id)
+            .expect("register device");
+        state.record_expired_mobile_device_ids(vec![expired_id.clone()]);
+
+        let mut ro = std::fs::metadata(&base).expect("stat").permissions();
+        ro.set_mode(0o555);
+        std::fs::set_permissions(&base, ro).expect("chmod readonly");
+
+        let res =
+            super::flush_expired_mobile_devices_detailed(&db, &state, &base, 4000, None).await;
+        assert!(matches!(res, Err(super::FlushExpiredError::Persist(_))));
+        assert!(
+            db.list_revoked_mobile_device_ids()
+                .expect("list revoked")
+                .contains(&expired_id)
+        );
+        assert!(state.take_expired_mobile_device_ids().contains(&expired_id));
+
+        let mut rw = std::fs::metadata(&base).expect("stat").permissions();
+        rw.set_mode(0o755);
+        std::fs::set_permissions(&base, rw).expect("chmod writable");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

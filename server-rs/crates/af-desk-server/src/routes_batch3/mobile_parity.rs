@@ -30,7 +30,9 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::is_owner_approval_actor;
 use crate::http_primitives::run_db;
 use crate::mobile_project_scope::bot_in_scope;
-pub use crate::network_config_file::{read_network_json, sanitize_network_response};
+pub use crate::network_config_file::{
+    filter_revoked_network_devices, read_network_json, sanitize_network_response,
+};
 use crate::routes_batch3::channels_ops::{BotTicketOp, handle_bot_ticket_route};
 use crate::routes_batch3::mobile_crypto::{
     is_valid_p256_spki_b64, sign_jwt_es256, sign_jwt_rs256, verify_p256_der_signature,
@@ -1150,6 +1152,14 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     let caller_id = verified_mobile_session_id(ctx);
     let is_scoped = crate::routes_batch3::request_read_scope(ctx).is_restricted();
     let mut net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
+    let revoked = match run_db(ctx.db, |db| db.list_revoked_mobile_device_ids()).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            let b1 = ctx.as_batch1();
+            return db_error_response(err, &b1);
+        }
+    };
+    filter_revoked_network_devices(&mut net, &revoked);
     if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
         for dev in arr {
             if let Some(obj) = dev.as_object_mut() {
