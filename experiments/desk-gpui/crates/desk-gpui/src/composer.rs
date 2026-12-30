@@ -2848,10 +2848,11 @@ fn load_attachment_thumbnail(path: &Path) -> Result<Option<Arc<RenderImage>>, Im
     let mut decoded = reader.decode()?;
     let (width, height) = (decoded.width(), decoded.height());
     let short_side = width.min(height);
-    let (kept_width, kept_height) = (
-        width.min(short_side * LONGEST_KEPT_RATIO),
-        height.min(short_side * LONGEST_KEPT_RATIO),
-    );
+    let kept_side = |side: u32| {
+        let kept = side.min(short_side * LONGEST_KEPT_RATIO);
+        kept + (side - kept) % 2
+    };
+    let (kept_width, kept_height) = (kept_side(width), kept_side(height));
     if (kept_width, kept_height) != (width, height) {
         decoded = decoded.crop_imm(
             (width - kept_width) / 2,
@@ -3599,6 +3600,7 @@ mod tests {
             (4000, 30, 60, 30),
             (2880, 1800, 141, 88),
             (20, 24, 20, 24),
+            (33, 16, 33, 16),
         ] {
             let path = hidden.join(format!("{width}x{height}.png"));
             image::RgbImage::from_fn(width, height, |x, y| {
@@ -3627,6 +3629,50 @@ mod tests {
                     .all(|pixel| *pixel == [40, 120, 200, 255])
             );
         }
+
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for pixels in [
+                [200, 120, 40, 255, 0, 0, 0, 0],
+                [10, 20, 30, 255, 10, 20, 30, 255],
+            ] {
+                let frame = image::RgbaImage::from_raw(2, 1, pixels.to_vec()).unwrap();
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        gif[6..10].copy_from_slice(&[5, 0, 3, 0]);
+        let first_frame = gif
+            .windows(9)
+            .position(|bytes| *bytes == [0x2C, 0, 0, 0, 0, 2, 0, 1, 0])
+            .unwrap();
+        gif[first_frame + 1..first_frame + 5].copy_from_slice(&[2, 0, 1, 0]);
+        let gif_path = hidden.join("offset.gif");
+        std::fs::write(&gif_path, gif).unwrap();
+        let thumbnail = load_attachment_thumbnail(&gif_path)
+            .expect("read gif")
+            .expect("known gif format");
+        let size = thumbnail.size(0);
+        assert_eq!((size.width.0, size.height.0), (5, 3));
+        assert_eq!(thumbnail.frame_count(), 1);
+        for (ix, pixel) in thumbnail
+            .as_bytes(0)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if ix == 5 + 2 {
+                assert_eq!(*pixel, [40, 120, 200, 255]);
+            } else {
+                assert_eq!(pixel[3], 0);
+            }
+        }
+
+        let unknown_path = hidden.join("unknown.png");
+        std::fs::write(&unknown_path, b"no image magic bytes").unwrap();
+        assert!(matches!(load_attachment_thumbnail(&unknown_path), Ok(None)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
