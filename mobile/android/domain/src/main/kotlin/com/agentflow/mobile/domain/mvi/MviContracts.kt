@@ -1174,6 +1174,7 @@ data class ConnectionUiState(
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val hasLoadedProfiles: Boolean = false,
 ) {
     fun isHostReachable(baseUrl: String?): Boolean =
         baseUrl != null && lastProbeHostUrl == baseUrl && lastProbe?.reachable == true
@@ -1211,6 +1212,7 @@ sealed interface ConnectionUiIntent {
         val profiles: List<HostProfile>,
         val active: HostProfile?,
         val vpn: VpnTransportState,
+        val loaded: Boolean = true,
     ) : ConnectionUiIntent
     data class UpdateManualHost(val value: String) : ConnectionUiIntent
     data class UpdateManualName(val value: String) : ConnectionUiIntent
@@ -1252,6 +1254,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     profiles = intent.profiles,
                     activeProfile = intent.active,
                     vpnState = intent.vpn,
+                    hasLoadedProfiles = intent.loaded,
                 ),
             )
             is ConnectionUiIntent.UpdateManualHost -> Reduction(state.copy(manualHostInput = intent.value, errorMessage = null))
@@ -1263,7 +1266,12 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                 when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
                     is PairingParseResult.Failure -> Reduction(
                         state.copy(
+                            isBusy = false,
                             pendingPairingConfirmation = null,
+                            inFlightPayload = null,
+                            pairingFailure = null,
+                            hostPreview = null,
+                            pairingStep = PairingStep.ENTRY,
                             errorMessage = parsed.reason,
                             statusMessage = null,
                         ),

@@ -227,6 +227,7 @@ fun AgentFlowAppShell(
     incomingQaAnchor: QaResumeAnchor? = null,
     onQaAnchorConsumed: () -> Unit = {},
     incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
+    hasPendingNotificationDeepLink: Boolean = false,
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
     devicePrefs: DevicePrefs? = null,
@@ -275,7 +276,6 @@ fun AgentFlowAppShell(
     val botLiveState by botLiveViewModel.state.collectAsStateWithLifecycle()
     val formStates by botLiveViewModel.formStates.collectAsStateWithLifecycle()
     val connectionState by connectionViewModel.state.collectAsStateWithLifecycle()
-    val profilesLoaded by connectionViewModel.profilesLoaded.collectAsStateWithLifecycle()
     val haltState by haltViewModel.state.collectAsStateWithLifecycle()
     val notificationsState by notificationsViewModel.state.collectAsStateWithLifecycle()
     val lastRead by notificationsViewModel.lastReadEpochMs.collectAsStateWithLifecycle()
@@ -496,7 +496,6 @@ fun AgentFlowAppShell(
     LaunchedEffect(incomingPairingUri) {
         if (!incomingPairingUri.isNullOrBlank()) {
             firstRunPairingEvaluated = true
-            firstRunPairingActive = false
             backStack.clear()
             backStack.add(AppDestination.Home)
             backStack.add(AppDestination.Pairing)
@@ -577,8 +576,8 @@ fun AgentFlowAppShell(
                 val onPairing = backStack.lastOrNull() == AppDestination.Pairing
                 val shownInlineOnPairing = effect.isError &&
                     onPairing &&
-                    (liveState.errorMessage == effect.message ||
-                        liveState.pairingStep == PairingStep.FAILED)
+                    liveState.pairingStep == PairingStep.ENTRY &&
+                    liveState.errorMessage == effect.message
                 if (!shownInlineOnPairing) {
                     snackbarHostState.currentSnackbarData?.dismiss()
                     snackbarHostState.showAgentFlowSnackbar(
@@ -755,17 +754,28 @@ fun AgentFlowAppShell(
     }
     var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var homeEngagedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    val closePairing: () -> Unit = {
+        if (firstRunPairingActive && connectionState.activeProfile == null && connectionState.profiles.isEmpty() && activeHost == null) {
+            resolvedDevicePrefs.setSkippedFirstRunPairing(true)
+        }
+        firstRunPairingActive = false
+        connectionViewModel.restartPairing()
+        homeViewModel.refresh()
+        pop()
+    }
     LaunchedEffect(
-        profilesLoaded,
+        connectionState.hasLoadedProfiles,
         connectionState.profiles,
+        connectionState.activeProfile,
         activeHost,
         incomingPairingUri,
         incomingQaAnchor,
         incomingNotificationRoute,
+        hasPendingNotificationDeepLink,
         currentKey,
     ) {
-        if (!profilesLoaded) return@LaunchedEffect
-        if (connectionState.profiles.isNotEmpty() || activeHost != null) {
+        if (!connectionState.hasLoadedProfiles) return@LaunchedEffect
+        if (connectionState.profiles.isNotEmpty() || connectionState.activeProfile != null || activeHost != null) {
             resolvedDevicePrefs.setEverRegisteredHost(true)
             firstRunPairingEvaluated = true
             firstRunPairingActive = false
@@ -774,15 +784,16 @@ fun AgentFlowAppShell(
         val hasPendingDeepLink = incomingPairingUri != null ||
             incomingQaAnchor != null ||
             incomingNotificationRoute != null ||
+            hasPendingNotificationDeepLink ||
             connectionState.pendingPairingConfirmation != null
         if (hasPendingDeepLink) {
             firstRunPairingEvaluated = true
             return@LaunchedEffect
         }
         if (FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles = profilesLoaded,
+                hasLoadedProfiles = connectionState.hasLoadedProfiles,
                 profilesIsEmpty = connectionState.profiles.isEmpty(),
-                hasActiveProfile = activeHost != null,
+                hasActiveProfile = connectionState.activeProfile != null || activeHost != null,
                 hasEverRegistered = resolvedDevicePrefs.hasEverRegisteredHost(),
                 hasSkippedFirstRun = resolvedDevicePrefs.hasSkippedFirstRunPairing(),
                 hasEvaluatedThisLaunch = firstRunPairingEvaluated,
@@ -1251,7 +1262,13 @@ fun AgentFlowAppShell(
             ) {
             NavDisplay(
                 backStack = backStack,
-                onBack = { pop() },
+                onBack = {
+                    if (backStack.lastOrNull() == AppDestination.Pairing) {
+                        closePairing()
+                    } else {
+                        pop()
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
                 entryProvider = entryProvider {
                 entry<AppDestination.Home> {
@@ -3137,15 +3154,7 @@ fun AgentFlowAppShell(
                             onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
                             onRegisterBiometric = devicesViewModel::registerBiometricKey,
                             onClearError = { connectionViewModel.dispatch(ConnectionUiIntent.ClearPairingError) },
-                            onClose = {
-                                if (firstRunPairingActive && connectionState.activeProfile == null && connectionState.profiles.isEmpty()) {
-                                    resolvedDevicePrefs.setSkippedFirstRunPairing(true)
-                                }
-                                firstRunPairingActive = false
-                                connectionViewModel.restartPairing()
-                                homeViewModel.refresh()
-                                pop()
-                            },
+                            onClose = closePairing,
                         ),
                     )
                 }

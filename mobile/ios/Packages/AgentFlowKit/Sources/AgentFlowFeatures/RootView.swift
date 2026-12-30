@@ -931,11 +931,6 @@ public struct RootView: View {
             openPendingAppLink()
             router.evaluateFirstRunPairing(connection: stores.connection.state)
         }
-        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, _ in
-            if stores.connection.state.activeProfile != nil {
-                router.markDeviceRegistered()
-            }
-        }
         .alert(
             "링크를 열 수 없습니다",
             isPresented: linkNoticeAlertPresented
@@ -967,6 +962,9 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { previousProfileId, nextProfileId in
             router.activeHostId = nextProfileId
+            if nextProfileId != nil {
+                router.markDeviceRegistered()
+            }
             if previousProfileId != nil, previousProfileId != nextProfileId {
                 router.leavePreviousComputer()
                 router.resetStartupRestore(for: nextProfileId)

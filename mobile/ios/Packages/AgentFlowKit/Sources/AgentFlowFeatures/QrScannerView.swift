@@ -36,12 +36,25 @@ public struct QrScannerGate: Sendable, Equatable {
 }
 
 enum PairingCameraAccess: Equatable {
+    case notDetermined
     case unavailable
     case denied
     case ready
 
     @MainActor
-    static func current() async -> Self {
+    static func statusOnly() -> Self {
+        #if os(iOS)
+        return resolveStatusOnly(
+            status: AVCaptureDevice.authorizationStatus(for: .video),
+            hasCamera: { AVCaptureDevice.default(for: .video) != nil }
+        )
+        #else
+        return .unavailable
+        #endif
+    }
+
+    @MainActor
+    static func requestIfNeeded() async -> Self {
         #if os(iOS)
         return await resolve(
             status: AVCaptureDevice.authorizationStatus(for: .video),
@@ -51,6 +64,23 @@ enum PairingCameraAccess: Equatable {
         #else
         return .unavailable
         #endif
+    }
+
+    @MainActor
+    static func resolveStatusOnly(
+        status: AVAuthorizationStatus,
+        hasCamera: () -> Bool
+    ) -> Self {
+        switch status {
+        case .restricted, .denied:
+            return .denied
+        case .authorized:
+            return hasCamera() ? .ready : .unavailable
+        case .notDetermined:
+            return hasCamera() ? .notDetermined : .unavailable
+        @unknown default:
+            return .unavailable
+        }
     }
 
     @MainActor

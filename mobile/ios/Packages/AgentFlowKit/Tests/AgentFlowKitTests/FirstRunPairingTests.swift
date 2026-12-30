@@ -1,5 +1,5 @@
 import AgentFlowDomain
-import AgentFlowFeatures
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -10,140 +10,70 @@ final class FirstRunPairingTests: XCTestCase {
         return (defaults, suiteName)
     }
 
-    func testPolicyAutoPresentsOnlyForLoadedUnregisteredUnskippedDeviceWithoutDeepLink() {
-        XCTAssertTrue(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
+    func testPolicyTableMatchesFirstRunConditions() {
+        let cases: [(Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool)] = [
+            (true, true, false, false, false, false, false, false, true),
+            (false, true, false, false, false, false, false, false, false),
+            (true, false, false, false, false, false, false, false, false),
+            (true, true, true, false, false, false, false, false, false),
+            (true, true, false, true, false, false, false, false, false),
+            (true, true, false, false, true, false, false, false, false),
+            (true, true, false, false, false, true, false, false, false),
+            (true, true, false, false, false, false, true, false, false),
+            (true, true, false, false, false, false, false, true, false),
+        ]
+        for (loaded, empty, active, registered, skipped, evaluated, deepLink, presented, expected) in cases {
+            XCTAssertEqual(
+                FirstRunPairingPolicy.shouldAutoPresent(
+                    hasLoadedProfiles: loaded,
+                    profilesIsEmpty: empty,
+                    hasActiveProfile: active,
+                    hasEverRegistered: registered,
+                    hasSkippedFirstRun: skipped,
+                    hasEvaluatedThisLaunch: evaluated,
+                    hasPendingDeepLink: deepLink,
+                    isPairingPresented: presented
+                ),
+                expected
             )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: false,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: false,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: true,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: true,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: true,
-                hasPendingDeepLink: false,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: true,
-                isPairingPresented: false
-            )
-        )
-        XCTAssertFalse(
-            FirstRunPairingPolicy.shouldAutoPresent(
-                hasLoadedProfiles: true,
-                profilesIsEmpty: true,
-                hasActiveProfile: false,
-                hasEverRegistered: false,
-                hasSkippedFirstRun: false,
-                hasEvaluatedThisLaunch: false,
-                hasPendingDeepLink: false,
-                isPairingPresented: true
-            )
-        )
+        }
     }
 
     @MainActor
-    func testRouterPersistsSkipAndRegisteredAcrossRelaunches() {
+    func testRouterPersistsSkipAndRegisteredAndHandlesInterruptions() throws {
         let (defaults, suiteName) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         var unloaded = ConnectionState()
         unloaded.hasLoadedProfiles = false
-        let firstRouter = AppRouter(lastSessionDefaults: defaults)
-        XCTAssertFalse(firstRouter.evaluateFirstRunPairing(connection: unloaded))
-        XCTAssertFalse(firstRouter.isPairingPresented)
+        let router = AppRouter(lastSessionDefaults: defaults)
+        XCTAssertFalse(router.evaluateFirstRunPairing(connection: unloaded))
 
         var emptyLoaded = ConnectionState()
         emptyLoaded.hasLoadedProfiles = true
-        XCTAssertTrue(firstRouter.evaluateFirstRunPairing(connection: emptyLoaded))
-        XCTAssertTrue(firstRouter.isPairingPresented)
-        XCTAssertTrue(firstRouter.isFirstRunPairingActive)
+        XCTAssertTrue(router.evaluateFirstRunPairing(connection: emptyLoaded))
+        XCTAssertTrue(router.isPairingPresented)
+        XCTAssertTrue(router.isFirstRunPairingActive)
 
-        firstRouter.skipFirstRunPairing()
-        XCTAssertFalse(firstRouter.isPairingPresented)
-        XCTAssertFalse(firstRouter.isFirstRunPairingActive)
-        XCTAssertTrue(firstRouter.hasSkippedFirstRunPairing)
+        router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://pair?bad")))
+        XCTAssertTrue(router.isFirstRunPairingActive)
 
-        let secondRouter = AppRouter(lastSessionDefaults: defaults)
-        XCTAssertFalse(secondRouter.evaluateFirstRunPairing(connection: emptyLoaded))
-        XCTAssertFalse(secondRouter.isPairingPresented)
+        router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://unknown")))
+        XCTAssertFalse(router.isPairingPresented)
+        XCTAssertFalse(router.isFirstRunPairingActive)
+        XCTAssertTrue(router.hasSkippedFirstRunPairing)
+        XCTAssertEqual(router.linkNotice, "링크 주소가 올바르지 않아 화면을 열지 않았습니다.")
 
-        secondRouter.isPairingPresented = true
-        XCTAssertTrue(secondRouter.isPairingPresented)
-        XCTAssertFalse(secondRouter.isFirstRunPairingActive)
+        let relaunched = AppRouter(lastSessionDefaults: defaults)
+        XCTAssertFalse(relaunched.evaluateFirstRunPairing(connection: emptyLoaded))
+        relaunched.isPairingPresented = true
+        XCTAssertFalse(relaunched.isFirstRunPairingActive)
     }
 
     @MainActor
-    func testExistingRegisteredUserEvenWhenDisconnectedNeverTriggersFirstRun() throws {
-        let (defaults, suiteName) = makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    func testExistingRegisteredUserAndQaAndSheetRefusalDoNotTriggerFirstRun() throws {
+        let (registeredDefaults, registeredSuite) = makeDefaults()
+        defer { registeredDefaults.removePersistentDomain(forName: registeredSuite) }
 
         let profile = RemoteHostProfile(
             id: "mac-1",
@@ -152,67 +82,56 @@ final class FirstRunPairingTests: XCTestCase {
         )
         var registered = ConnectionState(profiles: [profile], activeProfileId: profile.id)
         registered.hasLoadedProfiles = true
-        let router = AppRouter(lastSessionDefaults: defaults)
-        XCTAssertFalse(router.evaluateFirstRunPairing(connection: registered))
-        XCTAssertTrue(router.hasEverRegisteredMac)
+        let regRouter = AppRouter(lastSessionDefaults: registeredDefaults)
+        XCTAssertFalse(regRouter.evaluateFirstRunPairing(connection: registered))
+        XCTAssertTrue(regRouter.hasEverRegisteredMac)
 
-        var disconnectedEmpty = ConnectionState()
-        disconnectedEmpty.hasLoadedProfiles = true
-        let relaunched = AppRouter(lastSessionDefaults: defaults)
-        XCTAssertFalse(relaunched.evaluateFirstRunPairing(connection: disconnectedEmpty))
-        XCTAssertFalse(relaunched.isPairingPresented)
-    }
-
-    @MainActor
-    func testDeepLinkSuppressesAutoFirstRunPairing() throws {
-        let (defaults, suiteName) = makeDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let router = AppRouter(lastSessionDefaults: defaults)
-        router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://approval?approvalId=apr-1")))
         var emptyLoaded = ConnectionState()
         emptyLoaded.hasLoadedProfiles = true
-        XCTAssertFalse(router.evaluateFirstRunPairing(connection: emptyLoaded))
-        XCTAssertFalse(router.isPairingPresented)
+        XCTAssertFalse(AppRouter(lastSessionDefaults: registeredDefaults).evaluateFirstRunPairing(connection: emptyLoaded))
+
+        let (qaDefaults, qaSuite) = makeDefaults()
+        defer { qaDefaults.removePersistentDomain(forName: qaSuite) }
+        let qaRouter = AppRouter(lastSessionDefaults: qaDefaults)
+        qaRouter.openQaAnchor(QaResumeAnchor(afRun: "run-1", requestId: "req-1"))
+        XCTAssertFalse(qaRouter.evaluateFirstRunPairing(connection: emptyLoaded))
+        XCTAssertFalse(qaRouter.isPairingPresented)
+
+        let (blockedDefaults, blockedSuite) = makeDefaults()
+        defer { blockedDefaults.removePersistentDomain(forName: blockedSuite) }
+        let blockedRouter = AppRouter(lastSessionDefaults: blockedDefaults)
+        XCTAssertTrue(blockedRouter.sheetCoordinator.presentSheet(id: "other-sheet"))
+        XCTAssertFalse(blockedRouter.evaluateFirstRunPairing(connection: emptyLoaded))
+        XCTAssertFalse(blockedRouter.isPairingPresented)
+        XCTAssertFalse(blockedRouter.isFirstRunPairingActive)
     }
 
-    func testPairingParseErrorDescriptionsAreLocalizedInKorean() {
-        let cases: [PairingParseError] = [
-            .invalidURI,
-            .unsupportedScheme("https"),
-            .missingHost,
-            .invalidHostURL("bad"),
-            .externalHostNotAllowed("example.com"),
-            .insecureSchemeRequiredHTTPS("http://desk.tail.ts.net"),
-            .invalidEndpointComponents("https://user@desk.tail.ts.net"),
-            .invalidAgUiTemplate("/bad"),
-            .missingCredential
-        ]
-        for error in cases {
-            let message = error.errorDescription ?? ""
-            XCTAssertFalse(message.isEmpty)
-            XCTAssertTrue(
-                message.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) },
-                "expected Korean error message for \(error), got: \(message)"
-            )
-        }
-    }
-
-    func testClearPairingErrorPreservesTypedInput() {
+    func testInvalidDeepLinkFromHostCheckResetsStageAndCameraStatusOnlyDoesNotRequest() async {
         let reducer = ConnectionReducer()
-        let failed = reducer.reduce(
-            state: ConnectionState(pairingInput: "agentflow://pair?bad"),
-            intent: .submitPairingURI("not-a-uri")
-        ).state
-        XCTAssertNotNil(failed.errorMessage)
-        XCTAssertEqual(failed.pairingInput, "agentflow://pair?bad")
+        let payload = try! PairingUriParser.parse("agentflow://pair?host=https://desk.tail.ts.net&code=afp_123")
+        let pending = PendingPairingConfirmation(rawURI: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_123", payload: payload, existingProfile: nil)
+        let inHostCheck = ConnectionState(pendingConfirmation: pending, stage: .hostCheck, hostEnvironment: .loading)
+
+        let failed = reducer.reduce(state: inHostCheck, intent: .receiveDeepLinkURI("bad://link")).state
+        XCTAssertEqual(failed.stage, .idle)
+        XCTAssertNil(failed.pendingConfirmation)
+        XCTAssertEqual(failed.hostEnvironment, .idle)
+        XCTAssertEqual(failed.pairingInput, "bad://link")
+        XCTAssertEqual(failed.errorMessage, "지원하지 않는 연결 주소 방식입니다: bad.")
 
         let cleared = reducer.reduce(state: failed, intent: .clearPairingError).state
         XCTAssertNil(cleared.errorMessage)
-        XCTAssertEqual(cleared.pairingInput, "agentflow://pair?bad")
+        XCTAssertEqual(cleared.pairingInput, "bad://link")
 
-        let edited = reducer.reduce(state: failed, intent: .updatePairingInput("agentflow://pair?host=127.0.0.1")).state
-        XCTAssertNil(edited.errorMessage)
-        XCTAssertEqual(edited.pairingInput, "agentflow://pair?host=127.0.0.1")
+        let status = await MainActor.run {
+            PairingCameraAccess.resolveStatusOnly(status: .notDetermined, hasCamera: { true })
+        }
+        XCTAssertEqual(status, .notDetermined)
+    }
+
+    func testPairingParseErrorExactKoreanCopy() {
+        XCTAssertEqual(PairingParseError.invalidURI.errorDescription, "연결 주소 형식이 올바르지 않습니다.")
+        XCTAssertEqual(PairingParseError.missingHost.errorDescription, "연결 주소에 호스트가 없습니다.")
+        XCTAssertEqual(PairingParseError.missingCredential.errorDescription, "연결 코드 또는 세션 토큰이 없습니다.")
     }
 }

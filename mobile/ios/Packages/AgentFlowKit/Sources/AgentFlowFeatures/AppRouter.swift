@@ -400,6 +400,8 @@ public final class AppRouter {
     }
 
     public func openQaAnchor(_ anchor: QaResumeAnchor) {
+        hasEvaluatedFirstRunPairing = true
+        isFirstRunPairingActive = false
         isPairingPresented = false
         sheetCoordinator.reset()
         markStartupRestoreHandled(for: activeHostId)
@@ -451,9 +453,12 @@ public final class AppRouter {
         ) else {
             return false
         }
+        isPairingPresented = true
+        guard isPairingPresented else {
+            return false
+        }
         hasEvaluatedFirstRunPairing = true
         isFirstRunPairingActive = true
-        isPairingPresented = true
         return true
     }
 
@@ -472,8 +477,6 @@ public final class AppRouter {
 
     public func handleDeepLink(_ url: URL) {
         if let anchor = QaPushNotificationPayload.parseDeepLink(url) {
-            hasEvaluatedFirstRunPairing = true
-            isFirstRunPairingActive = false
             openQaAnchor(anchor)
             return
         }
@@ -481,14 +484,17 @@ public final class AppRouter {
         guard scheme == "agentflow" || scheme == "afdesk-pair" else { return }
         hasEvaluatedFirstRunPairing = true
         if AppLink.isPairing(url) {
-            isFirstRunPairingActive = false
             pendingDeepLinkURI = url.absoluteString
             isPairingPresented = true
         } else if let link = AppLink.parse(url) {
             isFirstRunPairingActive = false
             receive(link)
         } else {
-            isFirstRunPairingActive = false
+            if isFirstRunPairingActive {
+                skipFirstRunPairing()
+            } else {
+                isPairingPresented = false
+            }
             linkNotice = "링크 주소가 올바르지 않아 화면을 열지 않았습니다."
         }
     }
@@ -501,6 +507,8 @@ public final class AppRouter {
     }
 
     func receive(_ link: AppLink) {
+        hasEvaluatedFirstRunPairing = true
+        isFirstRunPairingActive = false
         linkNotice = nil
         pendingAppLink = link
         appLinkRequests += 1

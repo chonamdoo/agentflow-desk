@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.network.vpn.AndroidVpnTransportMonitor
 import com.agentflow.mobile.core.network.vpn.VpnTransportMonitor
 import com.agentflow.mobile.domain.repository.BiometricKeyProvider
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostProfilesSnapshot
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -78,11 +79,13 @@ class HostConnectionRepositoryImpl internal constructor(
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
     private val mutableActiveProfile = MutableStateFlow<HostProfile?>(null)
     private val mutableProfilesLoaded = MutableStateFlow(false)
+    private val mutableProfilesSnapshot = MutableStateFlow(HostProfilesSnapshot())
 
     override val profiles: StateFlow<List<HostProfile>> = mutableProfiles.asStateFlow()
     override val activeProfile: StateFlow<HostProfile?> = mutableActiveProfile.asStateFlow()
     override val vpnState: StateFlow<VpnTransportState> = vpnMonitor.state
     override val profilesLoaded: StateFlow<Boolean> = mutableProfilesLoaded.asStateFlow()
+    override val profilesSnapshot: StateFlow<HostProfilesSnapshot> = mutableProfilesSnapshot.asStateFlow()
 
     init {
         activeHostRegistry.addUnauthorizedListener { endpoint ->
@@ -104,8 +107,7 @@ class HostConnectionRepositoryImpl internal constructor(
             store.profilesFlow.collect { stored ->
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()
                 val token = active?.let { store.readToken(it.id) }
-                publishActiveHost(stored, active, token)
-                mutableProfilesLoaded.value = true
+                publishActiveHost(stored, active, token, loaded = true)
             }
         }
     }
@@ -114,6 +116,7 @@ class HostConnectionRepositoryImpl internal constructor(
         profiles: List<HostProfile>,
         active: HostProfile?,
         token: String?,
+        loaded: Boolean = mutableProfilesLoaded.value,
     ) {
         activeHostRegistry.update(
             baseUrl = active?.baseUrl,
@@ -124,6 +127,14 @@ class HostConnectionRepositoryImpl internal constructor(
         )
         mutableProfiles.value = profiles
         mutableActiveProfile.value = active
+        if (loaded) {
+            mutableProfilesLoaded.value = true
+        }
+        mutableProfilesSnapshot.value = HostProfilesSnapshot(
+            profiles = profiles,
+            activeProfile = active,
+            isLoaded = loaded,
+        )
     }
 
     override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = storeWrites.withLock {

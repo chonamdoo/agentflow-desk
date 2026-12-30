@@ -280,6 +280,9 @@ public struct ConnectionReducer: MviReducer {
             next.errorMessage = nil
             guard !trimmed.isEmpty else {
                 next.pendingConfirmation = nil
+                next.pairingRetry = nil
+                next.hostEnvironment = .idle
+                next.stage = .idle
                 return ReduceResult(state: next)
             }
             do {
@@ -294,6 +297,9 @@ public struct ConnectionReducer: MviReducer {
                 next.stage = .scanned
             } catch {
                 next.pendingConfirmation = nil
+                next.pairingRetry = nil
+                next.hostEnvironment = .idle
+                next.stage = .idle
                 next.errorMessage = error.localizedDescription
             }
             return ReduceResult(state: next)

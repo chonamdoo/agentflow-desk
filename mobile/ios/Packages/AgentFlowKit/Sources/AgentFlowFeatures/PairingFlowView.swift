@@ -6,15 +6,9 @@ import SwiftUI
 /// whether the ticket is accepted; the phone only reports what happened.
 public struct PairingFlowView: View {
     private enum EntryMode: String, CaseIterable {
+        case guide
         case uri
         case manual
-
-        var title: String {
-            switch self {
-            case .uri: return "QR · 연결 주소"
-            case .manual: return "직접 입력"
-            }
-        }
     }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -29,11 +23,12 @@ public struct PairingFlowView: View {
     private let onRegisterBiometrics: () -> Void
     private let onRequestNotifications: () -> Void
     private let onClose: () -> Void
-    @State private var entryMode: EntryMode = .uri
+    @State private var entryMode: EntryMode = .guide
     @State private var pasted = ""
     @State private var manualHost = ""
     @State private var manualCredential = ""
     @State private var showingRelaunchGuide = false
+    @State private var isRequestingCamera = false
 
     public init(
         connection: ConnectionStore,
@@ -154,13 +149,53 @@ public struct PairingFlowView: View {
         connection.send(.startManualPairing(host: manualHost, credential: manualCredential))
     }
 
+    private func syncIncomingDeepLinkIfNeeded() {
+        let incoming = connection.state.pairingInput
+        guard connection.state.stage == .idle,
+              connection.state.errorMessage != nil,
+              !incoming.isEmpty else {
+            return
+        }
+        if pasted != incoming {
+            pasted = incoming
+        }
+        if entryMode != .uri {
+            entryMode = .uri
+        }
+    }
+
+    private func triggerLaterOrClose() {
+        if showsLaterAction, let onSkipForNow {
+            onSkipForNow()
+        } else {
+            connection.send(.cancelPendingPairing)
+            onClose()
+        }
+    }
+
+    private func openQrScanner() {
+        connection.send(.clearPairingError)
+        let current = PairingCameraAccess.statusOnly()
+        cameraAccess = current
+        entryMode = .uri
+        guard current == .notDetermined, !isRequestingCamera else { return }
+        isRequestingCamera = true
+        Task {
+            let updated = await PairingCameraAccess.requestIfNeeded()
+            await MainActor.run {
+                cameraAccess = updated
+                isRequestingCamera = false
+            }
+        }
+    }
+
     private func macSetupGuide(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text("Mac에서 연결 코드를 여세요")
-                .font(AgentFlowFont.ui.weight(.semibold))
+            Text("Mac에서 QR 코드를 여세요")
+                .font(AgentFlowFont.display)
                 .foregroundStyle(palette.fg)
             ForEach(Array([
-                "Mac의 Nara에서 설정을 여세요.",
+                "Nara에서 설정을 여세요.",
                 "휴대폰과 기기를 선택하세요.",
                 "휴대폰 연결을 누르세요."
             ].enumerated()), id: \.offset) { index, text in
@@ -169,91 +204,116 @@ public struct PairingFlowView: View {
                         .font(AgentFlowFont.monoSmall.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                     Text(text)
-                        .font(AgentFlowFont.xxs)
+                        .font(AgentFlowFont.body)
                         .foregroundStyle(palette.fg2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Text("QR 코드 스캔이나 주소와 코드 입력으로 연결할 수 있어요.")
-                .font(AgentFlowFont.xxxs)
-                .foregroundStyle(palette.fg3)
         }
-        .padding(AgentFlowSpace.u3)
+        .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
     }
 
     private func scanStep(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("기기 연결").font(AgentFlowFont.display).foregroundStyle(palette.fg)
-            macSetupGuide(palette: palette)
-            HStack(spacing: AgentFlowSpace.u2) {
-                ForEach(EntryMode.allCases, id: \.self) { mode in
-                    FilterChip(title: mode.title, isSelected: entryMode == mode) {
-                        if entryMode != mode {
-                            connection.send(.clearPairingError)
-                        }
-                        entryMode = mode
-                    }
+            switch entryMode {
+            case .guide:
+                if let error = connection.state.errorMessage {
+                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
                 }
-            }
-
-            if entryMode == .uri {
+                macSetupGuide(palette: palette)
+                Button("QR 코드 스캔") {
+                    openQrScanner()
+                }
+                .buttonStyle(AchromaticPrimaryButtonStyle())
+                Button("주소와 코드로 연결") {
+                    connection.send(.clearPairingError)
+                    entryMode = .manual
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                Button(showsLaterAction ? "나중에 연결" : "취소") {
+                    triggerLaterOrClose()
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+            case .uri:
+                if let error = connection.state.errorMessage {
+                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
+                }
                 if cameraAccess == .denied {
                     InlineNotice(
                         tone: .failed,
                         icon: "camera",
-                        title: "카메라 권한이 없습니다",
-                        detail: "직접 입력으로 연결하거나 나중에 연결할 수 있습니다."
+                        title: "카메라 권한이 필요해요",
+                        detail: showsLaterAction
+                            ? "권한을 거절했어요. 주소와 코드로 연결하거나 나중에 연결할 수 있어요."
+                            : "권한을 거절했어요. 주소와 코드로 연결할 수 있어요."
                     )
                     Button("주소와 코드로 연결") {
                         connection.send(.clearPairingError)
                         entryMode = .manual
                     }
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    Button("다시 시도") {
+                        openQrScanner()
+                    }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
-                } else if cameraAccess == .ready && scenePhase == .active {
-                    QrScannerView { code in startPairing(code) }
-                        .frame(height: 240)
-                        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                    if showsLaterAction {
+                        Button("나중에 연결") {
+                            triggerLaterOrClose()
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    }
+                } else {
+                    if cameraAccess == .ready && scenePhase == .active {
+                        QrScannerView { code in startPairing(code) }
+                            .frame(height: 240)
+                            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                    } else if cameraAccess == .notDetermined {
+                        Button("카메라 허용") {
+                            openQrScanner()
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    }
+                    Text(cameraAccess == .ready ? "데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요." : "데스크톱의 기기 연결 화면에 뜬 연결 주소를 붙여 넣으세요.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                    TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
+                        .urlInputTraits()
+                        .font(AgentFlowFont.monoSmall)
+                        .padding(AgentFlowSpace.u3)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                        .onChange(of: pasted) { _, _ in
+                            if connection.state.errorMessage != nil {
+                                connection.send(.clearPairingError)
+                            }
+                        }
+                    InlineNotice(
+                        tone: .failed,
+                        icon: "exclamationmark.shield",
+                        title: "본인 소유의 Tailnet 호스트인지 확인하세요",
+                        detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
+                    )
+                    Button("호스트 확인하고 연결") { startPairing(pasted) }
+                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                        .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("주소와 코드로 연결") {
+                        connection.send(.clearPairingError)
+                        entryMode = .manual
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    Button("취소") {
+                        connection.send(.clearPairingError)
+                        entryMode = .guide
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
                 }
-                Text(cameraAccess == .ready ? "데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요." : "데스크톱의 기기 연결 화면에 뜬 연결 주소를 붙여 넣으세요.")
-                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-                    .task(id: scenePhase) {
-                        guard scenePhase == .active else {
-                            cameraAccess = .unavailable
-                            return
-                        }
-                        let updated = await PairingCameraAccess.current()
-                        guard !Task.isCancelled else { return }
-                        cameraAccess = updated
-                    }
-                    .onDisappear { cameraAccess = .unavailable }
-                TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
-                    .urlInputTraits()
-                    .font(AgentFlowFont.monoSmall)
-                    .padding(AgentFlowSpace.u3)
-                    .frame(minHeight: 44)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                    .onChange(of: pasted) { _, _ in
-                        if connection.state.errorMessage != nil {
-                            connection.send(.clearPairingError)
-                        }
-                    }
+            case .manual:
                 if let error = connection.state.errorMessage {
                     RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
                 }
-                InlineNotice(
-                    tone: .failed,
-                    icon: "exclamationmark.shield",
-                    title: "본인 소유의 Tailnet 호스트인지 확인하세요",
-                    detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
-                )
-                Button("호스트 확인하고 연결") { startPairing(pasted) }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            } else {
                 Text("데스크톱 호스트 주소와 연결 코드 또는 세션 토큰을 직접 입력하세요.")
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -293,36 +353,41 @@ public struct PairingFlowView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
-                if let error = connection.state.errorMessage {
-                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
-                }
                 InlineNotice(
                     tone: .failed,
                     icon: "exclamationmark.shield",
                     title: "본인 소유의 Tailnet 호스트인지 확인하세요",
                     detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
                 )
-                Button("호스트 확인하고 연결") { startManualPairing() }
+                Button(connection.state.errorMessage == nil ? "호스트 확인하고 연결" : "다시 시도") { startManualPairing() }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
                     .disabled(
                         manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || manualCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
-            }
-            if showsLaterAction {
-                Button("나중에 연결") {
-                    if let onSkipForNow {
-                        onSkipForNow()
-                    } else {
-                        connection.send(.cancelPendingPairing)
-                        onClose()
-                    }
+                Button("취소") {
+                    connection.send(.clearPairingError)
+                    entryMode = .guide
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
             }
             Text("기기 키는 기기 보안 저장소에 보관되고 서버로 나가지 않습니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
+        .onAppear {
+            cameraAccess = scenePhase == .active ? PairingCameraAccess.statusOnly() : .unavailable
+            syncIncomingDeepLinkIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            cameraAccess = phase == .active ? PairingCameraAccess.statusOnly() : .unavailable
+        }
+        .onChange(of: connection.state.pairingInput) { _, _ in
+            syncIncomingDeepLinkIfNeeded()
+        }
+        .onChange(of: connection.state.errorMessage) { _, _ in
+            syncIncomingDeepLinkIfNeeded()
+        }
+        .onDisappear { cameraAccess = .unavailable }
     }
 
     // 1 / 4
