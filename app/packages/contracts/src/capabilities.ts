@@ -13,6 +13,7 @@ export const CapabilityId = z.enum([
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
+  "voice.stt_explicit_engine",
   "studios.backup_verify",
   "studios.bot_command",
   "bots.browser",
@@ -106,7 +107,6 @@ export const CapabilityId = z.enum([
   "live.chrome",
   "live.remote_control",
   "remote.encrypted",
-  "voice.stt_explicit_engine",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
