@@ -394,6 +394,10 @@ impl DeskApp {
         let host_kind = self.provider_accounts_state.host_kind;
         let account_registry = self.provider_registry.clone();
         let existing_accounts = self.provider_accounts_state.accounts.clone();
+        let account_capabilities = self
+            .provider_accounts_state
+            .account_capabilities_by_provider
+            .clone();
         let theme_mode = self.theme_mode;
         self.remote_access.pending_login_after_create = Some(PendingLoginAfterCreate { origin });
         self.show_add_account_modal = true;
@@ -402,6 +406,7 @@ impl DeskApp {
             m.state.display_lang = display_lang;
             m.state.set_registry(account_registry);
             m.state.reset_with_accounts(host_kind, existing_accounts);
+            m.state.account_capabilities = account_capabilities;
             m.state.preset_for_login(
                 &provider_id,
                 desk_protocol::ProviderAccountAuthMode::SubscriptionCli,

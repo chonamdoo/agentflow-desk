@@ -1342,6 +1342,17 @@ pub type ModelTabSwitchHandler =
 pub type ModelSelectHandler =
     Arc<dyn Fn(ModelSelection, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
 pub type ModelPickerCloseHandler = Arc<dyn Fn(&mut gpui::Window, &mut gpui::App) + Send + Sync>;
+pub type AccountPreviewHandler =
+    Arc<dyn Fn(String, String, &mut gpui::Window, &mut gpui::App) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct ModelPickerAccountPicker {
+    pub interactive: bool,
+    pub preview_account: Option<(String, String)>,
+    pub on_preview_account: Option<AccountPreviewHandler>,
+    pub on_apply_account: Option<ModelPickerCloseHandler>,
+    pub on_cancel_account: Option<ModelPickerCloseHandler>,
+}
 
 fn resolve_active_popover_provider<'a>(
     providers: &'a [PickerProvider],
@@ -1449,6 +1460,7 @@ pub struct ModelPickerNaraExtras<'a> {
     pub on_switch_recipient: Option<ModelPickerCloseHandler>,
     pub active_account_indicator: Option<&'a AccountIndicator>,
     pub provider_accounts: &'a [PickerAccountOption],
+    pub account_picker: ModelPickerAccountPicker,
 }
 
 pub(crate) fn is_provider_read_only_unsupported(
@@ -1960,7 +1972,25 @@ pub fn render_model_picker_popover_full(
     permission: Option<PermissionFooter>,
     extras: ModelPickerNaraExtras<'_>,
 ) -> AnyElement {
+    let account_picker = &extras.account_picker;
     let lang = extras.display_lang;
+    let is_blocked_by_unknown_account = |provider_id: &str| -> bool {
+        let ind_matches = extras
+            .active_account_indicator
+            .is_some_and(|ind| ind.is_unknown && ind.provider_id.eq_ignore_ascii_case(provider_id));
+        if !ind_matches {
+            return false;
+        }
+        !account_picker
+            .preview_account
+            .as_ref()
+            .is_some_and(|(p, aid)| {
+                p.eq_ignore_ascii_case(provider_id)
+                    && extras.provider_accounts.iter().any(|a| {
+                        a.provider_id.eq_ignore_ascii_case(provider_id) && a.account_id == *aid
+                    })
+            })
+    };
     let query_trimmed = extras.search_query.trim();
     let query_lower = query_trimmed.to_lowercase();
     let showing_search = !query_lower.is_empty();
@@ -2393,6 +2423,7 @@ pub fn render_model_picker_popover_full(
                     &provider.id,
                     extras.read_only_unsupported_providers,
                 );
+            let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
             for opt in matching_models {
                 let is_sel = active_model_in_prov == Some(opt.id.as_str());
                 let is_fav = is_favorite_model(extras.favorites, &provider.id, &opt.id);
@@ -2405,7 +2436,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     is_fav,
                     subtitle,
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     selected_effort,
@@ -2451,6 +2482,7 @@ pub fn render_model_picker_popover_full(
                         &provider.id,
                         extras.read_only_unsupported_providers,
                     );
+                let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
                 let is_sel = selected_provider_id == Some(provider.id.as_str())
                     && resolve_selected_model(provider, selected_model_id)
                         .is_some_and(|m| m.id == opt.id);
@@ -2462,7 +2494,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     true,
                     Some(provider.display_name.clone()),
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     fav.effort.as_deref().or(selected_effort),
@@ -2527,6 +2559,9 @@ pub fn render_model_picker_popover_full(
                 .child(header_text),
         );
         if active_ind_for_prov.is_some_and(|ind| ind.is_unknown) {
+            let can_pick_here = account_picker.interactive
+                && account_picker.on_preview_account.is_some()
+                && prov_accounts.len() >= 2;
             list_inner = list_inner.child(
                 div()
                     .w_full()
@@ -2537,13 +2572,22 @@ pub fn render_model_picker_popover_full(
                     .bg(rgb(palette.ambs))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.amb))
-                    .child(lang.text(
-                        "계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.",
-                        "We can't verify the account. Please choose an account.",
-                    )),
+                    .child(if can_pick_here {
+                        lang.text(
+                            "계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.",
+                            "We can't verify the account. Please choose an account.",
+                        )
+                    } else {
+                        lang.text(
+                            "계정을 확인할 수 없어요. 새 대화나 설정에서 계정을 확인해 주세요.",
+                            "We can't verify the account. Check the account in a new chat or Settings.",
+                        )
+                    }),
             );
         }
         if prov_accounts.len() >= 2 {
+            let can_pick_acct =
+                account_picker.interactive && account_picker.on_preview_account.is_some();
             let mut acct_strip = div()
                 .w_full()
                 .mb(px(space::S1_5U))
@@ -2554,54 +2598,111 @@ pub fn render_model_picker_popover_full(
                 .flex()
                 .flex_col()
                 .gap(px(space::S1U));
-            for acct in &prov_accounts {
+            for (acct_ix, acct) in prov_accounts.iter().enumerate() {
+                let is_previewed = account_picker.preview_account.as_ref().is_some_and(|(p, aid)| {
+                    p.eq_ignore_ascii_case(&acct.provider_id) && aid == &acct.account_id
+                });
+                let mut row = div()
+                    .id((id_prefix, 4000 + acct_ix))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(if is_previewed {
+                        rgba(palette.sel)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U));
+                if can_pick_acct
+                    && let Some(preview_cb) = account_picker.on_preview_account.as_ref()
+                {
+                    let cb_click = Arc::clone(preview_cb);
+                    let pid_click = acct.provider_id.clone();
+                    let aid_click = acct.account_id.clone();
+                    let cb_key = Arc::clone(preview_cb);
+                    let pid_key = acct.provider_id.clone();
+                    let aid_key = acct.account_id.clone();
+                    row = row
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| {
+                            if is_previewed {
+                                s.bg(rgba(palette.sel))
+                            } else {
+                                s.bg(rgba(palette.hov))
+                            }
+                        })
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+                        .on_click(move |_, win, app| {
+                            cb_click(pid_click.clone(), aid_click.clone(), win, app);
+                        })
+                        .on_key_down(move |ev, win, app| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                cb_key(pid_key.clone(), aid_key.clone(), win, app);
+                                app.stop_propagation();
+                            }
+                        });
+                }
                 acct_strip = acct_strip.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .child(render_provider_mark_with_badge(
-                            &acct.provider_id,
-                            component_size::ICON_MD,
-                            &acct.badge,
-                            false,
-                            palette,
-                        ))
-                        .child(
+                    row.child(render_provider_mark_with_badge(
+                        &acct.provider_id,
+                        component_size::ICON_MD,
+                        &acct.badge,
+                        false,
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(if acct.is_current || is_previewed {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if acct.is_current || is_previewed {
+                                palette.fg
+                            } else {
+                                palette.fg2
+                            }))
+                            .child(acct.alias.clone()),
+                    )
+                    .when(is_previewed && !acct.is_current, |row| {
+                        row.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(if acct.is_current {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if acct.is_current {
-                                    palette.fg
-                                } else {
-                                    palette.fg2
-                                }))
-                                .child(acct.alias.clone()),
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::XS))
+                                .bg(rgb(palette.nara_mine()))
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.on_accent()))
+                                .child(lang.text("선택됨", "Selected")),
                         )
-                        .when(acct.is_current, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(space::S1_5U))
-                                    .py(px(space::S0_5U))
-                                    .rounded(px(radius::XS))
-                                    .bg(rgba(palette.sel))
-                                    .text_size(px(type_scale::XS3))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(lang.text("사용 중", "In use")),
-                            )
-                        }),
+                    })
+                    .when(acct.is_current, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::XS))
+                                .bg(rgba(palette.sel))
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(lang.text("사용 중", "In use")),
+                        )
+                    }),
                 );
             }
             list_inner = list_inner.child(acct_strip);
@@ -2613,6 +2714,7 @@ pub fn render_model_picker_popover_full(
                 &provider.id,
                 extras.read_only_unsupported_providers,
             );
+        let disabled_by_unknown = is_blocked_by_unknown_account(&provider.id);
         if provider.models.is_empty() {
             let empty_notice = if is_pending {
                 lang.text("모델 목록을 불러오는 중...", "Loading models...")
@@ -2751,7 +2853,7 @@ pub fn render_model_picker_popover_full(
                     is_sel,
                     is_fav,
                     subtitle,
-                    disabled_by_ro,
+                    disabled_by_ro || disabled_by_unknown,
                     show_effort,
                     show_service_tier,
                     selected_effort,
@@ -2774,6 +2876,23 @@ pub fn render_model_picker_popover_full(
                             "읽기 전용인 동안은 이 모델을 고를 수 없어요.",
                             "This model cannot be selected while Read only is active.",
                         )),
+                );
+            }
+            if disabled_by_unknown {
+                list_inner = list_inner.child(
+                    div()
+                        .px(px(space::S2U))
+                        .pt(px(space::S1U))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.amb))
+                        .child(if account_picker.interactive && prov_accounts.len() >= 2 {
+                            lang.text("사용할 계정을 먼저 골라 주세요.", "Choose an account first.")
+                        } else {
+                            lang.text(
+                                "계정을 확인하기 전에는 모델을 바꿀 수 없어요.",
+                                "You can't change the model until the account is verified.",
+                            )
+                        }),
                 );
             }
         }
@@ -3145,6 +3264,113 @@ pub fn render_model_picker_popover_full(
         );
     }
     card = card.child(body);
+
+    if account_picker.interactive
+        && (account_picker.preview_account.is_some()
+            || extras
+                .active_account_indicator
+                .is_some_and(|ind| ind.is_unknown))
+    {
+        let preview_opt = account_picker
+            .preview_account
+            .as_ref()
+            .and_then(|(pid, aid)| {
+                extras
+                    .provider_accounts
+                    .iter()
+                    .find(|a| a.provider_id.eq_ignore_ascii_case(pid) && a.account_id == *aid)
+            });
+        let can_apply = preview_opt.is_some() && account_picker.on_apply_account.is_some();
+        let status_text = match preview_opt {
+            Some(opt) => {
+                let pname = providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(&opt.provider_id))
+                    .map(|p| p.display_name.as_str())
+                    .unwrap_or(&opt.provider_id);
+                match lang {
+                    NaraDisplayLang::Ko => format!("적용 예정 · {pname} · {}", opt.alias),
+                    NaraDisplayLang::En => format!("Pending · {pname} · {}", opt.alias),
+                }
+            }
+            None => lang
+                .text("사용할 계정을 골라 주세요.", "Choose an account to apply.")
+                .to_string(),
+        };
+        let mut preview_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(if preview_opt.is_some() {
+                        palette.fg
+                    } else {
+                        palette.amb
+                    }))
+                    .child(status_text),
+            );
+        if let Some(cancel_cb) = account_picker.on_cancel_account.clone() {
+            preview_bar = preview_bar.child(
+                div()
+                    .id((id_prefix, 601usize))
+                    .tab_index(0)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s3))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(move |_, win, app| cancel_cb(win, app))
+                    .child(lang.text("취소", "Cancel")),
+            );
+        }
+        let mut apply_btn = div()
+            .id((id_prefix, 602usize))
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
+            .rounded(px(radius::SM))
+            .bg(if can_apply {
+                rgb(palette.nara_mine())
+            } else {
+                rgb(palette.s3)
+            })
+            .text_size(px(type_scale::XS2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if can_apply {
+                rgb(palette.on_accent())
+            } else {
+                rgb(palette.fg4)
+            })
+            .child(lang.text("적용", "Apply"));
+        if can_apply
+            && let Some(apply_cb) = account_picker.on_apply_account.clone()
+        {
+            apply_btn = apply_btn
+                .tab_index(0)
+                .cursor_pointer()
+                .on_click(move |_, win, app| apply_cb(win, app));
+        }
+        preview_bar = preview_bar.child(apply_btn);
+        card = card.child(preview_bar);
+    }
 
     if let Some(meta) = resolved_meta {
         let clamp_note = (!meta.availability.is_unverified_or_blocked())
@@ -3942,6 +4168,7 @@ mod tests {
                     on_switch_recipient: None,
                     active_account_indicator: None,
                     provider_accounts: &[],
+                    account_picker: Default::default(),
                 },
             );
         }

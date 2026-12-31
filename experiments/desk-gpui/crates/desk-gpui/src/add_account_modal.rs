@@ -59,6 +59,9 @@ pub struct AddAccountModalState {
     pub label_touched: bool,
     pub error_message: Option<String>,
     pub existing_accounts: Vec<ProviderAccountWithStatus>,
+    pub account_capabilities:
+        std::collections::BTreeMap<String, desk_protocol::ProviderAccountCapabilities>,
+    pub login_mode: bool,
     pub rename_target: Option<RenameAliasTarget>,
 }
 
@@ -78,6 +81,8 @@ impl Default for AddAccountModalState {
             label_touched: false,
             error_message: None,
             existing_accounts: Vec::new(),
+            account_capabilities: std::collections::BTreeMap::new(),
+            login_mode: false,
             rename_target: None,
         }
     }
@@ -124,6 +129,8 @@ impl AddAccountModalState {
         self.provider_idx = 0;
         self.host_kind = host_kind;
         self.existing_accounts = existing_accounts;
+        self.account_capabilities.clear();
+        self.login_mode = false;
         self.rename_target = None;
         self.sync_auth_mode_for_selected_provider();
         self.label_composer.clear();
@@ -136,16 +143,23 @@ impl AddAccountModalState {
     }
 
     pub fn preset_for_login(&mut self, provider_kind: &str, auth_mode: ProviderAccountAuthMode) {
+        let target_norm = self.registry.normalize_or_raw(provider_kind);
         let kinds = self.available_provider_kinds();
-        if let Some(pos) = kinds
-            .iter()
-            .position(|k| k.eq_ignore_ascii_case(provider_kind))
-        {
+        if let Some(pos) = kinds.iter().position(|k| {
+            k.eq_ignore_ascii_case(provider_kind)
+                || self
+                    .registry
+                    .normalize_or_raw(k)
+                    .eq_ignore_ascii_case(&target_norm)
+        }) {
             self.provider_idx = pos;
         }
         self.sync_auth_mode_for_selected_provider();
-        if !self.is_local_http() && self.host_kind != HostDeploymentKind::CloudVm {
+        if !self.is_local_http() {
             self.auth_mode = auth_mode;
+            self.login_mode = auth_mode == ProviderAccountAuthMode::SubscriptionCli;
+        } else {
+            self.login_mode = false;
         }
         self.label_composer.clear();
         self.label_touched = false;
@@ -160,6 +174,7 @@ impl AddAccountModalState {
         existing_accounts: Vec<ProviderAccountWithStatus>,
     ) {
         self.existing_accounts = existing_accounts;
+        self.login_mode = false;
         self.rename_target = Some(RenameAliasTarget {
             account_id,
             provider_kind,
@@ -181,14 +196,15 @@ impl AddAccountModalState {
     }
 
     fn same_provider_accounts(&self, provider_kind: &str) -> Vec<&ProviderAccountWithStatus> {
+        let target = self.registry.normalize_or_raw(provider_kind);
         self.existing_accounts
             .iter()
             .filter(|item| {
                 item.account.archived_at.is_none()
-                    && item
-                        .account
-                        .provider_kind
-                        .eq_ignore_ascii_case(provider_kind)
+                    && self
+                        .registry
+                        .normalize_or_raw(&item.account.provider_kind)
+                        .eq_ignore_ascii_case(&target)
             })
             .collect()
     }
@@ -222,6 +238,9 @@ impl AddAccountModalState {
     }
 
     pub fn cycle_provider(&mut self) {
+        if self.submitting || self.login_mode {
+            return;
+        }
         let kinds = self.available_provider_kinds();
         self.provider_idx = (self.provider_idx + 1) % kinds.len();
         if self.is_local_http() {
@@ -239,12 +258,19 @@ impl AddAccountModalState {
     }
 
     pub fn set_auth_mode(&mut self, mode: ProviderAccountAuthMode) {
+        if self.submitting {
+            return;
+        }
+        if self.login_mode && mode != ProviderAccountAuthMode::SubscriptionCli {
+            return;
+        }
         let lang = self.display_lang;
         if self.is_local_http() {
             self.auth_mode = ProviderAccountAuthMode::LocalNone;
             return;
         }
-        if self.host_kind == HostDeploymentKind::CloudVm
+        if !self.login_mode
+            && self.host_kind == HostDeploymentKind::CloudVm
             && mode == ProviderAccountAuthMode::SubscriptionCli
         {
             self.error_message = Some(
@@ -335,8 +361,16 @@ impl AddAccountModalState {
         } else {
             None
         };
-        let profile_isolation = (auth_mode == ProviderAccountAuthMode::SubscriptionCli)
-            .then(|| "isolated_dir".to_string());
+        let profile_isolation = if auth_mode == ProviderAccountAuthMode::SubscriptionCli {
+            let norm_kind = self.registry.normalize_or_raw(&kind);
+            let iso = match self.account_capabilities.get(&norm_kind) {
+                Some(caps) if !caps.supports_multi_account() => "host_default",
+                _ => "isolated_dir",
+            };
+            Some(iso.to_string())
+        } else {
+            None
+        };
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
             label: Some(validated_name.clone()),
@@ -448,6 +482,9 @@ impl AddAccountModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.submitting {
+            return;
+        }
         if self.state.active_field != field {
             self.state.active_composer_mut().unmark_text();
             self.state.active_field = field;
@@ -857,6 +894,13 @@ impl Render for AddAccountModal {
         let label_composing = self.state.label_composer.is_composing();
         let current_kind = self.state.provider_kind();
         let same_provider = self.state.same_provider_accounts(&current_kind);
+        let enabled_same_provider: Vec<&ProviderAccountWithStatus> = same_provider
+            .iter()
+            .copied()
+            .filter(|item| item.account.enabled)
+            .collect();
+        let locked_for_login = self.state.login_mode;
+        let controls_locked = submitting || locked_for_login;
         let name_validation = if is_rename || label_composing {
             None
         } else {
@@ -965,12 +1009,17 @@ impl Render for AddAccountModal {
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_color(rgb(palette.running))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.cycle_provider();
-                                cx.notify();
-                            }))
+                            .text_color(if controls_locked {
+                                rgb(palette.fg2)
+                            } else {
+                                rgb(palette.running)
+                            })
+                            .when(!controls_locked, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.cycle_provider();
+                                    cx.notify();
+                                }))
+                            })
                             .child(lang_format!(
                                 lang,
                                 "프로바이더: {provider_label}",
@@ -997,53 +1046,64 @@ impl Render for AddAccountModal {
                                 )
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_color(if is_cloud {
+                                .text_color(if is_cloud && !locked_for_login {
                                     rgb(palette.fg4)
                                 } else {
                                     rgb(palette.fg)
                                 })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state
-                                        .set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
-                                    cx.notify();
-                                }))
-                                .child(if is_cloud {
+                                .when(!controls_locked, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.set_auth_mode(
+                                            ProviderAccountAuthMode::SubscriptionCli,
+                                        );
+                                        cx.notify();
+                                    }))
+                                })
+                                .child(if locked_for_login {
+                                    lang.text("CLI 로그인", "CLI sign-in")
+                                } else if is_cloud {
                                     lang.text("CLI 로그인 (로컬 전용)", "CLI sign-in (local only)")
                                 } else {
                                     lang.text("CLI 로그인 (격리)", "CLI sign-in (isolated)")
                                 }),
                         )
-                        .child(
-                            div()
-                                .id("add-account-auth-key")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(space::S2_5U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::legacy::R6))
-                                .bg(if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
-                                    palette.tint_bg(palette.done)
-                                } else {
-                                    rgb(palette.s2)
-                                })
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    lang.text("API 키 (시크릿 저장)", "API key (stored as secret)"),
-                                ),
-                        )
+                        .when(!locked_for_login, |row| {
+                            row.child(
+                                div()
+                                    .id("add-account-auth-key")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::legacy::R6))
+                                    .bg(if self.state.auth_mode == ProviderAccountAuthMode::ApiKey {
+                                        palette.tint_bg(palette.done)
+                                    } else {
+                                        rgb(palette.s2)
+                                    })
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_color(rgb(palette.fg))
+                                    .when(!submitting, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.state
+                                                    .set_auth_mode(ProviderAccountAuthMode::ApiKey);
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .child(lang.text(
+                                        "API 키 (시크릿 저장)",
+                                        "API key (stored as secret)",
+                                    )),
+                            )
+                        })
                     }),
             );
         }
 
-        if !is_rename && is_cloud {
+        if !is_rename && is_cloud && !locked_for_login {
             body = body.child(
                 div()
                     .w_full()
@@ -1075,7 +1135,7 @@ impl Render for AddAccountModal {
         } else {
             match &name_validation {
                 Some(Ok(name)) => {
-                    let badge = preview_new_account_badge(name, &same_provider);
+                    let badge = preview_new_account_badge(name, &enabled_same_provider);
                     let text = if !badge.is_empty() {
                         match lang {
                             NaraDisplayLang::Ko => format!("아이콘에 표시할 글자 · {badge}"),

@@ -2061,6 +2061,39 @@ fn resolve_account_id_for_provider(
         .map(|item| item.account.id.clone())
 }
 
+fn resolve_new_conversation_account_id(
+    registry: &desk_protocol::ProviderRegistry,
+    accounts: &[ProviderAccountWithStatus],
+    provider: Option<&str>,
+    draft_account_id: Option<&str>,
+    project_default_account_id: Option<&str>,
+) -> Option<String> {
+    let target_provider = provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| registry.normalize_or_raw(p))?;
+    let is_usable = |id: &str| {
+        accounts.iter().any(|item| {
+            item.account.id == id
+                && item.account.enabled
+                && item.account.archived_at.is_none()
+                && registry
+                    .normalize_or_raw(&item.account.provider_kind)
+                    .eq_ignore_ascii_case(&target_provider)
+        })
+    };
+    if let Some(draft_id) = draft_account_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return is_usable(draft_id).then(|| draft_id.to_string());
+    }
+    if let Some(proj_id) = project_default_account_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return is_usable(proj_id).then(|| proj_id.to_string());
+    }
+    resolve_account_id_for_provider(registry, accounts, Some(&target_provider), None)
+}
+
 const SIDE_CHAT_ACTION_NOTICES: &[&str] = &[
     "본 대화 입력창에 넣었어요",
     "Added to the main chat's message box",
@@ -3489,6 +3522,7 @@ pub struct DeskApp {
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
+    draft_accounts_slot: Arc<Mutex<HashMap<(Option<String>, String), String>>>,
     draft_home_model: Arc<Mutex<Option<ModelSelection>>>,
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
@@ -3578,6 +3612,8 @@ pub struct DeskApp {
     pub project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
     project_default_accounts: HashMap<String, std::collections::BTreeMap<String, String>>,
+    project_default_accounts_slot:
+        Arc<Mutex<HashMap<String, std::collections::BTreeMap<String, String>>>>,
     default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
     owner_autonomy_cap: Option<ui_components::nara::NaraAutonomyLevel>,
     model_favorites_slot: Arc<Mutex<Vec<desk_protocol::FavoriteModelEntry>>>,
@@ -4646,6 +4682,11 @@ impl DeskApp {
         let schedule_default_bot_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_project_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let draft_model_slot: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
+        let draft_accounts_slot: Arc<Mutex<HashMap<(Option<String>, String), String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let project_default_accounts_slot: Arc<
+            Mutex<HashMap<String, std::collections::BTreeMap<String, String>>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         let draft_home_model: Arc<Mutex<Option<ModelSelection>>> = Arc::new(Mutex::new(None));
         let draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -4896,6 +4937,8 @@ impl DeskApp {
         let backend_for_send = backend.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
+        let draft_accounts_for_send = draft_accounts_slot.clone();
+        let project_default_accounts_for_send = project_default_accounts_slot.clone();
         let provider_accounts_for_send = provider_accounts_slot.clone();
         let provider_registry_for_send = provider_registry_slot.clone();
         let backend_for_interrupt = backend.clone();
@@ -5118,13 +5161,37 @@ impl DeskApp {
                     .lock()
                     .expect("provider registry")
                     .clone();
-                let account_id = resolve_account_id_for_provider(
+                let norm_provider = provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| registry.normalize_or_raw(p));
+                let draft_account_id = norm_provider.as_ref().and_then(|norm| {
+                    draft_accounts_for_send
+                        .lock()
+                        .expect("draft_accounts")
+                        .get(&(project_id.clone(), norm.clone()))
+                        .cloned()
+                });
+                let project_default_account_id =
+                    project_id.as_deref().zip(norm_provider.as_deref()).and_then(
+                        |(pid, norm)| {
+                            project_default_accounts_for_send
+                                .lock()
+                                .expect("project_default_accounts")
+                                .get(pid)
+                                .and_then(|map| map.get(norm))
+                                .cloned()
+                        },
+                    );
+                let account_id = resolve_new_conversation_account_id(
                     &registry,
                     &provider_accounts_for_send
                         .lock()
                         .expect("provider accounts"),
                     provider.as_deref(),
-                    None,
+                    draft_account_id.as_deref(),
+                    project_default_account_id.as_deref(),
                 );
                 desk_protocol::StartSessionRequest {
                     project_id,
@@ -5537,6 +5604,65 @@ impl DeskApp {
                         .lock()
                         .expect("draft_models_by_project")
                         .remove(pid);
+                    this.sync_thread_model_picker(cx);
+                    this.refresh_thread_slash_commands(cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &thread_pane,
+            |this, _, ev: &thread_pane::ModelPickerAccountSelected, cx| {
+                if this.active_session_id.is_some() && !this.new_task_draft_mode {
+                    return;
+                }
+                let norm_provider = this.provider_registry.normalize_or_raw(&ev.provider_id);
+                let valid = this.provider_accounts_state.accounts.iter().any(|item| {
+                    item.account.id == ev.account_id
+                        && item.account.enabled
+                        && item.account.archived_at.is_none()
+                        && this
+                            .provider_registry
+                            .normalize_or_raw(&item.account.provider_kind)
+                            .eq_ignore_ascii_case(&norm_provider)
+                });
+                if !valid {
+                    return;
+                }
+                let scope_project_id = if this.center_mode == CenterMode::Project {
+                    this.active_project_id.clone()
+                } else {
+                    None
+                };
+                this.draft_accounts_slot
+                    .lock()
+                    .expect("draft_accounts")
+                    .insert((scope_project_id.clone(), norm_provider.clone()), ev.account_id.clone());
+                if ev.switch_provider {
+                    let current_provider_norm = this
+                        .draft_model_slot
+                        .lock()
+                        .expect("draft_model")
+                        .as_ref()
+                        .map(|m| this.provider_registry.normalize_or_raw(&m.provider));
+                    if current_provider_norm.as_deref() != Some(norm_provider.as_str()) {
+                        let next_sel = ModelSelection {
+                            provider: norm_provider,
+                            model: None,
+                            effort: None,
+                            service_tier: None,
+                        };
+                        if let Some(pid) = scope_project_id {
+                            this.draft_models_by_project
+                                .lock()
+                                .expect("draft_models_by_project")
+                                .insert(pid, next_sel.clone());
+                        } else {
+                            *this.draft_home_model.lock().expect("draft_home_model") =
+                                Some(next_sel.clone());
+                        }
+                        *this.draft_model_slot.lock().expect("draft_model") = Some(next_sel);
+                    }
                     this.sync_thread_model_picker(cx);
                     this.refresh_thread_slash_commands(cx);
                 }
@@ -7361,6 +7487,7 @@ impl DeskApp {
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
+            draft_accounts_slot,
             draft_home_model,
             draft_models_by_project,
             pending_start_submit,
@@ -7452,6 +7579,7 @@ impl DeskApp {
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
             project_default_accounts: HashMap::new(),
+            project_default_accounts_slot,
             default_autonomy: None,
             owner_autonomy_cap: None,
             model_favorites_slot,
@@ -7909,6 +8037,10 @@ impl DeskApp {
         *self.session_slot.lock().expect("sid") = None;
         *self.draft_project_slot.lock().expect("draft_project") = target_pid.clone();
         *self.draft_model_slot.lock().expect("draft_model") = None;
+        self.draft_accounts_slot
+            .lock()
+            .expect("draft_accounts")
+            .retain(|(pid, _), _| pid != &target_pid);
         self.center_mode = if target_pid.is_some() {
             CenterMode::Project
         } else {
@@ -9679,6 +9811,10 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
+        self.draft_accounts_slot
+            .lock()
+            .expect("draft_accounts")
+            .clear();
         self.center_mode = CenterMode::WorkspaceEmpty;
         self.last_workspace_mode = CenterMode::WorkspaceEmpty;
         self.clear_active_session_surfaces(session_slot, cx);
@@ -10421,9 +10557,12 @@ impl DeskApp {
                 .normalize_or_raw(&item.account.provider_kind);
             grouped.entry(norm).or_default().push(item);
         }
-        let active_by_provider = self
-            .provider_accounts_state
-            .active_account_ids_by_provider();
+        let is_existing_session = self.active_session_id.is_some();
+        let scope_project_id = if self.center_mode == CenterMode::Project {
+            self.active_project_id.clone()
+        } else {
+            None
+        };
         let provider_id = self
             .active_session_id
             .as_deref()
@@ -10440,24 +10579,130 @@ impl DeskApp {
                     .unwrap_or_default();
                 let badges =
                     crate::provider_accounts_view::account_badges_for_provider(&same_provider);
-                let session_acct_id = self
-                    .active_session_id
-                    .as_deref()
-                    .and_then(|sid| self.sessions_meta.get(sid))
-                    .and_then(|m| m.account_id.as_deref());
-                let project_default_id = self
-                    .active_project_id
-                    .as_deref()
-                    .and_then(|pid| self.project_default_accounts.get(pid))
-                    .and_then(|map| map.get(&norm_provider))
-                    .map(String::as_str);
-                let target_id = session_acct_id.or(project_default_id);
                 let is_multi = same_provider.len() >= 2;
-                let (target_label, target_indicator) = if let Some(tid) = target_id {
-                    if let Some(item) = same_provider
-                        .iter()
-                        .copied()
-                        .find(|a| a.account.id == tid)
+                let (target_label, target_indicator) = if is_existing_session {
+                    let session_acct_id = self
+                        .active_session_id
+                        .as_deref()
+                        .and_then(|sid| self.sessions_meta.get(sid))
+                        .and_then(|m| m.account_id.as_deref());
+                    if let Some(tid) = session_acct_id {
+                        if let Some(item) = same_provider
+                            .iter()
+                            .copied()
+                            .find(|a| a.account.id == tid)
+                        {
+                            let alias =
+                                crate::provider_accounts_view::effective_account_display_name(
+                                    item,
+                                    &same_provider,
+                                );
+                            let badge = badges.get(&item.account.id).cloned().unwrap_or_default();
+                            (
+                                Some(alias.clone()),
+                                Some(crate::model_picker::AccountIndicator {
+                                    provider_id: norm_provider.clone(),
+                                    account_id: Some(item.account.id.clone()),
+                                    alias: Some(alias),
+                                    badge,
+                                    is_multi,
+                                    is_unknown: false,
+                                }),
+                            )
+                        } else {
+                            (
+                                None,
+                                Some(crate::model_picker::AccountIndicator {
+                                    provider_id: norm_provider.clone(),
+                                    account_id: None,
+                                    alias: None,
+                                    badge: "?".to_string(),
+                                    is_multi,
+                                    is_unknown: true,
+                                }),
+                            )
+                        }
+                    } else if same_provider.is_empty() {
+                        let has_any_for_provider = self
+                            .provider_accounts_state
+                            .accounts
+                            .iter()
+                            .any(|a| {
+                                a.account.archived_at.is_none()
+                                    && self
+                                        .provider_registry
+                                        .normalize_or_raw(&a.account.provider_kind)
+                                        == norm_provider
+                            });
+                        if has_any_for_provider {
+                            (
+                                None,
+                                Some(crate::model_picker::AccountIndicator {
+                                    provider_id: norm_provider.clone(),
+                                    account_id: None,
+                                    alias: None,
+                                    badge: "?".to_string(),
+                                    is_multi: false,
+                                    is_unknown: true,
+                                }),
+                            )
+                        } else {
+                            (None, None)
+                        }
+                    } else if same_provider.len() == 1 {
+                        let item = same_provider[0];
+                        let alias = crate::provider_accounts_view::effective_account_display_name(
+                            item,
+                            &same_provider,
+                        );
+                        (
+                            Some(alias.clone()),
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: Some(item.account.id.clone()),
+                                alias: Some(alias),
+                                badge: String::new(),
+                                is_multi: false,
+                                is_unknown: false,
+                            }),
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: None,
+                                alias: None,
+                                badge: "?".to_string(),
+                                is_multi: true,
+                                is_unknown: true,
+                            }),
+                        )
+                    }
+                } else {
+                    let draft_acct_id = self
+                        .draft_accounts_slot
+                        .lock()
+                        .expect("draft_accounts")
+                        .get(&(scope_project_id.clone(), norm_provider.clone()))
+                        .cloned();
+                    let project_default_id = scope_project_id
+                        .as_deref()
+                        .and_then(|pid| self.project_default_accounts.get(pid))
+                        .and_then(|map| map.get(&norm_provider))
+                        .map(String::as_str);
+                    let resolved_id = resolve_new_conversation_account_id(
+                        &self.provider_registry,
+                        &self.provider_accounts_state.accounts,
+                        Some(&norm_provider),
+                        draft_acct_id.as_deref(),
+                        project_default_id,
+                    );
+                    if let Some(tid) = resolved_id
+                        && let Some(item) = same_provider
+                            .iter()
+                            .copied()
+                            .find(|a| a.account.id == tid)
                     {
                         let alias = crate::provider_accounts_view::effective_account_display_name(
                             item,
@@ -10475,6 +10720,33 @@ impl DeskApp {
                                 is_unknown: false,
                             }),
                         )
+                    } else if same_provider.is_empty() {
+                        let has_any_for_provider = self
+                            .provider_accounts_state
+                            .accounts
+                            .iter()
+                            .any(|a| {
+                                a.account.archived_at.is_none()
+                                    && self
+                                        .provider_registry
+                                        .normalize_or_raw(&a.account.provider_kind)
+                                        == norm_provider
+                            });
+                        if has_any_for_provider {
+                            (
+                                None,
+                                Some(crate::model_picker::AccountIndicator {
+                                    provider_id: norm_provider.clone(),
+                                    account_id: None,
+                                    alias: None,
+                                    badge: "?".to_string(),
+                                    is_multi: false,
+                                    is_unknown: true,
+                                }),
+                            )
+                        } else {
+                            (None, None)
+                        }
                     } else {
                         (
                             None,
@@ -10488,82 +10760,6 @@ impl DeskApp {
                             }),
                         )
                     }
-                } else if same_provider.is_empty() {
-                    let has_any_for_provider = self.provider_accounts_state.accounts.iter().any(
-                        |a| {
-                            a.account.archived_at.is_none()
-                                && self
-                                    .provider_registry
-                                    .normalize_or_raw(&a.account.provider_kind)
-                                    == norm_provider
-                        },
-                    );
-                    if has_any_for_provider {
-                        (
-                            None,
-                            Some(crate::model_picker::AccountIndicator {
-                                provider_id: norm_provider.clone(),
-                                account_id: None,
-                                alias: None,
-                                badge: "?".to_string(),
-                                is_multi: false,
-                                is_unknown: true,
-                            }),
-                        )
-                    } else {
-                        (None, None)
-                    }
-                } else if same_provider.len() == 1 {
-                    let item = same_provider[0];
-                    let alias = crate::provider_accounts_view::effective_account_display_name(
-                        item,
-                        &same_provider,
-                    );
-                    (
-                        Some(alias.clone()),
-                        Some(crate::model_picker::AccountIndicator {
-                            provider_id: norm_provider.clone(),
-                            account_id: Some(item.account.id.clone()),
-                            alias: Some(alias),
-                            badge: String::new(),
-                            is_multi: false,
-                            is_unknown: false,
-                        }),
-                    )
-                } else if let Some(active_id) = active_by_provider.get(&norm_provider)
-                    && let Some(item) = same_provider
-                        .iter()
-                        .copied()
-                        .find(|a| a.account.id == *active_id)
-                {
-                    let alias = crate::provider_accounts_view::effective_account_display_name(
-                        item,
-                        &same_provider,
-                    );
-                    let badge = badges.get(&item.account.id).cloned().unwrap_or_default();
-                    (
-                        Some(alias.clone()),
-                        Some(crate::model_picker::AccountIndicator {
-                            provider_id: norm_provider.clone(),
-                            account_id: Some(item.account.id.clone()),
-                            alias: Some(alias),
-                            badge,
-                            is_multi: true,
-                            is_unknown: false,
-                        }),
-                    )
-                } else {
-                    (
-                        None,
-                        Some(crate::model_picker::AccountIndicator {
-                            provider_id: norm_provider.clone(),
-                            account_id: None,
-                            alias: None,
-                            badge: "?".to_string(),
-                            is_multi: true,
-                            is_unknown: true,
-                        }),
-                    )
                 };
                 let can_switch = self.provider_accounts_state.multi_account_login_available
                     && same_provider.len() > 1;
@@ -11542,6 +11738,10 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
+        self.draft_accounts_slot
+            .lock()
+            .expect("draft_accounts")
+            .clear();
         if let Some(sid) = self.orchestrator_session_id.clone() {
             self.active_session_id = Some(sid.clone());
             *session_slot.lock().expect("sid") = Some(sid.clone());
@@ -21424,11 +21624,10 @@ impl DeskApp {
                 self.backend.refresh_snapshot();
             }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
-                Ok(account_id) => {
-                    let (created_provider, created_auth_mode) = {
-                        let state = &self.add_account_modal.read(cx).state;
-                        (state.provider_kind(), state.auth_mode)
-                    };
+                Ok(created) => {
+                    let account_id = created.id;
+                    let created_provider = created.provider_kind;
+                    let created_auth_mode = created.auth_mode;
                     let pending_login = self.remote_access.pending_login_after_create.take();
                     self.show_add_account_modal = false;
                     let host_kind = self.provider_accounts_state.host_kind;
@@ -22100,11 +22299,16 @@ impl DeskApp {
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();
                 let existing_accounts = self.provider_accounts_state.accounts.clone();
+                let account_capabilities = self
+                    .provider_accounts_state
+                    .account_capabilities_by_provider
+                    .clone();
                 self.show_add_account_modal = true;
                 self.pending_add_account_focus = true;
                 self.add_account_modal.update(cx, |m, cx| {
                     m.state.set_registry(account_registry);
                     m.state.reset_with_accounts(host_kind, existing_accounts);
+                    m.state.account_capabilities = account_capabilities;
                     m.theme_mode = self.theme_mode;
                     cx.notify();
                 });
@@ -23558,6 +23762,10 @@ impl DeskApp {
                 .iter()
                 .map(|p| (p.id.clone(), p.default_accounts.clone()))
                 .collect();
+            *self
+                .project_default_accounts_slot
+                .lock()
+                .expect("project_default_accounts") = self.project_default_accounts.clone();
             self.provider_accounts_state.sync_from_snapshot(snap);
             self.provider_accounts_state
                 .sync_active_project(self.active_project_id.as_deref(), &snap.projects);
@@ -27954,6 +28162,10 @@ impl DeskApp {
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
         *self.draft_model_slot.lock().expect("draft_model") = None;
+        self.draft_accounts_slot
+            .lock()
+            .expect("draft_accounts")
+            .clear();
         let changed = self.active_session_id.as_deref() != Some(sid.as_str());
         if changed {
             clear_side_chat_action_notice(&mut self.action_notice);

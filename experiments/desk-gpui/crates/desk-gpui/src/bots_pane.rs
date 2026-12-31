@@ -8789,6 +8789,7 @@ impl BotsPane {
                 on_switch_recipient: None,
                 active_account_indicator: None,
                 provider_accounts: &[],
+                account_picker: Default::default(),
             },
         )
     }

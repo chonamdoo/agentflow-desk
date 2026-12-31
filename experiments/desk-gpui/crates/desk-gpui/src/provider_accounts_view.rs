@@ -255,6 +255,26 @@ pub fn default_account_number_label(
     format!("계정 {}", default_account_number(item, same_provider_items))
 }
 
+pub fn is_sensitive_account_name(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    text.contains('@')
+        || text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.contains(":\\")
+        || lower.starts_with("sk-")
+        || lower.starts_with("bearer ")
+        || lower.starts_with("bearer\t")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("xox")
+        || lower.starts_with("aiza")
+}
+
 pub fn effective_account_display_name(
     item: &ProviderAccountWithStatus,
     same_provider_items: &[&ProviderAccountWithStatus],
@@ -264,12 +284,12 @@ pub fn effective_account_display_name(
         .display_alias
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_sensitive_account_name(s))
     {
         return alias.to_string();
     }
     let trimmed = item.account.label.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && !is_sensitive_account_name(trimmed) {
         return trimmed.to_string();
     }
     default_account_number_label(item, same_provider_items)
@@ -515,12 +535,13 @@ pub fn raw_account_name_for_badge(item: &ProviderAccountWithStatus) -> &str {
         .display_alias
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_sensitive_account_name(s))
     {
         return alias;
     }
     let label = item.account.label.trim();
-    if !label.is_empty() {
+    if !label.is_empty() && !is_sensitive_account_name(label) && !is_reserved_account_number(label)
+    {
         return label;
     }
     ""
