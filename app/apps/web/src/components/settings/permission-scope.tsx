@@ -4,8 +4,10 @@ import type {
   PolicyAutonomyRestrictionReason,
   PolicyAutonomySource,
   Project,
+  ProviderInfo,
   Session,
 } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Info, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge, type DsStatusTone } from "@/components/ui/badge";
@@ -20,14 +22,19 @@ import {
 } from "@/components/ui/select";
 import type { PolicyEvaluateInput } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import {
-  type PermissionScopeResolution,
+  type PermissionScopeDisplayResolution,
+  type PermissionScopeSnapshotStatus,
   type PermissionScopeUnconfirmedReason,
   pickPolicyEvaluationProvider,
   usePolicyAutonomyScope,
+  useSessionEffectiveAutonomyScope,
 } from "@/lib/permission-scope";
-import { useSnapshotData } from "@/lib/queries";
+import { useSnapshot } from "@/lib/queries";
+import { getSnapshotHost } from "@/lib/snapshot-inbox";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 type InspectScope = "default" | "project" | "session" | "pm" | "unattended";
@@ -35,7 +42,7 @@ type InspectScope = "default" | "project" | "session" | "pm" | "unattended";
 const EMPTY_PROJECTS: Project[] = [];
 const EMPTY_SESSIONS: Session[] = [];
 const EMPTY_AUTOMATIONS: Automation[] = [];
-const EMPTY_PROVIDERS: never[] = [];
+const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const NO_PROJECT_SENTINEL = "__none__";
 const DEFAULT_UNATTENDED_SENTINEL = "__default__";
 
@@ -95,7 +102,7 @@ const LEVEL_KEY: Record<AutonomyLevel, MessageKey> = {
 };
 
 function badgeForResolution(
-  resolution: PermissionScopeResolution,
+  resolution: PermissionScopeDisplayResolution,
   t: (key: MessageKey) => string,
 ): { label: string; tone: DsStatusTone } {
   if (resolution.status === "unconfirmed") {
@@ -106,6 +113,12 @@ function badgeForResolution(
     return {
       label: t("settings.permScope.badge.unconfirmed"),
       tone: idle ? "idle" : "failed",
+    };
+  }
+  if (resolution.status === "session_effective") {
+    return {
+      label: t("settings.permScope.badge.sessionEffective"),
+      tone: "idle",
     };
   }
   if (resolution.status === "denied") {
@@ -157,7 +170,7 @@ function PermissionScopeDecisionBody({
   onRefetch,
   testIdPrefix,
 }: {
-  resolution: PermissionScopeResolution;
+  resolution: PermissionScopeDisplayResolution;
   compact?: boolean;
   canRefetch: boolean;
   isFetching: boolean;
@@ -168,12 +181,12 @@ function PermissionScopeDecisionBody({
   const badge = badgeForResolution(resolution, t);
 
   const requestedText =
-    resolution.status === "unconfirmed"
+    resolution.status === "unconfirmed" || resolution.status === "session_effective"
       ? t("settings.permScope.value.unconfirmed")
       : `${t(LEVEL_KEY[resolution.requestedAutonomy])} · ${t(SOURCE_KEY[resolution.requestedAutonomySource])}`;
 
   const effectiveText =
-    resolution.status === "confirmed"
+    resolution.status === "confirmed" || resolution.status === "session_effective"
       ? t(LEVEL_KEY[resolution.effectiveAutonomy])
       : resolution.status === "denied"
         ? resolution.code
@@ -185,6 +198,9 @@ function PermissionScopeDecisionBody({
     if (resolution.status === "unconfirmed") {
       const base = t(UNCONFIRMED_REASON_KEY[resolution.unconfirmedReason]);
       return resolution.denyReason ? `${base} (${resolution.denyReason})` : base;
+    }
+    if (resolution.status === "session_effective") {
+      return t("settings.permScope.reason.sessionEffective");
     }
     if (resolution.status === "denied") {
       return resolution.reason ?? t("settings.permScope.reason.deniedFallback");
@@ -220,28 +236,43 @@ function PermissionScopeDecisionBody({
             tone: "unknown",
           },
         ]
-      : [
-          {
-            key: "source",
-            label: `${t(SOURCE_KEY[resolution.requestedAutonomySource])}: ${t(LEVEL_KEY[resolution.requestedAutonomy])}`,
-            tone: "default",
-          },
-          ...resolution.autonomyRestrictions.map((item, idx) => ({
-            key: `restriction-${item.reason}-${idx}`,
-            label: `${t(RESTRICTION_KEY[item.reason])}: ${t(LEVEL_KEY[item.cap])}`,
-            tone: "cap" as const,
-          })),
-          {
-            key: "final",
-            label: t("settings.permScope.chain.final", {
-              value:
-                resolution.status === "confirmed"
-                  ? t(LEVEL_KEY[resolution.effectiveAutonomy])
-                  : t("settings.permScope.value.denied"),
-            }),
-            tone: resolution.status === "confirmed" ? "final" : "unknown",
-          },
-        ];
+      : resolution.status === "session_effective"
+        ? [
+            {
+              key: "source",
+              label: t("settings.permScope.chain.sessionSourceUnconfirmed"),
+              tone: "unknown",
+            },
+            {
+              key: "final",
+              label: t("settings.permScope.chain.final", {
+                value: t(LEVEL_KEY[resolution.effectiveAutonomy]),
+              }),
+              tone: "final",
+            },
+          ]
+        : [
+            {
+              key: "source",
+              label: `${t(SOURCE_KEY[resolution.requestedAutonomySource])}: ${t(LEVEL_KEY[resolution.requestedAutonomy])}`,
+              tone: "default",
+            },
+            ...resolution.autonomyRestrictions.map((item, idx) => ({
+              key: `restriction-${item.reason}-${idx}`,
+              label: `${t(RESTRICTION_KEY[item.reason])}: ${t(LEVEL_KEY[item.cap])}`,
+              tone: "cap" as const,
+            })),
+            {
+              key: "final",
+              label: t("settings.permScope.chain.final", {
+                value:
+                  resolution.status === "confirmed"
+                    ? t(LEVEL_KEY[resolution.effectiveAutonomy])
+                    : t("settings.permScope.value.denied"),
+              }),
+              tone: resolution.status === "confirmed" ? "final" : "unknown",
+            },
+          ];
 
   return (
     <div
@@ -298,7 +329,7 @@ function PermissionScopeDecisionBody({
                   "font-medium",
                   resolution.status === "unconfirmed" || resolution.status === "denied"
                     ? "text-[var(--failed)]"
-                    : resolution.narrowed
+                    : resolution.status === "confirmed" && resolution.narrowed
                       ? "text-[var(--needs)]"
                       : "text-[var(--fg)]",
                 )}
@@ -352,14 +383,40 @@ function PermissionScopeDecisionBody({
   );
 }
 
+function usePermissionSnapshot() {
+  const queryClient = useQueryClient();
+  const snapshotQuery = useSnapshot();
+  const disconnected = useClientDisconnected();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const serverSwitching = hostOriginExpired || checkingDrafts;
+  const snapshotHost = getSnapshotHost(queryClient);
+  const snapshotHostMismatch = snapshotHost !== undefined && snapshotHost !== hostInstanceId;
+
+  const snapshotStatus: PermissionScopeSnapshotStatus = snapshotHostMismatch
+    ? "server_switching"
+    : snapshotQuery.isPending
+      ? "loading"
+      : snapshotQuery.isError
+        ? "unavailable"
+        : "ready";
+  return { snapshotQuery, snapshotHostMismatch, serverSwitching, disconnected, snapshotStatus };
+}
+
 export function PermissionScopeSections() {
   const { t } = useI18n();
   const { settings } = useSettings();
-  const allProjects = useSnapshotData((s) => s.projects, EMPTY_PROJECTS);
-  const allSessions = useSnapshotData((s) => s.sessions, EMPTY_SESSIONS);
-  const allAutomations = useSnapshotData((s) => s.automations, EMPTY_AUTOMATIONS);
-  const runnerProviders = useSnapshotData((s) => s.runner.providers, EMPTY_PROVIDERS);
-  const executionMatrix = useSnapshotData((s) => s.executionMatrix, undefined);
+  const { snapshotQuery, snapshotHostMismatch, serverSwitching, disconnected, snapshotStatus } =
+    usePermissionSnapshot();
+  const sessionSnapshotStatus: PermissionScopeSnapshotStatus =
+    snapshotStatus === "ready" && snapshotQuery.isFetching ? "loading" : snapshotStatus;
+
+  const allProjects = snapshotQuery.data?.projects ?? EMPTY_PROJECTS;
+  const allSessions = snapshotQuery.data?.sessions ?? EMPTY_SESSIONS;
+  const allAutomations = snapshotQuery.data?.automations ?? EMPTY_AUTOMATIONS;
+  const runnerProviders = snapshotQuery.data?.runner.providers ?? EMPTY_PROVIDERS;
+  const executionMatrix = snapshotQuery.data?.executionMatrix;
 
   const activeProjects = useMemo(
     () => allProjects.filter((project) => project.archivedAt === null),
@@ -386,6 +443,13 @@ export function PermissionScopeSections() {
     () => openSessions.find((s) => s.id === selectedSessionId) ?? openSessions[0] ?? null,
     [openSessions, selectedSessionId],
   );
+  const activeSessionProject = useMemo(
+    () =>
+      activeSession?.projectId
+        ? (allProjects.find((p) => p.id === activeSession.projectId) ?? null)
+        : null,
+    [allProjects, activeSession?.projectId],
+  );
   const activePmProject = useMemo(
     () =>
       selectedPmProjectId === NO_PROJECT_SENTINEL
@@ -410,9 +474,21 @@ export function PermissionScopeSections() {
       settings.autonomy.ownerCap,
       settings.autonomy.unattendedCap,
       settings.autonomy.default,
-      settings.providers.agent.provider ?? "",
+      settings.providers.agent.provider,
+      settings.providers.agent.model,
+      settings.providers.pm.provider,
+      settings.providers.pm.model,
+      settings.automations.enabled,
       settings.providers.disabled.join(","),
     ].join("|");
+
+    if (scope === "session") {
+      return {
+        hasTarget: false,
+        input: null,
+        scopeRevision: `${baseRevision}|session`,
+      };
+    }
 
     if (scope === "default") {
       const provider = pickPolicyEvaluationProvider({
@@ -448,38 +524,6 @@ export function PermissionScopeSections() {
             }
           : null,
         scopeRevision: `${baseRevision}|project:${activeProject.id}:${activeProject.autonomy ?? "inherit"}:${activeProject.defaultProvider ?? ""}`,
-      };
-    }
-
-    if (scope === "session") {
-      if (!activeSession) {
-        return { hasTarget: false, input: null, scopeRevision: `${baseRevision}|session:none` };
-      }
-      const provider = pickPolicyEvaluationProvider({
-        explicitProvider: activeSession.provider,
-        settings,
-        runnerProviders,
-        executionMatrix,
-      });
-      const projectId = activeSession.projectId?.trim() || undefined;
-      return {
-        hasTarget: true,
-        input: provider
-          ? {
-              provider,
-              surface: "session",
-              role: activeSession.role,
-              ...(projectId ? { projectId } : {}),
-              ...(activeSession.model ? { model: activeSession.model } : {}),
-              ...(activeSession.accountId ? { accountId: activeSession.accountId } : {}),
-              autonomy: activeSession.autonomy,
-              planMode: activeSession.planMode,
-              ...(activeSession.forkedFrom?.sessionId
-                ? { parentSessionId: activeSession.forkedFrom.sessionId }
-                : {}),
-            }
-          : null,
-        scopeRevision: `${baseRevision}|session:${activeSession.id}:${activeSession.autonomy}:${activeSession.planMode ? "1" : "0"}:${activeSession.role}`,
       };
     }
 
@@ -530,12 +574,72 @@ export function PermissionScopeSections() {
     runnerProviders,
     executionMatrix,
     activeProject,
-    activeSession,
     activePmProject,
     activeAutomation,
   ]);
 
-  const scopeQuery = usePolicyAutonomyScope({ input, hasTarget, scopeRevision });
+  const sessionScopeRevision = activeSession
+    ? [
+        settings.autonomy.ownerCap,
+        settings.autonomy.unattendedCap,
+        settings.autonomy.default,
+        activeSessionProject?.autonomy ?? "inherit",
+        activeSessionProject?.archivedAt ?? "",
+        activeSession.id,
+        activeSession.autonomy,
+        activeSession.effectiveAutonomy ?? "",
+        activeSession.planMode ? "1" : "0",
+        activeSession.role,
+        activeSession.forkedFrom?.kind ?? "",
+        activeSession.updatedAt,
+      ].join("|")
+    : "none";
+
+  const policyScopeQuery = usePolicyAutonomyScope({
+    input,
+    hasTarget,
+    scopeRevision,
+    active: scope !== "session",
+    snapshotStatus,
+  });
+  const sessionScopeQuery = useSessionEffectiveAutonomyScope({
+    sessionId: activeSession?.id ?? null,
+    active: scope === "session",
+    snapshotStatus: sessionSnapshotStatus,
+    scopeRevision: sessionScopeRevision,
+  });
+
+  const isSessionScope = scope === "session";
+  const resolution: PermissionScopeDisplayResolution = isSessionScope
+    ? sessionScopeQuery.resolution
+    : policyScopeQuery.resolution;
+  const canRetrySnapshot =
+    !disconnected &&
+    !serverSwitching &&
+    (isSessionScope ? sessionSnapshotStatus !== "ready" : snapshotStatus !== "ready");
+  const canRefetch = isSessionScope
+    ? sessionScopeQuery.canRefetch || canRetrySnapshot
+    : policyScopeQuery.canRefetch || canRetrySnapshot;
+  const isFetching = isSessionScope
+    ? sessionScopeQuery.isFetching || snapshotQuery.isFetching
+    : policyScopeQuery.isFetching || (!snapshotQuery.data && snapshotQuery.isFetching);
+  const handleRefetch = () => {
+    if (isSessionScope) {
+      if (disconnected || serverSwitching) return;
+      void snapshotQuery.refetch();
+      if (sessionScopeQuery.canRefetch) {
+        sessionScopeQuery.refetch();
+      }
+      return;
+    }
+    if (snapshotStatus !== "ready") {
+      if (!disconnected && !serverSwitching) {
+        void snapshotQuery.refetch();
+      }
+      return;
+    }
+    policyScopeQuery.refetch();
+  };
 
   const scopeTableRows: readonly {
     readonly key: string;
@@ -632,25 +736,28 @@ export function PermissionScopeSections() {
               </Select>
             </div>
           )}
-          {scope === "session" && openSessions.length > 0 && activeSession && (
-            <div className="max-w-full sm:max-w-xs">
-              <Select value={activeSession.id} onValueChange={setSelectedSessionId}>
-                <SelectTrigger
-                  aria-label={t("settings.permScope.target.session")}
-                  data-testid="permission-scope-session-select"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {openSessions.map((session) => (
-                    <SelectItem key={session.id} value={session.id}>
-                      {session.title ?? session.purpose ?? t("footer.untitledRecent")}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
+          {scope === "session" &&
+            !snapshotHostMismatch &&
+            openSessions.length > 0 &&
+            activeSession && (
+              <div className="max-w-full sm:max-w-xs">
+                <Select value={activeSession.id} onValueChange={setSelectedSessionId}>
+                  <SelectTrigger
+                    aria-label={t("settings.permScope.target.session")}
+                    data-testid="permission-scope-session-select"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {openSessions.map((session) => (
+                      <SelectItem key={session.id} value={session.id}>
+                        {session.title ?? session.purpose ?? t("footer.untitledRecent")}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
           {scope === "pm" && activeProjects.length > 0 && (
             <div className="max-w-full sm:max-w-xs">
               <Select value={selectedPmProjectId} onValueChange={setSelectedPmProjectId}>
@@ -697,10 +804,10 @@ export function PermissionScopeSections() {
           )}
         </SettingRow>
         <PermissionScopeDecisionBody
-          resolution={scopeQuery.resolution}
-          canRefetch={scopeQuery.canRefetch}
-          isFetching={scopeQuery.isFetching}
-          onRefetch={scopeQuery.refetch}
+          resolution={resolution}
+          canRefetch={canRefetch}
+          isFetching={isFetching}
+          onRefetch={handleRefetch}
           testIdPrefix="permission-scope"
         />
       </SettingsSection>
@@ -723,8 +830,9 @@ export function PermissionScopeSections() {
 
 export function ProjectPermissionScopeSummary({ project }: { project: Project }) {
   const { settings } = useSettings();
-  const runnerProviders = useSnapshotData((s) => s.runner.providers, EMPTY_PROVIDERS);
-  const executionMatrix = useSnapshotData((s) => s.executionMatrix, undefined);
+  const { snapshotQuery, serverSwitching, disconnected, snapshotStatus } = usePermissionSnapshot();
+  const runnerProviders = snapshotQuery.data?.runner.providers ?? EMPTY_PROVIDERS;
+  const executionMatrix = snapshotQuery.data?.executionMatrix;
 
   const { input, scopeRevision } = useMemo(() => {
     const provider = pickPolicyEvaluationProvider({
@@ -746,6 +854,9 @@ export function ProjectPermissionScopeSummary({ project }: { project: Project })
         settings.autonomy.ownerCap,
         settings.autonomy.default,
         settings.providers.disabled.join(","),
+        settings.providers.agent.provider,
+        settings.providers.agent.model,
+        project.defaultModel,
         project.id,
         project.autonomy ?? "inherit",
         project.defaultProvider ?? "",
@@ -755,20 +866,36 @@ export function ProjectPermissionScopeSummary({ project }: { project: Project })
     project.id,
     project.autonomy,
     project.defaultProvider,
+    project.defaultModel,
     settings,
     runnerProviders,
     executionMatrix,
   ]);
 
-  const scopeQuery = usePolicyAutonomyScope({ input, hasTarget: true, scopeRevision });
+  const scopeQuery = usePolicyAutonomyScope({
+    input,
+    hasTarget: true,
+    scopeRevision,
+    snapshotStatus,
+  });
+
+  const canRetrySnapshot = !disconnected && !serverSwitching && snapshotStatus !== "ready";
 
   return (
     <PermissionScopeDecisionBody
       compact
       resolution={scopeQuery.resolution}
-      canRefetch={scopeQuery.canRefetch}
-      isFetching={scopeQuery.isFetching}
-      onRefetch={scopeQuery.refetch}
+      canRefetch={scopeQuery.canRefetch || canRetrySnapshot}
+      isFetching={scopeQuery.isFetching || (!snapshotQuery.data && snapshotQuery.isFetching)}
+      onRefetch={() => {
+        if (snapshotStatus !== "ready") {
+          if (!disconnected && !serverSwitching) {
+            void snapshotQuery.refetch();
+          }
+          return;
+        }
+        scopeQuery.refetch();
+      }}
       testIdPrefix="project-permission-scope"
     />
   );

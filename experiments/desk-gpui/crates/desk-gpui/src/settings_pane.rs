@@ -182,8 +182,9 @@ pub struct SettingsPaneCallbacks {
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
     pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
-    pub on_evaluate_policy:
-        Arc<dyn Fn(u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync>,
+    pub on_evaluate_policy: Arc<
+        dyn Fn(u64, u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync,
+    >,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -222,7 +223,7 @@ impl Default for SettingsPaneCallbacks {
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
             on_open_updates: Arc::new(|| {}),
-            on_evaluate_policy: Arc::new(|_, _, _| {}),
+            on_evaluate_policy: Arc::new(|_, _, _, _| {}),
         }
     }
 }
@@ -2061,12 +2062,13 @@ impl SettingsPane {
         if self.active_tab == SettingsTab::CodeReview {
             self.load_code_review_status_if_needed();
         }
+        let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
+        self.permission_scope
+            .set_raw_policy_settings_key(raw_policy_key);
         if !server_version.trim().is_empty() {
             self.server_version = server_version.trim().to_string();
         }
-        if self.active_tab == SettingsTab::Environment {
-            self.refresh_permission_scope_if_needed(false, cx);
-        }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2271,9 +2273,7 @@ impl SettingsPane {
                 !saved,
             ));
         }
-        if self.active_tab == SettingsTab::Environment {
-            self.refresh_permission_scope_if_needed(false, cx);
-        }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2335,9 +2335,7 @@ impl SettingsPane {
     pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project_id = project_id;
         self.sync_selected_project_code_scope_globs(true);
-        if self.active_tab == SettingsTab::Environment {
-            self.refresh_permission_scope_if_needed(false, cx);
-        }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2415,9 +2413,7 @@ impl SettingsPane {
         {
             self.permission_scope.restored_inheritance_project_id = None;
         }
-        if self.active_tab == SettingsTab::Environment {
-            self.refresh_permission_scope_if_needed(true, cx);
-        }
+        self.sync_permission_scope_for_current_inputs(true, cx);
         self.notice = Some((
             lang.text(
                 "프로젝트 환경 설정이 저장되었습니다.",

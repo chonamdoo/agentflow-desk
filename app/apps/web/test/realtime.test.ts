@@ -981,6 +981,8 @@ describe("realtime runner status", () => {
         JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
       );
       expect(invalidatedKeys).toContain(JSON.stringify(usageKeys.sessions));
+      expect(invalidatedKeys).toContain(JSON.stringify(["policy-autonomy-scope"]));
+      expect(invalidatedKeys).toContain(JSON.stringify(["session-effective-autonomy-scope"]));
       expect(invalidatedKeys).toContain(JSON.stringify(usageKeys.session(toArchive.id)));
       expect(invalidatedKeys).toContain(JSON.stringify(["bot-dashboard", "bot-1"]));
 

@@ -86,6 +86,7 @@ import {
   advanceSnapshotEpoch,
   applyLiveInbox,
   captureConnectionResponseGuard,
+  getSnapshotHost,
   isConnectionResponseGuardCurrent,
   mergeGuardedSnapshot,
   setSnapshotHost,
@@ -599,6 +600,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (hostInstanceChanged || hostInstanceCleared || authRevoked || accountChanged) {
       clearHostQueries();
+    } else if (
+      prev.hostInstanceId === null &&
+      next.hostInstanceId !== null &&
+      getSnapshotHost(queryClient) === null &&
+      queryClient.getQueryData(snapshotKey) !== undefined
+    ) {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
     }
     if (authRevoked) {
       useTranscriptsStore.getState().clearAll();
@@ -708,6 +716,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const apply = (raw: RawEventEnvelope) => {
     if (changesEmergencyStop(raw)) {
       rereadFromStart(BOTS_STATUS_KEY);
+      rereadFromStart(["policy-autonomy-scope"]);
     }
     const personalAssistNotice = PersonalAssistNoticeEnvelopeSchema.safeParse(raw);
     if (personalAssistNotice.success) {
@@ -957,6 +966,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);
       if (env.type === "settings.updated") {
+        rereadFromStart(["policy-autonomy-scope"]);
+        rereadFromStart(["session-effective-autonomy-scope"]);
         void rereadAccountFailover(queryClient);
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });

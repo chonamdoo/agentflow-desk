@@ -25,11 +25,12 @@ use crate::ui_components::factory_stop::{
     FactoryCommand, FactoryRequest, FactoryStopControl, StopState,
 };
 use desk_protocol::{
-    CapabilityId, CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
-    PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
-    PolicyAutonomySource, PolicyEvaluateRequest, PolicyEvaluateResponse, PolicySurface, Project,
-    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountAuthMode, ProviderInfo,
-    RawEventEnvelope, Snapshot, is_capability_available, parse_provider_failover_event,
+    CapabilityId, CreateProviderAccountRequest, DeskClient, DeskConfig, HostMode,
+    KillSwitchResponse, PolicyAutonomyLevel, PolicyAutonomyRestriction,
+    PolicyAutonomyRestrictionReason, PolicyAutonomySource, PolicyEvaluateRequest,
+    PolicyEvaluateResponse, PolicySurface, Project, ProjectPatchResult, ProjectSettingsPatch,
+    ProviderAccountAuthMode, ProviderInfo, RawEventEnvelope, Snapshot, is_capability_available,
+    parse_provider_failover_event,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -1509,6 +1510,10 @@ fn verify_account_failover_real_server_e2e(
                 .await
                 .expect("create x1");
 
+            client
+                .patch_settings(&json!({ "providers": { "agent": { "provider": "claude" } } }))
+                .await
+                .map_err(|_| "permission-scope: configure the fixture provider".to_string())?;
             let legacy_resp = client
                 .patch_settings(&json!({ "providers": { "autoSwitchOnLimit": true } }))
                 .await
@@ -1550,6 +1555,7 @@ fn verify_account_failover_real_server_e2e(
 
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let backend_for_pane = Arc::clone(&backend);
+    let backend_for_policy = Arc::clone(&backend);
     let pane = cx.new(|cx| {
         let mut p = SettingsPane::new(
             cx,
@@ -1559,6 +1565,9 @@ fn verify_account_failover_real_server_e2e(
                     let conn = backend_for_pane.connection_generation();
                     backend_for_pane.patch_settings_document(conn, patch);
                     true
+                }),
+                on_evaluate_policy: Arc::new(move |conn, seq, target, req| {
+                    backend_for_policy.evaluate_policy(conn, seq, target, req);
                 }),
                 ..SettingsPaneCallbacks::default()
             },
@@ -1856,6 +1865,53 @@ fn verify_account_failover_real_server_e2e(
 
     measure_rendered_accounts_and_toast(pump.accounts_state, window, cx)?;
     measure_rendered_live_settings_pane(&pump, window, cx)?;
+    let (old_lang, old_mode, old_tab) = pane.update(cx, |p, cx| {
+        let previous = (p.display_lang, p.theme_mode, p.active_tab);
+        p.set_permission_scope_connection(backend.connection_generation(), true, cx);
+        p.active_tab = SettingsTab::Environment;
+        p.select_permission_scope_target(PermissionScopeTarget::GlobalDefault, cx);
+        previous
+    });
+    pump.wait_until(
+        "permission-scope-real-server",
+        cx,
+        Duration::from_secs(10),
+        |p, _, _| {
+            !matches!(
+                &p.permission_scope.eval_state,
+                PermissionScopeEvalState::Loading
+            )
+        },
+    )?;
+    pane.read_with(cx, |p, _| match &p.permission_scope.eval_state {
+        PermissionScopeEvalState::Evaluated { response }
+            if response.requested_autonomy_source == Some(PolicyAutonomySource::GlobalDefault)
+                && response.requested_autonomy.is_some()
+                && response.autonomy_restrictions.is_some() =>
+        {
+            Ok(())
+        }
+        state => Err(format!(
+            "permission-scope-real-server: expected a global policy decision, got {state:?}"
+        )),
+    })?;
+    measure_and_assert_text(
+        "permission-scope-real-server",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["· 전체 기본"],
+        window,
+        cx,
+    )?;
+    pane.update(cx, |p, _| {
+        p.preserve_display_lang(old_lang);
+        p.theme_mode = old_mode;
+        p.active_tab = old_tab;
+        p.layout_probe = None;
+    });
+    eprintln!("permission-scope-real-server: PASSED");
 
     pump.drain("offline-pre-shutdown-drain", cx)?;
     let confirmed_compaction_before = pane.read_with(cx, |p, _| p.confirmed_compaction_threshold());
@@ -3572,6 +3628,84 @@ fn expect_every_pane_language(
     }
 }
 
+fn measure_and_assert_text(
+    phase: &str,
+    pane: &gpui::Entity<SettingsPane>,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+    mode: ThemeMode,
+    width: f32,
+    required_texts: &[&str],
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    let content = pane.update(cx, |p, cx| {
+        p.preserve_display_lang(lang);
+        p.theme_mode = mode;
+        p.active_tab = SettingsTab::Environment;
+        p.layout_probe = Some(Rc::clone(&probe));
+        p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+    });
+    let mut root = div().w(px(width)).child(content).into_any_element();
+    #[cfg(feature = "gallery-observe")]
+    window.observe_begin();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::MinContent,
+        ),
+        window,
+        cx,
+    );
+    #[cfg(feature = "gallery-observe")]
+    let observed = window.observe_take();
+    pane.update(cx, |p, _| p.layout_probe = None);
+
+    let probed = probe.borrow();
+    for req_tag in ["perm-scope-policy", "perm-scope-table"] {
+        if !probed.iter().any(|(tag, _)| tag.starts_with(req_tag)) {
+            return Err(format!(
+                "{phase}: missing required probe '{req_tag}' at {width} ({lang:?}/{mode:?})"
+            ));
+        }
+    }
+    for (tag, bounds) in probed.iter() {
+        let pw = f32::from(bounds.size.width);
+        let ph = f32::from(bounds.size.height);
+        let pl = f32::from(bounds.left());
+        let pr = f32::from(bounds.right());
+        if pw <= 0.0 || ph <= 0.0 {
+            return Err(format!("{phase}: zero-size probe {tag}: {pw}x{ph}"));
+        }
+        if pw < 28.0 && ph > 44.0 {
+            return Err(format!("{phase}: vertical crush probe {tag}: {pw}x{ph}"));
+        }
+        if pl < -0.5 || pr > width + 0.5 {
+            return Err(format!(
+                "{phase}: horizontal overflow probe {tag}: [{pl}..{pr}] outside [0..{width}]"
+            ));
+        }
+    }
+    #[cfg(feature = "gallery-observe")]
+    {
+        let texts: Vec<&str> = observed
+            .iter()
+            .filter_map(|n| n.text.as_ref().map(|t| t.text.as_str()))
+            .collect();
+        for want in required_texts {
+            if !texts.iter().any(|t| t.contains(want)) {
+                return Err(format!(
+                    "{phase}: missing expected visible text '{want}' at {width} ({lang:?}/{mode:?})"
+                ));
+            }
+        }
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    let _ = required_texts;
+    Ok(())
+}
+
 fn verify_permission_scope_layout_and_flows(
     window: &mut Window,
     cx: &mut App,
@@ -3638,7 +3772,7 @@ fn verify_permission_scope_layout_and_flows(
                         .expect("project patches")
                         .push((pid, patch));
                 }),
-                on_evaluate_policy: Arc::new(move |seq, target, req| {
+                on_evaluate_policy: Arc::new(move |_, seq, target, req| {
                     eval_cb
                         .lock()
                         .expect("eval requests")
@@ -3652,21 +3786,19 @@ fn verify_permission_scope_layout_and_flows(
             Some(PermissionScopeSessionContext {
                 session_id: "sess-perm".to_string(),
                 title: Some("결제 API 리팩터링".to_string()),
-                provider: "codex".to_string(),
-                model: None,
-                account_id: None,
-                project_id: Some("proj-perm".to_string()),
-                role: Some("worker".to_string()),
-                autonomy: Some("full".to_string()),
-                parent_session_id: None,
-                plan_mode: None,
+                effective_autonomy: Some("supervised".to_string()),
             }),
             cx,
         );
         p.sync_from_snapshot(
             &json!({
                 "appearance": { "language": "ko" },
-                "autonomy": { "default": "auto", "ownerCap": "auto", "unattendedCap": "supervised" }
+                "autonomy": { "default": "auto", "ownerCap": "auto", "unattendedCap": "supervised" },
+                "automations": { "enabled": true },
+                "providers": {
+                    "allowlist": [{ "provider": "codex", "model": "default", "account": "default" }],
+                    "defaultModels": { "codex": "gpt-6.2" }
+                }
             }),
             &sample_providers,
             &sample_projects,
@@ -3679,95 +3811,20 @@ fn verify_permission_scope_layout_and_flows(
         p
     });
 
-    let measure_and_assert_text = |phase: &str,
-                                   pane: &gpui::Entity<SettingsPane>,
-                                   lang: crate::ui_components::nara::NaraDisplayLang,
-                                   mode: ThemeMode,
-                                   width: f32,
-                                   required_texts: &[&str],
-                                   window: &mut Window,
-                                   cx: &mut App|
-     -> Result<(), String> {
-        let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
-        let content = pane.update(cx, |p, cx| {
-            p.preserve_display_lang(lang);
-            p.theme_mode = mode;
-            p.active_tab = SettingsTab::Environment;
-            p.layout_probe = Some(Rc::clone(&probe));
-            p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
-        });
-        let mut root = div().w(px(width)).child(content).into_any_element();
-        #[cfg(feature = "gallery-observe")]
-        window.observe_begin();
-        root.prepaint_as_root(
-            point(px(0.0), px(0.0)),
-            size(
-                AvailableSpace::Definite(px(width)),
-                AvailableSpace::MinContent,
-            ),
-            window,
-            cx,
-        );
-        #[cfg(feature = "gallery-observe")]
-        let observed = window.observe_take();
-        pane.update(cx, |p, _| p.layout_probe = None);
-
-        let probed = probe.borrow();
-        for req_tag in ["perm-scope-policy", "perm-scope-table"] {
-            if !probed.iter().any(|(tag, _)| tag.starts_with(req_tag)) {
-                return Err(format!(
-                    "{phase}: missing required probe '{req_tag}' at {width} ({lang:?}/{mode:?})"
-                ));
-            }
-        }
-        for (tag, bounds) in probed.iter() {
-            let pw = f32::from(bounds.size.width);
-            let ph = f32::from(bounds.size.height);
-            let pl = f32::from(bounds.left());
-            let pr = f32::from(bounds.right());
-            if pw <= 0.0 || ph <= 0.0 {
-                return Err(format!("{phase}: zero-size probe {tag}: {pw}x{ph}"));
-            }
-            if pw < 28.0 && ph > 44.0 {
-                return Err(format!("{phase}: vertical crush probe {tag}: {pw}x{ph}"));
-            }
-            if pl < -0.5 || pr > width + 0.5 {
-                return Err(format!(
-                    "{phase}: horizontal overflow probe {tag}: [{pl}..{pr}] outside [0..{width}]"
-                ));
-            }
-        }
-        #[cfg(feature = "gallery-observe")]
-        {
-            let texts: Vec<&str> = observed
-                .iter()
-                .filter_map(|n| n.text.as_ref().map(|t| t.text.as_str()))
-                .collect();
-            for want in required_texts {
-                if !texts.iter().any(|t| t.contains(want)) {
-                    return Err(format!(
-                        "{phase}: missing expected visible text '{want}' at {width} ({lang:?}/{mode:?})"
-                    ));
-                }
-            }
-        }
-        #[cfg(not(feature = "gallery-observe"))]
-        let _ = required_texts;
-        Ok(())
-    };
-
     let (seq1, target1, req1) = eval_requests
         .lock()
         .expect("eval requests")
         .last()
         .cloned()
         .ok_or_else(|| "expected initial policy/evaluate request on Environment tab".to_string())?;
-    if target1 != PermissionScopeTarget::Conversation
+    if target1 != PermissionScopeTarget::Project
         || req1.surface != PolicySurface::Session
-        || req1.autonomy.as_deref() != Some("full")
+        || req1.project_id.as_deref() != Some("proj-perm")
+        || req1.role.as_deref() != Some("worker")
+        || req1.autonomy.is_some()
     {
         return Err(format!(
-            "unexpected initial conversation evaluate req: {target1:?} {req1:?}"
+            "unexpected initial project evaluate req: {target1:?} {req1:?}"
         ));
     }
     pane.update(cx, |p, cx| {
@@ -3775,84 +3832,6 @@ fn verify_permission_scope_layout_and_flows(
             1,
             seq1,
             target1,
-            Ok(PolicyEvaluateResponse {
-                allowed: true,
-                code: None,
-                reason: None,
-                effective_autonomy: Some(PolicyAutonomyLevel::Auto),
-                requested_autonomy: Some(PolicyAutonomyLevel::Full),
-                requested_autonomy_source: Some(PolicyAutonomySource::Request),
-                autonomy_restrictions: Some(vec![PolicyAutonomyRestriction {
-                    reason: PolicyAutonomyRestrictionReason::OwnerCap,
-                    cap: PolicyAutonomyLevel::Auto,
-                }]),
-            }),
-            cx,
-        ));
-    });
-    for mode in [ThemeMode::Dark, ThemeMode::Light] {
-        for width in [640.0_f32, 1020.0] {
-            measure_and_assert_text(
-                "perm-scope-capped-session",
-                &pane,
-                crate::ui_components::nara::NaraDisplayLang::Ko,
-                mode,
-                width,
-                &[
-                    "선택한 권한과 실제 허용 범위",
-                    "상한으로 낮춤",
-                    "소유자 상한: 자동",
-                    "실제 적용: 자동",
-                    "설정이 적용되는 곳",
-                    "연결 서버",
-                    "이 Mac",
-                ],
-                window,
-                cx,
-            )?;
-        }
-    }
-    measure_and_assert_text(
-        "perm-scope-capped-session-en",
-        &pane,
-        crate::ui_components::nara::NaraDisplayLang::En,
-        ThemeMode::Dark,
-        900.0,
-        &[
-            "Selected permission & effective access",
-            "Capped",
-            "Owner cap: Auto",
-            "Where settings apply",
-            "Connected server",
-            "This Mac",
-        ],
-        window,
-        cx,
-    )?;
-
-    pane.update(cx, |p, cx| {
-        p.select_permission_scope_target(PermissionScopeTarget::Project, cx);
-    });
-    let (seq2, target2, req2) = eval_requests
-        .lock()
-        .expect("eval requests")
-        .last()
-        .cloned()
-        .ok_or_else(|| "expected project policy/evaluate request".to_string())?;
-    if target2 != PermissionScopeTarget::Project
-        || req2.project_id.as_deref() != Some("proj-perm")
-        || req2.role.as_deref() != Some("worker")
-        || req2.autonomy.is_some()
-    {
-        return Err(format!(
-            "unexpected project evaluate req: {target2:?} {req2:?}"
-        ));
-    }
-    pane.update(cx, |p, cx| {
-        assert!(p.apply_policy_evaluation(
-            1,
-            seq2,
-            target2,
             Ok(PolicyEvaluateResponse {
                 allowed: true,
                 code: None,
@@ -3918,7 +3897,7 @@ fn verify_permission_scope_layout_and_flows(
             cx,
         );
     });
-    let (seq3, target3, _) = eval_requests
+    let (seq2, target2, _) = eval_requests
         .lock()
         .expect("eval requests")
         .last()
@@ -3927,8 +3906,8 @@ fn verify_permission_scope_layout_and_flows(
     pane.update(cx, |p, cx| {
         assert!(p.apply_policy_evaluation(
             1,
-            seq3,
-            target3,
+            seq2,
+            target2,
             Ok(PolicyEvaluateResponse {
                 allowed: true,
                 code: None,
@@ -3951,6 +3930,160 @@ fn verify_permission_scope_layout_and_flows(
         window,
         cx,
     )?;
+
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::ExplicitRequest, cx);
+    });
+    let (seq3, target3, req3) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected explicit new-chat evaluate request".to_string())?;
+    if target3 != PermissionScopeTarget::ExplicitRequest
+        || req3.surface != PolicySurface::Session
+        || req3.role.as_deref() != Some("worker")
+        || req3.autonomy.as_deref() != Some("full")
+    {
+        return Err(format!(
+            "unexpected explicit new-chat evaluate req: {target3:?} {req3:?}"
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq3,
+            target3,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy_source: Some(PolicyAutonomySource::Request),
+                autonomy_restrictions: Some(vec![PolicyAutonomyRestriction {
+                    reason: PolicyAutonomyRestrictionReason::OwnerCap,
+                    cap: PolicyAutonomyLevel::Auto,
+                }]),
+            }),
+            cx,
+        ));
+    });
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for width in [640.0_f32, 1020.0] {
+            measure_and_assert_text(
+                "perm-scope-capped-session",
+                &pane,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+                mode,
+                width,
+                &[
+                    "선택한 권한과 실제 허용 범위",
+                    "상한으로 낮춤",
+                    "소유자 상한: 자동",
+                    "실제 적용: 자동",
+                    "설정이 적용되는 곳",
+                    "연결 서버",
+                    "이 Mac",
+                ],
+                window,
+                cx,
+            )?;
+        }
+    }
+    measure_and_assert_text(
+        "perm-scope-capped-session-en",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::En,
+        ThemeMode::Dark,
+        900.0,
+        &[
+            "Selected permission & effective access",
+            "Capped",
+            "Owner cap: Auto",
+            "Where settings apply",
+            "Connected server",
+            "This Mac",
+        ],
+        window,
+        cx,
+    )?;
+
+    let before_conv_count = eval_requests.lock().expect("eval requests").len();
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::Conversation, cx);
+    });
+    if eval_requests.lock().expect("eval requests").len() != before_conv_count {
+        return Err(
+            "existing conversation target must never dispatch guessed policy/evaluate".to_string(),
+        );
+    }
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-effective",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &[
+            "현재 대화 적용값",
+            "승인 필요",
+            "미확인 (기존 대화 직접 조회 보류)",
+        ],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_session_context(
+            Some(PermissionScopeSessionContext {
+                session_id: "sess-perm".to_string(),
+                title: Some("결제 API 리팩터링".to_string()),
+                effective_autonomy: None,
+            }),
+            cx,
+        );
+    });
+    if eval_requests.lock().expect("eval requests").len() != before_conv_count {
+        return Err(
+            "existing conversation with missing effective_autonomy must not dispatch policy/evaluate"
+                .to_string(),
+        );
+    }
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-missing",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 불가", "확인 불가 (허용 추측 안 함)"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_session_context(
+            Some(PermissionScopeSessionContext {
+                session_id: "sess-perm".to_string(),
+                title: Some("결제 API 리팩터링".to_string()),
+                effective_autonomy: Some("supervised".to_string()),
+            }),
+            cx,
+        );
+        p.set_permission_scope_runtime_safety(HostMode::Normal, true, cx);
+    });
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-estop",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 불가", "확인 불가 · 실행 정지 중"],
+        window,
+        cx,
+    )?;
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_runtime_safety(HostMode::Normal, false, cx);
+    });
 
     pane.update(cx, |p, cx| {
         p.select_permission_scope_target(PermissionScopeTarget::ManagementRole, cx);
@@ -4035,6 +4168,42 @@ fn verify_permission_scope_layout_and_flows(
         cx,
     )?;
 
+    let before_recheck_invalidation = eval_requests.lock().expect("eval requests").len();
+    pane.update(cx, |p, cx| {
+        p.sync_from_snapshot(
+            &json!({
+                "appearance": { "language": "ko" },
+                "autonomy": { "default": "auto", "ownerCap": "auto", "unattendedCap": "supervised" },
+                "automations": { "enabled": false },
+                "providers": {
+                    "allowlist": [],
+                    "defaultModels": { "codex": "gpt-6.3" }
+                }
+            }),
+            &sample_providers,
+            &sample_projects,
+            None,
+            "0.9.1",
+            cx,
+        );
+    });
+    if eval_requests.lock().expect("eval requests").len() <= before_recheck_invalidation {
+        return Err(
+            "allowlist/defaultModels/automations change must invalidate stale verdict and re-evaluate"
+                .to_string(),
+        );
+    }
+    let before_estop_recheck = eval_requests.lock().expect("eval requests").len();
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_runtime_safety(HostMode::Normal, true, cx);
+    });
+    if eval_requests.lock().expect("eval requests").len() <= before_estop_recheck {
+        return Err("estop change must invalidate stale verdict and re-evaluate".to_string());
+    }
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_runtime_safety(HostMode::Normal, false, cx);
+    });
+
     pane.update(cx, |p, cx| {
         p.select_permission_scope_target(PermissionScopeTarget::GlobalDefault, cx);
     });
@@ -4073,7 +4242,11 @@ fn verify_permission_scope_layout_and_flows(
         crate::ui_components::nara::NaraDisplayLang::Ko,
         ThemeMode::Dark,
         900.0,
-        &["미확인 · 구버전 서버", "권한 출처: 미확인"],
+        &[
+            "확인 불가",
+            "확인 불가 (허용 추측 안 함)",
+            "정책 조회: 구버전 서버",
+        ],
         window,
         cx,
     )?;

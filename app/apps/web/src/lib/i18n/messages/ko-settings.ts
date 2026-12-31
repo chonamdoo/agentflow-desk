@@ -1251,10 +1251,12 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.permScope.chainLabel": "권한 결정 경로",
   "settings.permScope.chain.final": "실제 적용: {value}",
   "settings.permScope.chain.lookup": "정책 조회: {value}",
+  "settings.permScope.chain.sessionSourceUnconfirmed": "출처·사유: 미확인",
   "settings.permScope.badge.narrowed": "상한으로 낮춤",
   "settings.permScope.badge.projectOverride": "프로젝트 예외",
   "settings.permScope.badge.roleDefault": "관리 역할 기본",
   "settings.permScope.badge.confirmed": "그대로 적용",
+  "settings.permScope.badge.sessionEffective": "출처·사유 미확인",
   "settings.permScope.badge.denied": "실행 불가",
   "settings.permScope.badge.unconfirmed": "확인 불가",
   "settings.permScope.value.unconfirmed": "미확인",
@@ -1285,6 +1287,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.permScope.reason.source.automation_approved": "이 자동화에 승인된 권한이 적용됩니다.",
   "settings.permScope.reason.source.surface_default": "이 실행 경로의 기본 권한이 적용됩니다.",
   "settings.permScope.reason.deniedFallback": "서버 정책에 의해 실행이 차단되었습니다.",
+  "settings.permScope.reason.sessionEffective":
+    "서버가 보낸 이 대화의 현재 적용 권한만 표시합니다. 기존 대화의 상속 출처와 제한 사유, 실행 차단 여부는 직접 조회가 보류되어 미확인입니다.",
   "settings.permScope.unconfirmed.offline":
     "오프라인 상태입니다. 다시 연결되기 전까지 실제 허용 범위를 추측하지 않습니다.",
   "settings.permScope.unconfirmed.server_switching":

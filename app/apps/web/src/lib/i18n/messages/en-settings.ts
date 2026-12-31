@@ -1272,10 +1272,12 @@ export const enSettings = {
   "settings.permScope.chainLabel": "Permission decision chain",
   "settings.permScope.chain.final": "Effective: {value}",
   "settings.permScope.chain.lookup": "Policy check: {value}",
+  "settings.permScope.chain.sessionSourceUnconfirmed": "Source & reason: Unconfirmed",
   "settings.permScope.badge.narrowed": "Lowered by cap",
   "settings.permScope.badge.projectOverride": "Project override",
   "settings.permScope.badge.roleDefault": "Role default",
   "settings.permScope.badge.confirmed": "Applied as requested",
+  "settings.permScope.badge.sessionEffective": "Source & reason unconfirmed",
   "settings.permScope.badge.denied": "Blocked",
   "settings.permScope.badge.unconfirmed": "Unconfirmed",
   "settings.permScope.value.unconfirmed": "Unconfirmed",
@@ -1307,6 +1309,8 @@ export const enSettings = {
     "Uses the permission level approved for this automation.",
   "settings.permScope.reason.source.surface_default": "Uses the execution surface default.",
   "settings.permScope.reason.deniedFallback": "Execution is blocked by server policy.",
+  "settings.permScope.reason.sessionEffective":
+    "Shows only the current effective permission sent by the server for this session. Inheritance source, restriction reasons, and execution blocks are unconfirmed because direct lookup for existing sessions is deferred.",
   "settings.permScope.unconfirmed.offline":
     "Offline. Reconnect to confirm the server policy without guessing permissions.",
   "settings.permScope.unconfirmed.server_switching":

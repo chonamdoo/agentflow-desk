@@ -4,12 +4,17 @@ import type {
   PolicyAutonomyRestriction,
   PolicyAutonomySource,
   ProviderInfo,
+  Session,
   Settings,
   Snapshot,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { type PolicyEvaluateInput, useApiOrigin, useClient } from "@/lib/api";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
 import { useConnectionStore } from "@/stores/connection";
 
 export type PermissionScopeUnconfirmedReason =
@@ -19,6 +24,12 @@ export type PermissionScopeUnconfirmedReason =
   | "legacy_server"
   | "no_provider"
   | "no_target"
+  | "unavailable";
+
+export type PermissionScopeSnapshotStatus =
+  | "ready"
+  | "loading"
+  | "server_switching"
   | "unavailable";
 
 export type PermissionScopeResolution =
@@ -44,6 +55,30 @@ export type PermissionScopeResolution =
       readonly denyCode: string | null;
       readonly denyReason: string | null;
     };
+
+export type SessionEffectivePermissionScopeResolution =
+  | {
+      readonly status: "session_effective";
+      readonly effectiveAutonomy: AutonomyLevel;
+    }
+  | Extract<PermissionScopeResolution, { readonly status: "unconfirmed" }>;
+
+export type PermissionScopeDisplayResolution =
+  | PermissionScopeResolution
+  | SessionEffectivePermissionScopeResolution;
+
+function unconfirmedResolution(
+  unconfirmedReason: PermissionScopeUnconfirmedReason,
+  denyCode: string | null = null,
+  denyReason: string | null = null,
+): Extract<PermissionScopeResolution, { readonly status: "unconfirmed" }> {
+  return {
+    status: "unconfirmed",
+    unconfirmedReason,
+    denyCode,
+    denyReason,
+  };
+}
 
 function hasAutonomyExplanation(
   decision: ExecutionDecision | null | undefined,
@@ -87,6 +122,7 @@ export function pickPolicyEvaluationProvider(params: {
 export function resolvePermissionScope(params: {
   disconnected: boolean;
   serverSwitching: boolean;
+  snapshotStatus?: PermissionScopeSnapshotStatus;
   hasPolicyApi: boolean;
   hasTarget: boolean;
   hasProvider: boolean;
@@ -95,68 +131,38 @@ export function resolvePermissionScope(params: {
   decision: ExecutionDecision | null | undefined;
 }): PermissionScopeResolution {
   if (params.disconnected) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "offline",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("offline");
   }
-  if (params.serverSwitching) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "server_switching",
-      denyCode: null,
-      denyReason: null,
-    };
+  if (params.serverSwitching || params.snapshotStatus === "server_switching") {
+    return unconfirmedResolution("server_switching");
+  }
+  if (params.snapshotStatus === "loading") {
+    return unconfirmedResolution("loading");
+  }
+  if (params.snapshotStatus === "unavailable") {
+    return unconfirmedResolution("unavailable");
   }
   if (!params.hasTarget) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "no_target",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("no_target");
   }
   if (!params.hasProvider) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "no_provider",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("no_provider");
   }
   if (!params.hasPolicyApi) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "unavailable",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("unavailable");
   }
   if (params.isLoading) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "loading",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("loading");
   }
   if (params.isError || !params.decision) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "unavailable",
-      denyCode: null,
-      denyReason: null,
-    };
+    return unconfirmedResolution("unavailable");
   }
   if (!hasAutonomyExplanation(params.decision)) {
-    return {
-      status: "unconfirmed",
-      unconfirmedReason: "legacy_server",
-      denyCode: params.decision.allowed ? null : params.decision.code,
-      denyReason: params.decision.allowed ? null : params.decision.reason,
-    };
+    return unconfirmedResolution(
+      "legacy_server",
+      params.decision.allowed ? null : params.decision.code,
+      params.decision.allowed ? null : params.decision.reason,
+    );
   }
   if (!params.decision.allowed || params.decision.effectiveAutonomy === null) {
     return {
@@ -178,10 +184,51 @@ export function resolvePermissionScope(params: {
   };
 }
 
+export function resolveSessionPermissionScope(params: {
+  disconnected: boolean;
+  serverSwitching: boolean;
+  snapshotStatus: PermissionScopeSnapshotStatus;
+  hasTarget: boolean;
+  isLoading: boolean;
+  isError: boolean;
+  session: Session | null | undefined;
+}): SessionEffectivePermissionScopeResolution {
+  if (params.disconnected) {
+    return unconfirmedResolution("offline");
+  }
+  if (params.serverSwitching || params.snapshotStatus === "server_switching") {
+    return unconfirmedResolution("server_switching");
+  }
+  if (params.snapshotStatus === "loading") {
+    return unconfirmedResolution("loading");
+  }
+  if (params.snapshotStatus === "unavailable") {
+    return unconfirmedResolution("unavailable");
+  }
+  if (!params.hasTarget) {
+    return unconfirmedResolution("no_target");
+  }
+  if (params.isLoading) {
+    return unconfirmedResolution("loading");
+  }
+  if (params.isError || !params.session) {
+    return unconfirmedResolution("unavailable");
+  }
+  if (!params.session.effectiveAutonomy) {
+    return unconfirmedResolution("legacy_server");
+  }
+  return {
+    status: "session_effective",
+    effectiveAutonomy: params.session.effectiveAutonomy,
+  };
+}
+
 export function usePolicyAutonomyScope(params: {
   input: PolicyEvaluateInput | null;
   hasTarget?: boolean;
   scopeRevision?: string;
+  active?: boolean;
+  snapshotStatus?: PermissionScopeSnapshotStatus;
 }) {
   const client = useClient();
   const origin = useApiOrigin();
@@ -191,10 +238,19 @@ export function usePolicyAutonomyScope(params: {
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const serverSwitching = hostOriginExpired || checkingDrafts;
+  const active = params.active ?? true;
+  const snapshotStatus = params.snapshotStatus ?? "ready";
   const hasTarget = params.hasTarget ?? true;
   const hasProvider = Boolean(params.input?.provider);
   const policy = client.sessionPolicy;
-  const enabled = !disconnected && !serverSwitching && Boolean(policy) && hasTarget && hasProvider;
+  const enabled =
+    active &&
+    !disconnected &&
+    !serverSwitching &&
+    snapshotStatus === "ready" &&
+    Boolean(policy) &&
+    hasTarget &&
+    hasProvider;
 
   const query = useQuery({
     queryKey: [
@@ -221,12 +277,84 @@ export function usePolicyAutonomyScope(params: {
   const resolution = resolvePermissionScope({
     disconnected,
     serverSwitching,
+    snapshotStatus,
     hasPolicyApi: Boolean(policy),
     hasTarget,
     hasProvider,
     isLoading: enabled && (query.isPending || query.isFetching),
     isError: query.isError,
     decision: query.data,
+  });
+
+  return {
+    resolution,
+    canRefetch: enabled,
+    isFetching: query.isFetching,
+    refetch: () => {
+      if (enabled) void query.refetch();
+    },
+  };
+}
+
+export function useSessionEffectiveAutonomyScope(params: {
+  sessionId: string | null;
+  active: boolean;
+  snapshotStatus: PermissionScopeSnapshotStatus;
+  scopeRevision?: string;
+}) {
+  const client = useClient();
+  const origin = useApiOrigin();
+  const disconnected = useClientDisconnected();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const serverSwitching = hostOriginExpired || checkingDrafts;
+  const hasTarget = Boolean(params.sessionId);
+  const enabled =
+    params.active &&
+    !disconnected &&
+    !serverSwitching &&
+    params.snapshotStatus === "ready" &&
+    hasTarget;
+
+  const query = useQuery({
+    queryKey: [
+      "session-effective-autonomy-scope",
+      origin,
+      hostInstanceId,
+      accountScope,
+      connectionPeriod,
+      params.scopeRevision ?? "",
+      params.sessionId ?? "",
+    ],
+    enabled,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    networkMode: "always",
+    queryFn: async () => {
+      if (!params.sessionId) {
+        return null;
+      }
+      const guard = captureConnectionResponseGuard();
+      const sessions = await client.getSessions([params.sessionId]);
+      if (!isConnectionResponseGuardCurrent(guard)) {
+        throw new Error("Connection scope changed while loading session permissions");
+      }
+      return sessions.find((session) => session.id === params.sessionId) ?? null;
+    },
+  });
+
+  const resolution = resolveSessionPermissionScope({
+    disconnected,
+    serverSwitching,
+    snapshotStatus: params.snapshotStatus,
+    hasTarget,
+    isLoading: enabled && (query.isPending || query.isFetching),
+    isError: query.isError,
+    session: query.data,
   });
 
   return {
