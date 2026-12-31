@@ -1161,7 +1161,7 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
     srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(25)]));
     let port = srv.port();
 
-    let (st, _) = http_req(
+    let (st, legacy_patch) = http_req(
         port,
         Method::PATCH,
         "/api/settings",
@@ -1171,7 +1171,121 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{legacy_patch}");
+    assert_eq!(legacy_patch["sessions"]["limitResumeMode"], "notify");
+
+    let (st, created_notify) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": repo_dir.display().to_string(),
+            "text": "notify only task"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_notify}");
+    let notify_sid = created_notify["session"]["id"]
+        .as_str()
+        .expect("notify sid");
+    let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{notify_sid}"),
+            None,
+        )
+        .await;
+        if detail["session"]["limitNotification"]["state"] == "notified" {
+            assert_eq!(detail["turns"].as_array().map(Vec::len), Some(1));
+            assert_eq!(detail["session"]["limitResume"]["reason"], "notify_only");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < notify_deadline,
+            "timed out waiting for notify-mode notification: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("notify calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    let (st, manual_patch) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "limitResumeMode": "manual" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual_patch}");
+    assert_eq!(manual_patch["sessions"]["limitResumeMode"], "manual");
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&count_file);
+    let (st, created_manual) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": repo_dir.display().to_string(),
+            "text": "manual task"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_manual}");
+    let manual_sid = created_manual["session"]["id"]
+        .as_str()
+        .expect("manual sid");
+    let manual_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{manual_sid}"),
+            None,
+        )
+        .await;
+        if detail["turns"][0]["status"] == "failed" {
+            assert_eq!(detail["session"]["limitResume"]["state"], "not_scheduled");
+            assert!(detail["session"].get("limitNotification").is_none());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < manual_deadline, "{detail}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("manual calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    let (st, auto_patch) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" },
+            "providers": { "autoSwitchOnLimit": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{auto_patch}");
+    assert_eq!(auto_patch["sessions"]["autoRetry"], false);
+    assert_eq!(auto_patch["sessions"]["limitResumeMode"], "auto_resume");
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&count_file);
 
     let (st, created) = http_req(
         port,
@@ -1195,6 +1309,7 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         if turns.len() >= 2 && turns[1]["status"] == "completed" {
             assert_eq!(turns[0]["status"], "failed", "{detail}");
             assert_eq!(turns[0]["error"]["code"], "usage_limit_reached", "{detail}");
+            assert!(detail["session"].get("limitNotification").is_none());
             break;
         }
         assert!(
@@ -1212,6 +1327,16 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         2
     );
     let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("db");
+    let limit_inbox_for_auto: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE id LIKE ?1",
+                [format!("limit-reset:{sid}:%")],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("inbox count");
+    assert_eq!(limit_inbox_for_auto, 0);
     let origins: Vec<(String, Option<String>)> = db
         .list_items(sid)
         .expect("items")

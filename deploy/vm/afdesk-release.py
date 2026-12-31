@@ -46,6 +46,11 @@ LOCK_OWNER = re.compile(rb"([1-9][0-9]{0,9})\s*")
 MAX_PID = 2**31 - 1
 PROBES_TO_CONFIRM = 3
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+LIMIT_RESUME_FLAG_KEYS = (
+    "sessions_limit_resume_install_origin_v1",
+    "sessions_limit_resume_settings_generation_v1",
+    "sessions_limit_resume_rollback_v1",
+)
 
 
 class Refused(Exception):
@@ -288,6 +293,277 @@ def fingerprint(path):
     return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
 
 
+def has_limit_resume_state(home):
+    db_path = f"{home}/agentflow.db"
+    if os.path.exists(db_path):
+        db = open_read_only(db_path)
+        try:
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "session_limit_notifications" in tables:
+                return True
+            if "session_limit_resumes" in tables:
+                columns = {
+                    row[1]
+                    for row in db.execute("PRAGMA table_info('session_limit_resumes')")
+                }
+                if "single_exec_grant" in columns or "revision" in columns:
+                    return True
+            if "desk_flags" in tables:
+                marks = ",".join("?" for _ in LIMIT_RESUME_FLAG_KEYS)
+                hit = db.execute(
+                    f"SELECT 1 FROM desk_flags WHERE key IN ({marks}) LIMIT 1",
+                    LIMIT_RESUME_FLAG_KEYS,
+                ).fetchone()
+                if hit is not None:
+                    return True
+        finally:
+            db.close()
+    settings_path = f"{home}/settings.json"
+    if os.path.lexists(settings_path):
+        try:
+            with open_regular(settings_path) as fh:
+                parsed = json.loads(fh.read().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, HostError):
+            return True
+        if not isinstance(parsed, dict):
+            return True
+        if "version" in parsed and (not is_count(parsed["version"]) or parsed["version"] != 1):
+            return True
+        if "schemaVersion" in parsed and (
+            not is_count(parsed["schemaVersion"]) or parsed["schemaVersion"] != 1
+        ):
+            return True
+        sessions = parsed.get("sessions")
+        if sessions is not None and not isinstance(sessions, dict):
+            return True
+        if isinstance(sessions, dict):
+            if "limitResumeMode" in sessions:
+                return True
+            if "autoRetry" in sessions and not isinstance(sessions["autoRetry"], bool):
+                return True
+    return False
+
+
+def parse_settings_updated_auto_retry(payload):
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    settings = parsed.get("settings")
+    if not isinstance(settings, dict):
+        return None
+    if "sessions" not in settings:
+        return True
+    sessions = settings.get("sessions")
+    if not isinstance(sessions, dict):
+        return None
+    if "autoRetry" not in sessions:
+        return True
+    value = sessions.get("autoRetry")
+    return value if isinstance(value, bool) else None
+
+
+def check_legacy_running_state(home):
+    db_path = f"{home}/agentflow.db"
+    if not os.path.exists(db_path):
+        return "invalid"
+    db = open_read_only(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "desk_flags" not in tables:
+            return "none"
+        row = db.execute(
+            "SELECT value FROM desk_flags WHERE key = ? LIMIT 1",
+            ("sessions_limit_resume_rollback_v1",),
+        ).fetchone()
+        if row is None:
+            return "none"
+        try:
+            record = json.loads(row[0])
+        except ValueError:
+            return "invalid"
+        if not isinstance(record, dict):
+            return "invalid"
+        if record.get("active") is False:
+            return "none"
+        if (
+            record.get("schema") != SCHEMA
+            or record.get("active") is not True
+            or record.get("origin") not in ("new_install", "existing_install")
+            or not isinstance(record.get("preRollbackAutoRetry"), bool)
+            or record.get("preRollbackLimitResumeMode") not in ("manual", "notify", "auto_resume")
+            or not isinstance(record.get("preRollbackLimitResumeModeExplicit"), bool)
+            or not isinstance(record.get("combinedLegacyAutoRetry"), bool)
+            or not is_count(record.get("settingsGeneration"))
+            or record["settingsGeneration"] <= 0
+            or not is_count(record.get("baselineEventsMaxSeq"))
+            or record["baselineEventsMaxSeq"] <= 0
+            or not isinstance(record.get("expectedLegacySettingsSha256"), str)
+            or HEX64.fullmatch(record["expectedLegacySettingsSha256"]) is None
+        ):
+            return "invalid"
+        expected_combined = (
+            record["preRollbackAutoRetry"]
+            and record["preRollbackLimitResumeMode"] == "auto_resume"
+        )
+        if record["combinedLegacyAutoRetry"] != expected_combined:
+            return "invalid"
+        origin_row = db.execute(
+            "SELECT value FROM desk_flags WHERE key = ? LIMIT 1",
+            ("sessions_limit_resume_install_origin_v1",),
+        ).fetchone()
+        if origin_row is None or origin_row[0] != record["origin"]:
+            return "invalid"
+        gen_row = db.execute(
+            "SELECT value FROM desk_flags WHERE key = ? LIMIT 1",
+            ("sessions_limit_resume_settings_generation_v1",),
+        ).fetchone()
+        if gen_row is None:
+            return "invalid"
+        gen_raw = str(gen_row[0]).strip()
+        if not gen_raw.isdigit() or int(gen_raw) != record["settingsGeneration"]:
+            return "invalid"
+        if "events" not in tables:
+            return "invalid"
+        baseline = record["baselineEventsMaxSeq"]
+        baseline_row = db.execute(
+            "SELECT type FROM events WHERE seq = ? LIMIT 1",
+            (baseline,),
+        ).fetchone()
+        has_seq_table = "sqlite_sequence" in tables
+        seq_val = None
+        if has_seq_table:
+            seq_row = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'events' LIMIT 1"
+            ).fetchone()
+            if seq_row is None or not is_count(seq_row[0]) or seq_row[0] < baseline:
+                return "invalid"
+            seq_val = seq_row[0]
+        if baseline_row is not None:
+            if baseline_row[0] != "settings.updated":
+                return "invalid"
+        else:
+            if seq_val is None:
+                return "invalid"
+            min_row = db.execute(
+                "SELECT seq FROM events ORDER BY seq ASC LIMIT 1"
+            ).fetchone()
+            if min_row is None:
+                if seq_val != baseline:
+                    return "invalid"
+            elif min_row[0] <= baseline:
+                return "invalid"
+            elif (
+                record["preRollbackLimitResumeMode"] == "auto_resume"
+                and min_row[0] > baseline + 1
+            ):
+                return "invalid"
+        if baseline_row is not None or min_row is not None:
+            max_row = db.execute(
+                "SELECT seq FROM events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if (
+                max_row is None
+                or max_row[0] < baseline
+                or (seq_val is not None and seq_val != max_row[0])
+            ):
+                return "invalid"
+        event_rows = db.execute(
+            "SELECT payload FROM events WHERE seq > ? AND type = 'settings.updated' ORDER BY seq ASC",
+            (baseline,),
+        ).fetchall()
+        event_count = 0
+        saw_auto_retry_true = False
+        last_event_auto_retry = None
+        for (payload,) in event_rows:
+            event_count += 1
+            ev_auto = parse_settings_updated_auto_retry(payload)
+            if ev_auto is None:
+                return "invalid"
+            if ev_auto:
+                saw_auto_retry_true = True
+            last_event_auto_retry = ev_auto
+        pending_resumes = 0
+        if "session_limit_resumes" in tables:
+            pending_resumes = db.execute(
+                "SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL"
+            ).fetchone()[0]
+    finally:
+        db.close()
+
+    settings_path = f"{home}/settings.json"
+    if not os.path.lexists(settings_path):
+        return "invalid"
+    try:
+        with open_regular(settings_path) as fh:
+            raw_bytes = fh.read()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, HostError):
+        return "invalid"
+    if not isinstance(parsed, dict):
+        return "invalid"
+    if "version" in parsed and (not is_count(parsed["version"]) or parsed["version"] != 1):
+        return "invalid"
+    if "schemaVersion" in parsed and (
+        not is_count(parsed["schemaVersion"]) or parsed["schemaVersion"] != 1
+    ):
+        return "invalid"
+    sessions = parsed.get("sessions")
+    if sessions is not None and not isinstance(sessions, dict):
+        return "invalid"
+    sessions = sessions or {}
+    if "limitResumeMode" in sessions:
+        return "invalid"
+    if "autoRetry" in sessions and not isinstance(sessions["autoRetry"], bool):
+        return "invalid"
+    disk_auto_retry = sessions.get("autoRetry", True)
+
+    if event_count == 0:
+        if hashlib.sha256(raw_bytes).hexdigest() != record["expectedLegacySettingsSha256"]:
+            return "invalid"
+        if disk_auto_retry is not record["combinedLegacyAutoRetry"]:
+            return "invalid"
+    elif last_event_auto_retry is not disk_auto_retry:
+        return "invalid"
+
+    if (
+        record["preRollbackLimitResumeMode"] != "auto_resume"
+        and not saw_auto_retry_true
+        and pending_resumes > 0
+    ):
+        return "invalid"
+
+    return "valid"
+
+
+def is_valid_rollback_plan(plan):
+    return (
+        isinstance(plan, dict)
+        and plan.get("origin") in ("new_install", "existing_install")
+        and isinstance(plan.get("preRollbackAutoRetry"), bool)
+        and plan.get("preRollbackLimitResumeMode") in ("manual", "notify", "auto_resume")
+        and isinstance(plan.get("preRollbackLimitResumeModeExplicit"), bool)
+        and isinstance(plan.get("combinedLegacyAutoRetry"), bool)
+        and plan["combinedLegacyAutoRetry"] == (
+            plan["preRollbackAutoRetry"] and plan["preRollbackLimitResumeMode"] == "auto_resume"
+        )
+        and isinstance(plan.get("expectedLegacySettingsSha256"), str)
+        and HEX64.fullmatch(plan["expectedLegacySettingsSha256"]) is not None
+    )
+
+
 def back_up(path, target):
     db = open_read_only(path)
     try:
@@ -376,6 +652,7 @@ class Host:
         self.old_migrations = f"{root}/usr/local/drizzle"
         self.deploy_dir = f"{root}/var/lib/afdesk/deploy"
         self.record_file = f"{self.deploy_dir}/record.json"
+        self.rollback_state_file = f"{self.deploy_dir}/legacy-rollback.json"
         self.hold_file = f"{self.deploy_dir}/server-hold"
         self.lock_file = f"{self.deploy_dir}/lock"
         self.backups = f"{root}/data/deploy-backups"
@@ -738,6 +1015,7 @@ class Host:
         if not self.boot and self.mode() == "normal":
             verified = self.confirm(self.selected())
         self.write_record(phase="settled", result="cancelled", reason=reason, verified=verified)
+        self.clear_rollback_state()
         self.say(f"cancelled ({reason}): the selected release did not change (verified={verified})")
         return EXIT_REFUSED
 
@@ -823,6 +1101,7 @@ class Host:
             phase="settled", result="confirmed", reason=None, verified=True, fallback=self.without_backup()
         )
         self.drop_backups()
+        self.clear_rollback_state()
         self.say(f"confirmed {release}")
         return EXIT_OK
 
@@ -850,6 +1129,234 @@ class Host:
         except OSError as err:
             self.say(f"old backups were not removed: {err}")
 
+    def supports_legacy_rollback_cli(self, release):
+        if not release or not RELEASE.fullmatch(release):
+            return False
+        cli = f"{self.releases}/{release}/{HOST_CLI}"
+        if not os.path.isfile(cli):
+            return False
+        try:
+            done = self.as_user([cli, "host", "help"], timeout=30)
+        except HostError:
+            return False
+        return done.returncode == 0 and "prepare-legacy-rollback" in done.stdout
+
+    def db_has_limit_resume_state(self):
+        value = self.database_tool("db-has-limit-resume-state", "--home", self.desk_home)
+        if value not in ("0", "1"):
+            raise HostError("cannot inspect limit resume state")
+        return value == "1"
+
+    def db_check_legacy_running_state(self):
+        value = self.database_tool("db-check-legacy-running", "--home", self.desk_home)
+        if value not in ("none", "valid", "invalid"):
+            raise HostError("cannot inspect legacy running rollback state")
+        return value
+
+    def read_rollback_state(self):
+        if not os.path.lexists(self.rollback_state_file):
+            return None
+        try:
+            with open_regular(self.rollback_state_file) as fh:
+                state = json.loads(fh.read().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, HostError) as err:
+            raise HostError(f"legacy-rollback.json is unreadable: {err}") from err
+        if (
+            not isinstance(state, dict)
+            or state.get("schema") != SCHEMA
+            or not isinstance(state.get("sourceRelease"), str)
+            or not RELEASE.fullmatch(state["sourceRelease"])
+            or not isinstance(state.get("targetRelease"), str)
+            or not RELEASE.fullmatch(state["targetRelease"])
+            or (
+                "verifiedBeforeStart" in state
+                and not isinstance(state["verifiedBeforeStart"], bool)
+            )
+            or (
+                "alreadyLegacyActive" in state
+                and not isinstance(state["alreadyLegacyActive"], bool)
+            )
+        ):
+            raise HostError("legacy-rollback.json has unexpected fields")
+        return state
+
+    def write_rollback_state(self, state):
+        atomic_write(
+            self.rollback_state_file,
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
+        self.step_done()
+
+    def clear_rollback_state(self):
+        if remove_file(self.rollback_state_file):
+            fsync_path(self.deploy_dir)
+
+    def run_legacy_rollback_cli(self, helper_release, *extra_args):
+        cli = f"{self.releases}/{helper_release}/{HOST_CLI}"
+        return self.user_output(
+            [cli, "host", "prepare-legacy-rollback", "--home", self.desk_home, *extra_args, "--json"],
+            timeout=120,
+        )
+
+    def capture_restore_legacy_rollback_plan(self, source_release, fallback):
+        target_release = fallback["release"]
+        if self.supports_legacy_rollback_cli(target_release):
+            return None
+        backup_sha = fallback["backup"]["sha256"]
+        saved = self.read_rollback_state()
+        if (
+            saved
+            and saved["targetRelease"] == target_release
+            and saved.get("backupSha256") == backup_sha
+        ):
+            if saved.get("alreadyLegacyActive") is True:
+                return saved
+            if is_valid_rollback_plan(saved.get("plan")):
+                helper = saved["sourceRelease"]
+                if not self.supports_legacy_rollback_cli(helper):
+                    raise HostError(f"{helper} does not support prepare-legacy-rollback")
+                return saved
+        if not self.db_has_limit_resume_state():
+            return None
+        legacy_state = self.db_check_legacy_running_state()
+        if legacy_state == "valid":
+            state = {
+                "schema": SCHEMA,
+                "sourceRelease": source_release,
+                "targetRelease": target_release,
+                "backupSha256": backup_sha,
+                "alreadyLegacyActive": True,
+                "verifiedBeforeStart": True,
+            }
+            self.write_rollback_state(state)
+            return state
+        if legacy_state == "invalid":
+            raise HostError("active legacy rollback state is invalid")
+        if self.supports_legacy_rollback_cli(source_release):
+            helper = source_release
+        else:
+            raise HostError(
+                f"{source_release} lacks prepare-legacy-rollback while limit-resume state is present"
+            )
+        plan = json.loads(self.run_legacy_rollback_cli(helper, "--inspect"))
+        if not is_valid_rollback_plan(plan):
+            raise HostError("prepare-legacy-rollback --inspect returned an invalid plan")
+        state = {
+            "schema": SCHEMA,
+            "sourceRelease": helper,
+            "targetRelease": target_release,
+            "backupSha256": backup_sha,
+            "plan": plan,
+            "verifiedBeforeStart": False,
+        }
+        self.write_rollback_state(state)
+        return state
+
+    def prepare_legacy_rollback(self, source_release, target_release, saved_state=None):
+        if self.supports_legacy_rollback_cli(target_release):
+            self.clear_rollback_state()
+            return
+        if saved_state is not None:
+            if saved_state.get("alreadyLegacyActive") is True:
+                if self.db_check_legacy_running_state() != "valid":
+                    raise HostError("restored legacy rollback state is invalid")
+                return
+            helper = saved_state["sourceRelease"]
+            plan = saved_state["plan"]
+            if not self.supports_legacy_rollback_cli(helper) or not is_valid_rollback_plan(plan):
+                raise HostError("saved legacy rollback plan is not usable")
+            result = json.loads(
+                self.run_legacy_rollback_cli(
+                    helper, "--plan-json", json.dumps(plan, sort_keys=True)
+                )
+            )
+            if not isinstance(result, dict) or result.get("ok") is not True or result.get("verified") is not True:
+                raise HostError("prepare-legacy-rollback did not confirm verification")
+            self.step_done()
+            return
+        if not self.db_has_limit_resume_state():
+            return
+        legacy_state = self.db_check_legacy_running_state()
+        if legacy_state == "valid":
+            self.write_rollback_state({
+                "schema": SCHEMA,
+                "sourceRelease": source_release,
+                "targetRelease": target_release,
+                "alreadyLegacyActive": True,
+                "verifiedBeforeStart": True,
+            })
+            return
+        if legacy_state == "invalid":
+            raise HostError("active legacy rollback state is invalid")
+        if self.supports_legacy_rollback_cli(source_release):
+            helper = source_release
+        else:
+            saved = self.read_rollback_state()
+            if (
+                saved
+                and saved["targetRelease"] == target_release
+                and self.supports_legacy_rollback_cli(saved["sourceRelease"])
+            ):
+                helper = saved["sourceRelease"]
+            else:
+                raise HostError(
+                    f"{source_release} lacks prepare-legacy-rollback while limit-resume state is present"
+                )
+        self.write_rollback_state({
+            "schema": SCHEMA,
+            "sourceRelease": helper,
+            "targetRelease": target_release,
+            "verifiedBeforeStart": False,
+        })
+        result = json.loads(self.run_legacy_rollback_cli(helper))
+        if not isinstance(result, dict) or result.get("ok") is not True or result.get("verified") is not True:
+            raise HostError("prepare-legacy-rollback did not confirm verification")
+        self.step_done()
+
+    def verify_legacy_rollback_ready(self, target_release):
+        if self.supports_legacy_rollback_cli(target_release):
+            return
+        saved = self.read_rollback_state()
+        matching_saved = saved if (saved and saved["targetRelease"] == target_release) else None
+        if matching_saved and matching_saved.get("verifiedBeforeStart") is True:
+            if self.db_check_legacy_running_state() != "valid":
+                raise HostError("post-start legacy rollback state is invalid")
+            return
+        if matching_saved is None and not self.db_has_limit_resume_state():
+            return
+        candidates = []
+        if matching_saved:
+            candidates.append(matching_saved["sourceRelease"])
+        if self.record.get("kind") == "deploy" and self.record.get("target"):
+            candidates.append(self.record["target"])
+        selected = self.selected()
+        if selected and selected != target_release:
+            candidates.append(selected)
+        helper = next(
+            (candidate for candidate in candidates if self.supports_legacy_rollback_cli(candidate)),
+            None,
+        )
+        if helper is not None:
+            result = json.loads(self.run_legacy_rollback_cli(helper, "--verify-only"))
+            if not isinstance(result, dict) or result.get("ok") is not True or result.get("verified") is not True:
+                raise HostError("prepare-legacy-rollback --verify-only did not confirm verification")
+            next_state = (
+                dict(matching_saved)
+                if matching_saved
+                else {
+                    "schema": SCHEMA,
+                    "sourceRelease": helper,
+                    "targetRelease": target_release,
+                }
+            )
+            next_state["verifiedBeforeStart"] = True
+            self.write_rollback_state(next_state)
+            return
+        if matching_saved is not None:
+            raise HostError("legacy rollback helper release is unavailable for verification")
+        raise HostError("limit-resume state requires a legacy rollback helper for verification")
+
     def attempt_failed(self):
         self.hold()
         if not self.stop_server():
@@ -867,6 +1374,13 @@ class Host:
             return self.halt("migration_present")
         if not self.database_matches():
             return self.halt("db_changed")
+        try:
+            self.prepare_legacy_rollback(self.record["target"], fallback["release"])
+        except (HostError, ValueError, OSError) as err:
+            self.say(f"legacy rollback: {err}")
+            return self.halt("return_failed")
+        if not self.database_matches():
+            return self.halt("db_changed")
         self.write_record(phase="returning", reason="not_confirmed", fallback=self.without_backup())
         return self.finish_return()
 
@@ -880,6 +1394,13 @@ class Host:
     def finish_return(self):
         release = self.record["fallback"]["release"]
         if not os.path.isfile(f"{self.releases}/{release}/{SERVER}"):
+            return self.halt("return_failed")
+        try:
+            self.verify_legacy_rollback_ready(release)
+        except (HostError, ValueError, OSError) as err:
+            self.say(f"legacy rollback verify: {err}")
+            self.hold()
+            self.stop_server()
             return self.halt("return_failed")
         self.select(release)
         if self.from_halted():
@@ -895,6 +1416,7 @@ class Host:
                 return self.halt("return_failed")
         self.write_record(phase="settled", result="rolled_back", verified=verified)
         self.drop_backups()
+        self.clear_rollback_state()
         self.say(f"returned to {release} (verified={verified})")
         return EXIT_RETURNED if self.record["kind"] == "deploy" else EXIT_OK
 
@@ -924,7 +1446,13 @@ class Host:
         except Refused as err:
             self.say(str(err))
             return self.cancel(err.code)
+        restore_plan_state = None
         if restore_db:
+            try:
+                restore_plan_state = self.capture_restore_legacy_rollback_plan(selected, fallback)
+            except (HostError, ValueError, OSError) as err:
+                self.say(f"legacy rollback: {err}")
+                return self.halt("return_failed")
             try:
                 self.restore_database(fallback)
             except (HostError, OSError) as err:
@@ -933,6 +1461,14 @@ class Host:
         if not self.database_matches():
             reason = "restore_mismatch" if restore_db else "db_changed"
             return self.cancel(reason, reason)
+        try:
+            self.prepare_legacy_rollback(selected, fallback["release"], restore_plan_state)
+        except (HostError, ValueError, OSError) as err:
+            self.say(f"legacy rollback: {err}")
+            return self.halt("return_failed")
+        if not self.database_matches():
+            reason = "restore_mismatch" if restore_db else "db_changed"
+            return self.halt(reason)
         self.write_record(phase="returning", reason=None, fallback=self.without_backup())
         return self.finish_return()
 
@@ -1245,6 +1781,8 @@ def parse_args(argv):
     packer.add_argument("--target", default="")
     packer.add_argument("--bundle", default="")
     commands.add_parser("db-fingerprint").add_argument("--db", required=True)
+    commands.add_parser("db-has-limit-resume-state").add_argument("--home", required=True)
+    commands.add_parser("db-check-legacy-running").add_argument("--home", required=True)
     backup = commands.add_parser("db-backup")
     backup.add_argument("--db", required=True)
     backup.add_argument("--to", required=True)
@@ -1256,6 +1794,12 @@ def run(args):
         return pack(args)
     if args.command == "db-fingerprint":
         print(fingerprint(args.db))
+        return EXIT_OK
+    if args.command == "db-has-limit-resume-state":
+        print("1" if has_limit_resume_state(args.home) else "0")
+        return EXIT_OK
+    if args.command == "db-check-legacy-running":
+        print(check_legacy_running_state(args.home))
         return EXIT_OK
     if args.command == "db-backup":
         back_up(args.db, args.to)

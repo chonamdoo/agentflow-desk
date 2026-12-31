@@ -2313,7 +2313,10 @@ pub struct ProviderShadowParams<'a> {
 }
 
 pub fn seed_provider_policy_logged(db: &DeskDb, data_dir: &Path, site: &str) -> Option<Value> {
-    log_provider_policy_seed(site, db.ensure_initial_provider_policy_seeded(data_dir))
+    log_provider_policy_seed(
+        site,
+        db.seed_initial_provider_policy_for_server(data_dir, true),
+    )
 }
 
 pub fn log_provider_policy_seed(

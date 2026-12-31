@@ -14,8 +14,8 @@ use crate::read::{
 };
 use crate::settings::{is_provider_disabled, try_read_persisted_settings_json};
 use crate::write::{
-    append_event_on_conn, new_uuid, now_iso, persist_settings_on_conn, set_policy_flag_on_tx,
-    sha256_lower_hex, with_write_tx,
+    append_event_on_conn, new_uuid, now_iso, persist_guarded_settings_on_conn,
+    set_policy_flag_on_tx, sha256_lower_hex, with_write_tx,
 };
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::write_sessions::{NEXT_ITEM_POSITION_SQL, record_delivered_input};
@@ -1322,7 +1322,7 @@ impl DeskDb {
                     "approvedHash": next_setting.approved_hash,
                     "approvedAt": next_setting.approved_at,
                 });
-                persist_settings_on_conn(tx, data_dir, &settings)?;
+                persist_guarded_settings_on_conn(tx, data_dir, &mut settings, false)?;
                 let interrupted =
                     if !next_setting.enabled || prev.approved_hash != next_setting.approved_hash {
                         record_stop_for_project_on_conn(

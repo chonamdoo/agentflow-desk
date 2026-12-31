@@ -177,6 +177,7 @@ pub struct Batch2State {
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub composition_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
+    pub limit_resume_policy_lock: Mutex<Option<Arc<tokio::sync::Mutex<()>>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     pending_expired_devices: Mutex<std::collections::HashSet<String>>,
@@ -702,6 +703,19 @@ impl Batch2State {
 
     pub fn power_gate(&self) -> Option<Arc<crate::power_gate::PowerGate>> {
         self.power_gate.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn set_limit_resume_policy_lock(&self, lock: Option<Arc<tokio::sync::Mutex<()>>>) {
+        if let Ok(mut guard) = self.limit_resume_policy_lock.lock() {
+            *guard = lock;
+        }
+    }
+
+    pub fn limit_resume_policy_lock(&self) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.limit_resume_policy_lock
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     #[cfg(any(test, feature = "test-support"))]

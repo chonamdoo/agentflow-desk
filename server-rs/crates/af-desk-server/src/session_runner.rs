@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use af_desk_db::limit_resume::{
-    LimitFailure, LimitResumeAccount, LimitResumeTarget, USAGE_LIMIT_CODE,
+    LimitFailureAction, LimitFailurePlan, LimitResumeAccount, LimitResumeTarget, USAGE_LIMIT_CODE,
 };
 use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_sessions::{
-    EverydayLens, FailSessionTurnParams, SessionModeKind, TurnOrigin,
+    EverydayLens, FailSessionTurnWithLimitPlanParams, SessionModeKind, TurnOrigin,
 };
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
@@ -7484,17 +7484,27 @@ async fn fail_turn_and_notify_extra(
         ..
     } = extra;
     if let Err(err) = run_db(db, move |d| {
-        let failed = d.fail_session_turn_with_params(FailSessionTurnParams {
+        let limit = match limit_resume {
+            Some(pending) => {
+                let mut plan = pending.into_plan(d);
+                if plan.resets_at.is_none() {
+                    plan.resets_at = limit_reset;
+                }
+                plan
+            }
+            None => LimitFailurePlan {
+                resets_at: limit_reset,
+                action: LimitFailureAction::None,
+            },
+        };
+        let failed = d.fail_session_turn_with_limit_plan(FailSessionTurnWithLimitPlanParams {
             session_id: &sid,
             thread_id: &tid,
             turn_id: &trid,
             error_code: &code_owned,
             error_message: &msg_owned,
             file_evidence,
-            limit: LimitFailure {
-                resets_at: limit_reset,
-                resume: limit_resume.map(PendingLimitResume::into_request),
-            },
+            limit,
         })?;
         if failed["ok"] == true
             && let Some(payload) = limit_payload
@@ -12865,9 +12875,19 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !selection_pinned
-            && crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false)
-        {
+        let can_auto_retry = if selection_pinned {
+            false
+        } else {
+            let dd = data_dir.clone();
+            run_db(&db, move |d| {
+                Ok(crate::session_extensions::transient_auto_retry_enabled(
+                    d, &dd,
+                ))
+            })
+            .await
+            .unwrap_or(false)
+        };
+        if can_auto_retry {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -12888,7 +12908,15 @@ pub fn spawn_session_turn_with_provenance(
                     maybe_outcome = None;
                     break;
                 }
-                if !crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false) {
+                let dd_retry = data_dir.clone();
+                let still_enabled = run_db(&db, move |d| {
+                    Ok(crate::session_extensions::transient_auto_retry_enabled(
+                        d, &dd_retry,
+                    ))
+                })
+                .await
+                .unwrap_or(false);
+                if !still_enabled {
                     break;
                 }
                 if has_one_shot_quotes {
@@ -14111,9 +14139,18 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         drop(_write_lease);
+        let limit_policy_guard = if outcome
+            .as_ref()
+            .is_err_and(|err| err.code == USAGE_LIMIT_CODE)
+        {
+            Some(state.env.limit_resume_policy_lock.lock().await)
+        } else {
+            None
+        };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            drop(limit_policy_guard);
             reseed_guard.revert_now().await;
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
@@ -14784,6 +14821,7 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 }
+                drop(limit_policy_guard);
                 if has_limit_resume {
                     state.limit_resume_notify.notify_one();
                 }

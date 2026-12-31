@@ -6,7 +6,7 @@ use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
 use crate::settings::{
-    AF_ATTACH_SAFE_INTEGER_MAX, BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS,
+    AF_ATTACH_SAFE_INTEGER_MAX, BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS, LimitResumeMode,
     PROVIDERS_OPT_IN_BOOL_KEYS, RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS, SESSIONS_BOOL_KEYS,
     SETTINGS_SCHEMA_VERSION, TokenSaverLevel, is_valid_http_endpoint_host,
     is_valid_response_style_preset, normalize_autonomy_level, normalize_theme_mode,
@@ -1091,6 +1091,13 @@ fn validate_settings_contract_inner(
                 return Err(invalid_patch(format!("sessions.{field} must be a boolean")));
             }
         }
+        if let Some(mode) = obj.get("limitResumeMode")
+            && mode.as_str().and_then(LimitResumeMode::parse).is_none()
+        {
+            return Err(invalid_patch(
+                "sessions.limitResumeMode must be manual, notify, or auto_resume",
+            ));
+        }
     }
     if let Some(bots) = root.get("bots") {
         let obj = require_object(bots, "bots")?;
@@ -1912,13 +1919,27 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
     }
     if let Some(sess) = root.get_mut("sessions") {
         if let Some(obj) = sess.as_object_mut() {
+            if obj.get("autoRetry").is_some_and(|v| !v.is_boolean()) {
+                obj.insert("autoRetry".to_string(), Value::Bool(false));
+            }
             for field in SESSIONS_BOOL_KEYS {
-                if obj.get(*field).is_some_and(|v| !v.is_boolean()) {
+                if *field != "autoRetry" && obj.get(*field).is_some_and(|v| !v.is_boolean()) {
                     obj.remove(*field);
                 }
             }
+            if let Some(mode) = obj.get("limitResumeMode")
+                && mode.as_str().and_then(LimitResumeMode::parse).is_none()
+            {
+                obj.insert(
+                    "limitResumeMode".to_string(),
+                    Value::String(LimitResumeMode::Manual.as_str().to_string()),
+                );
+            }
         } else {
-            root.remove("sessions");
+            *sess = json!({
+                "autoRetry": false,
+                "limitResumeMode": LimitResumeMode::Manual.as_str()
+            });
         }
     }
     if let Some(bots) = root.get_mut("bots") {

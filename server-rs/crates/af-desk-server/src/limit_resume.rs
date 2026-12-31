@@ -1,10 +1,16 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::limit_resume::{LimitResumeCheck, LimitResumeReason, LimitResumeReservation};
-use af_desk_db::{DbError, DeskDb, read_sessions_settings};
+use af_desk_db::limit_resume::{
+    AppendLimitResumeTurnInput, LimitNotificationCompletion, LimitNotificationReservation,
+    LimitPolicyAccess, LimitResumeCheck, LimitResumeMode, LimitResumeReason,
+    LimitResumeReservation,
+};
+use af_desk_db::settings::EffectiveSessionsLimitPolicy;
+use af_desk_db::{DbError, DeskDb};
+use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use chrono::Utc;
 use tokio::sync::watch;
@@ -50,6 +56,11 @@ enum WorkPlace {
     Stopped,
     Full,
     Admitted(WorkSessionSlot),
+}
+
+enum NextDueItem {
+    Resume(Box<LimitResumeReservation>),
+    Notification(Box<LimitNotificationReservation>),
 }
 
 pub struct Pause {
@@ -99,33 +110,62 @@ impl LimitResumeQueue {
             .values()
             .map(|retry_at| retry_at.duration_since(now))
             .fold(MAX_WAIT, Duration::min);
-        let Ok(Some(reservation)) =
-            run_db(&runtime.db, move |db| db.next_limit_resume_except(&skipped)).await
+        let Ok(next_item) = run_db(&runtime.db, move |db| {
+            let next_res = db.next_limit_resume_except(&skipped)?;
+            let next_notif = db.next_limit_notification_except(&[])?;
+            Ok(match (next_res, next_notif) {
+                (Some(res), Some(notif)) => {
+                    if notif.notify_at <= res.resume_at {
+                        Some(NextDueItem::Notification(Box::new(notif)))
+                    } else {
+                        Some(NextDueItem::Resume(Box::new(res)))
+                    }
+                }
+                (Some(res), None) => Some(NextDueItem::Resume(Box::new(res))),
+                (None, Some(notif)) => Some(NextDueItem::Notification(Box::new(notif))),
+                (None, None) => None,
+            })
+        })
+        .await
         else {
             return Pause::at_most(until_retry);
         };
-        let remaining = reservation
-            .resume_at
+        let Some(item) = next_item else {
+            return Pause::at_most(until_retry);
+        };
+        let due_at = match &item {
+            NextDueItem::Resume(reservation) => reservation.resume_at,
+            NextDueItem::Notification(notification) => notification.notify_at,
+        };
+        let remaining = due_at
             .signed_duration_since(Utc::now())
             .to_std()
             .unwrap_or(Duration::ZERO);
         if !remaining.is_zero() {
             return Pause::at_most(remaining.min(until_retry));
         }
-        match resume(runtime, &reservation).await {
-            Attempt::Started => Pause {
-                wait: gap_or(runtime, START_GAP),
-                ends_on_notify: false,
-            },
-            Attempt::Settled => Pause::at_most(Duration::ZERO),
-            Attempt::Held => Pause::at_most(MAX_WAIT),
-            Attempt::Full => {
-                self.waiting_for_slot.insert(
-                    (reservation.session_id, reservation.failed_turn_id),
-                    Instant::now() + gap_or(runtime, MAX_WAIT),
-                );
-                Pause::at_most(Duration::ZERO)
+        match item {
+            NextDueItem::Notification(notification) => {
+                match deliver_notification(runtime, &notification).await {
+                    Attempt::Settled | Attempt::Started => Pause::at_most(Duration::ZERO),
+                    Attempt::Held | Attempt::Full => Pause::at_most(MAX_WAIT),
+                }
             }
+            NextDueItem::Resume(reservation) => match resume(runtime, &reservation).await {
+                Attempt::Started => Pause {
+                    wait: gap_or(runtime, START_GAP),
+                    ends_on_notify: false,
+                },
+                Attempt::Settled => Pause::at_most(Duration::ZERO),
+                Attempt::Held => Pause::at_most(MAX_WAIT),
+                Attempt::Full => {
+                    self.waiting_for_slot.insert(
+                        (reservation.session_id, reservation.failed_turn_id),
+                        Instant::now() + gap_or(runtime, MAX_WAIT),
+                    );
+                    Pause::at_most(Duration::ZERO)
+                }
+            },
         }
     }
 }
@@ -156,29 +196,125 @@ async fn find_work_place(
     )
 }
 
+async fn deliver_notification(
+    runtime: &LimitResumeRuntime,
+    notification: &LimitNotificationReservation,
+) -> Attempt {
+    let policy_guard = runtime.state.env.limit_resume_policy_lock.lock().await;
+    let session_lock = runtime.state.session_lock(&notification.session_id);
+    let session_guard = session_lock.lock().await;
+    if runtime.state.current_host_mode() != HostMode::Normal {
+        drop(session_guard);
+        drop(policy_guard);
+        return Attempt::Held;
+    }
+    let sid = notification.session_id.clone();
+    let tid = notification.failed_turn_id.clone();
+    let data_dir = runtime.data_dir.clone();
+    let completion = run_db(&runtime.db, move |db| {
+        let access = crate::session_extensions::limit_policy_access(db, &data_dir);
+        db.complete_limit_notification(&sid, &tid, Utc::now(), access, next_turn_account)
+    })
+    .await;
+    let attempt = match completion {
+        Ok(LimitNotificationCompletion::Notified { .. }) => {
+            drop(session_guard);
+            drop(policy_guard);
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return Attempt::Settled;
+        }
+        Ok(LimitNotificationCompletion::AlreadyNotified { .. }) => Attempt::Settled,
+        Ok(LimitNotificationCompletion::Refused(reason)) => {
+            let sid_c = notification.session_id.clone();
+            let tid_c = notification.failed_turn_id.clone();
+            let closed = run_db(&runtime.db, move |db| {
+                db.close_limit_notification(&sid_c, &tid_c, reason)
+            })
+            .await;
+            drop(session_guard);
+            drop(policy_guard);
+            if closed.is_err() {
+                return Attempt::Held;
+            }
+            sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+            return Attempt::Settled;
+        }
+        Ok(LimitNotificationCompletion::Gone) => {
+            let sid_d = notification.session_id.clone();
+            let tid_d = notification.failed_turn_id.clone();
+            let discarded = run_db(&runtime.db, move |db| {
+                db.discard_limit_notification(&sid_d, &tid_d)
+            })
+            .await;
+            if discarded.is_ok() {
+                Attempt::Settled
+            } else {
+                Attempt::Held
+            }
+        }
+        Ok(LimitNotificationCompletion::Held) | Err(_) => Attempt::Held,
+    };
+    drop(session_guard);
+    drop(policy_guard);
+    attempt
+}
+
 async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservation) -> Attempt {
+    let policy_guard = runtime.state.env.limit_resume_policy_lock.lock().await;
     let session_lock = runtime.state.session_lock(&reservation.session_id);
-    let _guard = session_lock.lock().await;
+    let session_guard = session_lock.lock().await;
     let (sid, tid) = (
         reservation.session_id.clone(),
         reservation.failed_turn_id.clone(),
     );
+    let data_dir = runtime.data_dir.clone();
     let check = run_db(&runtime.db, move |db| {
-        db.check_limit_resume(&sid, &tid, Utc::now(), next_turn_account)
+        let mode = match crate::session_extensions::effective_sessions_limit_policy(db, &data_dir) {
+            EffectiveSessionsLimitPolicy::Active {
+                limit_resume_mode, ..
+            } => crate::session_extensions::to_db_limit_resume_mode(limit_resume_mode),
+            EffectiveSessionsLimitPolicy::Withheld(_) => return Ok(None),
+        };
+        let checked =
+            db.check_limit_resume_for_mode(&sid, &tid, Utc::now(), mode, next_turn_account)?;
+        Ok(Some((mode, checked)))
     })
     .await;
-    let session = match check {
-        Ok(LimitResumeCheck::Ready(session)) => session,
-        Ok(LimitResumeCheck::Refused(reason)) => return close(runtime, reservation, reason).await,
-        Ok(LimitResumeCheck::Gone) => return discard(runtime, reservation).await,
-        Err(_) => return Attempt::Held,
+    let (db_mode, session) = match check {
+        Ok(Some((mode, LimitResumeCheck::Ready(session)))) => (mode, session),
+        Ok(Some((_, LimitResumeCheck::Refused(reason)))) => {
+            let res = close(runtime, reservation, reason).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
+        Ok(Some((_, LimitResumeCheck::Gone))) => {
+            let res = discard(runtime, reservation).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
+        Ok(None) | Err(_) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
     };
     let provenance =
         TurnProvenance::decode(&reservation.provenance).unwrap_or_else(TurnProvenance::narrowest);
-    let (provider, pm_enabled) = match authorize(runtime, reservation, provenance).await {
+    let (provider, pm_enabled) = match authorize(runtime, reservation, db_mode, provenance).await {
         Ok(Ok(authorized)) => authorized,
-        Ok(Err(ResumeDenial::HostHeld)) | Err(_) => return Attempt::Held,
-        Ok(Err(ResumeDenial::Refused(reason))) => return close(runtime, reservation, reason).await,
+        Ok(Err(ResumeDenial::HostHeld)) | Err(_) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
+        Ok(Err(ResumeDenial::Refused(reason))) => {
+            let res = close(runtime, reservation, reason).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
     };
     let is_updating = !session.is_af_bound()
         && runtime
@@ -194,13 +330,31 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
         Ok(WorkPlace::Chat) => None,
         Ok(WorkPlace::Admitted(slot)) => Some(slot),
         Ok(WorkPlace::Stopped) => {
-            return close(runtime, reservation, LimitResumeReason::Stopped).await;
+            let res = close(runtime, reservation, LimitResumeReason::Stopped).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
         }
-        Ok(WorkPlace::Full) => return Attempt::Full,
-        Err(_) => return Attempt::Held,
+        Ok(WorkPlace::Full) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Full;
+        }
+        Err(_) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
     };
     let admitted = run_db(&runtime.db, move |db| {
-        let turn = db.append_limit_resume_turn(&sid, &tid, RESUME_PROMPT)?;
+        let turn = db.append_limit_resume_turn_with_access(AppendLimitResumeTurnInput {
+            session_id: &sid,
+            failed_turn_id: &tid,
+            prompt: RESUME_PROMPT,
+            now: Utc::now(),
+            policy: LimitPolicyAccess::Mode(db_mode),
+            account_of: next_turn_account,
+        })?;
         let thread_id = turn["threadId"].as_str().unwrap_or(&sid).to_string();
         let turn_id = turn["turnId"].as_str().unwrap_or_default().to_string();
         if is_updating {
@@ -223,21 +377,46 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
     let (session, thread_id, turn_id) = match admitted {
         Ok(Some(admitted)) => admitted,
         Ok(None) => {
+            drop(session_guard);
+            drop(policy_guard);
             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
             return Attempt::Settled;
         }
         Err(DbError::Conflict {
             code: "limit_resume_gone",
             ..
-        }) => return Attempt::Settled,
+        }) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Settled;
+        }
+        Err(DbError::Conflict {
+            code: "limit_resume_policy_unavailable",
+            ..
+        }) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
         Err(
             DbError::Conflict { .. }
             | DbError::NotFound { .. }
             | DbError::InvalidInput { .. }
             | DbError::Forbidden { .. },
-        ) => return close(runtime, reservation, LimitResumeReason::PolicyDenied).await,
-        Err(_) => return Attempt::Held,
+        ) => {
+            let res = close(runtime, reservation, LimitResumeReason::PolicyDenied).await;
+            drop(session_guard);
+            drop(policy_guard);
+            return res;
+        }
+        Err(_) => {
+            drop(session_guard);
+            drop(policy_guard);
+            return Attempt::Held;
+        }
     };
+    drop(session_guard);
+    drop(policy_guard);
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     spawn_session_turn_with_provenance(
         SpawnTurnParams {
@@ -306,91 +485,133 @@ impl From<PolicyDenyReason> for ResumeDenial {
     }
 }
 
+pub enum LimitResumePolicyCheckError {
+    SettingsUnreadable,
+    HeadroomConfirmed,
+    PolicyDenied(PolicyDenyReason),
+    Db(DbError),
+}
+
+pub fn authorize_session_for_limit_resume_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    host_mode: HostMode,
+    session_id: &str,
+    reserved_epoch: Option<i64>,
+    provenance: TurnProvenance,
+) -> Result<String, LimitResumePolicyCheckError> {
+    let session = db
+        .get_session(session_id)
+        .map_err(LimitResumePolicyCheckError::Db)?;
+    if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
+        return Err(LimitResumePolicyCheckError::HeadroomConfirmed);
+    }
+    let settings = db
+        .provider_settings_for_limit_resume_check(data_dir)
+        .map_err(|_| LimitResumePolicyCheckError::SettingsUnreadable)?;
+    let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
+    let autonomy = crate::policy_shadow::build_session_autonomy_input(
+        db,
+        &settings,
+        &session,
+        &raw,
+        session.model.as_deref(),
+        Some(provenance),
+    );
+    let write_targets =
+        crate::policy_shadow::resolve_session_write_targets_on_db(db, &session, &autonomy);
+    let (is_estop, _, epoch) = db
+        .get_estop_state()
+        .map_err(LimitResumePolicyCheckError::Db)?;
+    let (scope_paused, project_paused) =
+        crate::policy_shadow::resolve_unattended_automation_retry_stop_flags_with_settings(
+            db, &settings, &session, provenance,
+        );
+    let requested_account = crate::policy_shadow::precheck_account(
+        db,
+        &session.provider,
+        session.account_id.as_deref(),
+    );
+    let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
+        db,
+        &session.provider,
+        requested_account,
+    )
+    .map_err(LimitResumePolicyCheckError::Db)?;
+    let epoch_moved =
+        reserved_epoch.is_some_and(|reserved| !session.is_af_bound() && epoch != reserved);
+    let enforced = crate::policy_shadow::enforce_provider_policy_from_settings(
+        &settings,
+        crate::policy_shadow::ProviderPolicyStopParams {
+            stop: StopInput {
+                host_mode,
+                estop: is_estop || epoch_moved,
+                scope_paused,
+                project_paused,
+            },
+            data_dir,
+            provider_contract: crate::policy_shadow::provider_contract_input_on_db(
+                db,
+                &session.provider,
+                session.account_id.as_deref(),
+            ),
+            requested_provider: &session.provider,
+            requested_model: session.model.as_deref(),
+            requested_account,
+            account_ready,
+            backup_accounts: Vec::new(),
+            write_targets,
+            autonomy,
+        },
+    )
+    .map_err(LimitResumePolicyCheckError::PolicyDenied)?;
+    if enforced.resolved_model.provider.is_empty() {
+        return Err(LimitResumePolicyCheckError::PolicyDenied(
+            PolicyDenyReason::ProviderDisabled,
+        ));
+    }
+    Ok(enforced.resolved_model.provider)
+}
+
 async fn authorize(
     runtime: &LimitResumeRuntime,
     reservation: &LimitResumeReservation,
+    db_mode: LimitResumeMode,
     provenance: TurnProvenance,
 ) -> Result<Result<(String, bool), ResumeDenial>, DbError> {
     let host_mode = runtime.state.current_host_mode();
     let data_dir = runtime.data_dir.clone();
     let session_id = reservation.session_id.clone();
     let reserved_epoch = reservation.estop_epoch;
+    let single_exec_grant = reservation.single_exec_grant;
     run_db(&runtime.db, move |db| {
-        if !crate::session_extensions::auto_retry_setting(&data_dir)? {
-            return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
-        }
-        let session = db.get_session(&session_id)?;
-        if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
-            return Ok(Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied)));
-        }
-        let Some(settings) =
-            crate::policy_shadow::seed_provider_policy_logged(db, &data_dir, "usage_limit_retry")
-        else {
-            return Ok(Err(ResumeDenial::HostHeld));
+        let mode_allowed = match db_mode {
+            LimitResumeMode::AutoResume => true,
+            LimitResumeMode::Notify => single_exec_grant,
+            LimitResumeMode::Manual => false,
         };
-        if !read_sessions_settings(&settings).auto_retry {
+        if !mode_allowed {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
         }
-        let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
-        let autonomy = crate::policy_shadow::build_session_autonomy_input(
+        match authorize_session_for_limit_resume_on_db(
             db,
-            &settings,
-            &session,
-            &raw,
-            session.model.as_deref(),
-            Some(provenance),
-        );
-        let write_targets =
-            crate::policy_shadow::resolve_session_write_targets_on_db(db, &session, &autonomy);
-        let (is_estop, _, epoch) = db.get_estop_state()?;
-        let (scope_paused, project_paused) =
-            crate::policy_shadow::resolve_unattended_automation_retry_stop_flags_with_settings(
-                db, &settings, &session, provenance,
-            );
-        let requested_account = crate::policy_shadow::precheck_account(
-            db,
-            &session.provider,
-            session.account_id.as_deref(),
-        );
-        let account_ready = crate::policy_shadow::is_requested_account_ready_on_db(
-            db,
-            &session.provider,
-            requested_account,
-        )?;
-        let enforced = crate::policy_shadow::enforce_provider_policy_from_settings(
-            &settings,
-            crate::policy_shadow::ProviderPolicyStopParams {
-                stop: StopInput {
-                    host_mode,
-                    estop: is_estop || (!session.is_af_bound() && epoch != reserved_epoch),
-                    scope_paused,
-                    project_paused,
-                },
-                data_dir: &data_dir,
-                provider_contract: crate::policy_shadow::provider_contract_input_on_db(
-                    db,
-                    &session.provider,
-                    session.account_id.as_deref(),
-                ),
-                requested_provider: &session.provider,
-                requested_model: session.model.as_deref(),
-                requested_account,
-                account_ready,
-                backup_accounts: Vec::new(),
-                write_targets,
-                autonomy,
-            },
-        );
-        Ok(match enforced {
-            Ok(enforced) if enforced.resolved_model.provider.is_empty() => {
-                Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied))
-            }
-            Ok(enforced) => Ok((
-                enforced.resolved_model.provider,
+            &data_dir,
+            host_mode,
+            &session_id,
+            Some(reserved_epoch),
+            provenance,
+        ) {
+            Ok(provider) => Ok(Ok((
+                provider,
                 crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir)),
-            )),
-            Err(reason) => Err(reason.into()),
-        })
+            ))),
+            Err(LimitResumePolicyCheckError::SettingsUnreadable) => Ok(Err(ResumeDenial::HostHeld)),
+            Err(LimitResumePolicyCheckError::HeadroomConfirmed) => {
+                Ok(Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied)))
+            }
+            Err(LimitResumePolicyCheckError::PolicyDenied(reason)) => Ok(Err(reason.into())),
+            Err(LimitResumePolicyCheckError::Db(err)) => Err(err),
+        }
     })
     .await
 }

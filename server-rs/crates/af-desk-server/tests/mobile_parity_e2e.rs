@@ -2318,3 +2318,251 @@ async fn mobile_push_quiet_hours_delivery_and_clear() {
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_restart_dedup() {
+    let h = TestHarness::start("limit-reset-push").await;
+    let (config, captured) = start_fake_push(h.root(), Arc::default()).await;
+    h.srv.set_mobile_push_config_override(Some(config.clone()));
+    let db = h.srv.state().db.clone().expect("db");
+    let proj_a_dir = h.root().join("proj-a");
+    let proj_b_dir = h.root().join("proj-b");
+    std::fs::create_dir_all(&proj_a_dir).expect("proj a dir");
+    std::fs::create_dir_all(&proj_b_dir).expect("proj b dir");
+    let proj_a = db
+        .create_project(&json!({ "name": "Alpha", "path": proj_a_dir.display().to_string() }))
+        .expect("proj a")
+        .0
+        .id;
+    let proj_b = db
+        .create_project(&json!({ "name": "Beta", "path": proj_b_dir.display().to_string() }))
+        .expect("proj b")
+        .0
+        .id;
+
+    let pair_scoped = |port: u16, device: &'static str, project_id: String| async move {
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "allowLoopback": true,
+                "scope": "mobile:standard",
+                "projectIds": [project_id]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mobile-pair: {issued}");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            Some(&json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device,
+                "deviceName": device,
+                "platform": "ios"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    };
+
+    let tok_a = pair_scoped(h.port(), "phone-alpha", proj_a.clone()).await;
+    let tok_b = pair_scoped(h.port(), "phone-beta", proj_b.clone()).await;
+    let tok_q = pair_scoped(h.port(), "phone-quiet", proj_a.clone()).await;
+
+    let now_utc = chrono::Utc::now();
+    let quiet_in = json!({
+        "enabled": true,
+        "start": (now_utc - chrono::Duration::hours(6)).format("%H:%M").to_string(),
+        "end": (now_utc + chrono::Duration::hours(6)).format("%H:%M").to_string(),
+        "timezone": "UTC",
+    });
+
+    for (bearer, token, quiet_hours) in [
+        (tok_a.as_str(), "tok-limit-alpha", None),
+        (tok_b.as_str(), "tok-limit-beta", None),
+        (tok_q.as_str(), "tok-limit-quiet", Some(&quiet_in)),
+    ] {
+        let mut payload = json!({ "platform": "apns", "token": token });
+        if let Some(qh) = quiet_hours {
+            payload["quietHours"] = qh.clone();
+        }
+        let (st, reg) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            Some(bearer),
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{token}: {reg}");
+    }
+
+    drop(db);
+    let first_id = assert_project_limit_reset(&h, &captured, &proj_a, &tok_q, None).await;
+    let next = h.restart().await;
+    next.srv.set_mobile_push_config_override(Some(config));
+    next.srv.notify_limit_resume_loop();
+    let inbox_reader = pair_scoped(next.port(), "phone-reader", proj_a.clone()).await;
+    let next_id =
+        assert_project_limit_reset(&next, &captured, &proj_a, &inbox_reader, Some(&first_id)).await;
+    assert_ne!(next_id, first_id);
+    next.stop().await;
+}
+
+async fn assert_project_limit_reset(
+    h: &TestHarness,
+    captured: &Pushes,
+    proj_a: &str,
+    inbox_token: &str,
+    previous: Option<&str>,
+) -> String {
+    let db = h.srv.state().db.clone().expect("db");
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj_a,
+                "role": "worker",
+                "provider": "claude",
+                "title": "Alpha Chat"
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("session");
+    let secret_body = "PRIVATE_CHAT_BODY_MUST_NOT_LEAK_4739";
+    let turn = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": secret_body }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("turn");
+    let thread_id = turn["threadId"].as_str().expect("threadId");
+    let turn_id = turn["turnId"].as_str().expect("turnId");
+    let accounts = db.list_provider_accounts().expect("accounts");
+    let login_in_use = db
+        .session_login_in_use(&session.id, &session.provider)
+        .expect("login");
+    let account =
+        af_desk_server::session_runner::next_turn_account(&session, &accounts, login_in_use)
+            .unwrap_or_default();
+    let due_at = chrono::Utc::now() - chrono::TimeDelta::minutes(1);
+    db.fail_session_turn_with_limit_plan(
+        af_desk_db::write_sessions::FailSessionTurnWithLimitPlanParams {
+            session_id: &session.id,
+            thread_id,
+            turn_id,
+            error_code: af_desk_db::limit_resume::USAGE_LIMIT_CODE,
+            error_message: "usage limit reached",
+            file_evidence: None,
+            limit: af_desk_db::limit_resume::LimitFailurePlan {
+                resets_at: Some(due_at.to_rfc3339()),
+                action: af_desk_db::limit_resume::LimitFailureAction::Notify(
+                    af_desk_db::limit_resume::LimitNotificationRequest {
+                        notify_at: Ok(due_at),
+                        target: af_desk_db::limit_resume::LimitResumeTarget::new(&session, account),
+                        provenance: "owner".to_string(),
+                        turn_wake: None,
+                    },
+                ),
+            },
+        },
+    )
+    .expect("fail turn");
+    h.srv.notify_limit_resume_loop();
+
+    let is_limit_reset = |payload: &Value| {
+        payload["deliveryId"]
+            .as_str()
+            .is_some_and(|id| id.contains("limit-reset:"))
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if captured
+            .lock()
+            .expect("cap")
+            .iter()
+            .filter(|(_, payload)| is_limit_reset(payload))
+            .count()
+            >= 2
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for limit-reset pushes: {:?}",
+            captured.lock().expect("cap")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let pushes = std::mem::take(&mut *captured.lock().expect("cap"));
+    assert!(
+        !pushes
+            .iter()
+            .any(|(path, _)| path == "/3/device/tok-limit-beta"),
+        "out-of-scope phone must not receive push: {pushes:?}"
+    );
+    assert!(
+        !pushes
+            .iter()
+            .any(|(_, payload)| payload.to_string().contains(secret_body)),
+        "push must not leak chat body: {pushes:?}"
+    );
+    let limit_pushes: Vec<&(String, Value)> = pushes
+        .iter()
+        .filter(|(_, payload)| is_limit_reset(payload))
+        .collect();
+    assert_eq!(limit_pushes.len(), 2, "{pushes:?}");
+    let expected_id = format!("limit-reset:{}:{turn_id}", session.id);
+    for (_, push) in &limit_pushes {
+        assert_eq!(
+            push["deliveryId"]
+                .as_str()
+                .and_then(|id| id.split_once(':'))
+                .map(|(_, id)| id),
+            Some(expected_id.as_str()),
+            "replayed an old notification: {push}"
+        );
+    }
+    let alpha_push = limit_pushes
+        .iter()
+        .find(|(path, _)| path == "/3/device/tok-limit-alpha")
+        .expect("in-scope alpha push");
+    assert_eq!(alpha_push.1["aps"]["sound"], "default", "{alpha_push:?}");
+    let quiet_push = limit_pushes
+        .iter()
+        .find(|(path, _)| path == "/3/device/tok-limit-quiet")
+        .expect("quiet-hours push");
+    assert!(
+        quiet_push.1["aps"].get("sound").is_none(),
+        "quiet-hours push must be silent: {quiet_push:?}"
+    );
+
+    let (st_inbox, inbox) = send_http(h.port(), "GET", "/api/inbox", Some(inbox_token), None).await;
+    assert_eq!(st_inbox, StatusCode::OK, "{inbox}");
+    let items = inbox.as_array().expect("inbox items");
+    for id in previous
+        .into_iter()
+        .chain(std::iter::once(expected_id.as_str()))
+    {
+        let matching: Vec<_> = items.iter().filter(|it| it["id"] == id).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one reset item for {id}: {inbox}"
+        );
+        assert!(matching[0]["body"].is_null());
+    }
+    expected_id
+}

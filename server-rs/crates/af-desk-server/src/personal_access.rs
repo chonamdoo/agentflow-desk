@@ -257,7 +257,7 @@ pub fn change_owner_settings(
         let Some(target) = af_desk_db::settings::parse_reply_style_patch(patch, is_owner)? else {
             let reply_style_available =
                 b2.personal.reply_style_state_locked(db) == State::Available;
-            return db.patch_settings_json_for_actor_with_reply_style(
+            return db.patch_settings_json_for_server_with_reply_style(
                 data_dir,
                 patch,
                 writer,
@@ -274,7 +274,8 @@ pub fn change_owner_settings(
                     b2.personal.release.mark_cleanup_due();
                 }
             }
-            let result = db.patch_settings_json_for_actor(data_dir, patch, writer);
+            let result =
+                db.patch_settings_json_for_server_with_reply_style(data_dir, patch, writer, false);
             match &result {
                 Ok(_) => b2.personal.release.clear_cleanup_due(),
                 Err(error) => {
@@ -315,12 +316,11 @@ pub fn change_owner_settings(
         if b2.personal.enabled.load(Ordering::Acquire) {
             match b2.personal.release.verify_live(db) {
                 Ok(SafetyAccessVerdict::Allowed) => {
-                    return af_desk_db::settings::try_read_settings_json_with_reply_style(
-                        data_dir, true,
-                    )
-                    .inspect_err(|_| {
-                        b2.personal.stop(db, None);
-                    });
+                    return db
+                        .try_read_settings_json_for_limit_resume(data_dir, true)
+                        .inspect_err(|_| {
+                            b2.personal.stop(db, None);
+                        });
                 }
                 Ok(SafetyAccessVerdict::Blocked(block)) => {
                     b2.personal
