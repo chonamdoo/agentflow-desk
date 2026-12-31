@@ -418,12 +418,18 @@ function TurnJumpRailInner({
     () => displayItems.slice(currentRange[0], currentRange[1]),
     [currentRange, displayItems],
   );
-  const activeGlobalIndex = useMemo(() => {
-    if (!bookmarkedOnly) return rawActiveIndex;
-    const targetId = jumpId ?? activeId;
-    if (!targetId) return -1;
-    return displayItems.findIndex((item) => item.id === targetId);
-  }, [activeId, bookmarkedOnly, displayItems, jumpId, rawActiveIndex]);
+  const { activeGlobalIndex, insertionIndex } = useMemo(() => {
+    if (!bookmarkedOnly)
+      return { activeGlobalIndex: rawActiveIndex, insertionIndex: rawActiveIndex };
+    const index = displayItems.findIndex(
+      (item) => (originalIndexById.get(item.id) ?? -1) >= rawActiveIndex,
+    );
+    return {
+      activeGlobalIndex:
+        index >= 0 && displayItems[index]?.id === items[rawActiveIndex]?.id ? index : -1,
+      insertionIndex: index < 0 ? displayItems.length : index,
+    };
+  }, [bookmarkedOnly, displayItems, items, originalIndexById, rawActiveIndex]);
 
   const geometry = useMemo(
     () =>
@@ -543,7 +549,7 @@ function TurnJumpRailInner({
   if (bookmarkedOnly && (hardHidden || bookmarkLocked)) {
     setBookmarkedOnly(false);
   }
-  if (filterHoveredOrFocused && (hardHidden || !bookmarkedOnly)) {
+  if (filterHoveredOrFocused && hardHidden) {
     setFilterHoveredOrFocused(false);
   }
 
@@ -873,9 +879,12 @@ function TurnJumpRailInner({
     const currentGlobal = exploreGlobalIndex >= 0 ? exploreGlobalIndex : activeGlobalIndex;
     let nextGlobal: number | null = null;
     if (event.key === "ArrowDown") {
-      nextGlobal = currentGlobal < 0 ? 0 : Math.min(displayItems.length - 1, currentGlobal + 1);
+      nextGlobal = Math.min(
+        displayItems.length - 1,
+        currentGlobal < 0 ? insertionIndex : currentGlobal + 1,
+      );
     } else if (event.key === "ArrowUp") {
-      nextGlobal = currentGlobal < 0 ? displayItems.length - 1 : Math.max(0, currentGlobal - 1);
+      nextGlobal = Math.max(0, (currentGlobal < 0 ? insertionIndex : currentGlobal) - 1);
     } else if (event.key === "Home") {
       nextGlobal = 0;
     } else if (event.key === "End") {
@@ -1045,13 +1054,9 @@ function TurnJumpRailInner({
               setRangeStack([]);
               setExploreState(null);
               const nextItems = next ? items.filter((item) => isBookmarked(item)) : items;
-              const targetId = jumpId ?? activeId;
-              const activeMatch = targetId
-                ? nextItems.find((item) => item.id === targetId)
-                : nextItems.at(-1);
-              const activeOrigIdx = activeMatch
-                ? (originalIndexById.get(activeMatch.id) ?? -1)
-                : -1;
+              const activeItem = items[rawActiveIndex];
+              const activeOrigIdx =
+                activeItem && nextItems.includes(activeItem) ? rawActiveIndex : -1;
               if (next) {
                 setLocalAnnouncement(
                   nextItems.length === 0
@@ -1147,7 +1152,7 @@ function TurnJumpRailInner({
                     !suppressedUntilInputRef.current &&
                     displayItems.length > 0
                   ) {
-                    const targetIdx = activeGlobalIndex >= 0 ? activeGlobalIndex : 0;
+                    const targetIdx = Math.min(displayItems.length - 1, insertionIndex);
                     const target = displayItems[targetIdx];
                     if (target) {
                       const localIdx = Math.max(
