@@ -409,7 +409,6 @@ internal fun ChatModelPickerContent(
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
     val matchedDefault = remember(
         choices,
-        visibleChoices,
         defaultModel,
         currentProvider,
         currentProviderKey,
@@ -440,7 +439,7 @@ internal fun ChatModelPickerContent(
                 }
             }
             else -> resolveScopedModelOption(
-                choices = visibleChoices,
+                choices = choices,
                 targetModel = defaultModel,
                 targetProvider = currentProvider,
                 targetAccountId = currentAccountId,

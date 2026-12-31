@@ -1448,6 +1448,20 @@ struct ComposerModelSheet: View {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var modelOptionAccountId: String? {
+        guard accountDirectory.hasLoaded, let currentProvider, let currentAccountId else {
+            return currentAccountId
+        }
+        let provider = providers.key(for: currentProvider)
+        let hostId = "host:\(provider)"
+        guard ComposerAccountDirectory.isExplicitLegacyDefaultAccountId(currentAccountId, provider: provider),
+              !accountDirectory.isRegisteredAccount(provider: provider, accountId: currentAccountId),
+              !accountDirectory.isRegisteredAccount(provider: provider, accountId: hostId) else {
+            return currentAccountId
+        }
+        return hostId
+    }
+
     private var isDirty: Bool {
         draftSelection != selection
     }
@@ -1967,7 +1981,7 @@ struct ComposerModelSheet: View {
                     option: model,
                     current: draftSelection,
                     currentProvider: currentProvider,
-                    currentAccountId: currentAccountId,
+                    currentAccountId: modelOptionAccountId,
                     currentModel: currentModel,
                     currentServiceTier: currentServiceTier,
                     models: models,
@@ -2047,7 +2061,7 @@ struct ComposerModelSheet: View {
         let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(
             selection: draftSelection,
             currentProvider: currentProvider,
-            currentAccountId: currentAccountId,
+            currentAccountId: modelOptionAccountId,
             currentModel: currentModel,
             currentServiceTier: currentServiceTier,
             models: models,
