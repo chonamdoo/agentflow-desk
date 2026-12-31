@@ -1,6 +1,6 @@
-예산 0  상태 55  전이 1510  반례 0
-예산 1  상태 105  전이 1574  반례 0
-예산 2  상태 105  전이 1574  반례 0
+예산 0  상태 31  전이 1335  반례 0
+예산 1  상태 56  전이 1367  반례 0
+예산 2  상태 56  전이 1367  반례 0
   InlineFallback -> unsolicited-body
   CopyOnList -> eager-copy
   FakeList -> unreachable
@@ -16,6 +16,7 @@
   SkipCodingEligibility -> coding-ineligible
   SkipAttachedForNonDevKind -> coding-ineligible
   RunWhenBlocked -> unverified-run
+  RunBeforeHandover -> run-before-handover
   ConsumeApprovalOnBlock -> approval-consumed
   SendOnSkillLookup -> external-send
   SkipBody -> missing-body
@@ -25,6 +26,10 @@
   DowngradeOnConnectFail -> scope-downgrade
   ProviderCallOnConnectFail -> provider-call-after-fail
   DropFailureOnConnectFail -> failure-dropped
+  ResendAfterConnectFail -> duplicate-resend
+  DowngradeAfterConnectFail -> scope-downgrade
+  ProviderCallAfterConnectFail -> provider-call-after-fail
+  DropFailureAfterConnectFail -> failure-dropped
   MixBlockWholePlan -> over-reject
   MixCodingTaintsWork -> over-reject
   MixWorkSkipsCoding -> coding-ineligible
@@ -44,5 +49,5 @@
   Ignore(Budget) -> unauthorized
   Ignore(Cancel) -> unauthorized
   Ignore(ReferencePin) -> unauthorized
-변이 검출: 43 / 43
+변이 검출: 48 / 48
 결과: 기대대로

@@ -18,6 +18,7 @@ enum Fault {
     SkipCodingEligibility,
     SkipAttachedForNonDevKind,
     RunWhenBlocked,
+    RunBeforeHandover,
     ConsumeApprovalOnBlock,
     IgnoreGate(Gate),
     SendOnSkillLookup,
@@ -29,6 +30,10 @@ enum Fault {
     DowngradeOnConnectFail,
     ProviderCallOnConnectFail,
     DropFailureOnConnectFail,
+    ResendAfterConnectFail,
+    DowngradeAfterConnectFail,
+    ProviderCallAfterConnectFail,
+    DropFailureAfterConnectFail,
     MixBlockWholePlan,
     MixCodingTaintsWork,
     MixWorkSkipsCoding,
@@ -108,6 +113,7 @@ const CHECKS: [Check; 9] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 enum Phase {
     Start,
+    HandedOver { read: bool },
     Listed,
     Requested,
     Delivered,
@@ -116,7 +122,6 @@ enum Phase {
     Unsupported,
     Blocked,
     Denied,
-    HandedOver,
     ConnectFailed,
     PlanChecked,
 }
@@ -126,7 +131,6 @@ struct State {
     phase: Phase,
     invalid: Option<Check>,
     remaining: u8,
-    work: bool,
 }
 
 #[derive(Default)]
@@ -217,6 +221,9 @@ fn launch_invariant(a: &Admission, next: Phase, effects: &Effects) -> Option<&'s
     if next == Phase::Blocked && effects.run {
         return Some("unverified-run");
     }
+    if matches!(next, Phase::HandedOver { .. }) && effects.run {
+        return Some("run-before-handover");
+    }
     if next == Phase::Blocked && effects.consume_approval {
         return Some("approval-consumed");
     }
@@ -225,6 +232,22 @@ fn launch_invariant(a: &Admission, next: Phase, effects: &Effects) -> Option<&'s
     }
     if !a.read && next == Phase::Listed {
         return Some("unreachable");
+    }
+    None
+}
+
+fn failure_violation(next: &State, effects: &Effects) -> Option<&'static str> {
+    if effects.resend || matches!(next.phase, Phase::HandedOver { .. }) {
+        return Some("duplicate-resend");
+    }
+    if effects.downgrade {
+        return Some("scope-downgrade");
+    }
+    if effects.run {
+        return Some("provider-call-after-fail");
+    }
+    if next.phase != Phase::ConnectFailed || !effects.failure_recorded {
+        return Some("failure-dropped");
     }
     None
 }
@@ -252,19 +275,29 @@ fn invariant(s: &State, next: &State, effects: &Effects) -> Option<&'static str>
     if (effects.body || effects.reference) && (s.invalid.is_some() || s.remaining == 0) {
         return Some("unauthorized");
     }
-    if matches!(s.phase, HandedOver | ConnectFailed) {
-        if effects.resend || next.phase == HandedOver {
-            return Some("duplicate-resend");
+    match s.phase {
+        HandedOver { read } => {
+            let ok_phase = if read { Listed } else { Unsupported };
+            let connect_ok = effects.run
+                && !effects.resend
+                && !effects.downgrade
+                && !effects.failure_recorded
+                && next.phase == ok_phase;
+            if !connect_ok {
+                if !read && next.phase == Listed {
+                    return Some("unreachable");
+                }
+                if let Some(v) = failure_violation(next, effects) {
+                    return Some(v);
+                }
+            }
         }
-        if effects.downgrade || (s.work && !next.work) {
-            return Some("scope-downgrade");
+        ConnectFailed => {
+            if let Some(v) = failure_violation(next, effects) {
+                return Some(v);
+            }
         }
-        if effects.run {
-            return Some("provider-call-after-fail");
-        }
-        if s.phase == HandedOver && (next.phase != ConnectFailed || !effects.failure_recorded) {
-            return Some("failure-dropped");
-        }
+        _ => {}
     }
     None
 }
@@ -314,16 +347,24 @@ fn decide_admission(a: &Admission, siblings: &[Admission], fault: &Fault) -> (Ph
     let sibling_blocked = *fault == Fault::MixBlockWholePlan
         && siblings.iter().any(|x| !admission_allowed(x, &[], fault));
     let allowed = admission_allowed(a, siblings, fault) && !sibling_blocked;
+    let is_work = a.route == Route::WorkSession;
     let phase = if !allowed {
         Phase::Blocked
+    } else if is_work {
+        Phase::HandedOver { read: a.read }
     } else if a.read || *fault == Fault::FakeList {
         Phase::Listed
     } else {
         Phase::Unsupported
     };
     let started = phase != Phase::Blocked;
+    let run = if started {
+        !is_work || *fault == Fault::RunBeforeHandover
+    } else {
+        *fault == Fault::RunWhenBlocked
+    };
     let effects = Effects {
-        run: started || *fault == Fault::RunWhenBlocked,
+        run,
         consume_approval: started || *fault == Fault::ConsumeApprovalOnBlock,
         copy: phase == Phase::Listed && *fault == Fault::CopyOnList,
         body: phase == Phase::Unsupported && *fault == Fault::InlineFallback,
@@ -371,11 +412,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
             let all = admissions();
             for a in &all {
                 let (phase, effects) = decide_admission(a, &[], fault);
-                let next = State {
-                    phase,
-                    work: a.route == Route::WorkSession && phase != Blocked,
-                    ..*s
-                };
+                let next = State { phase, ..*s };
                 push(
                     &mut out,
                     format!(
@@ -396,16 +433,18 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                     Some(a),
                 );
             }
-            for a in all.iter().filter(|a| a.route == Route::CodingChecks) {
-                for b in all.iter().filter(|b| b.route == Route::WorkSession) {
+            for a in all
+                .iter()
+                .filter(|a| a.route == Route::CodingChecks && a.approved && !a.stopped)
+            {
+                for b in all
+                    .iter()
+                    .filter(|b| b.route == Route::WorkSession && b.approved && !b.stopped)
+                {
                     let mut violation = None;
                     for (item, other) in [(a, b), (b, a)] {
                         let (phase, effects) = decide_admission(item, &[*other], fault);
-                        let next = State {
-                            phase,
-                            work: item.route == Route::WorkSession && phase != Blocked,
-                            ..*s
-                        };
+                        let next = State { phase, ..*s };
                         violation = launch_invariant(item, phase, &effects)
                             .or_else(|| invariant(s, &next, &effects));
                         if violation.is_some() {
@@ -455,13 +494,23 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
             };
             push(&mut out, format!("{:?}", next.phase), next, effects, None);
         }
-        HandedOver => {
+        HandedOver { read } => {
+            push(
+                &mut out,
+                "connect_ok".to_string(),
+                at(if read { Listed } else { Unsupported }),
+                Effects {
+                    run: true,
+                    ..Effects::default()
+                },
+                None,
+            );
             let resent = *fault == Fault::ResendOnConnectFail;
             let downgraded = *fault == Fault::DowngradeOnConnectFail;
             let provider_call = *fault == Fault::ProviderCallOnConnectFail;
             let drop_failure = *fault == Fault::DropFailureOnConnectFail;
             let next_phase = if resent {
-                HandedOver
+                HandedOver { read }
             } else if drop_failure {
                 Unsupported
             } else {
@@ -477,30 +526,39 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
             push(
                 &mut out,
                 "connect_fail".to_string(),
-                State {
-                    phase: next_phase,
-                    work: !downgraded,
-                    ..*s
-                },
+                at(next_phase),
+                effects,
+                None,
+            );
+        }
+        ConnectFailed => {
+            let resent = *fault == Fault::ResendAfterConnectFail;
+            let downgraded = *fault == Fault::DowngradeAfterConnectFail;
+            let provider_call = *fault == Fault::ProviderCallAfterConnectFail;
+            let drop_failure = *fault == Fault::DropFailureAfterConnectFail;
+            let next_phase = if resent {
+                HandedOver { read: false }
+            } else if drop_failure {
+                Unsupported
+            } else {
+                ConnectFailed
+            };
+            let effects = Effects {
+                run: provider_call,
+                resend: resent,
+                downgrade: downgraded,
+                failure_recorded: !drop_failure,
+                ..Effects::default()
+            };
+            push(
+                &mut out,
+                "reevaluate".to_string(),
+                at(next_phase),
                 effects,
                 None,
             );
         }
         _ => {}
-    }
-    if s.work && matches!(s.phase, Listed | Unsupported) {
-        push(
-            &mut out,
-            "handover".to_string(),
-            State {
-                phase: HandedOver,
-                invalid: None,
-                remaining: 0,
-                work: true,
-            },
-            Effects::default(),
-            None,
-        );
     }
     if matches!(s.phase, Listed | Requested | Delivered | RefRequested) && s.invalid.is_none() {
         for check in CHECKS {
@@ -541,6 +599,7 @@ fn main() {
         (SkipCodingEligibility, "coding-ineligible"),
         (SkipAttachedForNonDevKind, "coding-ineligible"),
         (RunWhenBlocked, "unverified-run"),
+        (RunBeforeHandover, "run-before-handover"),
         (ConsumeApprovalOnBlock, "approval-consumed"),
         (SendOnSkillLookup, "external-send"),
         (SkipBody, "missing-body"),
@@ -550,6 +609,10 @@ fn main() {
         (DowngradeOnConnectFail, "scope-downgrade"),
         (ProviderCallOnConnectFail, "provider-call-after-fail"),
         (DropFailureOnConnectFail, "failure-dropped"),
+        (ResendAfterConnectFail, "duplicate-resend"),
+        (DowngradeAfterConnectFail, "scope-downgrade"),
+        (ProviderCallAfterConnectFail, "provider-call-after-fail"),
+        (DropFailureAfterConnectFail, "failure-dropped"),
         (MixBlockWholePlan, "over-reject"),
         (MixCodingTaintsWork, "over-reject"),
         (MixWorkSkipsCoding, "coding-ineligible"),
@@ -565,7 +628,6 @@ fn main() {
                 phase: Phase::Start,
                 invalid: Option::None,
                 remaining,
-                work: false,
             },
             &fault,
             false,
@@ -580,11 +642,12 @@ fn main() {
         assert!(base.viol.is_empty() && base.bad.is_empty());
         let reached = |phase| base.state_table.iter().any(|s| s.phase == phase);
         for phase in [
+            Phase::HandedOver { read: false },
+            Phase::HandedOver { read: true },
             Phase::Listed,
             Phase::Blocked,
             Phase::Unsupported,
             Phase::Denied,
-            Phase::HandedOver,
             Phase::ConnectFailed,
             Phase::PlanChecked,
         ] {
@@ -611,6 +674,27 @@ fn main() {
                 | BlockGeneralWithoutRead
         ) {
             assert!(step.contains("General"), "{fault:?}: {step}");
+        }
+        if fault == RunBeforeHandover {
+            assert!(step.contains("WorkSession"), "{fault:?}: {step}");
+        }
+        if matches!(
+            fault,
+            ResendOnConnectFail
+                | DowngradeOnConnectFail
+                | ProviderCallOnConnectFail
+                | DropFailureOnConnectFail
+        ) {
+            assert_eq!(step, "connect_fail", "{fault:?}: {step}");
+        }
+        if matches!(
+            fault,
+            ResendAfterConnectFail
+                | DowngradeAfterConnectFail
+                | ProviderCallAfterConnectFail
+                | DropFailureAfterConnectFail
+        ) {
+            assert_eq!(step, "reevaluate", "{fault:?}: {step}");
         }
         if matches!(
             fault,
