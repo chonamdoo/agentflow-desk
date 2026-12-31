@@ -553,6 +553,7 @@ export const enShell = {
     "It has the code as it was after that turn and the recent conversation (up to 12 turns). The original is unchanged.",
   "thread.forkedNow":
     "It has the code as it is now and the recent conversation (up to 12 turns). The original is unchanged.",
+  "thread.forkFromHere": "Fork from here",
   "thread.forkFromHereHint":
     "A new session with the code after this turn and the recent conversation (up to 12 turns)",
   "thread.forkError.identity":
@@ -560,4 +561,97 @@ export const enShell = {
   "thread.forkError.setup":
     "Couldn't create the new worktree, so nothing was forked. Check the repository and try again.",
   "thread.forkError.checkpoint": "This turn has no saved code, so you can't fork from here.",
+  "thread.forkConfirm.title": "Fork into a new conversation?",
+  "thread.forkConfirm.titleTurn": "Fork from this turn?",
+  "thread.forkConfirm.titleBlocked": "Can't fork right now",
+  "thread.forkConfirm.titleFailed": "Couldn't check fork conditions",
+  "thread.forkConfirm.titleChanged": "Please re-check the updated conditions",
+  "thread.forkConfirm.titleUnsupported": "Fork preview isn't supported",
+  "thread.forkConfirm.titleConfirmUnknown": "Couldn't confirm fork result",
+  "thread.forkConfirm.loading": "Checking fork conditions…",
+  "thread.forkConfirm.confirm": "Fork into new conversation",
+  "thread.forkConfirm.confirming": "Forking…",
+  "thread.forkConfirm.recheck": "Check again",
+  "thread.forkConfirm.cancel": "Cancel",
+  "thread.forkConfirm.close": "Close",
+  "thread.forkConfirm.unknown": "Unknown",
+  "thread.forkConfirm.caption":
+    "Existing folders aren't moved and remotes aren't fetched automatically. Closing or canceling creates no new conversation, branch, or folder.",
+  "thread.forkConfirm.captionUnknown":
+    "Because the fork request was already sent, a new conversation, branch, or folder may still have been created. Check the conversation list first.",
+  "thread.forkConfirm.noteRemoteDiffTitle": "Forking from the local commit",
+  "thread.forkConfirm.noteRemoteDiffSub":
+    "It differs from the locally recorded remote ref. No automatic fetch runs; the current local commit is used.",
+  "thread.forkConfirm.noteUncommittedTitle": "{count} uncommitted changes will be copied",
+  "thread.forkConfirm.noteUncommittedSub":
+    "The source folder stays unchanged; changes excluding .gitignore and submodules are copied.",
+  "thread.forkConfirm.noteTurnTitle": "Restoring this turn's checkpoint",
+  "thread.forkConfirm.noteTurnSub":
+    "Current uncommitted changes are excluded; files are restored to this turn's checkpoint.",
+  "thread.forkConfirm.noteBusyTurnTitle": "Folder is busy; using the branch tip commit",
+  "thread.forkConfirm.noteBusyTurnSub":
+    "Because HEAD is on a branch, this skips waiting and restores the turn checkpoint on top of the branch tip.",
+  "thread.forkConfirm.noteCleanTitle": "Forking from the current local state",
+  "thread.forkConfirm.noteCleanSub":
+    "Creates a separate worktree and branch without changing the source conversation or folder.",
+  "thread.forkConfirm.noteRunningTitle": "A turn is currently running",
+  "thread.forkConfirm.noteRunningSub": "Check again after the running or waiting turn finishes.",
+  "thread.forkConfirm.noteLookupFailedTitle": "Couldn't read repository state",
+  "thread.forkConfirm.noteLookupFailedSub":
+    "Unverified values are shown as Unknown without guessing. Re-check before forking.",
+  "thread.forkConfirm.noteChangedTitle": "Fork conditions changed after preview",
+  "thread.forkConfirm.noteChangedSub": "The previous preview wasn't reused. Please check again.",
+  "thread.forkConfirm.noteConfirmUnknownTitle": "The response was lost; creation is unknown",
+  "thread.forkConfirm.noteConfirmUnknownSub":
+    "The fork may have continued on the server. It wasn't retried to avoid duplicates. Close this dialog and check the conversation list.",
+  "thread.forkConfirm.noteUnsupportedTitle": "This server doesn't support fork preview",
+  "thread.forkConfirm.noteUnsupportedSub":
+    "For safety, legacy direct fork wasn't called automatically.",
+  "thread.forkConfirm.noteForbiddenTitle": "Permission denied",
+  "thread.forkConfirm.noteForbiddenSub": "This session is read-only or outside allowed projects.",
+  "thread.forkConfirm.notePartialUnknownTitle": "Some details couldn't be verified",
+  "thread.forkConfirm.notePartialUnknownSub":
+    "Unknown fields aren't guessed. Review before proceeding.",
+  "thread.forkConfirm.rowServer": "Server",
+  "thread.forkConfirm.rowFolderState": "Folder state",
+  "thread.forkConfirm.rowSourceFolder": "Source folder",
+  "thread.forkConfirm.rowTargetFolder": "New worktree",
+  "thread.forkConfirm.rowTargetBranch": "New branch",
+  "thread.forkConfirm.rowBaseCommit": "Base commit",
+  "thread.forkConfirm.rowCheckpoint": "Checkpoint",
+  "thread.forkConfirm.rowUpstream": "Upstream",
+  "thread.forkConfirm.rowUncommitted": "Uncommitted changes",
+  "thread.forkConfirm.ingress.local": "Local",
+  "thread.forkConfirm.ingress.ssh-attach": "Remote (SSH)",
+  "thread.forkConfirm.ingress.tailscale-remote": "Remote (Tailscale)",
+  "thread.forkConfirm.ingress.encrypted-remote": "Remote (Encrypted)",
+  "thread.forkConfirm.busySkipLease": "Busy · branch HEAD captured",
+  "thread.forkConfirm.busyWaitDetached": "Busy · detached HEAD waits for lease",
+  "thread.forkConfirm.busyWait": "Busy · waits for workspace lease",
+  "thread.forkConfirm.commitKind.head": "Current HEAD",
+  "thread.forkConfirm.commitKind.busy_branch_head": "Busy branch tip commit",
+  "thread.forkConfirm.commitKind.checkpoint_restore_on_head": "Checkpoint restored on HEAD",
+  "thread.forkConfirm.commitKind.checkpoint_restore_on_busy_branch_head":
+    "Checkpoint restored on branch tip",
+  "thread.forkConfirm.upstreamCompared": "{ref}: ahead {ahead} · behind {behind}",
+  "thread.forkConfirm.upstreamNone": "No tracking upstream",
+  "thread.forkConfirm.upstreamSub": "Local tracking ref only (no auto-fetch)",
+  "thread.forkConfirm.uncommittedIncluded":
+    "Included · {total} files ({modified} modified · {untracked} untracked · {deleted} deleted)",
+  "thread.forkConfirm.uncommittedNone": "None",
+  "thread.forkConfirm.uncommittedExcluded": "Excluded",
+  "thread.forkConfirm.uncommittedExcludedSub": "Checkpoint snapshot only",
+  "thread.forkConfirm.uncommittedSub": "Excludes .gitignore and submodules",
+  "thread.forkConfirm.checkpointIndex": "Checkpoint #{index}",
+  "thread.forkConfirm.error.connectionChanged":
+    "Connection changed. The previous preview was discarded.",
+  "thread.forkConfirm.error.stateChanged":
+    "The preview expired or no longer matches the conversation. Check again before forking.",
+  "thread.forkConfirm.error.bootHold":
+    "The host is in boot-hold mode. Resume the host before checking again.",
+  "thread.forkConfirm.error.archived": "Archived conversations or projects can't be forked.",
+  "thread.forkConfirm.error.retiring": "The worktree is being cleaned up. Check again shortly.",
+  "thread.forkConfirm.error.leaseTimeout":
+    "Timed out waiting for the workspace folder. Check again.",
+  "thread.forkConfirm.error.unsupported": "Only git-backed agent conversations can be forked.",
 } as const;

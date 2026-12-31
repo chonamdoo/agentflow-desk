@@ -18,6 +18,7 @@ import {
   useRowMenu,
 } from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
+import { ForkConfirmDialog } from "@/components/thread/fork-confirm-dialog";
 import { forkableTurn } from "@/components/thread/fork-from-here";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
@@ -66,7 +67,12 @@ const session = (id: string) => {
 /** Renders the hook and reports its actions. */
 function Probe({ target, onActions }: { target: Session; onActions: (a: SessionActions) => void }) {
   onActions(useSessionActions(target));
-  return <span>ready</span>;
+  return (
+    <>
+      <span>ready</span>
+      <ForkConfirmDialog />
+    </>
+  );
 }
 
 /** Renders `useForkSession` and reports its `fork`. */
@@ -77,8 +83,15 @@ function ForkProbe({
   target: Session;
   onFork: (fork: (turnId?: string) => void) => void;
 }) {
-  onFork(useForkSession(target).fork);
-  return <span>ready</span>;
+  const actions = useForkSession(target);
+  if (!actions.canFork) return null;
+  onFork(actions.fork);
+  return (
+    <>
+      <span>ready</span>
+      <ForkConfirmDialog />
+    </>
+  );
 }
 
 /** Render `useSessionActions` for a session and hand back the latest actions. */
@@ -96,7 +109,15 @@ async function actionsFor(target: Session, client = createMockClient()) {
   );
   await screen.findByText("ready");
   if (!latest) throw new Error("not rendered");
-  return { actions: latest, client, queryClient: view.queryClient, unmount: view.unmount };
+  return {
+    get actions() {
+      if (!latest) throw new Error("not rendered");
+      return latest;
+    },
+    client,
+    queryClient: view.queryClient,
+    unmount: view.unmount,
+  };
 }
 
 function SessionMenuHarness({ entries }: { entries: RowMenuEntry[] }) {
@@ -472,9 +493,11 @@ describe("useSessionActions", () => {
     toast.success.mockClear();
     const client = createMockClient();
     const fork = vi.spyOn(client, "forkSession");
-    const { actions } = await actionsFor(session("s-search"), client);
-    actions.fork();
-    await waitFor(() => expect(fork).toHaveBeenCalledWith("s-search"));
+    const view = await actionsFor(session("s-a11y"), client);
+    await waitFor(() => expect(view.actions.canFork).toBe(true));
+    view.actions.fork();
+    fireEvent.click(await screen.findByText("Fork into new conversation", { selector: "button:enabled" }));
+    await waitFor(() => expect(fork).toHaveBeenCalledWith("s-a11y"));
     expect(toast.loading).toHaveBeenCalledWith("Forking the session…");
     // The "Forking…" toast turns into the result.
     await waitFor(() =>
@@ -492,7 +515,7 @@ describe("useSessionActions", () => {
     let fromTurn: ((turnId?: string) => void) | undefined;
     renderWithClient(
       <ForkProbe
-        target={session("s-search")}
+        target={session("s-a11y")}
         onFork={(f) => {
           fromTurn = f;
         }}
@@ -502,7 +525,8 @@ describe("useSessionActions", () => {
     );
     await screen.findByText("ready");
     fromTurn?.("turn-2");
-    await waitFor(() => expect(fork).toHaveBeenCalledWith("s-search", { turnId: "turn-2" }));
+    fireEvent.click(await screen.findByText("Fork into new conversation", { selector: "button:enabled" }));
+    await waitFor(() => expect(fork).toHaveBeenCalledWith("s-a11y", { turnId: "turn-2" }));
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith(
         "Forked into a new session",

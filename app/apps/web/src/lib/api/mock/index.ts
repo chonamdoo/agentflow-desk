@@ -51,6 +51,11 @@ import { mockSearch } from "./search";
 import { workbenchApi } from "./workbench-api";
 import { MockWorld } from "./world";
 
+const mockForkPreviews = new Map<
+  string,
+  { sessionId: string; turnId?: string; expiresAt: number }
+>();
+
 const delay = <T>(value: T, ms = 120): Promise<T> =>
   new Promise((resolve) => setTimeout(() => resolve(structuredClone(value)), ms));
 
@@ -528,6 +533,122 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       });
       world.emitDomain({ type: "session.created", sessionId: null, payload: { session } });
       return delay({ sessionId: id }, 200);
+    },
+    async previewFork(sessionId, req, opts) {
+      if (opts?.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const source = world.snapshot.sessions.find((s) => s.id === sessionId);
+      if (!source) {
+        throw new ApiRequestError(404, "session_not_found", "Session not found");
+      }
+      if (running.has(sessionId)) {
+        throw new ApiRequestError(
+          409,
+          "turn_running",
+          "Wait for the running or waiting turn to finish first",
+        );
+      }
+      const now = Date.now();
+      for (const [k, v] of mockForkPreviews) {
+        if (v.expiresAt <= now) mockForkPreviews.delete(k);
+      }
+      const token = `fpv_${uid("fork")}`;
+      const newSessionId = uid("s");
+      const expiresAt = now + 120_000;
+      const project = world.snapshot.projects.find((p) => p.id === source.projectId);
+      const isTurnRestore = Boolean(req?.turnId);
+      mockForkPreviews.set(token, {
+        sessionId,
+        ...(req?.turnId ? { turnId: req.turnId } : {}),
+        expiresAt,
+      });
+      return delay(
+        {
+          previewToken: token,
+          expiresAt: new Date(expiresAt).toISOString(),
+          server: {
+            environmentId: "env-mock",
+            ingress: "local" as const,
+          },
+          source: {
+            sessionId,
+            worktreePath: source.worktreePath ?? `~/wt/${project?.slug ?? "project"}`,
+            branch: source.branch ?? "main",
+            headCommit: "a91c2f0a91c2f0a91c2f0a91c2f0a91c2f0a91c2",
+            turnId: req?.turnId ?? null,
+            checkpointIndex: isTurnRestore ? 1 : null,
+            checkpointCommit: isTurnRestore ? "8d2f4a18d2f4a18d2f4a18d2f4a18d2f4a18d2f4" : null,
+            busy: false,
+            busyRule: "wait_for_lease" as const,
+          },
+          target: {
+            sessionId: newSessionId,
+            worktreePath: `~/wt/${project?.slug ?? "project"}/${newSessionId.slice(2, 10)}`,
+            branch: `fork/${sessionId.slice(0, 8)}-${newSessionId.slice(2, 10)}`,
+            baseBranch: source.baseBranch ?? "main",
+            baseCommit: "a91c2f0a91c2f0a91c2f0a91c2f0a91c2f0a91c2",
+            baseCommitKind: isTurnRestore
+              ? ("checkpoint_restore_on_head" as const)
+              : ("head" as const),
+            destinationExists: false,
+          },
+          uncommitted: isTurnRestore
+            ? {
+                included: false,
+                status: "excluded_checkpoint_restore" as const,
+                modifiedCount: null,
+                untrackedCount: null,
+                deletedCount: null,
+                totalCount: null,
+                excludesGitignoredAndSubmodules: true,
+                fingerprintSha256: null,
+              }
+            : {
+                included: false,
+                status: "none" as const,
+                modifiedCount: 0,
+                untrackedCount: 0,
+                deletedCount: 0,
+                totalCount: 0,
+                excludesGitignoredAndSubmodules: true,
+                fingerprintSha256: "mock",
+              },
+          upstream: {
+            status: "no_upstream" as const,
+            refName: null,
+            commit: null,
+            ahead: null,
+            behind: null,
+            differs: null,
+            autoFetch: false,
+          },
+        },
+        120,
+      );
+    },
+    async confirmFork(sessionId, req) {
+      const entry = mockForkPreviews.get(req.previewToken);
+      if (!entry || entry.sessionId !== sessionId || entry.expiresAt <= Date.now()) {
+        mockForkPreviews.delete(req.previewToken);
+        throw new ApiRequestError(
+          409,
+          "stale_observation",
+          "Fork preview token is missing, expired, already used, or does not match",
+        );
+      }
+      if (req.turnId !== undefined && req.turnId !== entry.turnId) {
+        mockForkPreviews.delete(req.previewToken);
+        throw new ApiRequestError(
+          409,
+          "stale_observation",
+          "turnId does not match the previewed fork request",
+        );
+      }
+      mockForkPreviews.delete(req.previewToken);
+      return entry.turnId
+        ? client.forkSession(sessionId, { turnId: entry.turnId })
+        : client.forkSession(sessionId);
     },
     exportSession: (sessionId) => delay(mockExportSession(world.sessionSnapshot(sessionId)), 150),
     async promoteSession(sessionId, req) {

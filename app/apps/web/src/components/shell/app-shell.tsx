@@ -21,6 +21,7 @@ import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-
 import { WorktreeRemovalDialog } from "@/components/session/worktree-removal-dialog";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
+import { ForkConfirmDialog } from "@/components/thread/fork-confirm-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
 import { BrandLogo } from "@/components/ui/brand-logo";
@@ -793,6 +794,7 @@ function Workspace() {
       <CommandPalette />
       <AddProjectDialog />
       <HandoffDialog />
+      <ForkConfirmDialog />
       <ReviewDialog />
       <WorktreeRemovalDialog />
       <StopAllDialog />

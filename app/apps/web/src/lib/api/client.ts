@@ -26,6 +26,9 @@ import type {
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponse,
+  ForkConfirmRequest,
+  ForkPreviewRequest,
+  ForkPreviewResponse,
   ForkSessionRequest,
   ForkSessionResponse,
   FsListResponse,
@@ -383,6 +386,12 @@ export interface CodeDenClient extends AfCompositionsApi {
    * worktree started from its latest checkpoint (§9). The source is left as it is.
    */
   forkSession(sessionId: string, req?: ForkSessionRequest): Promise<ForkSessionResponse>;
+  previewFork(
+    sessionId: string,
+    req?: ForkPreviewRequest,
+    opts?: { signal?: AbortSignal },
+  ): Promise<ForkPreviewResponse>;
+  confirmFork(sessionId: string, req: ForkConfirmRequest): Promise<ForkSessionResponse>;
   /**
    * A new session, on any provider, with this one's code as a fork has it and a brief of its
    * work as its first message instead of the conversation (§9). The source is left as it is.

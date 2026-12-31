@@ -19,6 +19,7 @@ import {
   ExecutionBackendsResponse,
   ExecutionDecision,
   FeatureStatusResponseSchema,
+  ForkPreviewResponse,
   ForkSessionResponse,
   FsListResponse,
   GitCommitResponse,
@@ -582,6 +583,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     forkSession: (id, req) =>
       post(`/sessions/${enc(id)}/fork`, req ?? {}, (v) => ForkSessionResponse.parse(v)),
+    previewFork: (id, req, opts) =>
+      post(
+        `/sessions/${enc(id)}/fork-preview`,
+        req ?? {},
+        (v) => ForkPreviewResponse.parse(v),
+        opts?.signal ? { signal: opts.signal } : undefined,
+      ),
+    confirmFork: (id, req) =>
+      post(`/sessions/${enc(id)}/fork-confirm`, req, (v) => ForkSessionResponse.parse(v)),
     handoffSession: (id, req) =>
       post(`/sessions/${enc(id)}/handoff`, req, (v) => HandoffSessionResponse.parse(v)),
     reviewSession: (id, req) =>

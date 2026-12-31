@@ -16,6 +16,11 @@ export interface ReviewTarget {
   provider: string | null;
 }
 
+export interface ForkConfirmTarget {
+  sessionId: string;
+  turnId: string | null;
+}
+
 export interface VisibleQuestion {
   sessionId: string;
   requestId: string;
@@ -32,6 +37,7 @@ interface UiState {
   /** The open handoff dialog, or null. */
   handoff: HandoffTarget | null;
   review: ReviewTarget | null;
+  forkConfirm: ForkConfirmTarget | null;
   worktreeRemovalSessionId: string | null;
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
@@ -54,6 +60,7 @@ interface UiState {
   /** Open the handoff dialog for a session, optionally with a provider chosen; null closes it. */
   setHandoff: (target: HandoffTarget | null) => void;
   setReview: (target: ReviewTarget | null) => void;
+  setForkConfirm: (target: ForkConfirmTarget | null) => void;
   setWorktreeRemovalSessionId: (sessionId: string | null) => void;
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
@@ -105,6 +112,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   paletteReturnFocus: null,
   handoff: null,
   review: null,
+  forkConfirm: null,
   worktreeRemovalSessionId: null,
   addProjectOpen: false,
   shortcutsOpen: false,
@@ -135,6 +143,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   },
   setHandoff: (handoff) => set({ handoff }),
   setReview: (review) => set({ review }),
+  setForkConfirm: (forkConfirm) => set({ forkConfirm }),
   setWorktreeRemovalSessionId: (worktreeRemovalSessionId) => set({ worktreeRemovalSessionId }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
