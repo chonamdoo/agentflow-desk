@@ -170,10 +170,16 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
     3. Verifying a pure algorithm, parser, or policy matrix `input -> output` contract.
   - **Mandatory `BLOCKING` findings for low-value tests:** Reviewers must block any PR that adds:
     - Generated token, CSS variable, or constant mirror assertions copied as literals.
-    - Mock/Fake echo tests that only re-assert configured stub return values.
+    - Class-only assertions that verify only a CSS class name (for example `expect(button).toHaveClass("btn-primary")` or `expect(el.classList.contains("is-open")).toBe(true)`) with no assertion on behavior, state transition, accessibility state, rendered output, or error handling. Counterexample: removing `onClick`, breaking `disabled` / `aria-expanded`, or deleting the style rule leaves the class attribute intact so the test still passes while the feature is broken.
+    - Mock/Fake echo tests that only re-assert configured stub return values without exercising real production logic. Counterexample: setting `vi.fn().mockResolvedValue({ id: "u1" })` or a stub HTTP response `{ ok: true }` and asserting that exact literal directly passes even if validation, state updates, error mapping, or the real contract is broken.
     - Source-file `include_str!` grep tests for rules that belong in `af-arch-lint` / `af-adr-lint`.
     - Standalone per-issue test files (for example `g55`, `c14`, `ds6`) instead of adding cases to the owning feature or domain suite.
     - Unretired temporary guard, mutation, or regression tests whose invariant has already been promoted to static types, linters, or property/model tests (`ADR-0002` §2.3).
+  - **Scope of automated check vs. manual review (and separation from customer CLI):**
+    - `.agent-flow/arch-rules.toml` `no-test-source-antipattern` (`mode = "blocking"`, disabled via `enabled = false`) statically blocks only unambiguous patterns: Rust source-file `include_str!` grep (excluding `fixtures`, `testdata`, `golden` directories), Rust constant literal self-mirror `assert_eq!(CONST, "...")`, and Web positive exact-count `totalVarRefs` snapshots outside comments and string literals.
+    - Class-only assertions and Mock/Fake echo tests are **not** statically blocked because lexical checks cannot reliably separate them from valid tests; enforce them through the `BLOCKING` review criteria above.
+    - Do **not** block class or mock usage itself. Preserve valid tests for public protocol/serialization contracts, accessibility state (`aria-*`, role, focus, `disabled`), real rendering/layout behavior, and external-dependency error handling (while keeping mocked own-server tests auxiliary and non-acceptance as stated above).
+    - These repository merge-blocking rules are separate from the customer-facing CLI advisory warning (`desk-skills verify` `no_low_value_test_antipattern`, `advisory_only`, exit code `0`, disabled via `AFDESK_B_OFF=1`). Existing `ADR-0002` §2.3 Unship triggers and verification procedures remain unchanged.
 
 ## 9. Pre-Merge Regression Checklist (#1494)
 

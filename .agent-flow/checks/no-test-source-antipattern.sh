@@ -28,7 +28,7 @@ if legacy_file.is_file():
 matched_legacy_fps = set()
 
 SRC_EXTS = (".rs", ".ts", ".tsx", ".js", ".jsx", ".kt", ".kts", ".swift", ".py", ".css")
-FIXTURE_DIRS = ("fixtures/", "testdata/", "golden/")
+FIXTURE_DIR_NAMES = ("fixtures", "testdata", "golden")
 UPPER_CONST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9]*_[A-Z0-9_]+$")
 WEB_COUNT_RE = re.compile(r"(?:expect\(\s*totalVarRefs\s*\)\s*\.toBe\(\s*[1-9]\d*\s*,?\s*\)|totalVarRefs\s*===\s*[1-9]\d*)")
 MACRO_OPEN_RE = re.compile(r"\s*!\s*[(\[{]")
@@ -36,7 +36,66 @@ RUST_CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)
 
 def is_fixture_path_literal(s: str) -> bool:
     norm = posixpath.normpath(s.replace("\\", "/")).lower()
-    return any(tok in norm for tok in FIXTURE_DIRS)
+    parts = norm.split("/")[:-1]
+    return any(part in FIXTURE_DIR_NAMES for part in parts)
+
+def strip_ts_comments_and_strings(src: str) -> str:
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n and src[i] != "\n":
+                ch = src[i]
+                if ch == "\\" and i + 1 < n:
+                    out.append(" \n" if src[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                if ch == quote:
+                    out.append(ch)
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+        if c == "`":
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = src[i]
+                if ch == "\\" and i + 1 < n:
+                    out.append(" \n" if src[i + 1] == "\n" else "  ")
+                    i += 2
+                    continue
+                if ch == "`":
+                    out.append(ch)
+                    i += 1
+                    break
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 def match_rust_char_literal(src: str, i: int) -> int:
     c = src[i]
@@ -380,29 +439,7 @@ if web_root.is_dir():
             raw = path.read_text("utf-8", errors="ignore")
             if "totalVarRefs" not in raw:
                 continue
-            in_block = False
-            code_lines = []
-            for line in raw.splitlines():
-                code_chars = []
-                i, n = 0, len(line)
-                while i < n:
-                    if in_block:
-                        if line[i : i + 2] == "*/":
-                            in_block = False
-                            i += 2
-                        else:
-                            i += 1
-                        continue
-                    if line[i : i + 2] == "//":
-                        break
-                    if line[i : i + 2] == "/*":
-                        in_block = True
-                        i += 2
-                        continue
-                    code_chars.append(line[i])
-                    i += 1
-                code_lines.append("".join(code_chars))
-            code = "\n".join(code_lines)
+            code = strip_ts_comments_and_strings(raw)
             for m in WEB_COUNT_RE.finditer(code):
                 add(
                     rel,
