@@ -2149,6 +2149,14 @@ pub(crate) fn render_icon_button_sm(
         ))
 }
 
+pub(crate) fn render_modal_close_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    render_icon_button_sm(id, IconName::Close, label, palette)
+}
+
 pub(crate) fn render_toolbar_icon_button(
     id: &'static str,
     icon: IconName,

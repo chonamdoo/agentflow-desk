@@ -6,3 +6,7 @@ interface ImportMetaEnv {
   /** `1` runs the UI against the in-memory mock client, `0` against the real server. */
   readonly VITE_CODEDEN_MOCK?: string;
 }
+
+declare module "virtual:web-third-party-notices" {
+  export const bundledNoticesText: string | null;
+}

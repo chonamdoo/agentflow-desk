@@ -382,6 +382,7 @@ async fn every_provider_tells_each_phone_once_in_the_same_words() {
             .into_iter()
             .map(|provider| async move {
                 let rig = Rig::start(&format!("push-providers-{}", provider.id())).await;
+                rig.set_categories(json!({ "turn_completed": true })).await;
                 rig.add_phone("apns", "apns-phone", &[]).await;
                 rig.add_phone("fcm", "fcm-phone", &[]).await;
                 let sid = rig.say(provider, FakeCliMode::Ok).await;
@@ -422,6 +423,7 @@ async fn every_provider_tells_each_phone_once_in_the_same_words() {
 #[tokio::test]
 async fn only_phones_allowed_in_the_project_hear_about_it() {
     let rig = Rig::start("push-projects").await;
+    rig.set_categories(json!({ "turn_completed": true })).await;
     let (other, _) =
         crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
             .await;
@@ -460,6 +462,7 @@ async fn only_phones_allowed_in_the_project_hear_about_it() {
 #[tokio::test]
 async fn the_newest_link_of_a_phone_decides_what_it_hears() {
     let rig = Rig::start("push-linked-again").await;
+    rig.set_categories(json!({ "turn_completed": true })).await;
     let (other, _) =
         crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
             .await;
@@ -495,6 +498,7 @@ async fn a_relinked_phone_keeps_silent_wins_only_when_newest_link_allows() {
         "timezone": "UTC",
     });
     let rig = Rig::start("push-relink-quiet").await;
+    rig.set_categories(json!({ "turn_completed": true })).await;
     let (other, _) =
         crate::setup_git_project_with_autonomy(&rig.harness, "다른 프로젝트", "repo-other", "auto")
             .await;
@@ -527,6 +531,7 @@ async fn a_relinked_phone_keeps_silent_wins_only_when_newest_link_allows() {
 #[tokio::test]
 async fn an_unknown_provider_sounds_the_same_and_a_server_error_is_a_failure() {
     let rig = Rig::start("push-unknown-provider").await;
+    rig.set_categories(json!({ "turn_completed": true })).await;
     let sid = rig.say(SupportedProvider::ALL[0], FakeCliMode::Ok).await;
     let renamed = rig
         .db
@@ -624,6 +629,7 @@ async fn a_switched_off_kind_stays_silent_while_questions_and_approvals_still_co
 #[tokio::test]
 async fn a_push_server_that_never_answers_holds_up_nothing_else() {
     let rig = Rig::start("push-slow").await;
+    rig.set_categories(json!({ "turn_completed": true })).await;
     rig.add_phone("apns", "apns-held", &[]).await;
     let first = rig.say(SupportedProvider::ALL[0], FakeCliMode::Ok).await;
     rig.wait_for(1).await;

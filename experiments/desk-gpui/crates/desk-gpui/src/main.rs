@@ -265,7 +265,8 @@ use crate::routine_modal::{RoutineModal, RoutineModalPaste, RoutineSavePayload};
 use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
 use crate::secret_request_card::{SecretRequestGate, SecretRequestLoad};
 use crate::settings_pane::{
-    SecretRequestSettingAccess, SettingsPane, SettingsPaneCallbacks, SettingsPanePaste, SettingsTab,
+    PermissionScopeSessionContext, SecretRequestSettingAccess, SettingsPane, SettingsPaneCallbacks,
+    SettingsPanePaste, SettingsTab,
 };
 use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
@@ -378,7 +379,7 @@ pub(crate) struct ProjectOverview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsPage {
+pub(crate) enum SettingsPage {
     Native(SettingsTab),
     ReviewOutcomes,
     Flow,
@@ -446,6 +447,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutTitle.text(lang)
+            }
         }
     }
 
@@ -479,6 +483,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutDetail.text(lang)
+            }
         }
     }
 
@@ -510,6 +517,7 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::Media) => IconName::Alert,
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => IconName::Download,
             SettingsPage::Native(SettingsTab::Shortcuts) => IconName::Terminal,
+            SettingsPage::Native(SettingsTab::About) => IconName::File,
             SettingsPage::ReviewOutcomes => IconName::Check,
             SettingsPage::Flow => IconName::Play,
             SettingsPage::Usage => IconName::Calendar,
@@ -596,6 +604,11 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
         group: "기타",
         title: "서버와 업데이트",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
+    },
+    SettingsLink {
+        group: "기타",
+        title: "정보",
+        page: SettingsPage::Native(SettingsTab::About),
     },
 ];
 
@@ -1874,15 +1887,18 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             } else {
                 task_title.as_str()
             };
-            let suffix = " 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.";
+            let suffix = " 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요.";
             let start = PREFIX.len();
             let end = start + target.len();
             DeleteConfirmDialogCopy {
-                title: "대화 삭제",
+                title: "대화 보관",
                 body: format!("{PREFIX}{target}{suffix}"),
-                secondary_body: None,
+                secondary_body: Some(
+                    "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+                        .to_string(),
+                ),
                 highlight_range: start..end,
-                confirm_label: "삭제",
+                confirm_label: "보관하기",
             }
         }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
@@ -3389,6 +3405,7 @@ pub struct DeskApp {
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
+    saved_fold_overview_override: Option<(CenterMode, bool)>,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -3657,6 +3674,7 @@ pub struct DeskApp {
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     live_surface_width_px: f32,
     live_surface_resize_drag: Option<(f32, f32)>,
+    live_surface_resize_settled: bool,
     live_surface_resize_focus: FocusHandle,
     last_viewport_width: f32,
     last_viewport_height: f32,
@@ -3683,6 +3701,8 @@ pub struct DeskApp {
     bot_roster_snapshot_at: Option<Instant>,
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
+    permission_scope_host_mode: Option<(u64, HostMode)>,
+    permission_scope_bots_estop: Option<(u64, bool)>,
     can_mutate_slot: Arc<AtomicBool>,
     can_resume_slot: Arc<AtomicBool>,
     initial_session_loaded: bool,
@@ -5409,6 +5429,47 @@ impl DeskApp {
             pane.on_sign_in_again = Some(Arc::new(move |session_id| {
                 let _ = thread_login_tx.try_send(BackendMsg::OpenSessionLogin {
                     connection: thread_login_gen.load(Ordering::Acquire),
+                    session_id,
+                });
+            }));
+            let backend_for_limit_cancel = backend.clone();
+            pane.on_cancel_limit_reservation = Some(Arc::new(
+                move |connection, session_id, failed_turn_id, request_seq| {
+                    backend_for_limit_cancel.cancel_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                    );
+                },
+            ));
+            let backend_for_limit_change = backend.clone();
+            pane.on_change_limit_reservation = Some(Arc::new(
+                move |connection,
+                      session_id,
+                      failed_turn_id,
+                      request_seq,
+                      mode,
+                      expected_revision| {
+                    backend_for_limit_change.change_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                        mode,
+                        expected_revision,
+                    );
+                },
+            ));
+            let thread_open_limit_settings_tx = backend.ui_tx.clone();
+            pane.on_open_limit_settings = Some(Arc::new(move || {
+                let _ = thread_open_limit_settings_tx.try_send(BackendMsg::OpenLimitSettings);
+            }));
+            let thread_recheck_limit_tx = backend.ui_tx.clone();
+            let thread_recheck_limit_gen = quota_connection_generation.clone();
+            pane.on_recheck_limit_status = Some(Arc::new(move |session_id| {
+                let _ = thread_recheck_limit_tx.try_send(BackendMsg::RecheckSessionLimitStatus {
+                    connection: thread_recheck_limit_gen.load(Ordering::Acquire),
                     session_id,
                 });
             }));
@@ -7208,6 +7269,7 @@ impl DeskApp {
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
+            saved_fold_overview_override: None,
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -7492,6 +7554,7 @@ impl DeskApp {
             live_surface_panel,
             live_surface_width_px: LIVE_SURFACE_DEFAULT_WIDTH_PX,
             live_surface_resize_drag: None,
+            live_surface_resize_settled: false,
             live_surface_resize_focus: cx.focus_handle().tab_stop(true),
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
@@ -7518,6 +7581,12 @@ impl DeskApp {
             bot_roster_snapshot_at: None,
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
+            permission_scope_host_mode: initial_disconnect_reason
+                .is_none()
+                .then_some(initial_host_mode)
+                .flatten()
+                .map(|mode| (backend.connection_generation(), mode)),
+            permission_scope_bots_estop: None,
             can_mutate_slot,
             can_resume_slot,
             initial_session_loaded: initial_session_id.is_some(),
@@ -9504,6 +9573,7 @@ impl DeskApp {
         self.media_lightbox.close();
         self.pending_media_lightbox_focus = false;
         self.live_surface_resize_drag = None;
+        self.live_surface_resize_settled = false;
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -10777,6 +10847,12 @@ impl DeskApp {
     fn handle_transport_closed(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
         self.surface_state.on_transport_closed(reason);
         self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_explicit_failure();
+        self.permission_scope_host_mode = None;
+        self.permission_scope_bots_estop = None;
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.set_permission_scope_connected(false, cx);
+            pane.set_permission_scope_runtime_safety(None, None, cx);
+        });
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -11663,6 +11739,14 @@ impl DeskApp {
         if page == SettingsPage::Native(SettingsTab::Models) {
             self.sync_provider_accounts_project_context();
         }
+        let connected = self.surface_state.connection.connected;
+        let (host_mode, estop) =
+            self.current_permission_scope_runtime_safety(self.backend.connection_generation());
+        let session_ctx = if page == SettingsPage::Native(SettingsTab::Environment) {
+            self.active_permission_scope_session(cx)
+        } else {
+            None
+        };
         self.settings_page = page;
         self.settings_detail_open = true;
         self.settings_scroll.set_offset(Point::default());
@@ -11672,6 +11756,14 @@ impl DeskApp {
             pane.app_update.close_install_guide();
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
+                if tab == SettingsTab::Environment {
+                    pane.prepare_permission_scope_for_open(
+                        connected,
+                        host_mode,
+                        estop,
+                        session_ctx,
+                    );
+                }
                 pane.refresh_active_tab_data(cx);
             }
             cx.notify();
@@ -11688,6 +11780,13 @@ impl DeskApp {
             || page == SettingsPage::Devices
         {
             self.backend.refresh_network_status();
+        }
+        if page == SettingsPage::Native(SettingsTab::About)
+            && self.surface_state.connection.connected
+            && self.setup_state.status.is_none()
+        {
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+            self.backend.fetch_setup_status(gen_id, false);
         }
         cx.notify();
     }
@@ -11930,7 +12029,10 @@ impl DeskApp {
         let b_cr_load = backend.clone();
         let b_cr_save = backend.clone();
         let b_cr_floor = backend.clone();
+        let b_about_tx = backend.ui_tx.clone();
         let b_cr_accounts = backend.ui_tx.clone();
+        let b_eval_policy = backend.clone();
+        let b_eval_session = backend.clone();
         let pane = cx.new(|cx| {
             let mut pane = SettingsPane::new(
                 cx,
@@ -12063,17 +12165,58 @@ impl DeskApp {
                     on_open_updates: Arc::new(move || {
                         let _ = b_cr_accounts.try_send(BackendMsg::NavigateSettingsUpdates);
                     }),
+                    on_evaluate_policy: Arc::new(move |connection, seq, target, req| {
+                        b_eval_policy.evaluate_policy(connection, seq, target, req);
+                    }),
+                    on_load_permission_scope_session: Arc::new(
+                        move |connection, seq, target, session_id| {
+                            b_eval_session
+                                .load_permission_scope_session(connection, seq, target, session_id);
+                        },
+                    ),
                 },
             );
             pane.grouped_navigation = true;
             pane.render_inline_guide_modal = false;
             pane.app_update.reset_for_connection(connection);
+            pane.set_permission_scope_connection(connection, true, cx);
             pane.set_on_app_update_notice_changed(Arc::new(move |version| {
                 let _ = b_update_notice_tx.try_send(BackendMsg::SyncSidebarUpdateNotice(version));
             }));
             pane.set_on_request_app_update_check(Arc::new(move |refresh, seq| {
                 b_updates_seq.refresh_updates_with_seq(refresh, seq);
             }));
+            pane.set_about_callbacks(
+                crate::settings_pane::settings_about::AboutNavigationCallbacks {
+                    on_open_updates: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsUpdates);
+                        })
+                    },
+                    on_open_mobile_pairing: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenMobilePairing);
+                        })
+                    },
+                    on_open_setup: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenSetupView);
+                        })
+                    },
+                    on_open_privacy: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsGeneral);
+                        })
+                    },
+                    on_open_safety: Arc::new(move || {
+                        let _ = b_about_tx.try_send(BackendMsg::NavigateSettingsIncidents);
+                    }),
+                },
+            );
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane.set_realtime_slot(backend.shared_realtime_slot());
             pane
@@ -12494,6 +12637,7 @@ impl DeskApp {
             self.failover_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
+                pane.reset_limit_resume_for_connection(generation);
             });
             self.limit_switch_modal = limit_switch_modal::LimitSwitchModal::new(cx);
             self.pending_session_model_patches
@@ -12569,6 +12713,8 @@ impl DeskApp {
             self.self_improvement_project_state = None;
             self.reset_self_improvement_lesson_state_on_reconnect(cx);
             self.sync_factory_stop(cx);
+            self.permission_scope_host_mode = None;
+            self.permission_scope_bots_estop = None;
             self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
             self.provider_registry = Default::default();
@@ -12740,7 +12886,11 @@ impl DeskApp {
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
+                    self.permission_scope_host_mode = Some((generation, mode));
                 }
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.set_permission_scope_connected(true, cx);
+                });
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -13148,6 +13298,9 @@ impl DeskApp {
                             pane.connected = true;
                             cx.notify();
                         });
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.set_permission_scope_connected(true, cx);
+                        });
                         self.surface_state.on_heartbeat_ok(clock_now());
                         self.surface_state.connection.reconnecting =
                             self.reconnect_ui_phase.on_connected();
@@ -13171,8 +13324,9 @@ impl DeskApp {
                             self.automations_pane.update(cx, |pane, cx| {
                                 pane.set_context(ready_client, pid, pname, cx);
                             });
-                            self.settings_pane
-                                .update(cx, |pane, cx| pane.personal_capability_changed(cx));
+                            self.settings_pane.update(cx, |pane, cx| {
+                                pane.personal_capability_changed(cx);
+                            });
                             if plan.refresh_snapshot {
                                 self.backend.refresh_snapshot();
                             }
@@ -13315,8 +13469,10 @@ impl DeskApp {
                         self.pending_target_suggestion = None;
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
-                        self.settings_pane
-                            .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.personal_connection_lost(cx);
+                            pane.set_permission_scope_connected(false, cx);
+                        });
                         self.automations_pane
                             .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                         self.bots_pane
@@ -13412,6 +13568,7 @@ impl DeskApp {
                             .update_active_host_mode_if_current(connection, st.mode);
                         self.surface_state
                             .set_host_mode(st.mode, st.headless_host, st.reason);
+                        self.permission_scope_host_mode = Some((connection, st.mode));
                         self.sync_safety_gates(cx);
                     }
                     cx.notify();
@@ -13426,6 +13583,7 @@ impl DeskApp {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
+                self.permission_scope_host_mode = Some((generation, mode));
                 self.sync_safety_gates(cx);
                 cx.notify();
             }
@@ -13440,6 +13598,7 @@ impl DeskApp {
                         self.surface_state.host_mode.resume_in_flight = false;
                         self.surface_state.host_mode.resume_error = None;
                         self.surface_state.host_restart_accepted(resp.mode);
+                        self.permission_scope_host_mode = Some((generation, resp.mode));
                         self.action_notice = Some((
                             host_resume_notice(self.connection_mode.is_remote()).into(),
                             false,
@@ -13773,6 +13932,7 @@ impl DeskApp {
             BackendMsg::BotsEstopUpdated(active) => {
                 if let Some(estop) = active {
                     self.bots_estop = estop;
+                    self.permission_scope_bots_estop = Some((generation, estop));
                     self.bots_pane.update(cx, |pane, cx| {
                         pane.set_estop(estop, cx);
                     });
@@ -14515,8 +14675,8 @@ impl DeskApp {
                 request_seq,
                 result,
             } => {
-                let viewing_pm = self.active_session_id.as_deref()
-                    == Some(parent_session_id.as_str());
+                let viewing_pm =
+                    self.active_session_id.as_deref() == Some(parent_session_id.as_str());
                 if self.pm_work_tasks_state.accept_list(
                     connection,
                     &parent_session_id,
@@ -14864,6 +15024,42 @@ impl DeskApp {
                     Some(crate::settings_pane::SettingsTab::UpdatesNetwork),
                     cx,
                 );
+            }
+            BackendMsg::NavigateSettingsIncidents => {
+                self.dismiss_settings_for_navigation(cx);
+                self.center_mode = CenterMode::FactoryIncidents;
+                self.sync_swarm_submit_guard();
+                self.sync_sidebar_selection(cx);
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|id| self.workflow_records.has_project(id));
+                let mode = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_mode(id))
+                    .map(str::to_owned);
+                let limits = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_factory_limits(id))
+                    .cloned();
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, mode.as_deref(), cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
+                    }
+                    pane.set_tab(
+                        crate::factory_incidents_pane::FactoryIncidentsTab::Incidents,
+                        cx,
+                    );
+                });
+                self.settings_return_focus =
+                    Some(self.factory_incidents_pane.read(cx).focus_handle.clone());
+                self.pending_settings_return_focus = true;
+                cx.notify();
             }
             BackendMsg::SyncSidebarUpdateNotice(version) => {
                 self.task_pane.update(cx, |pane, cx| {
@@ -15782,14 +15978,26 @@ impl DeskApp {
                             normalize_optional_project_id(payload.project_id.as_deref());
                         self.active_loaded_thread_project =
                             Some((session_id.clone(), payload_project_id.clone()));
+                        let mut session_autonomy_changed = false;
                         if let Some(meta) = self.sessions_meta.get_mut(&session_id) {
-                            if payload.autonomy.is_some() {
+                            if payload.autonomy.is_some() && meta.autonomy != payload.autonomy {
                                 meta.autonomy = payload.autonomy.clone();
+                                session_autonomy_changed = true;
                             }
-                            if payload.effective_autonomy.is_some() {
+                            if payload.effective_autonomy.is_some()
+                                && meta.effective_autonomy != payload.effective_autonomy
+                            {
                                 meta.effective_autonomy = payload.effective_autonomy.clone();
+                                session_autonomy_changed = true;
                             }
                         }
+                        let session_ctx = self.active_permission_scope_session(cx);
+                        self.settings_pane.update(cx, |p, cx| {
+                            p.set_permission_scope_session_context(session_ctx, cx);
+                            if session_autonomy_changed {
+                                p.invalidate_permission_scope_conversation(cx);
+                            }
+                        });
                         let meta_autonomy = self
                             .sessions_meta
                             .get(&session_id)
@@ -15860,14 +16068,15 @@ impl DeskApp {
                                     requested_autonomy,
                                     effective_autonomy,
                                 );
-                                pane.set_limit_resume_state(
+                                pane.session_title = clean_title;
+                                pane.session_status = payload.status;
+                                pane.set_limit_resume_state_with_notification(
                                     payload.limit_resume,
+                                    payload.limit_notification,
                                     payload.latest_turn_id,
                                     payload.latest_limit_resets_at,
                                     payload.item_error_resets_at,
                                 );
-                                pane.session_title = clean_title;
-                                pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
                                 pane.af_bound_session =
@@ -17505,6 +17714,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseLiveSurfaceRightPanel => {
+                if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                    self.nara_fold.reset_saved_right_panel();
+                }
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
+                }
                 self.right_panel.close_live_surface();
                 self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
@@ -18642,6 +18857,7 @@ impl DeskApp {
                     .update(cx, |pane, _| pane.set_bot_prompt_generation(connection));
                 let had_bots = self.bots_count > 0 || self.active_bot_id.is_some();
                 self.bots_estop = estop;
+                self.permission_scope_bots_estop = Some((connection, estop));
                 self.sync_pre_send_readiness_slot(cx);
                 self.bots_count = bots.len();
                 let next_selected = self
@@ -19925,6 +20141,36 @@ impl DeskApp {
                         modal.state.review.apply_mutation_result(result.map(|b| *b));
                         cx.notify();
                     }
+                });
+                cx.notify();
+            }
+            BackendMsg::PolicyEvaluated {
+                connection,
+                seq,
+                target,
+                result,
+            } => {
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_policy_evaluation(connection, seq, target, result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::PermissionScopeSessionLoaded {
+                connection,
+                seq,
+                target,
+                session_id,
+                result,
+            } => {
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_conversation_permission_scope(
+                        connection,
+                        seq,
+                        target,
+                        &session_id,
+                        result,
+                        cx,
+                    );
                 });
                 cx.notify();
             }
@@ -21439,7 +21685,11 @@ impl DeskApp {
                             })
                             .map(|check| check.id.clone())
                             .collect();
+                        let status_for_settings = status.clone();
                         self.setup_state.status = Some(status);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status(Some(status_for_settings), cx);
+                        });
                         self.sync_setup_model_preview();
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
@@ -21454,8 +21704,12 @@ impl DeskApp {
                         }
                     }
                     Err(err) => {
+                        let err_for_settings = err.clone();
                         self.setup_state.auto_entry_evaluated = true;
                         self.setup_state.status_error = Some(err);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status_error(err_for_settings, cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -22028,11 +22282,19 @@ impl DeskApp {
             BackendMsg::SessionUnarchived {
                 session_id,
                 session_title,
+                worktree_removed,
                 result,
                 queued,
             } => {
                 self.side_chat_parent_checks.remove(&session_id);
-                self.finish_archive_restore(&session_id, session_title, result, queued, cx);
+                self.finish_archive_restore(
+                    &session_id,
+                    session_title,
+                    worktree_removed,
+                    result,
+                    queued,
+                    cx,
+                );
             }
             BackendMsg::AddSideChatToParent {
                 parent_session_id,
@@ -22183,6 +22445,88 @@ impl DeskApp {
             BackendMsg::OpenSettingsFromToast => {
                 self.failover_toast = None;
                 self.navigate_to_settings(Some(SettingsTab::Models), cx);
+            }
+            BackendMsg::OpenLimitSettings => {
+                self.navigate_to_settings(Some(SettingsTab::General), cx);
+            }
+            BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_cancel_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                target_mode,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_change_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        target_mode,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::RecheckSessionLimitStatus {
+                connection,
+                session_id,
+            } => {
+                if connection == self.quota_connection_generation.load(Ordering::Acquire)
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.mark_limit_resume_recheck_requested();
+                    });
+                    self.request_active_thread_refresh();
+                }
             }
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
@@ -22842,8 +23186,45 @@ impl DeskApp {
             let snap_caps = snap.capabilities.clone();
             self.backend
                 .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
+            if let Some(mode) = snap.host_mode {
+                self.permission_scope_host_mode = Some((gen_id, mode));
+            }
+            let (snap_host_mode, snap_estop) = self.current_permission_scope_runtime_safety(gen_id);
+            let prev_active_session_autonomy = self.active_session_id.as_deref().and_then(|sid| {
+                self.sessions_meta
+                    .get(sid)
+                    .map(|m| (m.autonomy.clone(), m.effective_autonomy.clone()))
+            });
+            let active_session_perm = self.active_session_id.as_deref().and_then(|sid| {
+                let session = snap.sessions.iter().find(|s| s.id == sid)?;
+                let title = session
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(normalize_session_title)
+                    .or_else(|| self.active_session_title(cx));
+                Some((
+                    PermissionScopeSessionContext {
+                        session_id: session.id.clone(),
+                        title,
+                        project_id: session.project_id.clone(),
+                    },
+                    (session.autonomy.clone(), session.effective_autonomy.clone()),
+                ))
+            });
+            let active_session_autonomy_changed = active_session_perm
+                .as_ref()
+                .is_some_and(|(_, next)| prev_active_session_autonomy.as_ref() != Some(next));
+            let active_session_perm_ctx = active_session_perm.map(|(ctx, _)| ctx);
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
+                p.set_permission_scope_snapshot_inputs(
+                    snap_host_mode,
+                    snap_estop,
+                    active_session_perm_ctx,
+                    active_session_autonomy_changed,
+                );
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -22871,6 +23252,12 @@ impl DeskApp {
             });
             self.task_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
+            });
+            let limit_split_avail =
+                desk_protocol::is_limit_resume_split_available(snap_caps.as_ref())
+                    && settings_doc.sessions.limit_resume_mode.is_some();
+            self.thread_pane.update(cx, |p, cx| {
+                p.set_limit_resume_split_available(limit_split_avail, gen_id, cx);
             });
             self.workflow_modal.update(cx, |m, cx| {
                 m.set_capabilities(snap_caps.clone(), cx);
@@ -23702,8 +24089,18 @@ impl DeskApp {
             caps_for_panes.as_ref(),
             desk_protocol::CapabilityId::SessionsCompletionChecks,
         );
+        let limit_split_avail =
+            desk_protocol::is_limit_resume_split_available(caps_for_panes.as_ref())
+                && state.snapshot.as_ref().is_some_and(|snap| {
+                    desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings)
+                        .sessions
+                        .limit_resume_mode
+                        .is_some()
+                });
+        let limit_conn_gen = self.quota_connection_generation.load(Ordering::Acquire);
         self.thread_pane.update(cx, |p, cx| {
             p.set_completion_checks_available(cc_available, cx);
+            p.set_limit_resume_split_available(limit_split_avail, limit_conn_gen, cx);
         });
         self.workflow_modal.update(cx, |m, cx| {
             m.set_capabilities(caps_for_panes.clone(), cx);
@@ -25238,6 +25635,11 @@ impl DeskApp {
             pane.set_runtime_safety(host_mode, estop, cx);
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
+        let (perm_host_mode, perm_estop) =
+            self.current_permission_scope_runtime_safety(self.backend.connection_generation());
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.set_permission_scope_runtime_safety(perm_host_mode, perm_estop, cx);
+        });
         let active_pid = self.active_project_id.clone();
         let can_mutate = self.surface_state.can_mutate();
         let can_resume = crate::surface_state::can_resume_bot_in_host(
@@ -25410,6 +25812,30 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    fn current_permission_scope_runtime_safety(
+        &self,
+        generation: u64,
+    ) -> (Option<HostMode>, Option<bool>) {
+        (
+            self.permission_scope_host_mode
+                .filter(|(g, _)| *g == generation)
+                .map(|(_, mode)| mode),
+            self.permission_scope_bots_estop
+                .filter(|(g, _)| *g == generation)
+                .map(|(_, active)| active),
+        )
+    }
+
+    fn active_permission_scope_session(&self, cx: &App) -> Option<PermissionScopeSessionContext> {
+        let sid = self.active_session_id.as_deref()?;
+        let meta = self.sessions_meta.get(sid)?;
+        Some(PermissionScopeSessionContext {
+            session_id: sid.to_string(),
+            title: self.active_session_title(cx),
+            project_id: meta.project_id.clone(),
+        })
+    }
+
     pub(crate) fn replace_settings_pane_for_reconnect(
         &mut self,
         generation: u64,
@@ -25417,6 +25843,8 @@ impl DeskApp {
     ) {
         let active_tab = self.settings_pane.read(cx).active_tab;
         let preserved_lang = self.display_lang;
+        let connected = self.surface_state.connection.connected;
+        let (host_mode, estop) = self.current_permission_scope_runtime_safety(generation);
         self.settings_pane = Self::new_settings_pane(
             &self.backend,
             generation,
@@ -25424,10 +25852,12 @@ impl DeskApp {
             self.factory_stop.clone(),
             cx,
         );
-        self.settings_pane.update(cx, |p, _| {
+        self.settings_pane.update(cx, |p, cx| {
             p.active_tab = active_tab;
             p.theme_mode = self.theme_mode;
             p.preserve_display_lang(preserved_lang);
+            p.set_permission_scope_connection(generation, connected, cx);
+            p.set_permission_scope_runtime_safety(host_mode, estop, cx);
         });
         self.install_settings_pane_observer(cx);
     }
@@ -25499,9 +25929,33 @@ impl DeskApp {
         }
     }
 
+    fn restore_saved_fold_overview_override(&mut self) {
+        if self.overview_override.is_some() {
+            self.saved_fold_overview_override = None;
+            return;
+        }
+        if let Some((mode, open)) = self.saved_fold_overview_override
+            && overview_rail::overview_override_matches_mode(mode, self.center_mode)
+        {
+            self.saved_fold_overview_override = None;
+            self.overview_override = Some((mode, open));
+        }
+    }
+
+    fn live_surface_matches_context(
+        live_state: &features::live_surface::state::LiveSurfaceViewState,
+        session_id: &Option<String>,
+        conn_gen: u64,
+    ) -> bool {
+        can_restore_live_surface(live_state)
+            && live_state.session_id == *session_id
+            && live_state.connection_generation == conn_gen
+    }
+
     fn clear_saved_fold_panels(&mut self) {
         self.saved_fold_image_preview = None;
         self.saved_fold_workflow_drawer = None;
+        self.saved_fold_overview_override = None;
     }
 
     fn current_foldable_right_panel(
@@ -25556,11 +26010,14 @@ impl DeskApp {
         }
         if collapse_overview {
             if live_surface_changed && preserve_for_restore {
-                self.overview_override = None;
-            } else {
-                self.overview_override = Some((self.center_mode, false));
+                if matches!(self.overview_override, Some((_, true))) {
+                    self.saved_fold_overview_override = self.overview_override;
+                }
+            } else if self.nara_fold.saved_right_panel() != Some(FoldableRightPanel::LiveSurface) {
+                self.saved_fold_overview_override = None;
             }
-        } else if matches!(self.overview_override, Some((_, true))) {
+        }
+        if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
         if live_surface_changed {
@@ -25571,6 +26028,95 @@ impl DeskApp {
                 });
             });
         }
+    }
+
+    fn restore_live_surface_from_fold(&mut self, cx: &mut Context<Self>) {
+        let restore_session_id = self.active_session_id.clone();
+        let restore_conn_gen = self.backend.connection_generation();
+        let (same_context, restore_surface_id) = {
+            let live_state = &self.live_surface_panel.read(cx).state;
+            (
+                Self::live_surface_matches_context(
+                    live_state,
+                    &restore_session_id,
+                    restore_conn_gen,
+                ),
+                live_state.active_surface_id.clone(),
+            )
+        };
+        if !same_context
+            || self.active_right_panel() != ActiveRightPanel::None
+            || self.is_workflow_drawer_visible()
+        {
+            self.nara_fold.reset_saved_right_panel();
+            self.restore_saved_fold_overview_override();
+            return;
+        }
+        if !overview_rail::holds_conversation(self.center_mode) {
+            self.nara_fold
+                .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+            return;
+        }
+        self.nara_fold.reset_saved_right_panel();
+        self.restore_saved_fold_overview_override();
+        self.right_panel.open_live_surface();
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |this, cx| {
+                if !this.right_panel.live_surface_open
+                    || this.active_session_id != restore_session_id
+                    || this.backend.connection_generation() != restore_conn_gen
+                {
+                    return;
+                }
+                if !overview_rail::holds_conversation(this.center_mode)
+                    || this.active_right_panel() != ActiveRightPanel::LiveSurface
+                {
+                    let live_state = &this.live_surface_panel.read(cx).state;
+                    let keep_saved = !overview_rail::holds_conversation(this.center_mode)
+                        && this.active_right_panel() == ActiveRightPanel::None
+                        && !this.is_workflow_drawer_visible()
+                        && Self::live_surface_matches_context(
+                            live_state,
+                            &restore_session_id,
+                            restore_conn_gen,
+                        )
+                        && live_state.active_surface_id == restore_surface_id;
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    if keep_saved {
+                        this.nara_fold
+                            .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let slot = &this.right_panel;
+                let keep_slot = this.live_surface_panel.update(cx, |panel, cx| {
+                    let valid = Self::live_surface_matches_context(
+                        &panel.state,
+                        &restore_session_id,
+                        restore_conn_gen,
+                    );
+                    if valid
+                        && panel.state.active_surface_id == restore_surface_id
+                        && apply_slot_restore_if_owned(slot, &mut panel.state)
+                    {
+                        panel.sync_after_slot_restore(cx);
+                        true
+                    } else {
+                        valid
+                            && panel.state.mode
+                                == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                    }
+                });
+                if !keep_slot {
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn sync_nara_fold(
@@ -25596,7 +26142,15 @@ impl DeskApp {
         self.last_viewport_width = viewport_width;
         self.last_viewport_height = viewport_height;
         match transition {
-            ui_components::nara::NaraFoldTransition::None => {}
+            ui_components::nara::NaraFoldTransition::None => {
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                        self.restore_live_surface_from_fold(cx);
+                    } else {
+                        self.restore_saved_fold_overview_override();
+                    }
+                }
+            }
             ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
                 self.narrow_start_rail_expanded = false;
                 self.collapse_open_right_drawers_for_fold(true, overview_was_open, cx);
@@ -25619,15 +26173,7 @@ impl DeskApp {
                         }
                     }
                     FoldableRightPanel::LiveSurface => {
-                        if !self.live_surface_panel.read(cx).state.dismissed {
-                            self.right_panel.open_live_surface();
-                            let app = cx.weak_entity();
-                            cx.defer(move |cx| {
-                                let _ = app.update(cx, |this, cx| {
-                                    this.sync_live_surface_slot_collapsed(cx);
-                                });
-                            });
-                        }
+                        self.restore_live_surface_from_fold(cx);
                     }
                     FoldableRightPanel::Workflow => {
                         if let Some(drawer) = self.saved_fold_workflow_drawer.take() {
@@ -25645,6 +26191,8 @@ impl DeskApp {
                     && to == ui_components::nara::NaraDesktopTier::Narrow
                 {
                     self.collapse_open_right_drawers_for_fold(false, overview_was_open, cx);
+                } else if to == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
                 }
             }
         }
@@ -25776,7 +26324,6 @@ impl DeskApp {
                 .set_left_drawer_open(self.narrow_start_rail_expanded);
             if self.narrow_start_rail_expanded {
                 self.close_right_drawers(cx);
-                self.overview_override = Some((self.center_mode, false));
             }
         } else if self.sidebar_auto_collapsed_for_live_surface(vw, vh) {
             self.action_notice = Some((
@@ -27240,7 +27787,9 @@ impl DeskApp {
         }
         if active_sid != parent_sid {
             self.sync_pm_work_task_read_only_lock(&active_sid, cx);
-            if !self.pm_work_tasks_state.is_past_attempt_session(&active_sid)
+            if !self
+                .pm_work_tasks_state
+                .is_past_attempt_session(&active_sid)
                 && let Some((dc, dp, dtid, dseq)) = self
                     .pm_work_tasks_state
                     .plan_active_detail_refresh(&active_sid)
@@ -27302,8 +27851,7 @@ impl DeskApp {
                 }),
                 on_retry: Arc::new(move |_, cx| {
                     app_retry.update(cx, |this, cx| {
-                        let Some(parent_sid) =
-                            this.pm_work_tasks_state.parent_session_id.clone()
+                        let Some(parent_sid) = this.pm_work_tasks_state.parent_session_id.clone()
                         else {
                             return;
                         };
@@ -27349,7 +27897,12 @@ impl DeskApp {
         Some(self.build_pm_work_task_list_panel(palette, cx))
     }
 
-    fn open_pm_work_task(&mut self, task_id: String, task_session_id: String, cx: &mut Context<Self>) {
+    fn open_pm_work_task(
+        &mut self,
+        task_id: String,
+        task_session_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if task_session_id.trim().is_empty() {
             return;
         }
@@ -27357,7 +27910,8 @@ impl DeskApp {
         self.pm_work_tasks_state.sheet_open = false;
         self.pm_work_tasks_state.more_menu_open = false;
         self.pm_work_tasks_state.action_error = None;
-        self.pm_work_tasks_state.reset_detail_sync_for_task(&task_id);
+        self.pm_work_tasks_state
+            .reset_detail_sync_for_task(&task_id);
         let selected_sid = task_session_id.clone();
         self.select_session(task_session_id, cx);
         if let Some((dc, dp, dtid, dseq)) = self
@@ -27379,14 +27933,16 @@ impl DeskApp {
         if attempt_session_id.trim().is_empty() {
             return;
         }
-        self.pm_work_tasks_state.active_past_attempt_session_id =
-            Some(attempt_session_id.clone());
+        self.pm_work_tasks_state.active_past_attempt_session_id = Some(attempt_session_id.clone());
         self.pm_work_tasks_state.sheet_open = false;
         self.pm_work_tasks_state.more_menu_open = false;
         self.select_session(attempt_session_id, cx);
         let label = self
             .display_lang
-            .text("지난 시도는 읽기 전용이에요.", "Past attempts are read-only.")
+            .text(
+                "지난 시도는 읽기 전용이에요.",
+                "Past attempts are read-only.",
+            )
             .to_string();
         self.thread_pane.update(cx, |pane, _| {
             pane.set_read_only_override(Some(label));
@@ -28599,8 +29155,7 @@ impl DeskApp {
                             Some(sid),
                         );
                         let busy = task_item.is_some_and(|t| {
-                            self.pm_work_tasks_state.busy_task_id.as_deref()
-                                == Some(t.id.as_str())
+                            self.pm_work_tasks_state.busy_task_id.as_deref() == Some(t.id.as_str())
                         });
                         let app_back = cx.entity();
                         let app_menu = cx.entity();
@@ -30301,6 +30856,11 @@ impl DeskApp {
                     } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if !show_index
+                        && this
+                            .settings_pane
+                            .update(cx, |pane, cx| pane.step_back_about_subview(cx))
+                    {
                     } else if this
                         .settings_search_input
                         .read(cx)
@@ -31744,12 +32304,18 @@ impl DeskApp {
             })
             .children(shortcuts_card);
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
-            let server = self.settings_pane.read(cx).server_version.trim();
+            let pane_snap = self.settings_pane.read(cx);
+            let app_ver = pane_snap.app_update.installed.display_label();
+            let server = if pane_snap.server_connected && !pane_snap.server_switched_unverified {
+                pane_snap.server_version.trim()
+            } else {
+                ""
+            };
             let info = lang_format!(
                 lang,
                 "Nara {} · 서버 {} · 프로젝트 {}개",
                 "Nara {} · Server {} · {} projects",
-                env!("CARGO_PKG_VERSION"),
+                app_ver,
                 if server.is_empty() {
                     lang.text("버전 확인 불가", "version unknown")
                 } else {
@@ -32547,6 +33113,7 @@ impl DeskApp {
                             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.live_surface_resize_drag =
                                     Some((f32::from(event.position.x), width_px));
+                                this.live_surface_resize_settled = true;
                                 this.live_surface_resize_focus.focus(window);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -32596,6 +33163,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32617,6 +33185,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32630,6 +33199,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32640,6 +33210,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32659,6 +33230,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32682,7 +33254,7 @@ impl DeskApp {
                         .child(panel)
                         .child(resize_handle)
                         .into_any_element();
-                    if is_dragging {
+                    if is_dragging || self.live_surface_resize_settled {
                         let drawer_slot = div()
                             .h_full()
                             .min_h_0()
@@ -34935,39 +35507,38 @@ impl Render for DeskApp {
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
             .when(self.live_surface_resize_drag.is_some(), |root| {
-                root.on_mouse_move(
-                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                root.on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
                         let Some((start_x, start_w)) = this.live_surface_resize_drag else {
                             return;
                         };
+                        let viewport = window.viewport_size();
+                        let vw = f32::from(viewport.width);
+                        let vh = f32::from(viewport.height);
                         let delta_x = start_x - f32::from(event.position.x);
                         let desired_w = start_w + delta_x;
                         let overview_w = if overview_rail::overview_placement(
-                            this.overview_open(viewport_width, this.last_viewport_height),
-                            viewport_width,
-                            this.last_viewport_height,
+                            this.overview_open(vw, vh),
+                            vw,
+                            vh,
                         ) == overview_rail::OverviewPlacement::Side
                         {
-                            theme::nara_layout::thread_dock_width_px(viewport_width)
+                            theme::nara_layout::thread_dock_width_px(vw)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let base_sidebar = if this.show_sidebar {
-                            theme::nara_layout::sidebar_width_for_viewport(
-                                viewport_width,
-                                this.last_viewport_height,
-                            )
+                            theme::nara_layout::sidebar_width_for_viewport(vw, vh)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let eff_sidebar = live_surface_effective_sidebar_width(
-                            viewport_width,
+                            vw,
                             base_sidebar,
                             overview_w,
                             desired_w,
                         );
-                        let avail =
-                            available_workspace_width(viewport_width, eff_sidebar + overview_w);
+                        let avail = available_workspace_width(vw, eff_sidebar + overview_w);
                         let next_w = clamp_right_drawer_width(
                             avail,
                             desired_w,
@@ -34978,8 +35549,8 @@ impl Render for DeskApp {
                             this.live_surface_width_px = next_w;
                             cx.notify();
                         }
-                    }),
-                )
+                    },
+                ))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -37007,6 +37578,24 @@ fn apply_slot_collapse_if_unowned(
     false
 }
 
+fn can_restore_live_surface(state: &features::live_surface::state::LiveSurfaceViewState) -> bool {
+    !state.dismissed && state.active_surface().is_some() && state.has_live_surface_capability()
+}
+
+fn apply_slot_restore_if_owned(
+    slot: &RightPanelSlotState,
+    state: &mut features::live_surface::state::LiveSurfaceViewState,
+) -> bool {
+    if slot.live_surface_open
+        && can_restore_live_surface(state)
+        && state.mode != features::live_surface::state::LiveSurfacePanelMode::RightPanel
+    {
+        state.expand_to_right_panel();
+        return state.mode == features::live_surface::state::LiveSurfacePanelMode::RightPanel;
+    }
+    false
+}
+
 fn sort_project_tasks_by_pin(tasks: &mut [ProjectTaskItem], base_orders: &HashMap<String, usize>) {
     tasks.sort_by(|a, b| {
         task_pane::compare_pinned_at_desc_id_asc(
@@ -37949,6 +38538,7 @@ mod tests {
                 autonomy: None,
                 effective_autonomy: None,
                 limit_resume: None,
+                limit_notification: None,
                 status: desk_protocol::SessionStatus::Idle,
                 cwd: "/tmp".to_string(),
                 worktree_path: None,
@@ -38069,12 +38659,17 @@ mod tests {
             task_title: "결제 웹훅 정리".into(),
         };
         let task_copy = build_delete_confirm_copy(&task_confirm);
-        assert_eq!(task_copy.title, "대화 삭제");
-        assert_eq!(task_copy.confirm_label, "삭제");
-        assert_eq!(task_copy.secondary_body, None);
+        assert_eq!(task_copy.title, "대화 보관");
+        assert_eq!(task_copy.confirm_label, "보관하기");
+        assert_eq!(
+            task_copy.secondary_body.as_deref(),
+            Some(
+                "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+            )
+        );
         assert_eq!(
             task_copy.body,
-            "이 작업은 결제 웹훅 정리 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 결제 웹훅 정리 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요."
         );
         assert_eq!(
             &task_copy.body[task_copy.highlight_range.clone()],
@@ -38087,12 +38682,17 @@ mod tests {
             task_title: "모바일 앱 대화".into(),
         };
         let pm_copy = build_delete_confirm_copy(&pm_confirm);
-        assert_eq!(pm_copy.title, "대화 삭제");
-        assert_eq!(pm_copy.confirm_label, "삭제");
-        assert_eq!(pm_copy.secondary_body, None);
+        assert_eq!(pm_copy.title, "대화 보관");
+        assert_eq!(pm_copy.confirm_label, "보관하기");
+        assert_eq!(
+            pm_copy.secondary_body.as_deref(),
+            Some(
+                "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+            )
+        );
         assert_eq!(
             pm_copy.body,
-            "이 작업은 모바일 앱 대화 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 모바일 앱 대화 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요."
         );
         assert_eq!(
             &pm_copy.body[pm_copy.highlight_range.clone()],
@@ -43402,10 +44002,20 @@ mod tests {
 
         state.expand_to_right_panel();
         slot.open_live_surface();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
         slot.close_live_surface();
         assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
         assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
         assert!(!apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+
+        slot.open_live_surface();
+        assert!(apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::RightPanel);
+
+        state.dismiss();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Hidden);
     }
 
     #[test]

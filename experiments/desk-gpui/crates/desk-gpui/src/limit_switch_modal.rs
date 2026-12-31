@@ -645,8 +645,6 @@ pub(crate) fn render_limit_switch_dialog(
         .p(px(space::S6U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
         .child(LimitSwitchModal::render_limit_switch_body(
             state,

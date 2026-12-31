@@ -1262,7 +1262,7 @@ export const enPages = {
   "thread.archivedSuffix": " · Archived",
   "thread.base": "Base: {branch}",
   "thread.worktreeCleaned":
-    "Worktree cleaned up. It's recreated from {branch} when you send a message.",
+    "The work folder was already removed. Restoring the chat does not bring back the previous folder; sending a message creates a new work folder from {branch}.",
   "thread.itsBranch": "its branch",
   "thread.anotherSession": "another session",
   "thread.toggleRightPanel": "Toggle right panel",
@@ -1353,6 +1353,29 @@ export const enPages = {
   "answer.quote": "Quote this answer",
   "answer.quoteEmpty": "There is no text to quote.",
   "answer.quoteNeedsLatest": "Go back to the latest messages to use this.",
+  "answer.readAloud.group": "Read this answer (once · auto unchanged)",
+  "answer.readAloud.playOnce": "Read once now",
+  "answer.readAloud.stop": "Stop reading",
+  "answer.readAloud.destDevice": "On device",
+  "answer.readAloud.destDeviceSummary": "Device · server excerpt",
+  "answer.readAloud.destBrowserRemote": "Browser remote voice",
+  "answer.readAloud.destBrowserRemoteSummary": "Remote voice · server excerpt",
+  "answer.readAloud.destBrowserUnknown": "Browser voice (unverified)",
+  "answer.readAloud.destBrowserUnknownSummary": "Browser voice · server excerpt",
+  "answer.readAloud.destExternal": "External",
+  "answer.readAloud.destExternalBlocked": "External unavailable",
+  "answer.readAloud.serverReadOnly": "Read-only connection: server speech requests are blocked.",
+  "answer.readAloud.serverUnavailable": "This server does not support voice speech requests.",
+  "answer.readAloud.preparing": "Preparing audio",
+  "answer.readAloud.playing": "Reading this answer",
+  "answer.readAloud.errorUnsupported":
+    "This browser can't play speech. Nothing was sent to an external voice service, and your draft is unchanged.",
+  "answer.readAloud.errorSummary":
+    "Summary failed, so nothing was sent to external speech synthesis. Your draft is unchanged.",
+  "answer.readAloud.errorSynthesis":
+    "Couldn't synthesize speech. Nothing was routed to another external service, and your draft is unchanged.",
+  "answer.readAloud.errorPlayback":
+    "Couldn't play speech. Nothing was routed to another external service, and your draft is unchanged.",
   "answer.copy": "Copy",
   "answer.copyThis": "This answer",
   "answer.copyMarkdown": "Whole chat · Markdown",
@@ -1488,7 +1511,78 @@ export const enPages = {
     "The account, sign-in, or model changed. Send again yourself.",
   "limit.resume.reason.policy_denied":
     "Current policy or settings block auto-continue. Send again yourself.",
+  "limit.resume.reason.notify_only":
+    "Set to notify only when the limit resets. Work stays paused until you continue yourself.",
+  "limit.resume.reason.cancelled":
+    "Cancelled this reservation for this conversation only. Limit settings and other conversations are unchanged.",
   "limit.resume.reason.unknown": "Auto-continue is not scheduled. Send again yourself.",
+  "limit.notification.scheduled":
+    "Will notify you {when} when the limit resets. Work stays paused until you continue yourself.",
+  "limit.notification.notified":
+    "Sent the limit reset notification {when}. Send your message again yourself.",
+  "limit.notification.reason.setting_off":
+    "Limit reset notifications are off. Send again yourself.",
+  "limit.notification.reason.reset_unknown":
+    "Reset time is unknown, so no notification was scheduled. Check account usage yourself and send again.",
+  "limit.notification.reason.cancelled":
+    "Cancelled this notification for this conversation only. Limit settings and other conversations are unchanged.",
+  "limit.notification.reason.stopped":
+    "Stopped or archived, so no notification will be sent.",
+  "limit.notification.reason.expired":
+    "The notification time passed too long ago. Send again yourself.",
+  "limit.notification.reason.account_changed":
+    "The account, sign-in, or model changed, so no notification will be sent.",
+  "limit.notification.reason.policy_denied":
+    "Current policy or settings prevent scheduling a notification.",
+  "limit.notification.reason.auto_resume_active":
+    "Automatic resume is active for this conversation.",
+  "limit.notification.reason.unknown": "No limit reset notification is scheduled.",
+  "limit.reservation.resetTimeLabel": "Expected limit reset",
+  "limit.reservation.execTimeLabel": "Scheduled execution",
+  "limit.reservation.notifyTimeLabel": "Scheduled notification",
+  "limit.reservation.notifiedTimeLabel": "Notification sent",
+  "limit.reservation.accountLabel": "Target account",
+  "limit.reservation.scopeLabel": "Reservation scope",
+  "limit.reservation.scopeOne": "This request in this conversation only",
+  "limit.reservation.autoExecLabel": "Automatic runs",
+  "limit.reservation.autoExecZero": "0 (notify only)",
+  "limit.reservation.statusLabel": "Reservation status",
+  "limit.reservation.statusNone": "Not scheduled",
+  "limit.reservation.statusCancelled": "Cancelled (this conversation only)",
+  "limit.reservation.statusRunning": "Resume turn running (reservation consumed)",
+  "limit.reservation.globalSettingLabel": "Global limit setting",
+  "limit.reservation.globalSettingUnchanged": "Unchanged",
+  "limit.reservation.resetUnknown": "Unknown (no server value)",
+  "limit.reservation.manualCheckLabel": "How to check",
+  "limit.reservation.manualCheckGuide":
+    "Check your provider's account usage screen directly, then send again once available.",
+  "limit.reservation.costWarning":
+    "Automatic continuation may make additional model requests and incur usage or cost.",
+  "limit.reservation.cancelAuto": "Cancel this reservation only",
+  "limit.reservation.cancelNotify": "Cancel this notification only",
+  "limit.reservation.changeToNotify": "Switch to notify only",
+  "limit.reservation.changeToAuto": "Switch to auto-continue",
+  "limit.reservation.cancelledToast": "Cancelled this reservation for this conversation only",
+  "limit.reservation.changedToNotifyToast": "Switched this reservation to notify only",
+  "limit.reservation.changedToAutoToast": "Switched this reservation to auto-continue",
+  "limit.reservation.stopTurn": "Stop running turn",
+  "limit.reservation.stopTurnError": "Couldn't stop the running turn",
+  "limit.reservation.alreadyStarted":
+    "The resume turn has already started and can't be cancelled as a reservation. Use Stop running turn instead.",
+  "limit.reservation.alreadyNotified":
+    "The reset notification was already sent and can't be cancelled. Check the latest status.",
+  "limit.reservation.notPending":
+    "This reservation is no longer pending or was updated elsewhere. Check the latest status.",
+  "limit.reservation.ownerRequired":
+    "Only the owner can switch this reservation to automatic continuation.",
+  "limit.reservation.actionFailed":
+    "Couldn't update the reservation. Save failures, disconnects, and resolved reservations are never marked as succeeded.",
+  "limit.reservation.recheck": "Recheck status",
+  "limit.reservation.notifDeniedBanner":
+    "Even with browser notifications blocked, you can still check reset times and reservation status on this card and in Inbox.",
+  "limit.reservation.openInbox": "Open Inbox",
+  "limit.reservation.legacyNote":
+    "This server does not support cancelling a single reservation separately.",
   "limit.otherAccount":
     "To continue now, start a new conversation with another account. This conversation is not carried over and stays here.",
   "limit.pick": "Account for the new conversation",
@@ -1944,6 +2038,7 @@ export const enPages = {
   "worktree.removal.locked":
     "A Git lock or another cleanup operation is active and it cannot be removed.",
   "worktree.removal.missing": "The registered worktree directory was not found.",
+  "worktree.removal.none": "No work folder to remove.",
   "worktree.removal.alreadyRemoved": "This worktree has already been removed.",
   "worktree.removal.identityUnavailable":
     "The worktree registration fingerprint is unavailable, so it cannot be removed safely.",
@@ -1956,6 +2051,9 @@ export const enPages = {
   "worktree.removal.invalidRequest": "The worktree removal confirmation request is invalid.",
   "worktree.removal.failed": "Could not remove the worktree folder. Check its state and try again.",
   "worktree.removal.sessionNotFound": "Session not found.",
+  "worktree.removal.folderRemovedBadge": "Work folder removed",
+  "worktree.removal.outcomeUnknown":
+    "Session archived, but the work folder cleanup result could not be confirmed.",
   "bots.workflows.predicate.stateKey": "State key",
   "bots.workflows.predicate.op": "Operator",
   "bots.workflows.predicate.valueType": "Value type",
@@ -3102,9 +3200,14 @@ export const enPages = {
   "sessionMenu.delete": "Delete permanently…",
   "sessionMenu.deleteTitle": "Delete this conversation?",
   "sessionMenu.deleteBody":
-    "This removes the conversation and its history from Nara. This cannot be undone.",
+    "This removes the conversation and its history from Nara. This cannot be undone. Any remaining work folder stays on disk.",
   "sessionMenu.deleteConfirm": "Delete permanently",
   "sessionMenu.deleteDone": "Conversation deleted",
+  "sessionMenu.deleteWorktreeRemoved": "Its work folder was also removed.",
+  "sessionMenu.deleteWorktreeKept": "Its work folder was kept on disk.",
+  "sessionMenu.unarchiveDone": "Session restored to the sidebar",
+  "sessionMenu.unarchiveRemovedWorktreeNote":
+    "A work folder that was already removed is not restored.",
   "sessionMenu.deleteFailed": "Couldn't delete the conversation",
   "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
   "sessionMenu.deleteBusy": "This conversation is still busy. Stop it first before deleting.",

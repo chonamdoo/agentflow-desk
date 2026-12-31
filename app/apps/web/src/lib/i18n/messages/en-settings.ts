@@ -65,8 +65,8 @@ export const enSettings = {
   "settings.desc.notifications": "Notification sounds, quiet hours and voice input",
   "settings.desc.updates": "Connected devices, network, and updates",
   "settings.desc.shortcuts": "Keyboard shortcuts used across workspaces and chats",
-  "settings.desc.about": "Connected device info, version, and updates",
-  "settings.heading.about": "Device & updates",
+  "settings.desc.about": "App, server, and CLI versions, open-source notices, and privacy",
+  "settings.heading.about": "About",
   "settings.saveError": "Setting not saved",
   "settings.nav.general": "General",
   "settings.nav.providers": "Providers",
@@ -214,7 +214,17 @@ export const enSettings = {
   "settings.general.followupsDesc": "Suggested next prompts appear as chips when a turn completes.",
   "settings.general.followupsShow": "Show follow-up chips",
   "settings.general.followupsAutoHelp":
-    "Only created when you pick a utility model. Choosing one calls that model once more after each reply.",
+    "Setup needed: Only created when you pick a utility model. Choosing one calls that model once more after each reply. Auto makes 0 extra helper calls, sends no reply, and does not switch to the main model.",
+  "settings.general.followupsOffBothHelp":
+    "Off: both showing follow-up chips and the utility job are off. New suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsOffShowHelp":
+    "Off: showing follow-up chips is off, so even with the utility job on, new suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsOffJobHelp":
+    "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsReadyHelp":
+    "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. Suggestion count does not show request count or cost.",
+  "settings.general.followupsUnsupportedHelp":
+    "Setup needed: the selected provider does not support one-shot text calls or is unavailable. New suggestion calls: 0, and it does not switch to the main model.",
   "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
@@ -225,7 +235,38 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as Nara keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
+    "On: retries short API overloads or dropped connections after 20 s, 90 s, and 5 min, and also auto-resumes after a usage limit resets while Nara is running (which can make additional model requests). Off: turns off both short transient retries and post-limit auto-resume.",
+  "settings.sessions.legacyNotice":
+    "This server controls short transient retries and post-limit auto-resume with a single combined switch. Separate choices (Continue manually · Notify only · Continue automatically) open only on servers that support the split contract.",
+  "settings.sessions.legacyBadge": "Legacy server · Combined switch",
+  "settings.sessions.limitModeLabel": "After a usage limit is reached",
+  "settings.sessions.limitModeHelp":
+    "Choose what happens after a usage limit resets. Short transient error retries are configured separately under Advanced below.",
+  "settings.sessions.serverScope": "Shared on connected server",
+  "settings.sessions.mode.manual": "Continue manually",
+  "settings.sessions.mode.manualDesc":
+    "Creates no reservation and sends no notification. Send your message again yourself after the limit resets.",
+  "settings.sessions.mode.notify": "Notify only",
+  "settings.sessions.mode.notifyDesc":
+    "Notifies you when the limit resets. Work stays paused until you continue yourself (0 automatic model calls).",
+  "settings.sessions.mode.auto_resume": "Continue automatically",
+  "settings.sessions.mode.auto_resumeDesc":
+    "Resumes automatically after the reset time while Nara is running. Additional requests, usage, and cost may apply.",
+  "settings.sessions.autoResumeWarning":
+    "'Continue automatically' calls the model again after the limit resets, which can incur additional requests, usage, and cost. To stop only one conversation, use 'Cancel this reservation only' on its limit card.",
+  "settings.sessions.notifyFallbackNote":
+    "Even when device notifications are off, you can check reset times and reservation status in the conversation limit card and Inbox.",
+  "settings.sessions.advancedSummary": "Advanced · Transient error retry",
+  "settings.sessions.advancedBadge": "Separate from limit policy",
+  "settings.sessions.transientRetry": "Retry after transient errors",
+  "settings.sessions.transientRetryHelp":
+    "Retries after 20 s, 90 s, and 5 min only for server overload or brief disconnects. Does not affect post-limit notifications or resume reservations.",
+  "settings.sessions.ownerRequiredError":
+    "Only the owner can save automatic continuation after a usage limit.",
+  "settings.sessions.unreadableError":
+    "Could not verify server settings, so the change was not saved. Check server settings and try again.",
+  "settings.sessions.saveFailedInline":
+    "Could not save settings. Keeping the previous server value.",
   "settings.compaction.threshold": "Auto-compact threshold",
   "settings.compaction.thresholdHelp":
     "Compacts automatically when the context reaches {percent}%.",
@@ -266,15 +307,19 @@ export const enSettings = {
   "settings.general.killSwitchOnHelp":
     "The stop setting is on for all projects. Check running jobs for their status.",
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
-  "settings.general.worktreesTitle": "Worktrees",
-  "settings.general.worktreesDesc":
-    "Archiving automatically removes only safe worktrees created by the app. Externally registered worktrees and those of unknown origin are kept.",
-  "settings.general.worktreesCleanup": "Automatically clean up inactive archived worktrees",
+  "settings.general.worktreesTitle": "Work folders",
+  "settings.general.worktreesImmediateTitle": "When archiving or permanently deleting a chat",
+  "settings.general.worktreesImmediateHelp":
+    "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
+  "settings.general.worktreesCleanup": "Re-clean archived work folders",
   "settings.general.worktreesCleanupHelp":
-    "Skips open pull requests, active work, open terminals, changed or ignored files, and locks. Branches and execution history are kept.",
-  "settings.general.inactiveFor": "Inactive for",
-  "settings.general.inactiveForHelp": "Days without activity before cleanup.",
-  "settings.general.daysBeforeCleanup": "Days before cleanup",
+    "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+  "settings.general.inactiveFor": "Period cleanup threshold",
+  "settings.general.inactiveForHelp":
+    "Calculated from the archived chat's last updated date. Choose 1–365 days. Default is 7 days.",
+  "settings.general.daysBeforeCleanup": "Days before archived folder cleanup",
+  "settings.general.daysDecrease": "Decrease by one day",
+  "settings.general.daysIncrease": "Increase by one day",
   "settings.general.days": "days",
   "settings.responseStyle.title": "Response style",
   "settings.responseStyle.desc":
@@ -624,20 +669,20 @@ export const enSettings = {
   "settings.voice.openaiKeyHelp": "Shared with OpenAI Images.",
   "settings.voice.readAloudTitle": "Read aloud",
   "settings.voice.readAloudDesc":
-    "Speaks an agent's final message when any session finishes a turn, with code and markdown stripped.",
-  "settings.voice.readAloudEnable": "Read final messages aloud",
+    "Auto read-aloud is off by default. Even when off, you can manually read or stop any single message from its answer menu.",
+  "settings.voice.readAloudEnable": "Auto-read finished messages",
   "settings.voice.readAloudEnableHelp":
-    "Messages play one after another; switching this off stops the current one. Mute single sessions from their Details tab.",
+    "Off by default. Using manual 'Read once now' never changes this setting. Turning it off stops current playback.",
   "settings.voice.whatToRead": "What to read",
   "settings.voice.summaryHelp":
-    "A one or two sentence TL;DR from the utility model: what was done and whether it needs you.",
+    "Long replies (over 220 characters) are trimmed by the connected server to the first 1–2 sentences with 0 AI model calls. Short replies skip the server summary request.",
   "settings.voice.fullHelp":
     "The whole final message, up to {max} characters (about five minutes).",
-  "settings.voice.tldr": "TL;DR",
+  "settings.voice.tldr": "Summary (220 chars)",
   "settings.voice.fullMessage": "Full message",
   "settings.voice.announceSpeaker": "Say who's speaking",
   "settings.voice.announceSpeakerHelp":
-    "Starts each message with who it's from, such as the project manager or a session's title.",
+    "For browser playback only, starts each message with who it's from, such as the project manager or a session's title. Not sent to external synthesis (ElevenLabs).",
   "settings.voice.browserFree": "Browser (free)",
   "settings.voice.voice": "Voice",
   "settings.voice.addElevenKey": "Add your ElevenLabs key below to load its voices.",
@@ -647,6 +692,23 @@ export const enSettings = {
   "settings.voice.test": "Test",
   "settings.voice.playError": "Couldn't play the voice",
   "settings.voice.onlyUnfocused": "Only when the tab isn't focused",
+  "settings.voice.onlyUnfocusedHelp":
+    "Auto read-aloud plays only while this tab is unfocused. Manual 'Read once now' still plays that one message while focused.",
+  "settings.voice.quietHours": "Quiet hours",
+  "settings.voice.quietHoursHelp":
+    "Auto read-aloud stays silent in this window. Manual 'Read once now' is an explicit one-message exception.",
+  "settings.voice.quietHoursStartAria": "Quiet hours start",
+  "settings.voice.quietHoursEndAria": "Quiet hours end",
+  "settings.voice.quietHoursTo": "to",
+  "settings.voice.scopeNoteTitle": "Summary extraction and voice synthesis are separate",
+  "settings.voice.scopeSummaryBrowser":
+    "Long-message summaries are extracted by your connected server (0 AI model calls). Browser playback never sends text to Nara's external synthesis (ElevenLabs); if a remote browser voice is selected, the browser vendor's speech service may receive the text. Failures never fall back to another external route.",
+  "settings.voice.scopeFullBrowser":
+    "Full mode makes no server summary request and never sends text to Nara's external synthesis (ElevenLabs). If a remote browser voice is selected, the browser vendor's speech service may receive the text. Failures never fall back to another external route.",
+  "settings.voice.scopeSummaryExternal":
+    "Long messages are trimmed to 1–2 sentences on your connected server (0 AI model calls). Only that prepared text is sent to ElevenLabs (project names and session titles are excluded). Failures never fall back to another external route.",
+  "settings.voice.scopeFullExternal":
+    "Full mode skips server summary and sends only the stripped message text to ElevenLabs (project names and session titles excluded). Failures never fall back to another external route.",
   "settings.voice.elevenKey": "ElevenLabs API key",
   "settings.voice.elevenKeyHelp": "Optional, for ElevenLabs voices and dictation.",
   "settings.network.title": "Network access",
@@ -1250,4 +1312,113 @@ export const enSettings = {
   "execution.managedWorker": "Managed coding worker",
   "execution.mobileQa": "Mobile QA",
   "execution.available": "Available",
+  "settings.permScope.title": "Selected permissions and effective scope",
+  "settings.permScope.desc":
+    "Shows the requested level and effective level from the server pre-run policy check (POST /api/policy/evaluate).",
+  "settings.permScope.scopeLabel": "Scope to inspect",
+  "settings.permScope.scopeHelp": "Reads server policy without writing settings or starting work.",
+  "settings.permScope.scope.default": "Global default",
+  "settings.permScope.scope.project": "Project",
+  "settings.permScope.scope.session": "Session",
+  "settings.permScope.scope.pm": "PM role",
+  "settings.permScope.scope.unattended": "Unattended",
+  "settings.permScope.target.project": "Project",
+  "settings.permScope.target.session": "Session",
+  "settings.permScope.target.automation": "Automation",
+  "settings.permScope.target.defaultUnattended": "Default unattended surface",
+  "settings.permScope.target.noProject": "No project",
+  "settings.permScope.recheck": "Recheck",
+  "settings.permScope.field.requested": "Requested",
+  "settings.permScope.field.effective": "Effective scope",
+  "settings.permScope.field.reason": "Reason",
+  "settings.permScope.chainLabel": "Permission decision chain",
+  "settings.permScope.chain.final": "Effective: {value}",
+  "settings.permScope.chain.lookup": "Policy check: {value}",
+  "settings.permScope.chain.sessionSourceUnconfirmed": "Source & reason: Unconfirmed",
+  "settings.permScope.badge.narrowed": "Lowered by cap",
+  "settings.permScope.badge.projectOverride": "Project override",
+  "settings.permScope.badge.roleDefault": "Role default",
+  "settings.permScope.badge.confirmed": "Applied as requested",
+  "settings.permScope.badge.sessionEffective": "Source & reason unconfirmed",
+  "settings.permScope.badge.denied": "Blocked",
+  "settings.permScope.badge.unconfirmed": "Unconfirmed",
+  "settings.permScope.value.unconfirmed": "Unconfirmed",
+  "settings.permScope.value.unconfirmedNoGuess": "Unconfirmed (not guessed)",
+  "settings.permScope.value.denied": "Not allowed",
+  "settings.permScope.value.deniedWithCode": "Not allowed ({code})",
+  "settings.permScope.source.request": "Explicit request",
+  "settings.permScope.source.project_override": "Project override",
+  "settings.permScope.source.global_default": "Global default",
+  "settings.permScope.source.role_default": "Role default",
+  "settings.permScope.source.automation_approved": "Approved automation",
+  "settings.permScope.source.surface_default": "Surface default",
+  "settings.permScope.restriction.plan_mode": "Plan mode",
+  "settings.permScope.restriction.role_read_only": "Role read-only limit",
+  "settings.permScope.restriction.owner_cap": "Owner cap",
+  "settings.permScope.restriction.unattended_cap": "Unattended cap",
+  "settings.permScope.restriction.blackbox_cap": "Blackbox cap",
+  "settings.permScope.restriction.parent_cap": "Parent session cap",
+  "settings.permScope.restriction.non_owner_grant": "Non-owner grant limit",
+  "settings.permScope.reason.narrowed": "Lowered before execution by: {restrictions}.",
+  "settings.permScope.reason.source.request":
+    "Explicitly requested level applies without narrowing.",
+  "settings.permScope.reason.source.project_override":
+    "This project's override takes precedence over the global default.",
+  "settings.permScope.reason.source.global_default": "Inherited from the server global default.",
+  "settings.permScope.reason.source.role_default":
+    "The management role default applies when no explicit level is given.",
+  "settings.permScope.reason.source.automation_approved":
+    "Uses the permission level approved for this automation.",
+  "settings.permScope.reason.source.surface_default": "Uses the execution surface default.",
+  "settings.permScope.reason.deniedFallback": "Execution is blocked by server policy.",
+  "settings.permScope.reason.sessionEffective":
+    "Shows only the current effective permission sent by the server for this session. Inheritance source, restriction reasons, and execution blocks are unconfirmed because direct lookup for existing sessions is deferred.",
+  "settings.permScope.unconfirmed.offline":
+    "Offline. Reconnect to confirm the server policy without guessing permissions.",
+  "settings.permScope.unconfirmed.server_switching":
+    "Server switch or reconnect is in progress. Waiting for confirmation from the active server.",
+  "settings.permScope.unconfirmed.loading":
+    "Checking server policy. Effective permissions remain unconfirmed until confirmed.",
+  "settings.permScope.unconfirmed.legacy_server":
+    "This server version does not return permission source or restriction reasons. Effective scope is left unconfirmed instead of guessing.",
+  "settings.permScope.unconfirmed.no_provider":
+    "No provider is available to evaluate server policy.",
+  "settings.permScope.unconfirmed.no_target": "No active target exists for this scope yet.",
+  "settings.permScope.unconfirmed.unavailable":
+    "Could not read the server policy decision. Permissions are not guessed.",
+  "settings.permScope.step.offline": "Offline",
+  "settings.permScope.step.server_switching": "Switching server",
+  "settings.permScope.step.loading": "Checking",
+  "settings.permScope.step.legacy_server": "Legacy server",
+  "settings.permScope.step.no_provider": "No provider",
+  "settings.permScope.step.no_target": "No target",
+  "settings.permScope.step.unavailable": "Unavailable",
+  "settings.permScope.readOnlyFoot":
+    "Read-only check. Viewing settings performs 0 task starts, 0 permission escalations, and 0 policy writes.",
+  "settings.permScope.projectInlineTitle": "Server policy check",
+  "settings.permScope.table.title": "Where each setting applies",
+  "settings.permScope.table.desc":
+    "Shows only the real scope of each setting without adding new scopes or storage layers.",
+  "settings.permScope.table.scope.server": "Connected server",
+  "settings.permScope.table.scope.project": "Project",
+  "settings.permScope.table.scope.session": "Session",
+  "settings.permScope.table.scope.browser": "This browser",
+  "settings.permScope.table.caps.label": "Owner & unattended permission caps",
+  "settings.permScope.table.caps.help":
+    "Mac and web connected to the same server share the same caps.",
+  "settings.permScope.table.default.label": "Default permissions for new sessions",
+  "settings.permScope.table.default.help":
+    "Inherited when neither a project override nor a session request is set.",
+  "settings.permScope.table.project.label": "Project permission override",
+  "settings.permScope.table.project.help":
+    "Clearing the override returns only that project to the server default.",
+  "settings.permScope.table.session.label": "Requested permission for a session",
+  "settings.permScope.table.session.help":
+    "Even with a session request, caps are re-applied right before execution.",
+  "settings.permScope.table.notifications.label": "Notifications permission",
+  "settings.permScope.table.notifications.help":
+    "Not shared with the server; follows this device and browser state.",
+  "settings.permScope.table.microphone.label": "Microphone permission",
+  "settings.permScope.table.microphone.help":
+    "Not shared with the server; follows this device OS and browser state.",
 } as const;

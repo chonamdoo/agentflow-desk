@@ -64,8 +64,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.desc.notifications": "알림음, 조용한 시간과 음성 입력",
   "settings.desc.updates": "연결된 기기, 네트워크와 업데이트",
   "settings.desc.shortcuts": "작업 공간과 대화에서 쓰는 키",
-  "settings.desc.about": "연결된 기기, 버전 정보와 업데이트",
-  "settings.heading.about": "기기 · 업데이트",
+  "settings.desc.about": "앱·서버·도구 버전, 오픈소스 고지와 개인정보 안내",
+  "settings.heading.about": "정보",
   "settings.saveError": "설정을 저장하지 못했습니다",
   "settings.nav.general": "화면과 언어",
   "settings.nav.providers": "모델 · 계정",
@@ -209,7 +209,17 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsDesc": "턴이 완료되면 추천 후속 프롬프트가 칩으로 표시됩니다.",
   "settings.general.followupsShow": "후속 칩 표시",
   "settings.general.followupsAutoHelp":
-    "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+    "준비 필요: 보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요. 자동은 외부 보조 호출이 0건이고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
+  "settings.general.followupsOffBothHelp":
+    "꺼짐: 후속 칩 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffShowHelp":
+    "꺼짐: 후속 칩 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffJobHelp":
+    "꺼짐: 유틸리티 모델의 후속 제안이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsReadyHelp":
+    "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 제안 수로 요청 수나 요금은 알 수 없어요.",
+  "settings.general.followupsUnsupportedHelp":
+    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않거나 쓸 수 없어요. 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsAutoLink": "유틸리티 모델 설정",
   "settings.general.followupsSend": "클릭 시 바로 전송",
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",
@@ -221,7 +231,38 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
-    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, Nara를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
+    "켬: API 과부하나 연결 끊김은 20초, 90초, 5분 뒤에 재시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 호출 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
+  "settings.sessions.legacyNotice":
+    "이 서버는 일시 오류 재시도와 사용 한도 후 자동 재개를 하나의 스위치로 함께 제어합니다. 분리 선택(직접 계속 · 알림만 · 자동으로 계속)은 분리 계약을 지원하는 서버에서만 열립니다.",
+  "settings.sessions.legacyBadge": "구형 서버 · 결합 스위치",
+  "settings.sessions.limitModeLabel": "사용 한도 도달 후 동작",
+  "settings.sessions.limitModeHelp":
+    "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 고급 설정에서 따로 바꿉니다.",
+  "settings.sessions.serverScope": "연결 서버 공통",
+  "settings.sessions.mode.manual": "직접 계속",
+  "settings.sessions.mode.manualDesc":
+    "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
+  "settings.sessions.mode.notify": "알림만",
+  "settings.sessions.mode.notifyDesc":
+    "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다(자동 모델 호출 0건).",
+  "settings.sessions.mode.auto_resume": "자동으로 계속",
+  "settings.sessions.mode.auto_resumeDesc":
+    "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청과 사용량·비용이 발생할 수 있습니다.",
+  "settings.sessions.autoResumeWarning":
+    "'자동으로 계속'은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 '이번 예약만 취소'를 누르세요.",
+  "settings.sessions.notifyFallbackNote":
+    "기기 알림이 꺼져 있어도 대화 속 한도 카드와 확인함에서 해제 시각과 예약 상태를 볼 수 있습니다.",
+  "settings.sessions.advancedSummary": "고급 · 일시 오류 재시도",
+  "settings.sessions.advancedBadge": "한도 후 동작과 분리",
+  "settings.sessions.transientRetry": "일시적 오류 시 자동 재시도",
+  "settings.sessions.transientRetryHelp":
+    "서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.",
+  "settings.sessions.ownerRequiredError":
+    "한도 후 자동 계속 권한을 켜는 변경은 소유자만 저장할 수 있어요.",
+  "settings.sessions.unreadableError":
+    "서버 설정을 확인할 수 없어 변경을 저장하지 못했어요. 설정 상태를 확인한 뒤 다시 시도해 주세요.",
+  "settings.sessions.saveFailedInline":
+    "설정을 저장하지 못했어요. 서버에 저장된 이전 값을 그대로 유지합니다.",
   "settings.compaction.threshold": "자동 압축 기준",
   "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
   "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",
@@ -259,15 +300,19 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.killSwitchOnHelp":
     "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
-  "settings.general.worktreesTitle": "워크트리",
-  "settings.general.worktreesDesc":
-    "세션을 보관하면 앱이 만든 안전한 워크트리만 자동으로 정리합니다. 외부에서 등록했거나 생성 출처를 확인할 수 없는 폴더는 보존합니다.",
-  "settings.general.worktreesCleanup": "보관된 비활성 워크트리 자동 정리",
+  "settings.general.worktreesTitle": "작업 폴더",
+  "settings.general.worktreesImmediateTitle": "대화를 보관하거나 영구 삭제할 때",
+  "settings.general.worktreesImmediateHelp":
+    "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+  "settings.general.worktreesCleanup": "보관한 작업 폴더 다시 정리",
   "settings.general.worktreesCleanupHelp":
-    "열린 PR, 실행 중인 작업, 열린 터미널, 변경 파일, Git이 무시하는 파일 또는 잠금이 있으면 건너뜁니다. 브랜치와 실행 기록은 유지됩니다.",
-  "settings.general.inactiveFor": "비활성 기준 기간",
-  "settings.general.inactiveForHelp": "정리 전 활동이 없는 일수입니다.",
-  "settings.general.daysBeforeCleanup": "정리 전 일수",
+    "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+  "settings.general.inactiveFor": "기간 정리 기준",
+  "settings.general.inactiveForHelp":
+    "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+  "settings.general.daysBeforeCleanup": "보관 폴더 정리 기준 일수",
+  "settings.general.daysDecrease": "하루 줄이기",
+  "settings.general.daysIncrease": "하루 늘리기",
   "settings.general.days": "일",
   "settings.responseStyle.title": "응답 말투",
   "settings.responseStyle.desc":
@@ -614,19 +659,19 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.openaiKeyHelp": "OpenAI 이미지 생성과 공유됩니다.",
   "settings.voice.readAloudTitle": "소리 내어 읽기",
   "settings.voice.readAloudDesc":
-    "세션 턴이 끝나면 코드와 마크다운을 제거한 에이전트의 최종 메시지를 읽어줍니다.",
-  "settings.voice.readAloudEnable": "최종 메시지 소리 내어 읽기",
+    "자동 읽기는 기본으로 꺼져 있어요. 끄더라도 각 답변 메뉴에서 선택한 메시지 1건을 수동으로 읽고 멈출 수 있어요.",
+  "settings.voice.readAloudEnable": "답변 완료 시 자동 읽기",
   "settings.voice.readAloudEnableHelp":
-    "메시지가 순서대로 재생되며 끄면 현재 재생이 중지됩니다. 개별 세션은 세부 정보 탭에서 음소거할 수 있습니다.",
+    "기본 꺼짐입니다. 수동으로 '지금 한 번 읽기'를 눌러도 이 설정은 바뀌지 않아요. 끄면 현재 재생을 멈춥니다.",
   "settings.voice.whatToRead": "읽을 내용",
   "settings.voice.summaryHelp":
-    "유틸리티 모델이 생성한 1~2문장 요약: 완료된 내용과 확인이 필요한지 여부.",
+    "긴 글(220자 초과)은 연결 서버가 마크다운·코드를 빼고 앞 2문장(220자 이내)을 추립니다. AI 모델 호출은 0건이며 짧은 글은 요약 요청을 보내지 않아요.",
   "settings.voice.fullHelp": "최종 메시지 전체, 최대 {max}자(약 5분 분량).",
-  "settings.voice.tldr": "요약 (TL;DR)",
+  "settings.voice.tldr": "요약 (220자)",
   "settings.voice.fullMessage": "전체 메시지",
   "settings.voice.announceSpeaker": "발화자 안내",
   "settings.voice.announceSpeakerHelp":
-    "프로젝트 매니저나 세션 제목처럼 누구의 메시지인지 먼저 알려줍니다.",
+    "브라우저 재생에서만 프로젝트 매니저나 세션 제목처럼 누구의 메시지인지 먼저 알려줍니다. 외부 음성 합성(ElevenLabs)에는 보내지 않습니다.",
   "settings.voice.browserFree": "브라우저 (무료)",
   "settings.voice.voice": "음성",
   "settings.voice.addElevenKey": "음성 목록을 불러오려면 아래에 ElevenLabs 키를 추가하세요.",
@@ -636,6 +681,23 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.test": "테스트",
   "settings.voice.playError": "음성을 재생할 수 없습니다",
   "settings.voice.onlyUnfocused": "탭이 비활성 상태일 때만 재생",
+  "settings.voice.onlyUnfocusedHelp":
+    "자동 읽기는 다른 탭이나 창을 보고 있을 때만 재생해요. 직접 누른 '지금 한 번 읽기'는 보고 있는 창에서도 1건 재생해요.",
+  "settings.voice.quietHours": "조용한 시간",
+  "settings.voice.quietHoursHelp":
+    "이 시간에는 자동 읽기를 재생하지 않아요. 직접 누른 '지금 한 번 읽기'만 예외로 1건 재생해요.",
+  "settings.voice.quietHoursStartAria": "조용한 시간 시작",
+  "settings.voice.quietHoursEndAria": "조용한 시간 종료",
+  "settings.voice.quietHoursTo": "~",
+  "settings.voice.scopeNoteTitle": "요약 전송과 음성 합성 전송은 따로 동작합니다",
+  "settings.voice.scopeSummaryBrowser":
+    "긴 글 요약은 연결 서버가 문장을 추립니다(AI 모델 호출 0건). 브라우저 재생은 Nara의 외부 음성 합성(ElevenLabs)으로 보내지 않으며, 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullBrowser":
+    "전체 읽기에서는 서버 요약 요청이 없고, Nara의 외부 음성 합성(ElevenLabs)으로도 보내지 않습니다. 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeSummaryExternal":
+    "긴 글 요약은 연결 서버가 앞 2문장을 추립니다(AI 모델 호출 0건). 외부 음성 합성(ElevenLabs)에는 추려진 텍스트만 보내며 프로젝트명·세션 제목은 제외합니다. 요약이나 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullExternal":
+    "전체 읽기에서는 서버 요약 요청이 없고, 정리한 전체 텍스트만 외부 음성 합성(ElevenLabs)으로 보냅니다(프로젝트명·세션 제목 제외). 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.elevenKey": "ElevenLabs API 키",
   "settings.voice.elevenKeyHelp": "ElevenLabs 음성 및 음성 입력용 선택 항목입니다.",
   "settings.network.title": "네트워크 접근",
@@ -1229,4 +1291,109 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "execution.managedWorker": "관리형 코딩 워커",
   "execution.mobileQa": "모바일 QA",
   "execution.available": "사용 가능",
+  "settings.permScope.title": "선택한 권한과 실제 허용 범위",
+  "settings.permScope.desc":
+    "실행 직전 서버 정책 판정(POST /api/policy/evaluate)으로 요청값과 실제 적용값을 함께 보여 줍니다.",
+  "settings.permScope.scopeLabel": "확인할 범위",
+  "settings.permScope.scopeHelp": "설정 쓰기나 작업 시작 없이 서버 정책 판정만 조회합니다.",
+  "settings.permScope.scope.default": "전체 기본",
+  "settings.permScope.scope.project": "프로젝트",
+  "settings.permScope.scope.session": "대화",
+  "settings.permScope.scope.pm": "관리 역할",
+  "settings.permScope.scope.unattended": "무인 실행",
+  "settings.permScope.target.project": "대상 프로젝트",
+  "settings.permScope.target.session": "대상 대화",
+  "settings.permScope.target.automation": "대상 자동화",
+  "settings.permScope.target.defaultUnattended": "무인 실행 기본 경로",
+  "settings.permScope.target.noProject": "프로젝트 지정 안 함",
+  "settings.permScope.recheck": "다시 확인",
+  "settings.permScope.field.requested": "선택값 (요청)",
+  "settings.permScope.field.effective": "실제 허용 범위",
+  "settings.permScope.field.reason": "사유",
+  "settings.permScope.chainLabel": "권한 결정 경로",
+  "settings.permScope.chain.final": "실제 적용: {value}",
+  "settings.permScope.chain.lookup": "정책 조회: {value}",
+  "settings.permScope.chain.sessionSourceUnconfirmed": "출처·사유: 미확인",
+  "settings.permScope.badge.narrowed": "상한으로 낮춤",
+  "settings.permScope.badge.projectOverride": "프로젝트 예외",
+  "settings.permScope.badge.roleDefault": "관리 역할 기본",
+  "settings.permScope.badge.confirmed": "그대로 적용",
+  "settings.permScope.badge.sessionEffective": "출처·사유 미확인",
+  "settings.permScope.badge.denied": "실행 불가",
+  "settings.permScope.badge.unconfirmed": "확인 불가",
+  "settings.permScope.value.unconfirmed": "미확인",
+  "settings.permScope.value.unconfirmedNoGuess": "확인 불가 (허용 추측 안 함)",
+  "settings.permScope.value.denied": "허용 안 됨",
+  "settings.permScope.value.deniedWithCode": "허용 안 됨 ({code})",
+  "settings.permScope.source.request": "대화 명시값",
+  "settings.permScope.source.project_override": "프로젝트 예외",
+  "settings.permScope.source.global_default": "전체 기본",
+  "settings.permScope.source.role_default": "역할 기본값",
+  "settings.permScope.source.automation_approved": "승인된 자동화 권한",
+  "settings.permScope.source.surface_default": "실행 경로 기본값",
+  "settings.permScope.restriction.plan_mode": "계획 모드",
+  "settings.permScope.restriction.role_read_only": "역할 제한(읽기 전용)",
+  "settings.permScope.restriction.owner_cap": "소유자 상한",
+  "settings.permScope.restriction.unattended_cap": "무인 실행 상한",
+  "settings.permScope.restriction.blackbox_cap": "블랙박스 상한",
+  "settings.permScope.restriction.parent_cap": "부모 대화 상한",
+  "settings.permScope.restriction.non_owner_grant": "비소유자 제한",
+  "settings.permScope.reason.narrowed": "실행 직전 제한이 적용되었습니다: {restrictions}.",
+  "settings.permScope.reason.source.request":
+    "명시한 요청 권한이 상한 제한 없이 그대로 적용됩니다.",
+  "settings.permScope.reason.source.project_override":
+    "이 프로젝트의 명시값이 전체 기본보다 우선합니다.",
+  "settings.permScope.reason.source.global_default": "연결 서버의 전체 기본 권한을 상속합니다.",
+  "settings.permScope.reason.source.role_default":
+    "대화 명시값이 없을 때 역할 기본 권한이 적용됩니다.",
+  "settings.permScope.reason.source.automation_approved": "이 자동화에 승인된 권한이 적용됩니다.",
+  "settings.permScope.reason.source.surface_default": "이 실행 경로의 기본 권한이 적용됩니다.",
+  "settings.permScope.reason.deniedFallback": "서버 정책에 의해 실행이 차단되었습니다.",
+  "settings.permScope.reason.sessionEffective":
+    "서버가 보낸 이 대화의 현재 적용 권한만 표시합니다. 기존 대화의 상속 출처와 제한 사유, 실행 차단 여부는 직접 조회가 보류되어 미확인입니다.",
+  "settings.permScope.unconfirmed.offline":
+    "오프라인 상태입니다. 다시 연결되기 전까지 실제 허용 범위를 추측하지 않습니다.",
+  "settings.permScope.unconfirmed.server_switching":
+    "서버 전환 또는 재연결 중입니다. 새 서버의 정책 응답을 받기 전까지 미확인으로 유지합니다.",
+  "settings.permScope.unconfirmed.loading":
+    "서버 정책을 조회하고 있습니다. 확정 전까지 미확인으로 표시합니다.",
+  "settings.permScope.unconfirmed.legacy_server":
+    "구버전 서버에서 권한 출처와 제한 사유를 제공하지 않아 실제 허용 범위를 추측하지 않습니다.",
+  "settings.permScope.unconfirmed.no_provider": "정책을 조회할 수 있는 프로바이더가 없습니다.",
+  "settings.permScope.unconfirmed.no_target": "이 범위에서 조회할 대상이 아직 없습니다.",
+  "settings.permScope.unconfirmed.unavailable":
+    "서버 정책 조회 결과를 받지 못했습니다. 실제 허용 범위를 추측하지 않습니다.",
+  "settings.permScope.step.offline": "오프라인",
+  "settings.permScope.step.server_switching": "서버 전환 중",
+  "settings.permScope.step.loading": "조회 중",
+  "settings.permScope.step.legacy_server": "구버전 서버",
+  "settings.permScope.step.no_provider": "프로바이더 없음",
+  "settings.permScope.step.no_target": "대상 없음",
+  "settings.permScope.step.unavailable": "실패",
+  "settings.permScope.readOnlyFoot":
+    "조회 전용입니다. 설정 조회만으로 작업 시작·권한 확대·정책 쓰기는 0건입니다.",
+  "settings.permScope.projectInlineTitle": "서버 정책 판정",
+  "settings.permScope.table.title": "설정이 적용되는 곳",
+  "settings.permScope.table.desc":
+    "항목마다 실제 적용 범위만 표시합니다. 새 범위나 저장 계층을 임의로 추가하지 않습니다.",
+  "settings.permScope.table.scope.server": "연결 서버",
+  "settings.permScope.table.scope.project": "프로젝트",
+  "settings.permScope.table.scope.session": "대화",
+  "settings.permScope.table.scope.browser": "이 브라우저",
+  "settings.permScope.table.caps.label": "소유자 · 무인 실행 권한 상한",
+  "settings.permScope.table.caps.help": "같은 서버를 보는 Mac과 웹이 같은 상한을 공유합니다.",
+  "settings.permScope.table.default.label": "새 대화 기본 권한",
+  "settings.permScope.table.default.help": "프로젝트 예외와 대화 명시값이 없을 때 상속합니다.",
+  "settings.permScope.table.project.label": "프로젝트 권한 예외",
+  "settings.permScope.table.project.help":
+    "예외를 지우면 이 프로젝트만 서버 기본 상속으로 돌아갑니다.",
+  "settings.permScope.table.session.label": "이 대화의 요청 권한",
+  "settings.permScope.table.session.help":
+    "대화별 요청값이 있어도 실행 직전 상한을 다시 적용합니다.",
+  "settings.permScope.table.notifications.label": "알림 허용",
+  "settings.permScope.table.notifications.help":
+    "서버와 공유하지 않고 현재 기기·브라우저 상태를 따릅니다.",
+  "settings.permScope.table.microphone.label": "마이크 권한",
+  "settings.permScope.table.microphone.help":
+    "서버와 공유하지 않고 현재 기기 OS·브라우저 상태를 따릅니다.",
 };

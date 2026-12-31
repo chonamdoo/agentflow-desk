@@ -154,7 +154,28 @@ fn pm_work_tasks_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+fn limit_reservations_state(probe: &ProbeCtx<'_>) -> State {
+    if probe.db().is_some() && probe.data_dir_path().is_some() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
+
 pub(super) const ROWS: &[Row] = &[
+    Row {
+        capability: Capability::SessionsLimitResumePolicy,
+        routes: &[],
+        state: limit_reservations_state,
+    },
+    Row {
+        capability: Capability::SessionsLimitResetNotify,
+        routes: &[
+            route(Verb::Post, "/api/sessions/*/limit-resume/cancel"),
+            route(Verb::Post, "/api/sessions/*/limit-resume/change"),
+        ],
+        state: limit_reservations_state,
+    },
     Row {
         capability: Capability::SessionsSideChat,
         routes: &[route(Verb::Post, "/api/sessions/*/side-chat")],

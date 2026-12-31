@@ -1,7 +1,9 @@
 import {
   CAPABILITIES_SCHEMA,
   type ItemOf,
+  type LimitNotification,
   type LimitResume,
+  type LimitResumeMode,
   type ProviderAccountWithStatus,
   type ProviderLimitReachedPayload,
 } from "@codeden/contracts";
@@ -11,11 +13,14 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
+import { ApiRequestError } from "@/lib/api/http";
 import { providerAccountsKey, providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
+import { platform } from "@/lib/platform";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { formatQuotaInstant, limitResetLabel } from "@/lib/usage-limit";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -24,8 +29,15 @@ const live = vi.hoisted(() => ({
   switchAccount: vi.fn(),
   getSessions: vi.fn(),
   send: vi.fn(),
+  cancelLimitResume: vi.fn(),
+  changeLimitResume: vi.fn(),
+  interrupt: vi.fn(),
   navigate: vi.fn(),
   autoRetry: true,
+  limitResumeMode: undefined as LimitResumeMode | undefined,
+  limitResumePolicy: false,
+  limitResetNotify: false,
+  sessionStatus: "idle" as "idle" | "running",
   role: "agent",
   provider: "claude",
   accountId: "a1" as string | null,
@@ -41,6 +53,9 @@ vi.mock("@/lib/api", () => ({
     setSessionAccount: live.switchAccount,
     getSessions: live.getSessions,
     sendMessage: live.send,
+    cancelLimitResume: live.cancelLimitResume,
+    changeLimitResume: live.changeLimitResume,
+    interrupt: live.interrupt,
     providerAccounts: {
       list: async () => ({ accounts: live.accounts }),
       getUsageLimits: async () => {
@@ -60,7 +75,21 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => live.navigate,
-  Link: ({ children }: { children: ReactNode }) => <a href="/settings/general">{children}</a>,
+  Link: ({
+    children,
+    to,
+    "data-testid": testId,
+    className,
+  }: {
+    children: ReactNode;
+    to?: string;
+    "data-testid"?: string;
+    className?: string;
+  }) => (
+    <a href={to ?? "/settings/general"} data-testid={testId} className={className}>
+      {children}
+    </a>
+  ),
 }));
 vi.mock("@/lib/capabilities", async (original) => ({
   ...(await original<typeof import("@/lib/capabilities")>()),
@@ -68,6 +97,8 @@ vi.mock("@/lib/capabilities", async (original) => ({
     schema: CAPABILITIES_SCHEMA,
     items: {
       "providers.multi_account_login": { state: live.multiAccount ? "available" : "disabled" },
+      ...(live.limitResumePolicy ? { "sessions.limit_resume_policy": { state: "available" } } : {}),
+      ...(live.limitResetNotify ? { "sessions.limit_reset_notify": { state: "available" } } : {}),
     },
   }),
 }));
@@ -76,18 +107,34 @@ vi.mock("@/lib/queries", async (original) => ({
   ...(await original<typeof import("@/lib/queries")>()),
   useProjectArchived: () => false,
   useSetupStatus: () => ({ data: undefined }),
-  useSnapshotData: () => live.autoRetry,
+  useSnapshotData: (
+    select?: (s: {
+      settings: { sessions: { autoRetry: boolean; limitResumeMode?: LimitResumeMode } };
+    }) => unknown,
+  ) =>
+    select
+      ? select({
+          settings: {
+            sessions: {
+              autoRetry: live.autoRetry,
+              ...(live.limitResumeMode !== undefined
+                ? { limitResumeMode: live.limitResumeMode }
+                : {}),
+            },
+          },
+        })
+      : live.autoRetry,
   useEnabledProviders: () => [
     { id: "claude", displayName: "Claude" },
     { id: "codex", displayName: "Codex" },
     { id: "agy", displayName: "AGY" },
     { id: "acme", displayName: "Acme" },
   ],
-  useSession: () => ({
-    id: "s1",
+  useSession: (id?: string) => ({
+    id: id ?? "s1",
     provider: live.provider,
     role: live.role,
-    status: "idle",
+    status: live.sessionStatus,
     projectId: "p1",
     accountId: live.accountId,
   }),
@@ -142,11 +189,14 @@ function setTurns(
   turnIds: string[],
   text = "안내문을 써 주세요",
   limitResume?: LimitResume | null,
+  limitNotification?: LimitNotification | null,
+  sessionId = "s1",
 ) {
-  const transcript = emptyTranscript("s1");
+  const transcript = emptyTranscript(sessionId);
   transcript.rootThreadId = "r";
   transcript.threads.r = { ...transcript.threads.r, id: "r", turnIds } as never;
   if (limitResume !== undefined) transcript.limitResume = limitResume;
+  if (limitNotification !== undefined) transcript.limitNotification = limitNotification;
   for (const id of turnIds) {
     transcript.turns[id] = {
       id,
@@ -164,11 +214,15 @@ function setTurns(
     turnId: last,
     threadId: "r",
   };
-  useTranscriptsStore.setState({ byId: { s1: transcript } });
+  useTranscriptsStore.setState((s) => ({ byId: { ...s.byId, [sessionId]: transcript } }));
 }
 
 let queries: QueryClient;
-function show(latest: boolean | string = true, errorItem: ItemOf<"error"> = item) {
+function show(
+  latest: boolean | string = true,
+  errorItem: ItemOf<"error"> = item,
+  sessionId = "s1",
+) {
   queries = new QueryClient();
   queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
   if (live.usageLimitsMode === "seeded") {
@@ -185,11 +239,11 @@ function show(latest: boolean | string = true, errorItem: ItemOf<"error"> = item
   queries.setQueryData(snapshotKey, {
     sessions: [{ id: "s1", title: "earlier", updatedAt: "2026-12-23T00:00:00Z" }],
   });
-  render(
+  return render(
     <QueryClientProvider client={queries}>
       <ErrorCard
         item={errorItem}
-        sessionId="s1"
+        sessionId={sessionId}
         retryTurnId={latest === true ? "t1" : latest || null}
       />
     </QueryClientProvider>,
@@ -199,10 +253,17 @@ const outlook = () => screen.getByTestId("usage-limit-outlook").textContent ?? "
 
 beforeEach(() => {
   vi.clearAllMocks();
+  live.cancelLimitResume.mockReset();
+  live.changeLimitResume.mockReset();
   useLocaleStore.setState({ language: "ko" });
   useSessionLimitsStore.getState().clear();
   useTranscriptsStore.setState({ byId: {} });
+  useConnectionStore.getState().resetHostConnection();
   live.autoRetry = true;
+  live.limitResumeMode = undefined;
+  live.limitResumePolicy = false;
+  live.limitResetNotify = false;
+  live.sessionStatus = "idle";
   live.role = "agent";
   live.provider = "claude";
   live.accountId = "a1";
@@ -962,5 +1023,592 @@ describe("usage limit card", () => {
         alwaysDate: true,
       }),
     ).toBe("오늘 11/1 04:40 EST (UTC-5)");
+  });
+
+  it("distinguishes reset time from execution time on legacy servers without exposing split cancel controls (#4730)", () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-legacy",
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(screen.getByTestId("usage-limit-reset-time").textContent).toBe(
+      limitResetLabel(resetAt, "ko"),
+    );
+    expect(screen.getByTestId("usage-limit-exec-time").textContent).toBe(
+      limitResetLabel(execAt, "ko"),
+    );
+    expect(screen.getByTestId("usage-limit-legacy-note")).toBeTruthy();
+    expect(screen.queryByTestId("usage-limit-cancel-reservation")).toBeNull();
+    expect(screen.queryByTestId("usage-limit-change-reservation")).toBeNull();
+  });
+
+  it("cancels only the current conversation reservation and distinguishes scheduled auto_resume from reset time (#4740)", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    const otherScheduled: LimitResume = {
+      state: "scheduled",
+      failedTurnId: "t2",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-other",
+    };
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "scheduled",
+        failedTurnId: "t1",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-1",
+      },
+      null,
+      "s1",
+    );
+    setTurns(["t2"], "다른 대화", otherScheduled, null, "s2");
+    live.cancelLimitResume.mockResolvedValue({
+      ok: true,
+      sessionId: "s1",
+      failedTurnId: "t1",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "cancelled",
+      },
+      limitNotification: null,
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } }, "s1");
+
+    expect(screen.getByTestId("usage-limit-reset-time").textContent).toBe(
+      limitResetLabel(resetAt, "ko"),
+    );
+    expect(screen.getByTestId("usage-limit-exec-time").textContent).toBe(
+      limitResetLabel(execAt, "ko"),
+    );
+    expect(screen.getByTestId("usage-limit-cost-warning")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() =>
+      expect(live.cancelLimitResume).toHaveBeenCalledExactlyOnceWith("s1", { failedTurnId: "t1" }),
+    );
+    await waitFor(() =>
+      expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "cancelled",
+      }),
+    );
+    expect(useTranscriptsStore.getState().byId.s2?.limitResume).toEqual(otherScheduled);
+    expect(toast.success).toHaveBeenCalledWith("이 대화의 이번 예약 1건을 취소했어요");
+  });
+
+  it("shows notify_only reservation schedule and sends expectedRevision when switching reservation mode", async () => {
+    const resetAt = inHours(2);
+    const notifyAt = inHours(2.1);
+    const execAt = inHours(2.2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "notify";
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "notify_only",
+      },
+      {
+        state: "scheduled",
+        failedTurnId: "t1",
+        notifyAt,
+        notifiedAt: null,
+        reason: null,
+        revision: "nrev-1",
+      },
+    );
+    live.changeLimitResume.mockResolvedValue({
+      ok: true,
+      sessionId: "s1",
+      failedTurnId: "t1",
+      limitResume: {
+        state: "scheduled",
+        failedTurnId: "t1",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-2",
+      },
+      limitNotification: null,
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+
+    expect(screen.getByTestId("usage-limit-notify-time").textContent).toBe(
+      limitResetLabel(notifyAt, "ko"),
+    );
+    expect(screen.queryByTestId("usage-limit-cost-warning")).toBeNull();
+    fireEvent.click(screen.getByTestId("usage-limit-change-reservation"));
+    await waitFor(() =>
+      expect(live.changeLimitResume).toHaveBeenCalledExactlyOnceWith("s1", {
+        failedTurnId: "t1",
+        mode: "auto_resume",
+        expectedRevision: "nrev-1",
+      }),
+    );
+    await waitFor(() =>
+      expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+        state: "scheduled",
+        revision: "rev-2",
+      }),
+    );
+  });
+
+  it("never shows false cancel success on already_started, already_notified, not_pending, or failure and offers separate stop path", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-1",
+    });
+    live.cancelLimitResume.mockRejectedValueOnce(
+      new ApiRequestError(409, "limit_resume_already_started", "already started"),
+    );
+    live.interrupt.mockResolvedValueOnce(undefined);
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-already-started")).toBeTruthy());
+    expect(toast.success).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("usage-limit-stop-turn"));
+    await waitFor(() => expect(live.interrupt).toHaveBeenCalledExactlyOnceWith("s1"));
+    cleanup();
+
+    live.cancelLimitResume.mockRejectedValueOnce(
+      new ApiRequestError(409, "limit_resume_already_notified", "already notified"),
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-already-notified")).toBeTruthy());
+    expect(toast.success).not.toHaveBeenCalled();
+    cleanup();
+
+    live.cancelLimitResume.mockRejectedValueOnce(
+      new ApiRequestError(409, "limit_resume_not_pending", "not pending"),
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-not-pending")).toBeTruthy());
+    expect(toast.success).not.toHaveBeenCalled();
+    cleanup();
+
+    live.cancelLimitResume.mockRejectedValueOnce(new Error("network lost"));
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-action-error")).toBeTruthy());
+    expect(screen.getByTestId("usage-limit-recheck")).toBeTruthy();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(useTranscriptsStore.getState().byId.s1?.limitResume?.state).toBe("scheduled");
+  });
+
+  it("blocks false success when conversation or server switches while cancel is in flight", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.getState().setHostMode("normal", "host-a");
+    setTurns(
+      ["t1"],
+      "대화 1",
+      {
+        state: "scheduled",
+        failedTurnId: "t1",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-a",
+      },
+      null,
+      "s1",
+    );
+    const deferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(deferred.promise);
+    const view = show(true, { ...item, error: { ...item.error, resetsAt: resetAt } }, "s1");
+
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(1));
+    act(() => {
+      useConnectionStore.getState().setHostMode("normal", "host-b");
+    });
+    await act(async () => {
+      deferred.resolve({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "cancelled",
+        },
+        limitNotification: null,
+      });
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(useTranscriptsStore.getState().byId.s1?.limitResume?.state).toBe("scheduled");
+
+    setTurns(
+      ["t2"],
+      "대화 2",
+      {
+        state: "scheduled",
+        failedTurnId: "t2",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-b",
+      },
+      null,
+      "s2",
+    );
+    const convDeferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(convDeferred.promise);
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-limit-cancel-reservation").hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(2));
+    view.rerender(
+      <QueryClientProvider client={queries}>
+        <ErrorCard
+          item={{ ...item, error: { ...item.error, resetsAt: resetAt } }}
+          sessionId="s2"
+          retryTurnId="t2"
+        />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      convDeferred.resolve({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "cancelled",
+        },
+        limitNotification: null,
+      });
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(useTranscriptsStore.getState().byId.s2?.limitResume?.state).toBe("scheduled");
+  });
+
+  it("shows direct check guidance when reset time is unknown and keeps card and inbox accessible when browser notifications are denied", () => {
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "notify";
+    const permSpy = vi.spyOn(platform, "notificationPermission").mockReturnValue("denied");
+    try {
+      setTurns(
+        ["t1"],
+        "안내문을 써 주세요",
+        {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "reset_unknown",
+        },
+        {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          notifyAt: null,
+          notifiedAt: null,
+          reason: "reset_unknown",
+        },
+      );
+      show(true, { ...item, error: { ...item.error, resetsAt: null } });
+      expect(screen.getByTestId("usage-limit-unknown-guide")).toBeTruthy();
+      expect(screen.getByTestId("usage-limit-notif-denied")).toBeTruthy();
+      expect(screen.getByTestId("usage-limit-open-inbox").getAttribute("href")).toBe("/inbox");
+    } finally {
+      permSpy.mockRestore();
+    }
+  });
+
+  it("hides stale reset time when notify_only wraps notification reason account_changed", () => {
+    const resetAt = inHours(2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "notify";
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "notify_only",
+      },
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        notifyAt: null,
+        notifiedAt: null,
+        reason: "account_changed",
+      },
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(outlook()).not.toContain(limitResetLabel(resetAt, "ko"));
+    expect(screen.queryByTestId("usage-limit-reset-time")).toBeNull();
+  });
+
+  it("does not show already started on manual retry when no reservation exists", () => {
+    const resetAt = inHours(2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "manual";
+    live.sessionStatus = "running";
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "setting_off",
+      },
+      null,
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(screen.queryByTestId("usage-limit-already-started")).toBeNull();
+  });
+
+  it("keeps cancel error feedback when websocket drops on the same server", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.getState().setHostMode("normal", "host-a");
+    useConnectionStore.setState({ socket: "open" });
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-ws",
+    });
+    const deferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(deferred.promise);
+    try {
+      show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+      fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+      await waitFor(() =>
+        expect(live.cancelLimitResume).toHaveBeenCalledExactlyOnceWith("s1", {
+          failedTurnId: "t1",
+        }),
+      );
+      act(() => {
+        useConnectionStore.getState().setSocket("closed");
+      });
+      await act(async () => {
+        deferred.reject(new Error("network lost"));
+      });
+      await waitFor(() => expect(screen.getByTestId("usage-limit-action-error")).toBeTruthy());
+      expect(toast.success).not.toHaveBeenCalled();
+    } finally {
+      useConnectionStore.setState({ socket: "connecting" });
+    }
+  });
+
+  it("ignores stale change response after session A->B->A remount and newer cancel succeeds", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    const notifyAt = inHours(3.2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.getState().setHostMode("normal", "host-a");
+    setTurns(
+      ["t1"],
+      "대화 1",
+      {
+        state: "scheduled",
+        failedTurnId: "t1",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-1",
+      },
+      null,
+      "s1",
+    );
+    setTurns(
+      ["t2"],
+      "대화 2",
+      {
+        state: "scheduled",
+        failedTurnId: "t2",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-2",
+      },
+      null,
+      "s2",
+    );
+    const changeDeferred = Promise.withResolvers<unknown>();
+    live.changeLimitResume.mockReturnValueOnce(changeDeferred.promise);
+    live.cancelLimitResume.mockResolvedValueOnce({
+      ok: true,
+      sessionId: "s1",
+      failedTurnId: "t1",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "cancelled",
+      },
+      limitNotification: null,
+    });
+
+    const view = show(true, { ...item, error: { ...item.error, resetsAt: resetAt } }, "s1");
+    queries.setQueryData(sessionRecordKey("s1"), {
+      id: "s1",
+      limitResume: useTranscriptsStore.getState().byId.s1?.limitResume,
+      limitNotification: null,
+    });
+    const invalidateSpy = vi.spyOn(queries, "invalidateQueries");
+
+    fireEvent.click(screen.getByTestId("usage-limit-change-reservation"));
+    await waitFor(() => expect(live.changeLimitResume).toHaveBeenCalledTimes(1));
+
+    view.rerender(
+      <QueryClientProvider client={queries}>
+        <ErrorCard
+          item={{ ...item, error: { ...item.error, resetsAt: resetAt } }}
+          sessionId="s2"
+          retryTurnId="t2"
+        />
+      </QueryClientProvider>,
+    );
+    view.rerender(
+      <QueryClientProvider client={queries}>
+        <ErrorCard
+          item={{ ...item, error: { ...item.error, resetsAt: resetAt } }}
+          sessionId="s1"
+          retryTurnId="t1"
+        />
+      </QueryClientProvider>,
+    );
+
+    const cancelButton = await waitFor(() => {
+      const btn = screen.getByTestId("usage-limit-cancel-reservation");
+      expect(btn.hasAttribute("disabled")).toBe(false);
+      return btn;
+    });
+    fireEvent.click(cancelButton);
+    await waitFor(() =>
+      expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "cancelled",
+      }),
+    );
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    invalidateSpy.mockClear();
+
+    await act(async () => {
+      changeDeferred.resolve({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "notify_only",
+        },
+        limitNotification: {
+          state: "scheduled",
+          failedTurnId: "t1",
+          notifyAt,
+          notifiedAt: null,
+          reason: null,
+          revision: "nrev-stale",
+        },
+      });
+    });
+
+    expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+      state: "not_scheduled",
+      reason: "cancelled",
+    });
+    expect(useTranscriptsStore.getState().byId.s1?.limitNotification).toBeNull();
+    expect(queries.getQueryData(sessionRecordKey("s1"))).toMatchObject({
+      limitResume: { state: "not_scheduled", reason: "cancelled" },
+      limitNotification: null,
+    });
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", "s1"] });
+  });
+
+  it("keeps cancel error when hostInstanceId fills during initial connection period and drops it after period change", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.setState({ hostInstanceId: null, accountScope: null, connectionPeriod: 0 });
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-init",
+    });
+
+    const firstDeferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(firstDeferred.promise);
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-a" });
+    });
+    await act(async () => {
+      firstDeferred.reject(new Error("network lost"));
+    });
+    await waitFor(() => expect(screen.getByTestId("usage-limit-action-error")).toBeTruthy());
+    cleanup();
+
+    useConnectionStore.setState({ hostInstanceId: null, accountScope: null, connectionPeriod: 0 });
+    const droppedDeferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(droppedDeferred.promise);
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-b", connectionPeriod: 1 });
+    });
+    await act(async () => {
+      droppedDeferred.reject(new Error("network lost"));
+    });
+    await Promise.resolve();
+    expect(screen.queryByTestId("usage-limit-action-error")).toBeNull();
   });
 });

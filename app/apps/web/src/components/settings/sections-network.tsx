@@ -50,6 +50,7 @@ import { ago, messageTimestamp } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { DeviceQuerySupport } from "./device-query-support";
 import { MobileSecretRequestsRow } from "./mobile-secret-requests-row";
 import { NETWORK_KEY, NetworkPassword } from "./network-password";
@@ -806,6 +807,7 @@ export function NetworkSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t } = useI18n();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const [confirmDeletePw, setConfirmDeletePw] = useState(false);
   const [deletePwError, setDeletePwError] = useState<string | null>(null);
   const { data: status, error } = useQuery({
@@ -905,8 +907,8 @@ export function NetworkSettings() {
   const remote = status.remote;
   const isSshAttach =
     remote && (authStatus?.mode === "ssh-attach" || authStatus?.scope === "desktop:attach");
-  const canManageTailscale = !remote || isSshAttach;
-  const canRevokeDevices = !remote;
+  const canManageTailscale = !viewOnly && (!remote || isSshAttach);
+  const canRevokeDevices = !viewOnly && !remote;
   const addresses = status.addresses.filter((a) => a.kind !== "lan");
   const qaNodeSessions = new Set(qaNodes.map((node) => node.sessionId));
   const devices = status.devices.filter((d) => !qaNodeSessions.has(d.id));

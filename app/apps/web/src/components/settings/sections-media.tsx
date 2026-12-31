@@ -1,10 +1,11 @@
 import type { InboxNotify } from "@codeden/contracts";
 import { BellRing, Volume2 } from "lucide-react";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { chime } from "@/lib/attention/chime";
+import { deliverNotificationChannel } from "@/lib/attention/delivery";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -46,10 +47,19 @@ function categoryPatch(id: InboxNotify, on: boolean): Partial<Record<InboxNotify
   }
 }
 
+function subscribePermission(refresh: () => void) {
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  return () => {
+    window.removeEventListener("focus", refresh);
+    document.removeEventListener("visibilitychange", refresh);
+  };
+}
+
 export function NotificationSettings() {
   const { settings, update } = useSettings();
   const { t } = useI18n();
-  const [permission, setPermission] = useState(platform.notificationPermission());
+  const permission = useSyncExternalStore(subscribePermission, platform.notificationPermission);
   const [requestingPermission, setRequestingPermission] = useState(false);
   const categories = settings.notifications.categories;
   return (
@@ -87,7 +97,6 @@ export function NotificationSettings() {
                   setRequestingPermission(true);
                   try {
                     const next = await platform.requestNotificationPermission();
-                    setPermission(next);
                     if (next === "granted") {
                       update({ notifications: { browser: true } });
                     }
@@ -137,11 +146,17 @@ export function NotificationSettings() {
             size="sm"
             variant="outline"
             onClick={() => {
-              toast(t("settings.notifications.testTitle"), {
-                description: "Force push to agentflow/fix-checkout-flake",
-              });
-              platform.notify(t("settings.notifications.testTitle"), {
-                body: "Force push to agentflow/fix-checkout-flake",
+              const title = t("settings.notifications.testTitle");
+              const body = "Force push to agentflow/fix-checkout-flake";
+              deliverNotificationChannel({
+                focused: platform.isFocused(),
+                toasts: settings.notifications.toasts,
+                browser: settings.notifications.browser,
+                allowSystemWhenFocused: true,
+                sendSystem: () => platform.notify(title, { body }),
+                sendInApp: () => {
+                  toast(title, { description: body });
+                },
               });
             }}
           >

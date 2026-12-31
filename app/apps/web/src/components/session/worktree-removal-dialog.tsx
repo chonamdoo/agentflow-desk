@@ -248,7 +248,7 @@ function WorktreeRemovalDialogBody({
           <div
             role="alert"
             data-testid="worktree-removal-error"
-            className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
+            className="flex items-start gap-2 py-2.5 text-xs text-destructive"
           >
             <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
             <span>{describeWorktreeRemovalError(activeError, t)}</span>
@@ -256,7 +256,7 @@ function WorktreeRemovalDialogBody({
         )}
 
         {target && !staleTarget && !targetQuery.isError && (
-          <div className="flex items-center gap-2.5 rounded-lg border border-border px-3 py-2.5 text-xs">
+          <div className="flex items-center gap-2.5 py-2.5 text-xs">
             <input
               id="worktree-removal-confirm"
               type="checkbox"

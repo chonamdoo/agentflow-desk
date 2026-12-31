@@ -246,6 +246,10 @@ export const ResponseStyleSettings = z.object({
 });
 export type ResponseStyleSettings = z.infer<typeof ResponseStyleSettings>;
 
+export const LIMIT_RESUME_MODES = ["manual", "notify", "auto_resume"] as const;
+export const LimitResumeMode = z.enum(LIMIT_RESUME_MODES);
+export type LimitResumeMode = z.infer<typeof LimitResumeMode>;
+
 const SettingsObject = z.object({
   schemaVersion: z.literal(1).default(1),
   appearance: z
@@ -264,6 +268,11 @@ const SettingsObject = z.object({
     .prefault({}),
   providers: z
     .object({
+      allowlist: z
+        .array(z.object({ provider: z.string(), model: z.string(), account: z.string().nullish() }))
+        .nullish(),
+      defaultModels: z.record(z.string(), z.string().nullable()).nullish(),
+      blackboxModels: z.array(z.string()).nullish(),
       orchestrator: RoleDefaults.prefault({}),
       pm: RoleDefaults.prefault({}),
       agent: RoleDefaults.prefault({}),
@@ -475,6 +484,7 @@ const SettingsObject = z.object({
        * a usage limit (a minute after it resets). Off: such a turn fails the session as before.
        */
       autoRetry: z.boolean().default(true),
+      limitResumeMode: LimitResumeMode.optional(),
       conversationQuote: z.boolean().optional(),
       approvedRecall: z.boolean().optional(),
       pmWorkTasks: z.boolean().optional(),

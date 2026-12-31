@@ -430,6 +430,10 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         .get("session")
         .and_then(Value::as_object)
         .is_some_and(|obj| obj.contains_key("limitResume"));
+    let has_limit_notification_key = payload
+        .get("session")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("limitNotification"));
     let mut next_session = session.clone();
     if next_session.effective_autonomy.is_none()
         && let Some(existing) = prev.as_ref()
@@ -444,6 +448,13 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         && let Some(existing) = prev.as_ref()
     {
         next_session.limit_resume = existing.limit_resume.clone();
+    }
+    if !has_limit_notification_key
+        && !has_limit_resume_key
+        && next_session.limit_notification.is_none()
+        && let Some(existing) = prev.as_ref()
+    {
+        next_session.limit_notification = existing.limit_notification.clone();
     }
     if parsed.original_project_id.is_some()
         && let Some(existing) = prev.as_ref()

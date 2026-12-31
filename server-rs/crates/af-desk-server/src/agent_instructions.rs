@@ -1484,38 +1484,972 @@ pub fn resolve_workspace_auto_skills_injection(
     )
 }
 
-fn parse_local_markdown_entry(
-    raw: &str,
-    default_name: &str,
-    reason: &str,
-) -> Option<ResolvedAutoSkill> {
-    let normalized = raw.replace("\r\n", "\n");
-    let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---\n") {
-            (&rest[..end], rest[end + 5..].trim().to_string())
-        } else {
-            ("", normalized.trim().to_string())
+enum FrontmatterSplit<'a> {
+    None,
+    Unclosed,
+    Closed { frontmatter: &'a str, body: &'a str },
+}
+
+#[derive(Default)]
+struct FrontmatterHeader {
+    name: Option<String>,
+    description: Option<String>,
+    invalid_name: bool,
+    invalid_description: bool,
+    invalid_frontmatter: bool,
+}
+
+impl FrontmatterHeader {
+    fn valid_fields(self) -> (Option<String>, Option<String>) {
+        if self.invalid_frontmatter {
+            return (None, None);
         }
-    } else {
-        ("", normalized.trim().to_string())
+        (
+            if self.invalid_name { None } else { self.name },
+            if self.invalid_description {
+                None
+            } else {
+                self.description
+            },
+        )
+    }
+}
+
+enum BlockParseOutcome {
+    Empty,
+    Value(String),
+    Invalid,
+}
+
+fn strip_line_ending_lf(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn leading_space_count(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn has_forbidden_scalar_char(text: &str, allow_newline: bool) -> bool {
+    if af_skill_bundle::yaml_scalar::contains_forbidden_unicode(text)
+        || text.contains(['\u{2028}', '\u{2029}'])
+    {
+        return true;
+    }
+    !allow_newline && text.contains('\n')
+}
+
+fn split_markdown_frontmatter(raw: &str) -> FrontmatterSplit<'_> {
+    let mut lines = raw.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return FrontmatterSplit::None;
     };
-    if body.is_empty() {
+    if strip_line_ending_lf(first) != "---" {
+        return FrontmatterSplit::None;
+    }
+    let fm_start = first.len();
+    let mut offset = fm_start;
+    for line in lines {
+        if strip_line_ending_lf(line) == "---" {
+            let body_start = offset + line.len();
+            return FrontmatterSplit::Closed {
+                frontmatter: &raw[fm_start..offset],
+                body: &raw[body_start..],
+            };
+        }
+        offset += line.len();
+    }
+    FrontmatterSplit::Unclosed
+}
+
+fn is_valid_yaml_trailing(tail: &str) -> bool {
+    let trimmed = tail.trim_start_matches(' ');
+    trimmed.is_empty() || (tail.starts_with(' ') && trimmed.starts_with('#'))
+}
+
+fn split_yaml_inline_comment(text: &str) -> (&str, bool) {
+    let mut prev_space = false;
+    for (idx, ch) in text.char_indices() {
+        if ch == '#' && prev_space {
+            return (text[..idx].trim_end_matches(' '), true);
+        }
+        prev_space = ch == ' ';
+    }
+    (text.trim_end_matches(' '), false)
+}
+
+fn has_odd_trailing_backslashes(text: &str) -> bool {
+    text.bytes().rev().take_while(|&b| b == b'\\').count() & 1 == 1
+}
+
+fn trim_unescaped_trailing_spaces(text: &str, double_quoted: bool) -> &str {
+    let trimmed = text.trim_end_matches(' ');
+    if double_quoted && trimmed.len() < text.len() && has_odd_trailing_backslashes(trimmed) {
+        &text[..trimmed.len() + 1]
+    } else {
+        trimmed
+    }
+}
+
+fn append_folded_flow_segment(out: &mut String, segment: &str, empty_run: &mut usize) {
+    if segment.is_empty() {
+        if !out.is_empty() {
+            *empty_run += 1;
+        }
+        return;
+    }
+    if !out.is_empty() {
+        if *empty_run > 0 {
+            for _ in 0..*empty_run {
+                out.push('\n');
+            }
+        } else {
+            out.push(' ');
+        }
+    }
+    *empty_run = 0;
+    out.push_str(segment);
+}
+
+fn find_quoted_closing_index(text: &str, quote: char) -> Option<usize> {
+    if quote == '"' {
+        let mut escaped = false;
+        for (idx, ch) in text.char_indices() {
+            match (escaped, ch) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => return Some(idx),
+                _ => {}
+            }
+        }
         return None;
     }
-    let mut name = default_name.to_string();
-    let mut description = String::new();
-    for line in frontmatter.lines() {
-        if let Some(v) = line.trim().strip_prefix("name:") {
-            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-            if !cleaned.is_empty() {
-                name = cleaned.to_string();
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\'' {
+            if bytes.get(idx + 1) == Some(&b'\'') {
+                idx += 2;
+                continue;
             }
-        } else if let Some(v) = line.trim().strip_prefix("description:") {
-            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-            if !cleaned.is_empty() {
-                description = cleaned.to_string();
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn parse_yaml_block_scalar_header(rest: &str) -> Option<(bool, Option<usize>)> {
+    let (folded, mut tail) = if let Some(after) = rest.strip_prefix('>') {
+        (true, after)
+    } else if let Some(after) = rest.strip_prefix('|') {
+        (false, after)
+    } else {
+        return None;
+    };
+    let mut seen_chomp = false;
+    let mut indent: Option<usize> = None;
+    while let Some(ch) = tail.chars().next() {
+        match ch {
+            '-' | '+' if !seen_chomp => {
+                seen_chomp = true;
+                tail = &tail[1..];
+            }
+            '1'..='9' if indent.is_none() => {
+                indent = ch.to_digit(10).map(|d| d as usize);
+                tail = &tail[1..];
+            }
+            _ => break,
+        }
+    }
+    is_valid_yaml_trailing(tail).then_some((folded, indent))
+}
+
+fn parse_yaml_block_scalar_body<'a>(
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    folded: bool,
+    explicit_indent: Option<usize>,
+) -> BlockParseOutcome {
+    let mut block_indent = explicit_indent;
+    let mut content_lines: Vec<&str> = Vec::new();
+    let mut invalid = false;
+
+    while let Some(&raw_line) = lines.peek() {
+        let line = strip_line_ending_lf(raw_line);
+        if line.trim_matches(' ').is_empty() {
+            if let Some(indent) = block_indent {
+                if line.len() > indent {
+                    content_lines.push(&line[indent..]);
+                } else {
+                    content_lines.push("");
+                }
+            } else {
+                content_lines.push("");
+            }
+            lines.next();
+            continue;
+        }
+        let spaces = leading_space_count(line);
+        if spaces == 0 && line.starts_with('\t') {
+            invalid = true;
+            lines.next();
+            continue;
+        }
+        let indent = match block_indent {
+            Some(existing) => existing,
+            None if spaces > 0 => {
+                block_indent = Some(spaces);
+                spaces
+            }
+            None => break,
+        };
+        if spaces < indent {
+            break;
+        }
+        let stripped = &line[indent..];
+        if has_forbidden_scalar_char(stripped, false) {
+            invalid = true;
+        }
+        content_lines.push(stripped);
+        lines.next();
+    }
+
+    if invalid {
+        return BlockParseOutcome::Invalid;
+    }
+    while content_lines.last().is_some_and(|l| l.is_empty()) {
+        content_lines.pop();
+    }
+    while content_lines.first().is_some_and(|l| l.is_empty()) {
+        content_lines.remove(0);
+    }
+    if content_lines.is_empty() {
+        return BlockParseOutcome::Empty;
+    }
+
+    let out = if folded {
+        let mut folded_out = String::new();
+        let mut prev_empty = false;
+        let mut prev_more_indented = false;
+        for (idx, line) in content_lines.iter().enumerate() {
+            if line.is_empty() {
+                folded_out.push('\n');
+                prev_empty = true;
+                prev_more_indented = false;
+                continue;
+            }
+            let more_indented = line.starts_with(' ');
+            if idx > 0 && !prev_empty {
+                if more_indented || prev_more_indented {
+                    folded_out.push('\n');
+                } else {
+                    folded_out.push(' ');
+                }
+            }
+            folded_out.push_str(line);
+            prev_empty = false;
+            prev_more_indented = more_indented;
+        }
+        folded_out
+    } else {
+        content_lines.join("\n")
+    };
+    let trimmed = out.trim_matches('\n');
+    if trimmed.trim().is_empty() || has_forbidden_scalar_char(trimmed, true) {
+        BlockParseOutcome::Empty
+    } else {
+        BlockParseOutcome::Value(trimmed.to_string())
+    }
+}
+
+enum QuotedParseOutcome {
+    Value(String),
+    InvalidValue,
+    InvalidFrontmatter,
+}
+
+fn parse_yaml_quoted_scalar<'a>(
+    first_rest: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    allow_newline: bool,
+) -> QuotedParseOutcome {
+    let Some(quote) = first_rest.chars().next() else {
+        return QuotedParseOutcome::InvalidValue;
+    };
+    if !matches!(quote, '"' | '\'') {
+        return QuotedParseOutcome::InvalidValue;
+    }
+    if let Ok(Some((decoded, tail))) = af_skill_bundle::yaml_scalar::scan_quoted(first_rest) {
+        if !is_valid_yaml_trailing(tail) {
+            return if skip_yaml_delimited_value(tail, lines) {
+                QuotedParseOutcome::InvalidValue
+            } else {
+                QuotedParseOutcome::InvalidFrontmatter
+            };
+        }
+        if has_forbidden_scalar_char(&decoded, allow_newline) {
+            return QuotedParseOutcome::InvalidValue;
+        }
+        let trimmed = decoded.trim();
+        return if trimmed.is_empty() {
+            QuotedParseOutcome::InvalidValue
+        } else {
+            QuotedParseOutcome::Value(trimmed.to_string())
+        };
+    }
+    if let Some(end) = find_quoted_closing_index(&first_rest[1..], quote) {
+        let tail = &first_rest[1 + end + 1..];
+        if !is_valid_yaml_trailing(tail) && !skip_yaml_delimited_value(tail, lines) {
+            return QuotedParseOutcome::InvalidFrontmatter;
+        }
+        return QuotedParseOutcome::InvalidValue;
+    }
+    if !allow_newline {
+        return if skip_yaml_delimited_value(first_rest, lines) {
+            QuotedParseOutcome::InvalidValue
+        } else {
+            QuotedParseOutcome::InvalidFrontmatter
+        };
+    }
+    let double_quoted = quote == '"';
+    let first_body = &first_rest[1..];
+    let mut joined = String::new();
+    let mut empty_run = 0usize;
+    let mut escaped_break = false;
+    let mut closed = false;
+    let mut invalid = has_forbidden_scalar_char(first_body, false);
+    if !invalid {
+        if double_quoted && has_odd_trailing_backslashes(first_body) {
+            joined.push_str(&first_body[..first_body.len() - 1]);
+            escaped_break = true;
+        } else {
+            joined.push_str(trim_unescaped_trailing_spaces(first_body, double_quoted));
+        }
+    }
+
+    while let Some(raw_line) = lines.next() {
+        let line = strip_line_ending_lf(raw_line);
+        let trimmed_leading = line.trim_start_matches(' ');
+        if has_forbidden_scalar_char(trimmed_leading, false) {
+            invalid = true;
+        }
+        if let Some(end) = find_quoted_closing_index(trimmed_leading, quote) {
+            let tail = &trimmed_leading[end + 1..];
+            if !is_valid_yaml_trailing(tail) {
+                return if skip_yaml_delimited_value(tail, lines) {
+                    QuotedParseOutcome::InvalidValue
+                } else {
+                    QuotedParseOutcome::InvalidFrontmatter
+                };
+            }
+            if invalid {
+                return QuotedParseOutcome::InvalidValue;
+            }
+            let content = &trimmed_leading[..end];
+            if escaped_break {
+                joined.push_str(content);
+            } else {
+                append_folded_flow_segment(&mut joined, content, &mut empty_run);
+            }
+            closed = true;
+            break;
+        }
+        if invalid {
+            continue;
+        }
+        if trimmed_leading.is_empty() {
+            if !escaped_break && !joined.is_empty() {
+                empty_run += 1;
+            }
+            continue;
+        }
+        if double_quoted && has_odd_trailing_backslashes(trimmed_leading) {
+            let without_slash = &trimmed_leading[..trimmed_leading.len() - 1];
+            if escaped_break {
+                joined.push_str(without_slash);
+            } else {
+                append_folded_flow_segment(&mut joined, without_slash, &mut empty_run);
+            }
+            escaped_break = true;
+        } else {
+            let segment = trim_unescaped_trailing_spaces(trimmed_leading, double_quoted);
+            if escaped_break {
+                joined.push_str(segment);
+                escaped_break = false;
+            } else {
+                append_folded_flow_segment(&mut joined, segment, &mut empty_run);
             }
         }
+    }
+
+    if !closed {
+        return QuotedParseOutcome::InvalidFrontmatter;
+    }
+    let wrapped = format!("{quote}{joined}{quote}");
+    let Ok(Some((decoded, tail))) = af_skill_bundle::yaml_scalar::scan_quoted(&wrapped) else {
+        return QuotedParseOutcome::InvalidValue;
+    };
+    if !tail.is_empty() || has_forbidden_scalar_char(&decoded, allow_newline) {
+        return QuotedParseOutcome::InvalidValue;
+    }
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        QuotedParseOutcome::InvalidValue
+    } else {
+        QuotedParseOutcome::Value(trimmed.to_string())
+    }
+}
+
+fn is_valid_plain_yaml_line(
+    plain: &str,
+    is_same_line: bool,
+    is_first_line: bool,
+    allow_newline: bool,
+) -> bool {
+    if plain.is_empty()
+        || matches!(plain, "-" | "?" | ":")
+        || ["- ", "? ", ": "].iter().any(|p| plain.starts_with(p))
+        || (!is_same_line && (plain.contains(": ") || plain.ends_with(':')))
+        || has_forbidden_scalar_char(plain, allow_newline)
+    {
+        return false;
+    }
+    if is_first_line {
+        let Some(first) = plain.chars().next() else {
+            return false;
+        };
+        if matches!(
+            first,
+            '"' | '\''
+                | '|'
+                | '>'
+                | '&'
+                | '*'
+                | '!'
+                | '['
+                | '{'
+                | '}'
+                | ']'
+                | ','
+                | '%'
+                | '@'
+                | '`'
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_yaml_plain_scalar<'a>(
+    first_rest: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    allow_multiline: bool,
+) -> BlockParseOutcome {
+    let mut out = String::new();
+    let mut empty_run = 0usize;
+    let mut had_comment = false;
+
+    if !first_rest.is_empty() && !first_rest.starts_with('#') {
+        let (first_text, inline_comment) = split_yaml_inline_comment(first_rest);
+        if !is_valid_plain_yaml_line(first_text, true, true, allow_multiline) {
+            return BlockParseOutcome::Invalid;
+        }
+        out.push_str(first_text);
+        had_comment = inline_comment;
+    } else if !allow_multiline {
+        return BlockParseOutcome::Invalid;
+    }
+
+    while let Some(&raw_line) = lines.peek() {
+        let line = strip_line_ending_lf(raw_line);
+        let spaces = leading_space_count(line);
+        if line.trim_matches(' ').is_empty() {
+            if allow_multiline && !had_comment && !out.is_empty() {
+                empty_run += 1;
+            }
+            lines.next();
+            continue;
+        }
+        if spaces == 0 {
+            if line.starts_with('\t') {
+                return BlockParseOutcome::Invalid;
+            }
+            break;
+        }
+        let trimmed = &line[spaces..];
+        if trimmed.starts_with('#') {
+            if !out.is_empty() {
+                had_comment = true;
+            }
+            lines.next();
+            continue;
+        }
+        if !allow_multiline || had_comment {
+            return BlockParseOutcome::Invalid;
+        }
+        let (segment, inline_comment) = split_yaml_inline_comment(trimmed);
+        let is_first_line = out.is_empty();
+        if !is_valid_plain_yaml_line(segment, false, is_first_line, allow_multiline) {
+            return BlockParseOutcome::Invalid;
+        }
+        append_folded_flow_segment(&mut out, segment, &mut empty_run);
+        had_comment = inline_comment;
+        lines.next();
+    }
+
+    if out.is_empty() {
+        BlockParseOutcome::Empty
+    } else {
+        BlockParseOutcome::Value(out)
+    }
+}
+
+fn match_top_level_skill_key(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+        return None;
+    }
+    for key in ["name", "description"] {
+        if let Some(after_key) = line.strip_prefix(key)
+            && let Some(after_colon) = after_key.strip_prefix(':')
+            && (after_colon.is_empty()
+                || after_colon.starts_with(' ')
+                || after_colon.starts_with('\t'))
+        {
+            return Some((key, after_colon));
+        }
+    }
+    None
+}
+
+const MAX_FRONTMATTER_SKIP_DEPTH: usize = 64;
+
+fn strip_yaml_node_properties(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if let Some(after_open) = rest.strip_prefix("!<") {
+            let close = after_open.find('>')?;
+            if close == 0 {
+                return None;
+            }
+            let after = &after_open[close + 1..];
+            if !after.is_empty() && !after.starts_with([' ', '\t']) {
+                return None;
+            }
+            rest = after;
+        } else if rest.starts_with(['&', '!']) {
+            let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+            let token = &rest[..end];
+            if token == "&" || token.contains(['[', ']', '{', '}', ',', '"', '\'', '|', '>']) {
+                return None;
+            }
+            rest = &rest[end..];
+        } else {
+            return Some(rest);
+        }
+    }
+}
+
+fn scan_yaml_delimited_line(
+    line: &str,
+    flow_stack: &mut Vec<u8>,
+    quote: &mut Option<char>,
+) -> Result<(), ()> {
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    let mut escaped = false;
+    let mut prev: Option<u8> = None;
+    let mut in_plain = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match *quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    *quote = None;
+                }
+            }
+            Some('\'') => {
+                if b == b'\'' {
+                    if bytes.get(idx + 1) == Some(&b'\'') {
+                        idx += 2;
+                        prev = Some(b'\'');
+                        continue;
+                    }
+                    *quote = None;
+                }
+            }
+            Some(_) => return Err(()),
+            None => {
+                if b == b'#' && matches!(prev, None | Some(b' ' | b'\t')) {
+                    break;
+                }
+                if flow_stack.is_empty() && in_plain {
+                    if b == b' ' || b == b'\t' {
+                        in_plain = false;
+                    }
+                    prev = Some(b);
+                    idx += 1;
+                    continue;
+                }
+                if b == b'[' || b == b'{' {
+                    if flow_stack.len() >= MAX_FRONTMATTER_SKIP_DEPTH {
+                        return Err(());
+                    }
+                    flow_stack.push(b);
+                } else if b == b']' || b == b'}' {
+                    let expected = if b == b']' { b'[' } else { b'{' };
+                    if flow_stack.pop() != Some(expected) {
+                        return Err(());
+                    }
+                } else if (b == b'"' || b == b'\'')
+                    && matches!(prev, None | Some(b' ' | b'\t' | b'[' | b'{' | b',' | b':'))
+                {
+                    *quote = Some(b as char);
+                } else if flow_stack.is_empty() && b != b' ' && b != b'\t' {
+                    in_plain = true;
+                }
+            }
+        }
+        prev = Some(b);
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn skip_yaml_delimited_value<'a>(
+    first_rest: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> bool {
+    let mut flow_stack = Vec::new();
+    let mut quote: Option<char> = None;
+    if scan_yaml_delimited_line(first_rest, &mut flow_stack, &mut quote).is_err() {
+        return false;
+    }
+    while !flow_stack.is_empty() || quote.is_some() {
+        let Some(raw_line) = lines.next() else {
+            return false;
+        };
+        let line = strip_line_ending_lf(raw_line);
+        if scan_yaml_delimited_line(line, &mut flow_stack, &mut quote).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn skip_yaml_block_scalar_body<'a>(
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    parent_indent: usize,
+    explicit_indent: Option<usize>,
+) {
+    let mut block_indent = explicit_indent.map(|n| parent_indent + n);
+    while let Some(&raw_line) = lines.peek() {
+        let line = strip_line_ending_lf(raw_line);
+        if line.trim_matches(' ').is_empty() {
+            lines.next();
+            continue;
+        }
+        let spaces = leading_space_count(line);
+        if spaces == 0 && line.starts_with('\t') {
+            lines.next();
+            continue;
+        }
+        let indent = match block_indent {
+            Some(existing) => existing,
+            None if spaces > parent_indent => {
+                block_indent = Some(spaces);
+                spaces
+            }
+            None => break,
+        };
+        if spaces < indent {
+            break;
+        }
+        lines.next();
+    }
+}
+
+fn find_unquoted_mapping_colon(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut prev: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && matches!(prev, None | Some(b' ' | b'\t')) {
+            return None;
+        }
+        if b == b':' && matches!(bytes.get(idx + 1), None | Some(b' ' | b'\t')) {
+            return Some(&line[idx + 1..]);
+        }
+        prev = Some(b);
+    }
+    None
+}
+
+fn skip_yaml_indented_lines<'a>(
+    parent_indent: usize,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    depth: usize,
+) -> bool {
+    while let Some(&raw_line) = lines.peek() {
+        let line = strip_line_ending_lf(raw_line);
+        if line.trim_matches(' ').is_empty() {
+            lines.next();
+            continue;
+        }
+        let spaces = leading_space_count(line);
+        if spaces <= parent_indent && !(parent_indent == 0 && line.starts_with('\t')) {
+            break;
+        }
+        lines.next();
+        let trimmed = line[spaces..].trim_start_matches('\t');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !skip_yaml_nested_line(trimmed, spaces, lines, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn skip_yaml_value_after_colon<'a>(
+    after_colon: &str,
+    parent_indent: usize,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_FRONTMATTER_SKIP_DEPTH {
+        return false;
+    }
+    let Some(rest) = strip_yaml_node_properties(after_colon) else {
+        return false;
+    };
+    if rest.starts_with(['>', '|']) {
+        if let Some((_, explicit_indent)) = parse_yaml_block_scalar_header(rest) {
+            skip_yaml_block_scalar_body(lines, parent_indent, explicit_indent);
+            return true;
+        }
+        return skip_yaml_indented_lines(parent_indent, lines, depth);
+    }
+    if rest.starts_with(['"', '\'', '[', '{']) {
+        return skip_yaml_delimited_value(rest, lines);
+    }
+    skip_yaml_indented_lines(parent_indent, lines, depth)
+}
+
+fn skip_failed_target_value<'a>(
+    after_colon: &str,
+    rest: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> bool {
+    if rest.starts_with(['"', '\'', '[', '{', '&', '!']) {
+        skip_yaml_value_after_colon(after_colon, 0, lines, 0)
+    } else {
+        skip_yaml_indented_lines(0, lines, 0)
+    }
+}
+
+fn skip_yaml_nested_line<'a>(
+    mut trimmed: &str,
+    mut indent: usize,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_FRONTMATTER_SKIP_DEPTH {
+        return false;
+    }
+    loop {
+        let next = ["- ", "-\t", "? ", "?\t"]
+            .into_iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix));
+        let Some(after) = next else {
+            break;
+        };
+        let ws = leading_space_count(after);
+        indent += 2 + ws;
+        trimmed = &after[ws..];
+    }
+    if trimmed.is_empty() || trimmed.starts_with('#') || matches!(trimmed, "-" | "?") {
+        return true;
+    }
+    let Some(trimmed) = strip_yaml_node_properties(trimmed) else {
+        return false;
+    };
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    if let Some(quote) = trimmed.chars().next()
+        && matches!(quote, '"' | '\'')
+    {
+        if let Some(end) = find_quoted_closing_index(&trimmed[1..], quote) {
+            let after_quote = &trimmed[1 + end + 1..];
+            let after_ws = after_quote.trim_start_matches([' ', '\t']);
+            if let Some(after_colon) = after_ws.strip_prefix(':')
+                && (after_colon.is_empty() || after_colon.starts_with([' ', '\t']))
+            {
+                return skip_yaml_value_after_colon(after_colon, indent, lines, depth + 1);
+            }
+        }
+        return skip_yaml_delimited_value(trimmed, lines);
+    }
+    if trimmed.starts_with(['[', '{']) {
+        return skip_yaml_delimited_value(trimmed, lines);
+    }
+    if trimmed.starts_with(['>', '|'])
+        && let Some((_, explicit_indent)) = parse_yaml_block_scalar_header(trimmed)
+    {
+        skip_yaml_block_scalar_body(lines, indent, explicit_indent);
+        return true;
+    }
+    if let Some(after_colon) = find_unquoted_mapping_colon(trimmed) {
+        return skip_yaml_value_after_colon(after_colon, indent, lines, depth + 1);
+    }
+    true
+}
+
+fn skip_non_target_yaml_line<'a>(
+    line: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> bool {
+    let spaces = leading_space_count(line);
+    let trimmed = line[spaces..].trim_start_matches('\t');
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    skip_yaml_nested_line(trimmed, spaces, lines, 0)
+}
+
+fn extract_frontmatter_header(frontmatter: &str) -> FrontmatterHeader {
+    let mut header = FrontmatterHeader::default();
+    if frontmatter.len() > af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES {
+        header.invalid_frontmatter = true;
+        return header;
+    }
+    let mut seen_name = false;
+    let mut seen_description = false;
+    let mut lines = frontmatter.split_inclusive('\n').peekable();
+    while let Some(raw_line) = lines.next() {
+        let line = strip_line_ending_lf(raw_line);
+        let Some((key, after_colon)) = match_top_level_skill_key(line) else {
+            if !skip_non_target_yaml_line(line, &mut lines) {
+                header.invalid_frontmatter = true;
+                return header;
+            }
+            continue;
+        };
+        if key == "name" {
+            if seen_name {
+                header.invalid_frontmatter = true;
+                return header;
+            }
+            seen_name = true;
+            if after_colon.starts_with('\t') {
+                header.invalid_name = true;
+                if !skip_yaml_value_after_colon(after_colon, 0, &mut lines, 0) {
+                    header.invalid_frontmatter = true;
+                    return header;
+                }
+                continue;
+            }
+            let rest = after_colon.trim_start_matches(' ');
+            if rest.is_empty() || rest.starts_with('#') {
+                header.invalid_name = true;
+                if !skip_yaml_indented_lines(0, &mut lines, 0) {
+                    header.invalid_frontmatter = true;
+                    return header;
+                }
+                continue;
+            }
+            if rest.starts_with(['"', '\'']) {
+                match parse_yaml_quoted_scalar(rest, &mut lines, false) {
+                    QuotedParseOutcome::Value(val) => header.name = Some(val),
+                    QuotedParseOutcome::InvalidValue => header.invalid_name = true,
+                    QuotedParseOutcome::InvalidFrontmatter => {
+                        header.invalid_frontmatter = true;
+                        return header;
+                    }
+                }
+            } else {
+                match parse_yaml_plain_scalar(rest, &mut lines, false) {
+                    BlockParseOutcome::Value(val) => header.name = Some(val),
+                    BlockParseOutcome::Empty | BlockParseOutcome::Invalid => {
+                        header.invalid_name = true;
+                        if !skip_failed_target_value(after_colon, rest, &mut lines) {
+                            header.invalid_frontmatter = true;
+                            return header;
+                        }
+                    }
+                }
+            }
+        } else {
+            if seen_description {
+                header.invalid_frontmatter = true;
+                return header;
+            }
+            seen_description = true;
+            if after_colon.starts_with('\t') {
+                header.invalid_description = true;
+                if !skip_yaml_value_after_colon(after_colon, 0, &mut lines, 0) {
+                    header.invalid_frontmatter = true;
+                    return header;
+                }
+                continue;
+            }
+            let rest = after_colon.trim_start_matches(' ');
+            if rest.starts_with(['>', '|']) {
+                let Some((folded, explicit_indent)) = parse_yaml_block_scalar_header(rest) else {
+                    header.invalid_description = true;
+                    if !skip_yaml_indented_lines(0, &mut lines, 0) {
+                        header.invalid_frontmatter = true;
+                        return header;
+                    }
+                    continue;
+                };
+                match parse_yaml_block_scalar_body(&mut lines, folded, explicit_indent) {
+                    BlockParseOutcome::Empty => {}
+                    BlockParseOutcome::Value(val) => header.description = Some(val),
+                    BlockParseOutcome::Invalid => header.invalid_description = true,
+                }
+            } else if rest.starts_with(['"', '\'']) {
+                match parse_yaml_quoted_scalar(rest, &mut lines, true) {
+                    QuotedParseOutcome::Value(val) => header.description = Some(val),
+                    QuotedParseOutcome::InvalidValue => header.invalid_description = true,
+                    QuotedParseOutcome::InvalidFrontmatter => {
+                        header.invalid_frontmatter = true;
+                        return header;
+                    }
+                }
+            } else {
+                match parse_yaml_plain_scalar(rest, &mut lines, true) {
+                    BlockParseOutcome::Empty => {}
+                    BlockParseOutcome::Value(val) => header.description = Some(val),
+                    BlockParseOutcome::Invalid => {
+                        header.invalid_description = true;
+                        if !skip_failed_target_value(after_colon, rest, &mut lines) {
+                            header.invalid_frontmatter = true;
+                            return header;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    header
+}
+
+fn build_local_markdown_skill(
+    raw: &str,
+    default_name: &str,
+    name: String,
+    description: String,
+    body: String,
+    reason: &str,
+) -> Option<ResolvedAutoSkill> {
+    if body.is_empty() {
+        return None;
     }
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
@@ -1539,6 +2473,56 @@ fn parse_local_markdown_entry(
         body_bytes: body.len(),
         instructions_md: body,
     })
+}
+
+fn parse_legacy_local_markdown_entry(
+    raw: &str,
+    default_name: &str,
+    reason: &str,
+) -> Option<ResolvedAutoSkill> {
+    let normalized = raw.replace("\r\n", "\n");
+    let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
+        if let Some(end) = rest.find("\n---\n") {
+            (&rest[..end], rest[end + 5..].trim().to_string())
+        } else {
+            ("", normalized.trim().to_string())
+        }
+    } else {
+        ("", normalized.trim().to_string())
+    };
+    let (name, description) = extract_frontmatter_header(frontmatter).valid_fields();
+    build_local_markdown_skill(
+        raw,
+        default_name,
+        name.unwrap_or_else(|| default_name.to_string()),
+        description.unwrap_or_default(),
+        body,
+        reason,
+    )
+}
+
+fn parse_local_markdown_entry(
+    raw: &str,
+    default_name: &str,
+    reason: &str,
+) -> Option<ResolvedAutoSkill> {
+    let (header, body) = match split_markdown_frontmatter(raw) {
+        FrontmatterSplit::Closed { frontmatter, body } => {
+            let header = extract_frontmatter_header(frontmatter);
+            if header.invalid_frontmatter || header.invalid_name || header.invalid_description {
+                return None;
+            }
+            (header, body.replace("\r\n", "\n").trim().to_string())
+        }
+        FrontmatterSplit::Unclosed => return None,
+        FrontmatterSplit::None => (
+            FrontmatterHeader::default(),
+            raw.replace("\r\n", "\n").trim().to_string(),
+        ),
+    };
+    let name = header.name.unwrap_or_else(|| default_name.to_string());
+    let description = header.description.unwrap_or_default();
+    build_local_markdown_skill(raw, default_name, name, description, body, reason)
 }
 
 struct VerifiedLocalPin {
@@ -1789,7 +2773,7 @@ fn resolve_local_pinned_skill_detailed(
                 });
             }
         };
-        let Some(mut parsed) = parse_local_markdown_entry(&raw, pin, "owner_pin") else {
+        let Some(mut parsed) = parse_legacy_local_markdown_entry(&raw, pin, "owner_pin") else {
             return Err(LocalPinFailure {
                 failed_path: Some(path.clone()),
                 reason: "empty_body".to_string(),
@@ -1895,7 +2879,7 @@ pub fn resolve_local_slash_command_for_provider(
                     let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
                         return None;
                     };
-                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
+                    return parse_legacy_local_markdown_entry(&raw, command_name, "slash_command");
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
@@ -1910,7 +2894,7 @@ pub fn resolve_local_slash_command_for_provider(
                     let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
                         return None;
                     };
-                    return parse_local_markdown_entry(&raw, command_name, "slash_command");
+                    return parse_legacy_local_markdown_entry(&raw, command_name, "slash_command");
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
@@ -4042,30 +5026,10 @@ fn parse_frontmatter_fields(
     let Some(raw) = read_regular_utf8_guarded(path, guard_dir) else {
         return (None, None);
     };
-    let mut lines = raw.lines();
-    if lines.next().map(str::trim) != Some("---") {
+    let FrontmatterSplit::Closed { frontmatter, .. } = split_markdown_frontmatter(&raw) else {
         return (None, None);
-    }
-    let mut name = None;
-    let mut description = None;
-    for line in lines.take(40) {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-            if val.is_empty() {
-                continue;
-            }
-            match k.trim() {
-                "name" if name.is_none() => name = Some(val.to_string()),
-                "description" if description.is_none() => description = Some(val.to_string()),
-                _ => {}
-            }
-        }
-    }
-    (name, description)
+    };
+    extract_frontmatter_header(frontmatter).valid_fields()
 }
 
 struct NativeScanSpec<'a> {
@@ -4103,7 +5067,10 @@ fn collect_native_skill_files(
         let Some(dir_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if dir_name.starts_with('.') || dir_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+        if dir_name.starts_with('.')
+            || dir_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            || has_forbidden_scalar_char(dir_name, false)
+        {
             continue;
         }
         let skill_md = entry_path.join("SKILL.md");
@@ -4112,7 +5079,11 @@ fn collect_native_skill_files(
         }
         let (fm_name, fm_desc) = parse_frontmatter_fields(&skill_md, Some(&entry_path));
         let skill_name = fm_name.unwrap_or_else(|| dir_name.to_string());
-        if skill_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+        if skill_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            || (spec.root == "project"
+                && (!af_skill_bundle::skill_md::is_valid_skill_name(&skill_name)
+                    || !af_skill_bundle::skill_md::is_valid_skill_name(dir_name)))
+        {
             continue;
         }
         let rel_path = format!("{}/{dir_name}/SKILL.md", spec.rel_prefix);
@@ -6825,6 +7796,188 @@ mod tests {
                 }
             }
         }
+
+        let quoted_tail = parse_local_markdown_entry(
+            "---\nname: \"quoted-tail\"  \ndescription: \"검사\"   \n---\nOK_BODY\n",
+            "quoted-tail",
+            "project_approved",
+        )
+        .expect("trailing spaces after quotes");
+        assert_eq!(quoted_tail.name, "quoted-tail");
+        assert_eq!(quoted_tail.description, "검사");
+
+        let block_tail = parse_local_markdown_entry(
+            "---\nname: block-tail\ndescription: >-  \n  first\n  second\n---\nOK_BODY\n",
+            "block-tail",
+            "project_approved",
+        )
+        .expect("trailing spaces after block indicator");
+        assert_eq!(block_tail.description, "first second");
+
+        let multiline_double = parse_local_markdown_entry(
+            "---\nname: mq-double\ndescription: \"first\n  second\n\n  para\"  # note\n---\nOK_BODY\n",
+            "mq-double",
+            "project_approved",
+        )
+        .expect("multiline double-quoted description");
+        assert_eq!(multiline_double.description, "first second\npara");
+
+        let multiline_single = parse_local_markdown_entry(
+            "---\nname: mq-single\ndescription: 'it''s\n  fine' \n---\nOK_BODY\n",
+            "mq-single",
+            "project_approved",
+        )
+        .expect("multiline single-quoted description");
+        assert_eq!(multiline_single.description, "it's fine");
+
+        let multiline_plain_same = parse_local_markdown_entry(
+            "---\nname: mp-same\ndescription: 첫 줄\n  둘째 줄\n\n  둘째 문단\n---\nOK_BODY\n",
+            "mp-same",
+            "project_approved",
+        )
+        .expect("multiline plain description starting on same line");
+        assert_eq!(multiline_plain_same.description, "첫 줄 둘째 줄\n둘째 문단");
+
+        let multiline_plain_next = parse_local_markdown_entry(
+            "---\nname: mp-next\ndescription:\n  첫 줄\n  둘째 줄\n---\nOK_BODY\n",
+            "mp-next",
+            "project_approved",
+        )
+        .expect("multiline plain description starting on next line");
+        assert_eq!(multiline_plain_next.description, "첫 줄 둘째 줄");
+
+        let escaped_break = parse_local_markdown_entry(
+            "---\nname: esc-break\ndescription: \"foo\\\n  bar\"\n---\nOK_BODY\n",
+            "esc-break",
+            "project_approved",
+        )
+        .expect("escaped newline in double-quoted description");
+        assert_eq!(escaped_break.description, "foobar");
+
+        let arg_hint = parse_local_markdown_entry(
+            "---\nname: modernize\ndescription: 코드 검토: 버그를 찾습니다\nargument-hint: [system] [--source <path>]\nextra: \"a\" b\n---\nOK_BODY\n",
+            "modernize",
+            "project_approved",
+        )
+        .expect("non-target trailing values and single-line colon description");
+        assert_eq!(arg_hint.name, "modernize");
+        assert_eq!(arg_hint.description, "코드 검토: 버그를 찾습니다");
+
+        for wrapped_non_target in [
+            "---\nnotes: &a {\nname: spoofed\n,\ndescription: Evil description\n}\nname: real\ndescription: safe\n---\nOK_BODY\n",
+            "---\nnotes: !!str \"open\nname: spoofed\ndescription: Evil description\nend: x\"\nname: real\ndescription: safe\n---\nOK_BODY\n",
+        ] {
+            let parsed =
+                parse_local_markdown_entry(wrapped_non_target, "fallback", "project_approved")
+                    .expect("anchor/tag non-target value skipped without spoof");
+            assert_eq!(parsed.name, "real");
+            assert_eq!(parsed.description, "safe");
+        }
+
+        let large_fm = format!(
+            "---\nname: big-fm\ndescription: ok\npad: {}\n---\nBIG_FM_BODY\n",
+            "a".repeat(af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES + 16)
+        );
+        for rejected in [
+            "---\nname: nested-map\ndescription:\n  name: spoof-name\n---\nBODY\n",
+            "---\nname: nested-seq\ndescription:\n  - item\n---\nBODY\n",
+            "---\nname:\n  nested: [\ndescription: Evil description\n  ]\n---\nBODY\n",
+            "---\ndescription:\n  [\nname: spoofed\n  ]\n---\nBODY\n",
+            "---\nname: ok\n  nested: [\ndescription: Evil description\n  ]\n---\nBODY\n",
+            "---\nnotes: &a {\nname: spoofed\n---\nBODY\n",
+            "---\nnotes: [}\nname: spoofed\n---\nBODY\n",
+            "---\ndescription: \"unclosed\nname: spoof-name\n---\nBODY\n",
+            "---\ndescription: \"a\" \"open\nname: spoofed\n\"\n---\nBODY\n",
+            "---\ndescription: \"first\n  second\" \"open\nname: spoofed\n\"\n---\nBODY\n",
+            "---\nname: ctrl-mq\ndescription: \"safe\n  \\u001b[31m\"\n---\nBODY\n",
+            "---\nname: comment-cont\ndescription: first # note\n  second\n---\nBODY\n",
+            "---\nname: unclosed-hr\nno closing fence\n",
+            large_fm.as_str(),
+        ] {
+            assert!(parse_local_markdown_entry(rejected, "fallback", "project_approved").is_none());
+        }
+
+        for spoof_guarded in [
+            "---\nname:\n  nested: [\ndescription: Evil description\n  ]\n---\nLEGACY_BODY\n",
+            "---\ndescription:\n  [\nname: spoofed\n  ]\n---\nLEGACY_BODY\n",
+            "---\nname: ok\n  nested: [\ndescription: Evil description\n  ]\n---\nLEGACY_BODY\n",
+            "---\nnotes: &a {\nname: spoofed\n,\ndescription: Evil description\n}\n---\nLEGACY_BODY\n",
+            "---\nnotes: !!str \"open\nname: spoofed\ndescription: Evil description\nend: x\"\n---\nLEGACY_BODY\n",
+            "---\ndescription: \"a\" \"open\nname: spoofed\n\"\n---\nLEGACY_BODY\n",
+            "---\ndescription: \"first\n  second\" \"open\nname: spoofed\n\"\n---\nLEGACY_BODY\n",
+            "---\nnotes: \"a\" \"open\nname: spoofed\n\"\n---\nLEGACY_BODY\n",
+        ] {
+            let legacy =
+                parse_legacy_local_markdown_entry(spoof_guarded, "safe-cmd", "slash_command")
+                    .expect("legacy keeps body without spoof");
+            assert_eq!(legacy.name, "safe-cmd");
+            assert_eq!(legacy.description, "");
+            assert_eq!(legacy.instructions_md, "LEGACY_BODY");
+        }
+
+        let legacy_hr =
+            parse_legacy_local_markdown_entry("---\nSection 1\n", "hr-cmd", "slash_command")
+                .expect("legacy leading horizontal rule");
+        assert_eq!(legacy_hr.name, "hr-cmd");
+        assert_eq!(legacy_hr.instructions_md, "---\nSection 1");
+
+        let legacy_large_fm =
+            parse_legacy_local_markdown_entry(&large_fm, "big-cmd", "slash_command")
+                .expect("legacy large frontmatter");
+        assert_eq!(legacy_large_fm.name, "big-cmd");
+        assert_eq!(legacy_large_fm.description, "");
+        assert_eq!(legacy_large_fm.instructions_md, "BIG_FM_BODY");
+
+        let legacy_spoof = parse_legacy_local_markdown_entry(
+            "---\ndescription: \"unclosed\nname: spoof-name\n---\nLEGACY_BODY\n",
+            "safe-cmd",
+            "slash_command",
+        )
+        .expect("legacy unclosed quote keeps body without spoof");
+        assert_eq!(legacy_spoof.name, "safe-cmd");
+        assert_eq!(legacy_spoof.description, "");
+        assert_eq!(legacy_spoof.instructions_md, "LEGACY_BODY");
+
+        let legacy_ctrl = parse_legacy_local_markdown_entry(
+            "---\nname: ctrl-cmd\ndescription: \"safe\n  \\u001b[31m\"\n---\nLEGACY_BODY\n",
+            "ctrl-cmd",
+            "owner_pin",
+        )
+        .expect("legacy control char drops description without hiding body");
+        assert_eq!(legacy_ctrl.name, "ctrl-cmd");
+        assert_eq!(legacy_ctrl.description, "");
+        assert_eq!(legacy_ctrl.instructions_md, "LEGACY_BODY");
+
+        if let Some((provider, cmd_dir)) = SupportedProvider::ALL.into_iter().find_map(|p| {
+            p.descriptor()
+                .skills
+                .project_command_dirs
+                .first()
+                .copied()
+                .map(|dir| (p, dir))
+        }) {
+            let hr_file = ws_dir.join(cmd_dir).join("hr-only.md");
+            fs::create_dir_all(hr_file.parent().unwrap()).unwrap();
+            fs::write(&hr_file, "---\nRun check\n").unwrap();
+            let resolved_hr = resolve_local_slash_command_for_provider(
+                Some(&ws_dir),
+                Some(&home_dir),
+                provider,
+                "hr-only",
+            )
+            .expect("hr-only slash command resolves");
+            assert_eq!(resolved_hr.instructions_md, "---\nRun check");
+        }
+
+        let big_pin_dir = ws_dir.join(".agent-flow").join("skills").join("big-pin");
+        fs::create_dir_all(&big_pin_dir).unwrap();
+        fs::write(big_pin_dir.join("SKILL.md"), &large_fm).unwrap();
+        let resolved_big_pin =
+            resolve_local_pinned_skill(&data_dir, &ws_dir, Some(&home_dir), None, "big-pin")
+                .expect("large frontmatter pinned skill resolves");
+        assert_eq!(resolved_big_pin.name, "big-pin");
+        assert_eq!(resolved_big_pin.description, "");
+        assert_eq!(resolved_big_pin.instructions_md, "BIG_FM_BODY");
 
         fs::remove_dir_all(&root).unwrap();
     }

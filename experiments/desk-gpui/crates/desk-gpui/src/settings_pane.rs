@@ -16,14 +16,14 @@ use desk_protocol::{
     CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry, DeskClient,
     GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
-    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, NotificationCategories, PermissionProbeState, Project,
-    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
+    ImageEnginesResponse, ImageTestResponse, LimitResumeMode, MAX_RESPONSE_STYLE_CUSTOM_CHARS,
+    NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, PermissionProbeState,
+    Project, ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
     RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
-    SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateAfReviewFloorRequest,
-    UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
-    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
-    validate_secret_key,
+    SecretsListResponse, SettingsDocument, SetupStatusResponse, TokenSaverLevel,
+    UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
+    UpdateStatusResponse, VoiceInventoryResponse, is_limit_resume_split_available,
+    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
@@ -60,12 +60,20 @@ use crate::ui_components::{
     device_scope_summary, format_remote_device_name, render_device_scope_pill,
 };
 
+#[path = "settings_about.rs"]
+pub(crate) mod settings_about;
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_permission_scope.rs"]
+pub(crate) mod settings_permission_scope;
 #[path = "settings_privacy.rs"]
 mod settings_privacy;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
+
+pub use settings_permission_scope::{
+    PermissionScopeEvalState, PermissionScopeSessionContext, PermissionScopeTarget,
+};
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -82,11 +90,12 @@ pub enum SettingsTab {
     Media,
     UpdatesNetwork,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
     /// Ordered tabs rendered in the Settings navigation bar.
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::General,
         SettingsTab::Models,
         SettingsTab::CodeReview,
@@ -94,6 +103,7 @@ impl SettingsTab {
         SettingsTab::Media,
         SettingsTab::UpdatesNetwork,
         SettingsTab::Shortcuts,
+        SettingsTab::About,
     ];
 
     pub fn label(self, lang: NaraDisplayLang) -> &'static str {
@@ -105,6 +115,7 @@ impl SettingsTab {
             Self::Media => UiCopyKey::SettingsTabMedia.text(lang),
             Self::UpdatesNetwork => UiCopyKey::SettingsTabUpdatesNetwork.text(lang),
             Self::Shortcuts => UiCopyKey::SettingsTabShortcuts.text(lang),
+            Self::About => UiCopyKey::SettingsTabAbout.text(lang),
         }
     }
 }
@@ -125,6 +136,7 @@ pub enum SettingsTextField {
     SecretValue,
     NetworkPassword,
     ProjectCodeScopeGlobs,
+    NoticesSearch,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +188,11 @@ pub struct SettingsPaneCallbacks {
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
     pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_evaluate_policy: Arc<
+        dyn Fn(u64, u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync,
+    >,
+    pub on_load_permission_scope_session:
+        Arc<dyn Fn(u64, u64, PermissionScopeTarget, String) + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -214,6 +231,8 @@ impl Default for SettingsPaneCallbacks {
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
             on_open_updates: Arc::new(|| {}),
+            on_evaluate_policy: Arc::new(|_, _, _, _| {}),
+            on_load_permission_scope_session: Arc::new(|_, _, _, _| {}),
         }
     }
 }
@@ -750,6 +769,39 @@ enum PendingSettingsPatchKind {
     NotificationCategory(NotificationCategoryKey),
     ResponseStyle,
     UpdateMode,
+    LimitResumeMode { requested: LimitResumeMode },
+    TransientAutoRetry { requested: bool },
+}
+
+pub(crate) fn limit_resume_split_ui_enabled(
+    capabilities: Option<&Capabilities>,
+    settings: &SettingsDocument,
+) -> bool {
+    is_limit_resume_split_available(capabilities) && settings.sessions.limit_resume_mode.is_some()
+}
+
+pub(crate) fn build_sessions_auto_retry_patch(
+    split_supported: bool,
+    next_auto_retry: bool,
+    current_limit_mode: Option<LimitResumeMode>,
+) -> Value {
+    if split_supported
+        && !next_auto_retry
+        && let Some(mode) = current_limit_mode
+    {
+        json!({
+            "sessions": {
+                "autoRetry": false,
+                "limitResumeMode": mode.as_str(),
+            }
+        })
+    } else {
+        json!({
+            "sessions": {
+                "autoRetry": next_auto_retry,
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -924,6 +976,18 @@ impl PendingPatchQueue {
             .any(|item| matches!(item, PendingSettingsPatchKind::MobileSecretRequests { .. }))
     }
 
+    fn has_limit_resume_mode(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::LimitResumeMode { .. }))
+    }
+
+    fn has_transient_auto_retry(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::TransientAutoRetry { .. }))
+    }
+
     fn resolve_dispatch_failure(
         &self,
         kind: PendingSettingsPatchKind,
@@ -957,6 +1021,16 @@ impl PendingPatchQueue {
             PendingSettingsPatchKind::UpdateMode => {
                 if !self.has(PendingSettingsPatchKind::UpdateMode) {
                     settings.updates = confirmed.updates.clone();
+                }
+            }
+            PendingSettingsPatchKind::LimitResumeMode { .. } => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+            }
+            PendingSettingsPatchKind::TransientAutoRetry { .. } => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
                 }
             }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
@@ -1010,6 +1084,18 @@ impl PendingPatchQueue {
             Some(PendingSettingsPatchKind::UpdateMode) => {
                 if !self.has(PendingSettingsPatchKind::UpdateMode) {
                     settings.updates = confirmed.updates.clone();
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::LimitResumeMode { .. }) => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::TransientAutoRetry { .. }) => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
                 }
                 false
             }
@@ -1419,6 +1505,11 @@ impl LanguagePatchTracker {
         }
     }
 
+    fn clear_pending(&mut self) {
+        self.pending_language_patches.clear();
+        self.pending_patch_is_language.clear();
+    }
+
     fn apply_error(
         &mut self,
         current: &mut SettingsDocument,
@@ -1460,6 +1551,11 @@ pub struct SettingsPane {
     personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
+    pub server_connected: bool,
+    pub server_switched_unverified: bool,
+    pub server_version_checked_at: Option<String>,
+    pub setup_status: Option<SetupStatusResponse>,
+    pub setup_status_error: Option<String>,
     pub raw_providers: Vec<PickerProvider>,
     one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
@@ -1469,10 +1565,13 @@ pub struct SettingsPane {
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
     pub code_review: CodeReviewSettingsState,
+    pub permission_scope: settings_permission_scope::PermissionScopeState,
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
     pub(crate) privacy_state: settings_privacy::PrivacySettingsState,
+    pub(crate) about_state: settings_about::AboutSettingsState,
+    about_callbacks: settings_about::AboutNavigationCallbacks,
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
@@ -1499,6 +1598,7 @@ pub struct SettingsPane {
     pub global_compaction_threshold_input: ComposerBuffer,
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
+    pub limit_retry_advanced_open: bool,
     pending_patch_kinds: PendingPatchQueue,
     secret_request_access: SecretRequestSettingAccess,
     pub custom_model_id: ComposerBuffer,
@@ -1545,6 +1645,11 @@ impl SettingsPane {
             personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
+            server_connected: false,
+            server_switched_unverified: false,
+            server_version_checked_at: None,
+            setup_status: None,
+            setup_status_error: None,
             raw_providers: Vec::new(),
             one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
@@ -1554,10 +1659,13 @@ impl SettingsPane {
             selected_custom_provider_id: None,
             af_state: None,
             code_review: CodeReviewSettingsState::default(),
+            permission_scope: settings_permission_scope::PermissionScopeState::default(),
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
             privacy_state: settings_privacy::PrivacySettingsState::default(),
+            about_state: settings_about::AboutSettingsState::default(),
+            about_callbacks: settings_about::AboutNavigationCallbacks::default(),
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
@@ -1595,6 +1703,7 @@ impl SettingsPane {
                 buf
             },
             idle_compaction_error: None,
+            limit_retry_advanced_open: true,
             pending_patch_kinds: PendingPatchQueue::default(),
             secret_request_access: SecretRequestSettingAccess::default(),
             custom_model_id: ComposerBuffer::default(),
@@ -2050,10 +2159,61 @@ impl SettingsPane {
         if self.active_tab == SettingsTab::CodeReview {
             self.load_code_review_status_if_needed();
         }
-        if !server_version.trim().is_empty() {
-            self.server_version = server_version.trim().to_string();
+        let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
+        self.permission_scope
+            .set_raw_policy_settings_key(raw_policy_key);
+        self.server_connected = true;
+        self.server_switched_unverified = false;
+        let trimmed_server_version = server_version.trim();
+        if !trimmed_server_version.is_empty() {
+            self.server_version = trimmed_server_version.to_string();
+            self.server_version_checked_at = Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        } else {
+            self.server_version.clear();
+            self.server_version_checked_at = None;
+        }
+        self.sync_permission_scope_for_current_inputs(false, cx);
+        cx.notify();
+    }
+
+    pub fn set_about_callbacks(&mut self, callbacks: settings_about::AboutNavigationCallbacks) {
+        self.about_callbacks = callbacks;
+    }
+
+    pub fn apply_setup_status(
+        &mut self,
+        status: Option<SetupStatusResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.setup_status = status;
+        if self.setup_status.is_some() {
+            self.setup_status_error = None;
         }
         cx.notify();
+    }
+
+    pub fn apply_setup_status_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.setup_status = None;
+        self.setup_status_error = Some(error);
+        cx.notify();
+    }
+
+    pub fn mark_server_connection_lost(&mut self) {
+        self.server_connected = false;
+    }
+
+    pub fn step_back_about_subview(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_tab == SettingsTab::About
+            && self.about_state.subview == settings_about::AboutSubview::Notices
+        {
+            self.about_state.subview = settings_about::AboutSubview::Main;
+            self.end_field_editing(cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn sync_code_review_accounts(
@@ -2256,7 +2416,46 @@ impl SettingsPane {
                 .to_string(),
                 !saved,
             ));
+        } else if let Some(PendingSettingsPatchKind::LimitResumeMode { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_limit_resume_mode()
+        {
+            let saved = self.settings.sessions.limit_resume_mode == Some(requested);
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "사용 한도 도달 후 동작을 저장했습니다.",
+                        "Saved usage limit behavior.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 사용 한도 도달 후 동작을 바꾸지 않았습니다.",
+                        "The server did not change the usage limit behavior.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
+        } else if let Some(PendingSettingsPatchKind::TransientAutoRetry { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            let saved = self.settings.sessions.auto_retry == requested;
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "일시 오류 재시도 설정을 저장했습니다.",
+                        "Saved transient error retry setting.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 일시 오류 재시도 설정을 바꾸지 않았습니다.",
+                        "The server did not change the transient error retry setting.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
         }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2318,6 +2517,7 @@ impl SettingsPane {
     pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project_id = project_id;
         self.sync_selected_project_code_scope_globs(true);
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2386,6 +2586,17 @@ impl SettingsPane {
         if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
             self.sync_selected_project_code_scope_globs(true);
         }
+        if res.autonomy.is_some()
+            && self
+                .permission_scope
+                .restored_inheritance_project_id
+                .as_deref()
+                == Some(res.id.as_str())
+        {
+            self.permission_scope.restored_inheritance_project_id = None;
+        }
+        let relevant = self.is_project_relevant_to_permission_scope(&res.id);
+        self.sync_permission_scope_for_current_inputs(relevant, cx);
         self.notice = Some((
             lang.text(
                 "프로젝트 환경 설정이 저장되었습니다.",
@@ -2602,21 +2813,100 @@ impl SettingsPane {
         }
     }
 
+    pub fn supports_limit_resume_split(&self) -> bool {
+        limit_resume_split_ui_enabled(self.capabilities.as_ref(), &self.settings)
+    }
+
+    pub fn select_limit_resume_mode(
+        &mut self,
+        mode: LimitResumeMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.supports_limit_resume_split()
+            || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+            || self.settings.sessions.limit_resume_mode == Some(mode)
+        {
+            return false;
+        }
+        self.settings.sessions.limit_resume_mode = Some(mode);
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "sessions": { "limitResumeMode": mode.as_str() } }),
+            PendingSettingsPatchKind::LimitResumeMode { requested: mode },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
+    pub fn toggle_sessions_auto_retry(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            return false;
+        }
+        let next = !self.settings.sessions.auto_retry;
+        let split_supported = self.supports_limit_resume_split();
+        let patch = build_sessions_auto_retry_patch(
+            split_supported,
+            next,
+            self.settings.sessions.limit_resume_mode,
+        );
+        self.settings.sessions.auto_retry = next;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            patch,
+            PendingSettingsPatchKind::TransientAutoRetry { requested: next },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
     pub fn reset_capabilities_for_connection(&mut self, cx: &mut Context<Self>) {
-        let had_any = self.capabilities.is_some();
+        let had_any = self.capabilities.is_some()
+            || !self.server_version.is_empty()
+            || self.setup_status.is_some()
+            || self.setup_status_error.is_some()
+            || !self.connected_devices.is_empty()
+            || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
+        let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
+        let had_pending = self.settings_sync.pending_patches > 0
+            || !self.pending_patch_kinds.items.is_empty()
+            || !self.language_sync.pending_language_patches.is_empty()
+            || !self.language_sync.pending_patch_is_language.is_empty()
+            || self.response_style_ui.pending_patch;
         self.capabilities = None;
+        self.settings.sessions.limit_resume_mode = None;
+        self.settings_sync.confirmed.sessions.limit_resume_mode = None;
+        self.settings_sync.pending_patches = 0;
+        self.pending_patch_kinds.items.clear();
+        self.language_sync.clear_pending();
+        self.response_style_ui.pending_patch = false;
+        self.server_version.clear();
+        self.server_version_checked_at = None;
+        self.server_connected = false;
+        self.server_switched_unverified = true;
+        self.setup_status = None;
+        self.setup_status_error = None;
+        self.af_state = None;
+        self.computer_status = None;
+        self.connected_devices.clear();
+        self.network_status = None;
+        self.privacy_state.diagnostics_copy_confirm = false;
         self.updates = None;
         self.update_notes = None;
         self.pending_updates_recheck = false;
         self.deferred_cli_versions.clear();
-        self.app_update
-            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
+        let next_gen = self.app_update.connection_generation.wrapping_add(1);
+        self.app_update.reset_for_connection(next_gen);
+        self.permission_scope
+            .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
-        if had_any || had_block {
+        if had_any || had_block || had_limit_mode || had_pending {
             cx.notify();
         }
     }
@@ -2710,6 +3000,7 @@ impl SettingsPane {
                 if !self.selected_project_is_general() {
                     (self.callbacks.on_refresh_github)();
                 }
+                self.refresh_permission_scope_if_needed(true, cx);
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
@@ -2722,6 +3013,10 @@ impl SettingsPane {
                 let _ = self.trigger_app_update_check(false, cx);
             }
             SettingsTab::Shortcuts => {}
+            SettingsTab::About => {
+                self.about_state
+                    .ensure_notices_loaded(&self.app_update.installed);
+            }
         }
     }
 
@@ -2749,6 +3044,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => Some(&self.secret_value_input),
             SettingsTextField::NetworkPassword => Some(&self.network_password_input),
             SettingsTextField::ProjectCodeScopeGlobs => Some(&self.project_code_scope_globs_input),
+            SettingsTextField::NoticesSearch => Some(&self.about_state.notices_search_input),
         }
     }
 
@@ -2775,6 +3071,7 @@ impl SettingsPane {
             SettingsTextField::ProjectCodeScopeGlobs => {
                 Some(&mut self.project_code_scope_globs_input)
             }
+            SettingsTextField::NoticesSearch => Some(&mut self.about_state.notices_search_input),
         }
     }
 
@@ -2971,6 +3268,7 @@ impl SettingsPane {
                     SettingsTextField::ProjectCodeScopeGlobs => {
                         self.submit_project_code_scope_globs(cx);
                     }
+                    SettingsTextField::NoticesSearch => {}
                 }
                 cx.stop_propagation();
             }
@@ -3794,9 +4092,21 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_action_button_with_disabled(id, label, primary, false, palette, on_click, cx)
+    }
+
+    fn render_action_button_with_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let id_shared: SharedString = id.into();
         let (p_bg, p_fg) = primary_action_style(palette, true);
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -3810,14 +4120,18 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if primary { p_fg } else { rgb(palette.fg) })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(label.into())
+            .child(label.into());
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
@@ -3988,6 +4302,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => &self.secret_value_input,
             SettingsTextField::NetworkPassword => &self.network_password_input,
             SettingsTextField::ProjectCodeScopeGlobs => &self.project_code_scope_globs_input,
+            SettingsTextField::NoticesSearch => &self.about_state.notices_search_input,
         }
     }
 
@@ -4720,10 +5035,20 @@ this.spawn_computer_action(cx, async move {
         let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
+        let split_limit_policy = self.supports_limit_resume_split();
+        let limit_resume_mode = self.settings.sessions.limit_resume_mode;
+        let limit_retry_saving = self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry();
+        let advanced_retry_open = self.limit_retry_advanced_open;
         let mut behavior = Self::render_section_card(
             palette,
             ui_lang.text("후속 제안 · 세션 동작", "Follow-ups & Sessions"),
-            Some(if pr_feedback_available {
+            Some(if split_limit_policy {
+                ui_lang.text(
+                    "대화 후속 제안 칩, 사용 한도 도달 후 동작, 고급 일시 오류 재시도를 따로 제어합니다.",
+                    "Control follow-up chips, post-limit behavior, and transient error retries separately.",
+                )
+            } else if pr_feedback_available {
                 ui_lang.text(
                     "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다.",
                     "Control follow-up chips, PR feedback, and auto-retry behavior.",
@@ -4821,32 +5146,381 @@ this.spawn_computer_action(cx, async move {
                     ),
                 ))
             })
-            .child(Self::render_setting_row(
-                palette,
-                ui_lang.text("일시적 오류 시 자동 재시도", "Auto-retry on transient errors"),
-                Some(
-                    ui_lang
-                        .text(
-                            "API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.",
-                            "Automatically resumes after API overload or rate-limit reset.",
+            .child(if split_limit_policy {
+                let current_mode = limit_resume_mode.unwrap_or(LimitResumeMode::Manual);
+                let choices: [(LimitResumeMode, &str, &str, &str); 3] = [
+                    (
+                        LimitResumeMode::Manual,
+                        "settings-sessions-limit-mode-manual",
+                        ui_lang.text("직접 계속", "Continue manually"),
+                        ui_lang.text(
+                            "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
+                            "Creates no reservation and sends no notification. Continue manually after the limit resets.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::Notify,
+                        "settings-sessions-limit-mode-notify",
+                        ui_lang.text("알림만", "Notify only"),
+                        ui_lang.text(
+                            "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
+                            "Notifies you when the limit resets. Work stays paused until you continue.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::AutoResume,
+                        "settings-sessions-limit-mode-auto-resume",
+                        ui_lang.text("자동으로 계속", "Auto-continue"),
+                        ui_lang.text(
+                            "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청·비용이 발생할 수 있습니다.",
+                            "Automatically resumes after reset while Nara stays open. May incur additional requests and cost.",
+                        ),
+                    ),
+                ];
+                let mut choice_grid = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2U));
+                for (mode, id, title, desc) in choices {
+                    let selected = current_mode == mode;
+                    let card = div()
+                        .id(id)
+                        .flex_1()
+                        .min_w(px(dim::legacy::D180))
+                        .px(px(space::S3U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::MD))
+                        .bg(if selected {
+                            rgba(palette.sel)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border(px(border::FOCUS))
+                        .border_color(if selected {
+                            rgb(palette.ring)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(palette.tint_bg(palette.done))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(palette.tint_border(palette.done))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text("선택됨", "Selected")),
+                                    )
+                                }),
                         )
-                        .to_string(),
-                ),
-                Self::render_toggle_button(
-                    "settings-sessions-auto-retry",
-                    auto_retry,
-                    on_lbl,
-                    off_lbl,
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.sessions.auto_retry;
-                        this.settings.sessions.auto_retry = next;
-                        this.dispatch_settings_patch(json!({ "sessions": { "autoRetry": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(desc),
+                        );
+                    let interactive_card = if limit_retry_saving {
+                        card.opacity(opacity::MUTED)
+                    } else {
+                        card.hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.select_limit_resume_mode(mode, cx);
+                            }))
+                    };
+                    choice_grid = choice_grid.child(interactive_card);
+                }
+                let policy_note = if current_mode == LimitResumeMode::AutoResume {
+                    div()
+                        .id("settings-sessions-limit-cost-warning")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border(px(border::HAIRLINE))
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(ui_lang.text(
+                            "자동 실행 비용 주의: '자동으로 계속'은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 '이번 예약만 취소'를 누르세요.",
+                            "Auto-continue cost notice: Auto-continue calls the model again after reset, which can incur extra requests and usage. To block a single conversation, use Cancel this reservation on its limit card.",
+                        ))
+                } else {
+                    div()
+                        .id("settings-sessions-limit-inbox-note")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(ui_lang.text(
+                            "기기 알림 권한을 거부해도 대화 속 한도 카드와 확인함에서 해제 시각과 예약 상태를 계속 볼 수 있습니다.",
+                            "Even if device notifications are denied, you can still check reset times and reservation status in the conversation card and Inbox.",
+                        ))
+                };
+                let advanced_section = div()
+                    .id("settings-sessions-transient-retry-advanced")
+                    .w_full()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("settings-sessions-transient-retry-advanced-toggle")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.limit_retry_advanced_open = !this.limit_retry_advanced_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        if advanced_retry_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        13.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "고급 · 일시 오류 재시도",
+                                                "Advanced · Transient error retry",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.bg))
+                                    .border(px(border::HAIRLINE))
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "한도 후 동작과 분리",
+                                        "Separate from limit behavior",
+                                    )),
+                            ),
+                    )
+                    .when(advanced_retry_open, |box_el| {
+                        box_el.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .pb(px(space::S2_5U))
+                                .border_t(px(border::HAIRLINE))
+                                .border_color(rgba(palette.line))
+                                .child(Self::render_setting_row(
+                                    palette,
+                                    ui_lang.text(
+                                        "일시적 오류 시 자동 재시도",
+                                        "Auto-retry on transient errors",
+                                    ),
+                                    Some(
+                                        ui_lang
+                                            .text(
+                                                "서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.",
+                                                "Retries only after server overload or brief disconnects at 20s, 90s, and 5m. Does not affect usage-limit notifications or auto-resume.",
+                                            )
+                                            .to_string(),
+                                    ),
+                                    Self::render_toggle_button_with_disabled(
+                                        "settings-sessions-auto-retry",
+                                        auto_retry,
+                                        (on_lbl, off_lbl),
+                                        limit_retry_saving,
+                                        palette,
+                                        |this, _, cx| {
+                                            let _ = this.toggle_sessions_auto_retry(cx);
+                                        },
+                                        cx,
+                                    ),
+                                )),
+                        )
+                    });
+                div()
+                    .id("settings-sessions-limit-mode-section")
+                    .w_full()
+                    .py(px(space::S2U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "사용 한도 도달 후 동작",
+                                                "After reaching a usage limit",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S2U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(ui_lang.text(
+                                                "연결 서버 공통",
+                                                "Shared across connected server",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 '고급'에서 따로 설정합니다.",
+                                        "Choose only what happens after a usage limit resets. Transient error retries are configured separately under Advanced below.",
+                                    )),
+                            ),
+                    )
+                    .child(choice_grid)
+                    .child(policy_note)
+                    .child(advanced_section)
+            } else {
+                div()
+                    .id("settings-sessions-limit-legacy-section")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("settings-sessions-limit-legacy-notice")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border(px(border::HAIRLINE))
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(ui_lang.text(
+                                "구형 서버 안내: 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택('직접 계속 · 알림만 · 자동으로 계속')은 연결 서버가 지원할 때만 열립니다.",
+                                "Legacy server notice: This switch controls both short transient retries and automatic resume after a usage limit resets. Split choices (Continue manually, Notify only, Auto-continue) open only when the connected server supports them.",
+                            )),
+                    )
+                    .child(Self::render_setting_row(
+                        palette,
+                        ui_lang.text(
+                            "일시적 실패 후 자동 재시도",
+                            "Auto-retry after temporary failures",
+                        ),
+                        Some(
+                            ui_lang
+                                .text(
+                                    "켜면 API 과부하·연결 끊김 시 20초, 90초, 5분 뒤에 다시 시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다. 끄면 두 동작이 모두 꺼집니다.",
+                                    "When on, retries transient API overload or disconnects at 20s, 90s, and 5m, and automatically resumes with the selected account after a usage limit resets while Nara stays open. When off, both stop.",
+                                )
+                                .to_string(),
+                        ),
+                        Self::render_toggle_button_with_disabled(
+                            "settings-sessions-auto-retry",
+                            auto_retry,
+                            (on_lbl, off_lbl),
+                            limit_retry_saving,
+                            palette,
+                            |this, _, cx| {
+                                let _ = this.toggle_sessions_auto_retry(cx);
+                            },
+                            cx,
+                        ),
+                    ))
+            })
             .child({
                 let current_compact_pct = self.settings.effective_auto_compact_threshold_percent();
                 let compact_help = match (current_compact_pct, ui_lang) {
@@ -5150,8 +5824,8 @@ this.spawn_computer_action(cx, async move {
         let mut ops_card = Self::render_section_card(
             palette,
             ui_lang.text(
-                "백그라운드 · 작업트리 · 업데이트",
-                "Background · Worktrees · Updates",
+                "백그라운드 · 작업 폴더 · 업데이트",
+                "Background · Work folders · Updates",
             ),
             Some(ui_lang.text(
                 "자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다.",
@@ -5185,43 +5859,73 @@ this.spawn_computer_action(cx, async move {
             ))
             .child(Self::render_setting_row(
                 palette,
-                ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
-                Some(match ui_lang {
-                    NaraDisplayLang::Ko => {
-                        format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")
-                    }
-                    NaraDisplayLang::En => {
-                        format!(
-                            "Remove after {after_days} idle days (skips open PRs & dirty trees)"
+                ui_lang.text(
+                    "대화를 보관하거나 영구 삭제할 때",
+                    "When archiving or permanently deleting a chat",
+                ),
+                Some(
+                    ui_lang
+                        .text(
+                            "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+                            "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
                         )
-                    }
-                }),
+                        .to_string(),
+                ),
+                div(),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("보관한 작업 폴더 다시 정리", "Re-clean archived work folders"),
+                Some(
+                    ui_lang
+                        .text(
+                            "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+                            "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+                        )
+                        .to_string(),
+                ),
+                Self::render_toggle_button(
+                    "settings-worktree-cleanup",
+                    cleanup,
+                    on_lbl,
+                    off_lbl,
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.worktrees.cleanup;
+                        this.settings.worktrees.cleanup = next;
+                        this.dispatch_settings_patch(json!({ "worktrees": { "cleanup": next } }));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("기간 정리 기준", "Period cleanup threshold"),
+                Some(
+                    ui_lang
+                        .text(
+                            "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+                            "Calculated from the archived chat's last updated date. Choose 1-365 days. Default is 7 days.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(Self::render_toggle_button(
-                        "settings-worktree-cleanup",
-                        cleanup,
-                        on_lbl,
-                        off_lbl,
-                        palette,
-                        |this, _, cx| {
-                            let next = !this.settings.worktrees.cleanup;
-                            this.settings.worktrees.cleanup = next;
-                            this.dispatch_settings_patch(
-                                json!({ "worktrees": { "cleanup": next } }),
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-dec",
                         "-",
                         false,
+                        !cleanup || after_days <= 1,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days <= 1
+                            {
+                                return;
+                            }
                             let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5236,18 +5940,24 @@ this.spawn_computer_action(cx, async move {
                             .px(px(space::S2U))
                             .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(if cleanup { palette.fg } else { palette.fg3 }))
                             .child(match ui_lang {
                                 NaraDisplayLang::Ko => format!("{after_days}일"),
                                 NaraDisplayLang::En => format!("{after_days}d"),
                             }),
                     )
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-inc",
                         "+",
                         false,
+                        !cleanup || after_days >= 365,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days >= 365
+                            {
+                                return;
+                            }
                             let next = (this.settings.worktrees.after_days + 1).min(365);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5876,6 +6586,8 @@ this.spawn_computer_action(cx, async move {
         let lang = self.display_lang;
         let mut col = render_section_stack();
 
+        col = col.child(self.render_permission_scope_sections(palette, cx));
+
         let mut autonomy_card = Self::render_section_card(
             palette,
             lang.text("기본 실행 권한", "Default run permission"),
@@ -6392,8 +7104,24 @@ this.spawn_computer_action(cx, async move {
                     .child(Self::render_setting_row(
                         palette,
                         lang.text("프로젝트 기본 권한 모드", "Project default permission mode"),
-                        Some(lang_format!(lang, "현재: {}", "Current: {}", autonomy_label(&current_autonomy, lang))),
+                        Some(if proj.autonomy.is_none() {
+                            lang_format!(
+                                lang,
+                                "기본 상속 ({})",
+                                "Inherited default ({})",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        } else {
+                            lang_format!(
+                                lang,
+                                "현재: {}",
+                                "Current: {}",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        }),
                         {
+                            let explicit_proj_autonomy =
+                                normalize_autonomy_level(proj.autonomy.as_deref());
                             let mut apills = div()
                                 .w_full()
                                 .min_w_0()
@@ -6401,6 +7129,16 @@ this.spawn_computer_action(cx, async move {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(space::S1U));
+                            apills = apills.child(Self::render_pill_button(
+                                "settings-proj-autonomy-inherit",
+                                lang.text("기본 상속", "Inherit default"),
+                                explicit_proj_autonomy.is_none(),
+                                palette,
+                                move |this, _, cx| {
+                                    this.clear_selected_project_autonomy_override(cx);
+                                },
+                                cx,
+                            ));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let title = lang.text(title[0], title[1]);
                                 let pid_au = proj.id.clone();
@@ -6408,13 +7146,22 @@ this.spawn_computer_action(cx, async move {
                                 apills = apills.child(Self::render_pill_button(
                                     format!("settings-proj-autonomy-{lvl}"),
                                     title,
-                                    current_autonomy == *lvl,
+                                    explicit_proj_autonomy == Some(*lvl),
                                     palette,
                                     move |this, _, _| {
+                                        if this
+                                            .permission_scope
+                                            .restored_inheritance_project_id
+                                            .as_deref()
+                                            == Some(pid_au.as_str())
+                                        {
+                                            this.permission_scope.restored_inheritance_project_id =
+                                                None;
+                                        }
                                         (this.callbacks.on_patch_project)(
                                             pid_au.clone(),
                                             ProjectSettingsPatch {
-                                                autonomy: Some(lvl_s.clone()),
+                                                autonomy: Some(Some(lvl_s.clone())),
                                                 ..Default::default()
                                             },
                                         );
@@ -7638,19 +8385,32 @@ this.spawn_computer_action(cx, async move {
         ));
         col = col.child(cli_updates_entry);
 
-        let current_ver = self
-            .updates
-            .as_ref()
-            .and_then(|u| u.effective_current_version())
-            .map(ToOwned::to_owned)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if self.server_version.is_empty() {
-                    "0.1.0".to_string()
-                } else {
-                    self.server_version.clone()
-                }
-            });
+        let current_ver = if self.server_connected && !self.server_switched_unverified {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.effective_current_version())
+                .map(ToOwned::to_owned)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = self.server_version.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+        } else {
+            None
+        };
+        let current_ver_label = match current_ver.as_deref() {
+            Some(ver) => lang_format!(
+                lang,
+                "현재 서버 버전 v{ver}",
+                "Current server version v{ver}"
+            ),
+            None => lang
+                .text(
+                    "현재 서버 버전 확인 불가",
+                    "Current server version unavailable",
+                )
+                .to_string(),
+        };
         let avail = self
             .updates
             .as_ref()
@@ -7735,7 +8495,7 @@ this.spawn_computer_action(cx, async move {
         );
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
-            lang_format!(lang, "현재 버전 v{current_ver}", "Current version v{current_ver}"),
+            current_ver_label,
             Some(upd_desc),
             div()
                 .flex()
@@ -8058,6 +8818,7 @@ this.spawn_update_action(cx, async move {
             },
         ));
 
+        let is_remote = settings_privacy::is_remote_client_connection(self.client_slot.as_ref());
         let mut actions = div()
             .flex_shrink_0()
             .flex()
@@ -8073,7 +8834,7 @@ this.spawn_update_action(cx, async move {
                 cx,
             ));
 
-        if count > 0 {
+        if count > 0 && !is_remote {
             actions = actions.child(
                 div()
                     .id("settings-net-devices-revoke-all")
@@ -8204,26 +8965,28 @@ this.spawn_update_action(cx, async move {
                                 .child(subtitle),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("settings-revoke-device", ix))
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::MD))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(danger_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            (this.callbacks.on_revoke_network_device)(revoke_id.clone());
-                        }))
-                        .child(lang.text("연결 해제", "Disconnect")),
-                );
+                .when(!is_remote, |row| {
+                    row.child(
+                        div()
+                            .id(("settings-revoke-device", ix))
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                (this.callbacks.on_revoke_network_device)(revoke_id.clone());
+                            }))
+                            .child(lang.text("연결 해제", "Disconnect")),
+                    )
+                });
             list = list.child(row);
         }
         card.child(list)
@@ -8497,6 +9260,7 @@ this.spawn_update_action(cx, async move {
                 self.render_updates_network_tab(palette, is_focused, caret_visible, cx)
             }
             SettingsTab::Shortcuts => self.render_shortcuts_tab(palette, cx),
+            SettingsTab::About => self.render_about_tab(palette, is_focused, caret_visible, cx),
         };
 
         let inline_guide = if self.render_inline_guide_modal && self.app_update.guide_open {
@@ -9475,6 +10239,8 @@ pub fn measure_settings_pane_layout_in_window(
                     }
                     if tab == SettingsTab::Environment {
                         for req in [
+                            "perm-scope-policy",
+                            "perm-scope-table",
                             "autonomy-grid",
                             "autonomy-card-hdr",
                             "autonomy-guard-notice",
@@ -9716,7 +10482,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {
-        assert_eq!(SettingsTab::ALL.len(), 7);
+        assert_eq!(SettingsTab::ALL.len(), 8);
         for group in ShortcutGroup::ALL {
             assert!(
                 SHORTCUT_ENTRIES.iter().any(|entry| entry.group == group),
@@ -10543,6 +11309,35 @@ mod tests {
     }
 
     #[test]
+    fn language_patch_clear_pending_allows_next_snapshot_to_sync_display_lang() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang = NaraDisplayLang::En;
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let _ = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+        assert!(!lang_sync.pending_language_patches.is_empty());
+        assert!(!lang_sync.pending_patch_is_language.is_empty());
+
+        sync.pending_patches = 0;
+        lang_sync.clear_pending();
+        assert!(lang_sync.pending_language_patches.is_empty());
+        assert!(lang_sync.pending_patch_is_language.is_empty());
+
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            (false, true, None),
+        );
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+    }
+
+    #[test]
     fn settings_sync_rolls_back_mobile_account_management_and_ignores_stale_snapshot() {
         let mut settings_sync = SettingsSyncState::default();
         let mut current = SettingsDocument::default();
@@ -11057,5 +11852,97 @@ mod tests {
         };
         apply_project_patch_fields(&mut patched, &invalid_res);
         assert_eq!(patched.project_mode, None);
+    }
+
+    #[test]
+    fn limit_resume_split_ui_requires_both_capabilities_and_support_field() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, CapabilityUnavailableReason,
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID, SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID,
+        };
+
+        let mut settings = SettingsDocument::default();
+        assert_eq!(settings.sessions.limit_resume_mode, None);
+        assert!(!limit_resume_split_ui_enabled(None, &settings));
+
+        let mut caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            ..Default::default()
+        };
+        caps.items.insert(
+            SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        assert!(
+            !limit_resume_split_ui_enabled(Some(&caps), &settings),
+            "must stay closed without sessions.limitResumeMode support field"
+        );
+
+        settings.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        assert!(limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        assert!(!limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        assert_eq!(
+            build_sessions_auto_retry_patch(false, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, true, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": true } })
+        );
+    }
+
+    #[test]
+    fn pending_patch_queue_rolls_back_limit_resume_mode_and_transient_retry_on_error() {
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let mut confirmed = SettingsDocument::default();
+        confirmed.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        confirmed.sessions.auto_retry = true;
+        current.sessions.limit_resume_mode = Some(LimitResumeMode::AutoResume);
+        current.sessions.auto_retry = false;
+        let mut style_ui = ResponseStyleUiState::default();
+
+        queue.push(PendingSettingsPatchKind::LimitResumeMode {
+            requested: LimitResumeMode::AutoResume,
+        });
+        queue.push(PendingSettingsPatchKind::TransientAutoRetry { requested: false });
+        assert!(queue.has_limit_resume_mode());
+        assert!(queue.has_transient_auto_retry());
+
+        let popped_mode = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_mode,
+            Some(PendingSettingsPatchKind::LimitResumeMode {
+                requested: LimitResumeMode::AutoResume
+            })
+        );
+        assert_eq!(
+            current.sessions.limit_resume_mode,
+            Some(LimitResumeMode::Notify)
+        );
+        assert!(!current.sessions.auto_retry);
+
+        let popped_retry = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_retry,
+            Some(PendingSettingsPatchKind::TransientAutoRetry { requested: false })
+        );
+        assert!(current.sessions.auto_retry);
     }
 }

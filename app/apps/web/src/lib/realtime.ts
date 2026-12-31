@@ -44,7 +44,7 @@ import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
-import { useConnectionStore } from "@/stores/connection";
+import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
@@ -86,6 +86,7 @@ import {
   advanceSnapshotEpoch,
   applyLiveInbox,
   captureConnectionResponseGuard,
+  getSnapshotHost,
   isConnectionResponseGuardCurrent,
   mergeGuardedSnapshot,
   setSnapshotHost,
@@ -101,7 +102,7 @@ import {
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
-import { updatesKey } from "./updates";
+import { updatesHostKey, updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
@@ -166,8 +167,8 @@ function hasSessionLimitResume(data: unknown): boolean {
   return Boolean(
     session &&
       typeof session === "object" &&
-      "limitResume" in session &&
-      session.limitResume != null,
+      (("limitResume" in session && session.limitResume != null) ||
+        ("limitNotification" in session && session.limitNotification != null)),
   );
 }
 
@@ -179,7 +180,9 @@ export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
       const sessionId = query.queryKey[1];
       if (typeof sessionId !== "string") return false;
       return (
-        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        (Object.hasOwn(transcripts, sessionId) &&
+          (transcripts[sessionId]?.limitResume != null ||
+            transcripts[sessionId]?.limitNotification != null)) ||
         hasSessionLimitResume(query.state.data)
       );
     },
@@ -198,6 +201,19 @@ function changesEmergencyStop(event: { type?: unknown; payload?: unknown }): boo
 function providerViews(): readonly QueryKey[] {
   return [snapshotKey, setupKey, providerAccountsKey, usageKeys.limits];
 }
+
+const POLICY_EVALUATION_QUERY_KEYS: readonly QueryKey[] = [
+  ["policy-autonomy-scope"],
+  ["draft-policy"],
+  ["draft-policy-options"],
+];
+
+const POLICY_SCOPE_QUERY_KEYS: readonly QueryKey[] = [
+  ["policy-autonomy-scope"],
+  ["session-effective-autonomy-scope"],
+  ["draft-policy"],
+  ["draft-policy-options"],
+];
 
 function serverStateViews(): readonly QueryKey[] {
   return [setupKey, ["server-deployment"]];
@@ -525,7 +541,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         ) {
           return;
         }
-        setSnapshotHost(queryClient, guard.hostInstanceId);
+        setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -555,17 +571,34 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     queryClient.removeQueries({ queryKey: ["mentions"] });
     queryClient.removeQueries({ queryKey: ["commands"] });
   };
+  const clearPolicyScopeQueries = () => {
+    for (const queryKey of POLICY_SCOPE_QUERY_KEYS) {
+      void queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey });
+    }
+  };
   const offSuggestionAuthEpoch = useComposerDraftAuthEpoch.subscribe(() => {
-    if (!stopped) clearSuggestionQueries();
+    if (!stopped) {
+      clearSuggestionQueries();
+      clearPolicyScopeQueries();
+    }
   });
   const clearHostQueries = () => {
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
+    clearPolicyScopeQueries();
+    void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
+    void queryClient.cancelQueries({ queryKey: updatesKey });
+    void queryClient.cancelQueries({ queryKey: ["about"] });
+    queryClient.removeQueries({ queryKey: ["auth", "status", "owner-settings"] });
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
+    queryClient.removeQueries({ queryKey: updatesKey });
+    queryClient.removeQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
   };
+  let lastVerifiedDraftScope: DraftScope | null = conn().draftScope;
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
     const prevAccount = prev.draftScope?.accountScope ?? prev.accountScope ?? null;
@@ -583,7 +616,22 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.hostInstanceId !== next.hostInstanceId;
     const hostInstanceCleared = prev.hostInstanceId !== null && next.hostInstanceId === null;
     const authRevoked = next.auth === "unauthorized" && prev.auth !== "unauthorized";
-    const accountChanged = prev.accountScope !== next.accountScope;
+    let draftScopeAccountChanged = false;
+    if (next.auth === "unauthorized") {
+      lastVerifiedDraftScope = null;
+    } else if (next.draftScope !== null) {
+      if (
+        lastVerifiedDraftScope !== null &&
+        (lastVerifiedDraftScope.origin !== next.draftScope.origin ||
+          lastVerifiedDraftScope.hostEnvironmentId !== next.draftScope.hostEnvironmentId ||
+          lastVerifiedDraftScope.accountScope !== next.draftScope.accountScope ||
+          lastVerifiedDraftScope.deviceId !== next.draftScope.deviceId)
+      ) {
+        draftScopeAccountChanged = true;
+      }
+      lastVerifiedDraftScope = next.draftScope;
+    }
+    const accountChanged = prev.accountScope !== next.accountScope || draftScopeAccountChanged;
     const prevReadScope = resolveSessionReadScope({
       draftScope: prev.draftScope,
       accountScope: prev.accountScope,
@@ -599,6 +647,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (hostInstanceChanged || hostInstanceCleared || authRevoked || accountChanged) {
       clearHostQueries();
+    } else if (
+      prev.hostInstanceId === null &&
+      next.hostInstanceId !== null &&
+      getSnapshotHost(queryClient) === null &&
+      queryClient.getQueryData(snapshotKey) !== undefined
+    ) {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
     }
     if (authRevoked) {
       useTranscriptsStore.getState().clearAll();
@@ -627,13 +682,32 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||
       (!prev.viewOnly && next.viewOnly) ||
-      prev.accountScope !== next.accountScope ||
+      accountChanged ||
       prev.connectionPeriod !== next.connectionPeriod
     ) {
       clearLiveControls();
     } else if (hostInstanceChanged) {
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
+    }
+    if (prev.connectionPeriod !== next.connectionPeriod) {
+      void queryClient.cancelQueries({ queryKey: updatesKey });
+      void queryClient.cancelQueries({ queryKey: ["about"] });
+      const refetchType =
+        next.socket === "open" && !next.disconnected && !next.hostOriginExpired ? "active" : "none";
+      void queryClient.invalidateQueries({ queryKey: updatesKey, refetchType });
+      void queryClient.invalidateQueries({ queryKey: ["about"], refetchType });
+    } else if (
+      ((prev.socket !== "open" && next.socket === "open") ||
+        (prev.disconnected && !next.disconnected)) &&
+      !next.hostOriginExpired
+    ) {
+      const updatesState = queryClient.getQueryState(
+        updatesHostKey(next.hostInstanceId ?? "local"),
+      );
+      if (updatesState?.isInvalidated || updatesState?.status === "error") {
+        void queryClient.invalidateQueries({ queryKey: updatesKey });
+      }
     }
     if (next.hostOriginExpired && !prev.hostOriginExpired) {
       identityRequest?.abort();
@@ -645,6 +719,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       projectionPending = false;
       resetProjectionRetry();
       clearLiveControls();
+      clearPolicyScopeQueries();
       blockPersonalAssistCapability();
       return;
     }
@@ -659,7 +734,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (next.hostOriginExpired) {
       return;
     }
-    if (prev.accountScope !== next.accountScope) {
+    if (accountChanged) {
       void queryClient.invalidateQueries({ queryKey: ["session"] });
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
@@ -708,6 +783,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const apply = (raw: RawEventEnvelope) => {
     if (changesEmergencyStop(raw)) {
       rereadFromStart(BOTS_STATUS_KEY);
+      for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
     }
     const personalAssistNotice = PersonalAssistNoticeEnvelopeSchema.safeParse(raw);
     if (personalAssistNotice.success) {
@@ -834,6 +910,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (raw.type === "providers.updated") {
       if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
       for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
+      for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
       return;
     }
     if (raw.type === "github.updated") {
@@ -908,6 +985,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       );
       if (env.type === "host.mode_changed") {
         conn().setHostMode(env.payload.mode, env.payload.instanceId);
+        for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
       }
       if (env.type === "host.resources.changed") {
         conn().setHostResources(env.payload);
@@ -957,6 +1035,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);
       if (env.type === "settings.updated") {
+        for (const queryKey of POLICY_SCOPE_QUERY_KEYS) rereadFromStart(queryKey);
         void rereadAccountFailover(queryClient);
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
@@ -972,8 +1051,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
         const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        const splitSupported =
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_resume_policy") &&
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_reset_notify") &&
+          known?.settings.sessions.limitResumeMode !== undefined;
+        const resumesByPolicy = splitSupported
+          ? known.settings.sessions.limitResumeMode === "auto_resume"
+          : (known?.settings.sessions.autoRetry ?? false);
         useSessionLimitsStore.getState().record(env.payload, {
-          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          autoRetry: resumesByPolicy,
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
@@ -1027,7 +1113,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ? snap
       : withoutPersonalReplyStyleCapability(snap);
     let stale = false;
-    setSnapshotHost(queryClient, guard.hostInstanceId);
+    setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
     const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
       stale =
         !!current &&
@@ -1097,7 +1183,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         true,
       );
       advanceSnapshotEpoch(queryClient);
-      setSnapshotHost(queryClient, guard.hostInstanceId);
+      setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
       queryClient.setQueryData(snapshotKey, next);
       if (isPersonalAssistEpochCurrent(refetchEpoch)) {
         settlePersonalAssistCapabilityRefetch(
@@ -1300,7 +1386,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           );
           break;
         case "update":
-          queryClient.setQueryData(updatesKey, msg.update);
+          queryClient.setQueryData(updatesHostKey(conn().hostInstanceId ?? "local"), msg.update);
           break;
         case "inbox":
           applyLiveInbox(queryClient, msg);
@@ -1309,6 +1395,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           const event = dispatchBotEvent(msg.event);
           if (event?.type === "bot.estop_changed") {
             rereadFromStart(BOTS_STATUS_KEY);
+            for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
             invalidateLimitResumeSessions(queryClient);
           }
           break;

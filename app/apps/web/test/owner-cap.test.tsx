@@ -1,23 +1,28 @@
 import {
   type AutonomyLevel,
+  type ExecutionDecision,
   type ForkKind,
   type Project,
   ProviderCapabilities,
   type ProviderInfo,
   type Session,
-  type Settings,
+  Settings,
   type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGithub } from "@/components/github/project-github";
+import { ProjectSettings } from "@/components/project/project-settings";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
+import type { CodeDenClient, PolicyEvaluateInput } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects, providers as known } from "@/lib/api/mock/fixtures/world";
 import { applyLevels } from "@/lib/apply-level";
 import { planLevelChanges } from "@/lib/project-permissions";
 import { snapshotKey } from "@/lib/queries";
+import { setSnapshotHost } from "@/lib/snapshot-inbox";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 async function setup(
@@ -26,6 +31,7 @@ async function setup(
   unattendedCap: AutonomyLevel = "full",
   provider?: ProviderInfo,
   forks: (ForkKind | null)[] = [],
+  effectiveLevels?: (AutonomyLevel | undefined)[],
 ) {
   const base = createMockClient();
   const snapshot = await base.getSnapshot();
@@ -37,6 +43,9 @@ async function setup(
     status: i === 0 ? ("running" as const) : ("idle" as const),
     archivedAt: null,
     autonomy,
+    ...(effectiveLevels && effectiveLevels[i] !== undefined
+      ? { effectiveAutonomy: effectiveLevels[i] }
+      : {}),
     ...(forks[i]
       ? { forkedFrom: { sessionId: "s-0", checkpoint: null, kind: forks[i] as ForkKind } }
       : {}),
@@ -62,7 +71,10 @@ async function setup(
     current = { ...current, settings };
     return settings;
   });
-  return { ...base, getSnapshot: async () => current, updateSession, updateSettings };
+  const getSessions = vi.fn(async (ids: readonly string[]) =>
+    current.sessions.filter((s) => ids.includes(s.id)),
+  );
+  return { ...base, getSnapshot: async () => current, getSessions, updateSession, updateSettings };
 }
 
 const levelsIn = (id: string) =>
@@ -227,5 +239,708 @@ describe("the unattended permission limit", () => {
     renderWithClient(<AutonomySettings />, remoteClient);
     await screen.findByTestId("unattended-cap-lock-notice");
     expect(screen.getByTestId("unattended-cap-cards").hasAttribute("disabled")).toBe(true);
+  });
+});
+
+describe("permission scope server policy evaluation", () => {
+  afterEach(() => {
+    useConnectionStore.getState().resetHostConnection();
+  });
+
+  async function setupWithPolicy(
+    evaluate: (input: PolicyEvaluateInput) => Promise<ExecutionDecision>,
+    opts?: {
+      ownerCap?: AutonomyLevel;
+      levels?: AutonomyLevel[];
+      effectiveLevels?: (AutonomyLevel | undefined)[];
+      forks?: (ForkKind | null)[];
+      getSnapshot?: CodeDenClient["getSnapshot"];
+      getSessions?: CodeDenClient["getSessions"];
+    },
+  ) {
+    const base = await setup(
+      opts?.ownerCap ?? "full",
+      opts?.levels ?? ["full"],
+      "full",
+      undefined,
+      opts?.forks ?? [],
+      opts?.effectiveLevels,
+    );
+    const startSession = vi.fn(base.startSession);
+    const updateProject = vi.fn(base.updateProject);
+    const evaluateMock = vi.fn(evaluate);
+    const getSessionsMock = opts?.getSessions ? vi.fn(opts.getSessions) : base.getSessions;
+    const client: CodeDenClient = {
+      ...base,
+      kind: "http",
+      ...(opts?.getSnapshot ? { getSnapshot: opts.getSnapshot } : {}),
+      getSessions: getSessionsMock,
+      startSession,
+      updateProject,
+      sessionPolicy: {
+        evaluate: evaluateMock,
+        candidates: vi.fn(async () => []),
+      },
+    };
+    return {
+      client,
+      evaluateMock,
+      getSessionsMock,
+      updateSettings: base.updateSettings,
+      updateSession: base.updateSession,
+      startSession,
+      updateProject,
+    };
+  }
+
+  it("renders server explanation across scopes without guessing session policy", async () => {
+    const {
+      client,
+      evaluateMock,
+      getSessionsMock,
+      updateSettings,
+      updateSession,
+      startSession,
+      updateProject,
+    } = await setupWithPolicy(
+      async (input) => {
+        if (input.surface === "automation") {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "supervised",
+            requestedAutonomy: "auto",
+            requestedAutonomySource: "surface_default",
+            autonomyRestrictions: [{ reason: "unattended_cap", cap: "supervised" }],
+          };
+        }
+        if (input.role === "pm") {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "read_only",
+            requestedAutonomy: "read_only",
+            requestedAutonomySource: "role_default",
+            autonomyRestrictions: [],
+          };
+        }
+        if (input.projectId) {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "supervised",
+            requestedAutonomy: "supervised",
+            requestedAutonomySource: "project_override",
+            autonomyRestrictions: [],
+          };
+        }
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "supervised",
+          requestedAutonomy: "full",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [{ reason: "non_owner_grant", cap: "supervised" }],
+        };
+      },
+      {
+        levels: ["full"],
+        effectiveLevels: ["auto"],
+        forks: ["fork"],
+      },
+    );
+
+    renderWithClient(<AutonomySettings />, client);
+
+    const policySection = await screen.findByTestId("permission-scope-policy");
+    await waitFor(() =>
+      expect(
+        within(policySection)
+          .getByTestId("permission-scope-result")
+          .getAttribute("data-scope-status"),
+      ).toBe("confirmed"),
+    );
+    expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+      "Full · Global default",
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Supervised",
+    );
+    expect(within(policySection).getByTestId("permission-scope-chain").textContent).toContain(
+      "Non-owner grant limit: Supervised",
+    );
+
+    const selector = within(policySection).getByTestId("permission-scope-selector");
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Project" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+        "Supervised · Project override",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-badge").textContent).toBe(
+      "Project override",
+    );
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Session" }));
+    await waitFor(() =>
+      expect(
+        within(policySection)
+          .getByTestId("permission-scope-result")
+          .getAttribute("data-scope-status"),
+      ).toBe("session_effective"),
+    );
+    expect(getSessionsMock).toHaveBeenCalledWith(["s-0"]);
+    expect(evaluateMock).toHaveBeenCalledTimes(2);
+    expect(within(policySection).getByTestId("permission-scope-badge").textContent).toBe(
+      "Source & reason unconfirmed",
+    );
+    expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+      "Unconfirmed",
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Auto",
+    );
+    const sessionChainText =
+      within(policySection).getByTestId("permission-scope-chain").textContent ?? "";
+    expect(sessionChainText).toContain("Source & reason: Unconfirmed");
+    expect(sessionChainText).toContain("Effective: Auto");
+    expect(sessionChainText).not.toContain("Explicit request");
+    expect(sessionChainText).not.toContain("Parent session cap");
+
+    fireEvent.click(within(selector).getByRole("button", { name: "PM role" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+        "Read-only · Role default",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Read-only",
+    );
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Unattended" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-chain").textContent).toContain(
+        "Unattended cap: Supervised",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Supervised",
+    );
+
+    const table = screen.getByTestId("permission-scope-table");
+    expect(within(table).getByTestId("permission-scope-row-caps").textContent).toBe(
+      "Connected server",
+    );
+    expect(within(table).getByTestId("permission-scope-row-default").textContent).toBe(
+      "Connected server",
+    );
+    expect(within(table).getByTestId("permission-scope-row-project").textContent).toBe("Project");
+    expect(within(table).getByTestId("permission-scope-row-session").textContent).toBe("Session");
+    expect(within(table).getByTestId("permission-scope-row-notifications").textContent).toBe(
+      "This browser",
+    );
+    expect(within(table).getByTestId("permission-scope-row-microphone").textContent).toBe(
+      "This browser",
+    );
+
+    expect(evaluateMock).toHaveBeenCalledTimes(4);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateSession).not.toHaveBeenCalled();
+    expect(startSession).not.toHaveBeenCalled();
+    expect(updateProject).not.toHaveBeenCalled();
+  });
+
+  it("leaves existing session unconfirmed when server omits effectiveAutonomy", async () => {
+    const { client, evaluateMock, getSessionsMock } = await setupWithPolicy(
+      async () => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      }),
+      {
+        levels: ["full"],
+        effectiveLevels: [undefined],
+      },
+    );
+
+    renderWithClient(<AutonomySettings />, client);
+    const policySection = await screen.findByTestId("permission-scope-policy");
+    await waitFor(() =>
+      expect(
+        within(policySection)
+          .getByTestId("permission-scope-result")
+          .getAttribute("data-scope-status"),
+      ).toBe("confirmed"),
+    );
+
+    const selector = within(policySection).getByTestId("permission-scope-selector");
+    fireEvent.click(within(selector).getByRole("button", { name: "Session" }));
+    const result = within(policySection).getByTestId("permission-scope-result");
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("legacy_server");
+    });
+    expect(getSessionsMock).toHaveBeenCalledWith(["s-0"]);
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toContain(
+      "Unconfirmed",
+    );
+    expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+      "Unconfirmed",
+    );
+  });
+
+  it("keeps existing session unconfirmed on disconnect and host switch", async () => {
+    const { client, evaluateMock } = await setupWithPolicy(
+      async () => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      }),
+      {
+        levels: ["full"],
+        effectiveLevels: ["supervised"],
+      },
+    );
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    renderWithClient(<AutonomySettings />, client);
+    const policySection = await screen.findByTestId("permission-scope-policy");
+    await waitFor(() =>
+      expect(
+        within(policySection)
+          .getByTestId("permission-scope-result")
+          .getAttribute("data-scope-status"),
+      ).toBe("confirmed"),
+    );
+
+    const selector = within(policySection).getByTestId("permission-scope-selector");
+    fireEvent.click(within(selector).getByRole("button", { name: "Session" }));
+    const result = within(policySection).getByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("session_effective"));
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Supervised",
+    );
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("offline");
+    });
+
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "server-b" });
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("server_switching");
+    });
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toContain(
+      "Unconfirmed",
+    );
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats missing snapshot as unavailable without guessing permissions", async () => {
+    const { client, evaluateMock, getSessionsMock } = await setupWithPolicy(
+      async () => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      }),
+      {
+        getSnapshot: vi.fn(async () => {
+          throw new Error("snapshot unavailable");
+        }),
+      },
+    );
+
+    renderWithClient(<AutonomySettings />, client);
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("unavailable");
+    });
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain("Unconfirmed");
+    expect(evaluateMock).not.toHaveBeenCalled();
+
+    const selector = screen.getByTestId("permission-scope-selector");
+    fireEvent.click(within(selector).getByRole("button", { name: "Session" }));
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("unavailable");
+    });
+    expect(getSessionsMock).not.toHaveBeenCalled();
+    expect(evaluateMock).not.toHaveBeenCalled();
+  });
+
+  it("shows legacy server 4-field responses as unconfirmed without guessing source or caps", async () => {
+    const { client, updateSettings, startSession } = await setupWithPolicy(async () => ({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "auto",
+    }));
+
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("legacy_server");
+    });
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain("Unconfirmed");
+    expect(screen.getByTestId("permission-scope-requested").textContent).toBe("Unconfirmed");
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps scope unconfirmed while offline or switching servers without leaking stale decisions", async () => {
+    let resolveSecond: ((value: ExecutionDecision) => void) | null = null;
+    let callCount = 0;
+    const { client, evaluateMock } = await setupWithPolicy(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "auto",
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [],
+        };
+      }
+      return new Promise<ExecutionDecision>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Auto");
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("offline");
+    });
+
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "server-b" });
+    });
+    await waitFor(() =>
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("server_switching"),
+    );
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+    await waitFor(() => expect(evaluateMock).toHaveBeenCalledTimes(2));
+    expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+    expect(result.getAttribute("data-unconfirmed-reason")).toBe("loading");
+
+    act(() => {
+      resolveSecond?.({
+        allowed: false,
+        code: "estop_active",
+        reason: "Emergency stop active",
+        effectiveAutonomy: null,
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      });
+    });
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("denied"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain("estop_active");
+  });
+
+  it("displays server policy decision inside ProjectSettings without writing settings", async () => {
+    const project = fixtureProjects[0] as Project;
+    const { client, updateSettings, updateProject } = await setupWithPolicy(async (input) => ({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "supervised",
+      requestedAutonomy: "full",
+      requestedAutonomySource: input.projectId ? "project_override" : "global_default",
+      autonomyRestrictions: [{ reason: "owner_cap", cap: "supervised" }],
+    }));
+
+    renderWithClient(<ProjectSettings project={{ ...project, autonomy: "full" }} />, client, {
+      withRouter: true,
+    });
+
+    const result = await screen.findByTestId("project-permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("project-permission-scope-requested").textContent).toBe(
+      "Full · Project override",
+    );
+    expect(screen.getByTestId("project-permission-scope-effective").textContent).toBe("Supervised");
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateProject).not.toHaveBeenCalled();
+  });
+
+  it("isolates accountScope and ignores late policy responses across same-origin account swap", async () => {
+    let resolveFirst: ((value: ExecutionDecision) => void) | null = null;
+    let callCount = 0;
+    const { client, evaluateMock } = await setupWithPolicy(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<ExecutionDecision>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return {
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "supervised",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [{ reason: "non_owner_grant", cap: "supervised" }],
+      };
+    });
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    useConnectionStore.getState().setAccountScope("acct-a");
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(evaluateMock).toHaveBeenCalledTimes(1));
+    expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+
+    act(() => {
+      useConnectionStore.getState().setAccountScope("acct-b");
+    });
+    await waitFor(() => expect(evaluateMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Supervised");
+
+    act(() => {
+      resolveFirst?.({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "full",
+        requestedAutonomy: "full",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      });
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(result.getAttribute("data-scope-status")).toBe("confirmed");
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Supervised");
+  });
+
+  it("drops stale policy decision on boot-hold and re-evaluates until server answers", async () => {
+    let resolveBootHold: ((value: ExecutionDecision) => void) | null = null;
+    let callCount = 0;
+    const { client, evaluateMock } = await setupWithPolicy(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "auto",
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [],
+        };
+      }
+      return new Promise<ExecutionDecision>((resolve) => {
+        resolveBootHold = resolve;
+      });
+    });
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Auto");
+
+    act(() => {
+      useConnectionStore.getState().setHostMode("boot-hold", "server-a");
+    });
+    await waitFor(() => {
+      expect(evaluateMock).toHaveBeenCalledTimes(2);
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("loading");
+    });
+
+    act(() => {
+      resolveBootHold?.({
+        allowed: false,
+        code: "host_boot_hold",
+        reason: "Host is in boot-hold mode; resume the host before starting new work.",
+        effectiveAutonomy: null,
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      });
+    });
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("denied"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain(
+      "host_boot_hold",
+    );
+  });
+
+  it("shows unavailable when new host snapshot fails with null snapshotHost, recovers on Recheck, and keeps first host binding guarded", async () => {
+    const baseSnapshot = await createMockClient().getSnapshot();
+    let shouldFailSnapshot = false;
+    const getSnapshot = vi.fn(async () => {
+      if (shouldFailSnapshot) {
+        throw new Error("new host snapshot unavailable");
+      }
+      return baseSnapshot;
+    });
+    const { client, evaluateMock } = await setupWithPolicy(
+      async () => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      }),
+      { getSnapshot },
+    );
+
+    const { queryClient } = renderWithClient(<AutonomySettings />, client);
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useConnectionStore.getState().setHostMode("normal", "server-a");
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("server_switching");
+    });
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+
+    shouldFailSnapshot = true;
+    act(() => {
+      useConnectionStore.getState().setHostMode("normal", "server-b");
+      setSnapshotHost(queryClient, null);
+      queryClient.removeQueries({ queryKey: snapshotKey });
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("unavailable");
+    });
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+
+    shouldFailSnapshot = false;
+    fireEvent.click(screen.getByRole("button", { name: "Recheck" }));
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(evaluateMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-evaluates policy scope when settings allowlist or defaultModels change", async () => {
+    let callCount = 0;
+    const { client, evaluateMock } = await setupWithPolicy(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          allowed: false,
+          code: "model_not_allowed",
+          reason: "Model not allowlisted",
+          effectiveAutonomy: null,
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [],
+        };
+      }
+      if (callCount === 2) {
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "auto",
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [],
+        };
+      }
+      return {
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "supervised",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [{ reason: "owner_cap", cap: "supervised" }],
+      };
+    });
+
+    const { queryClient } = renderWithClient(<AutonomySettings />, client);
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("denied"));
+    expect(evaluateMock).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+        if (!current) return current;
+        const nextSettings = Settings.parse({
+          ...current.settings,
+          providers: {
+            ...current.settings.providers,
+            allowlist: [{ provider: "claude", model: "claude-sonnet-4", account: "default" }],
+            defaultModels: { claude: "claude-sonnet-4" },
+          },
+        });
+        return { ...current, settings: nextSettings };
+      });
+    });
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Auto");
+    expect(evaluateMock).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+        if (!current) return current;
+        const nextSettings = Settings.parse({
+          ...current.settings,
+          providers: {
+            ...current.settings.providers,
+            allowlist: [{ provider: "claude", model: "claude-sonnet-4", account: "default" }],
+            defaultModels: { claude: "claude-opus-4" },
+          },
+        });
+        return { ...current, settings: nextSettings };
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Supervised"),
+    );
+    expect(evaluateMock).toHaveBeenCalledTimes(3);
   });
 });

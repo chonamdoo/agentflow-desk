@@ -805,6 +805,12 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 3. 작업자는 허용된 전체 목록에서 필요한 항목을 하나도 고르지 않거나 여러 개 고를 수 있다. 배포·승인할 때 출처, 식별자, 버전, 이름, 정제한 설명, 본문과 각 허용 참고 파일의 지문·크기를 고정한다. 실행 중에는 저장한 메타데이터만 조회한다. 목록에는 경로·본문을 넣지 않는다. 고정된 순서와 범위에 묶인 다음 페이지로 끝까지 조회할 수 있어야 한다. 예산 소진과 제외는 표시한다. 설명은 데이터이며 지시가 아니다.
 4. 작업자가 출처와 항목을 지정하면 해당 본문만 연다. 그 뒤 같은 항목의 허용 참고 파일을 따로 요청하면 그 파일만 연다. 제품 배포본, 프로젝트 소유자가 승인한 파일, 고객이 연결한 외부 MCP는 서로의 권한을 대체하지 않는다. 같은 이름을 다른 출처에서 대신 찾지 않는다. 고객 파일을 제품 `af_skills`의 배포본으로 등록하지 않는다. 임의 경로와 링크를 따라가지 않는다.
 5. 목록·페이지·각 파일 요청마다 프로젝트·폴더·작업자·시도·턴, 현재 승인 버전, 취소 여부, 고정 버전과 잔여 예산을 재확인한다. 파일은 요청 후 안전하게 연 같은 바이트의 지문을 검증한다. 응답 확정 때 권한과 취소를 재확인하고 동시 요청도 예산을 한 번씩 차감한다. 변경·철회·취소·한도 초과·검증 실패 시 해당 내용은 0바이트다. 재개·압축·재시도 시 과거 권한과 응답을 재사용하지 않는다. 철회한 자료가 남은 제공자 대화는 이어 쓰지 않는다.
+   - **프로젝트 승인 버전·진단·복귀 구체화 (`#4795`·`#4796`, 2026-12-31).**
+     - **프로젝트 목록 버전.** `GET /api/agent-config/skills?projectId=<id>`의 `projectTrust`는 `candidates`, `saved`, `limit`, `version`(새 서버 응답은 항상 `0` 이상의 안전 정수)과 선택 필드 `issues`(진단 사유가 있을 때만 포함)를 돌려준다. TS 계약(`ProjectSkillTrust`)은 구형 서버 호환을 위해 `version`과 `issues`를 선택 필드로 둔다. 구형 서버 응답에 `version`이 없어도 스킬 조회는 유지하되, 승인 변경은 누락된 버전을 `0` 등으로 추정하지 않고 막는다. 승인 버전은 서버가 `settings.json`의 `projects.<pid>.approvedSkillsVersion`으로 프로젝트별 관리하며, `approvedSkills` 저장 성공 시마다 1씩 증가시킨다. 일반 설정 저장은 기존 `approvedSkills`와 `approvedSkillsVersion`을 유지한다.
+     - **오래된/빠진 요청 `409`.** `PATCH /api/settings`에서 `projects.<pid>.approvedSkills`를 보낼 때는 현재 `projects.<pid>.approvedSkillsVersion`을 함께 보내야 한다. 누락·불일치·저장된 버전이 안전 정수 상한에 도달해 증가할 수 없는 경우 쓰기 트랜잭션 안에서 원자적으로 `409 project_skill_approval_version_conflict`를 돌려주고 형제 프로젝트 변경까지 쓰기 0건으로 거절한다. `approvedSkills` 없는 `approvedSkillsVersion` 단독 수정, 잘못된 타입·음수·요청값이 안전 정수 상한을 넘는 경우, 기존 승인 상태를 지우는 `approvedSkills: null`·`projects.<pid>: null`·`projects: null`은 `400 invalid_settings_patch`로 거절한다.
+     - **비소유자 거부.** 비소유자가 `approvedSkills` 또는 `approvedSkillsVersion`을 바꾸려 하면 프로젝트 조회·버전 비교·디렉터리 스캔 전에 `403 owner_required`로 거절한다. `GET /api/agent-config/skills?projectId=<id>`도 비소유자에게는 `projectTrust`를 생략한다.
+     - **응답 진단과 경로 비노출.** 프론트매터는 다중 행 YAML 블록 스칼라(`>`, `|`)와 인라인 주석을 해석하고, 중첩 키 위조·미닫힘 프론트매터·제어/양방향 문자·중복 `name`/`description`·크기 초과를 거부한다. 디렉터리 스캔은 항목 한도 초과(`128`), 이름 충돌, 예약 ID 일치, 루트/폴더 접근 불가를 구분한다. 항목 한도 초과와 루트/폴더 접근 실패 시 후보를 비운다. 검색 폴더 자체가 심볼릭 링크면 해당 출처를 따라가지 않고 다른 정상 출처를 검사한다. 이름 충돌과 예약 ID 일치는 해당 항목만 제외한다. 기존 승인 중 이름이나 형식이 잘못된 항목은 읽을 때 제외하고 새 저장 요청은 전체를 검증한다. 저장된 승인 버전이 손상되면 후보와 승인을 비우고 `version`을 생략하며 `unavailable`을 반환한다. `GET /api/agent-config/skills?projectId=<id>`의 `projectTrust`는 위 사유가 있을 때만 선택 배열 `issues`를 돌려 빈 폴더와 구분한다. 각 항목은 `code`(`directory_limit`·`collision`·`reserved`·`unavailable`), 허용된 상대 출처 enum `source`(`.agent-flow/skills`·`.agents/skills`·`.claude/skills`), `directory_limit`의 `limit`만 담는다(`unavailable`은 검색 폴더가 링크일 때만 `source` 포함). 같은 `(code, source)`는 중복 제거하며, 거부된 스킬 이름·설명·경로·본문은 담지 않는다. 충돌·한도 초과는 `PATCH /api/settings`에서 `400 invalid_settings_patch`로 상대 출처 이름과 한도·충돌 안내만 반환하고, 서버 경고 로그에도 개수·상대 출처·한도만 남긴다. 본문과 호스트 절대 경로는 `projectTrust`·오류·로그에 노출하지 않는다(기존 `skills[].file.absolutePath`는 유지).
+     - **복귀 규칙.** `approvedSkillsVersion`이 없는 구형 행은 버전 `0`으로 읽고 일반 설정 저장만으로 강제 이관하지 않는다. 첫 승인·변경 저장은 `approvedSkillsVersion: 0`을 받아 `1`로 올린다. 철회(`approvedSkills: []`)도 버전을 1 올려 되돌리기 뒤 재전송(ABA)과 재시작 후 구버전 요청을 막는다. 검증 실패·충돌·한도 초과·손상된 저장 버전은 기존 승인 상태와 버전을 바꾸지 않는다. 보관된 프로젝트는 현재 버전과 함께 빈 목록(`approvedSkills: []`)으로만 철회할 수 있다.
 6. `AF_B_OFF=1`, `AFDESK_B_OFF=1`, `NoTools`, `UnattendedReject`, 기존 무인 제한, 잠금·버전·프로브·매니페스트 검증 실패 시 해당 MCP를 붙이지 않는다. `AFDESK_B_OFF=1`이면 세션의 선제 자동 주입도 0바이트이며 봇의 기존 지시문은 유지한다. 선택형 조회를 끄거나 허용된 조회 경로가 없으면 그 사유를 표시한다. 읽을 수 없는 목록·선택형 본문·사전 사본으로 대체하지 않는다. 선택형 미지원만으로 일반 대화를 막지 않는다.
 7. `claude`·`codex`·`agy`·`grok`과 이후 등록 어댑터는 같은 검사를 받는다. 각 기능은 기본 거부다. 작업별 임시 설정과 자식 프로세스를 격리하고 종료·취소 시 정리한다. 사용자 공용 설정을 수정하지 않는다. 동시 작업 간 접근 차단과 요청·응답을 검증한 범위만 연다. 스킬 조회, 외부 MCP, PM 결과 제출(§54.3)은 독립적이다. CLI에서 도구가 보인다는 이유로 연결 권한을 늘리지 않는다.
 8. 시도별 목록 제공·요청·본문 응답·참고 파일 응답·거부·잘림·관측 불가를 구분한다. 성공 응답에 실제 출처·버전·바이트 수를 남긴다. 경로·본문·비밀·모델 내부 추론을 기록하지 않는다. 목록·응답·자기 보고를 결과 적용이나 완료의 증거로 쓰지 않는다.
@@ -823,6 +829,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
 - **모바일 푸시 조용한 시간(#2653).** POST /api/mobile/push-token은 기기별 선택 필드 quietHours(enabled, start, end, timezone — HH:MM과 IANA 시간대)를 함께 받을 수 있다. 이 필드가 없거나 null인 옛 앱은 조용한 시간이 꺼진 것으로 본다. 서버는 푸시를 보내기 직전 그 기기의 quietHours와 시간대로 현재 시각을 판정해, 조용한 시간 안이면 알림 자체는 보내되 소리만 끈다(APNS는 aps.sound 생략, FCM은 무음 채널 지정). start == end는 빈 구간으로 보고, 자정을 넘는 구간과 기기별 설정을 각 기기 행에 따라 따로 판정한다.
 - **조용한 시간의 오류와 소리 (`#2653`).** 잘못된 `quietHours`는 `400 invalid_quiet_hours`이고 저장된 값을 덮지 않는다. 조용한 시간이면 APNS는 `aps.sound`를 빼고, FCM은 `android.notification.channel_id`에 `agentflow_approvals_silent`를 쓴다.
+- **일반 대화 완료 푸시 분류 (`#4741`).** 모바일 푸시의 일반 대화 완료(`agent.turn.completed`, 실패·중단·보관·`af` 바인딩·`pm`/`orchestrator`·실행 중/대기 중·자동화 제외)는 `needs_you`가 아니라 독립 영속 키 `notifications.categories.turn_completed`(불리언, 비불리언은 `400 invalid_settings_patch`)로 분류한다. 한 사건을 옛 분류와 새 분류로 두 번 보내지 않으며, 실패(`failure`)·자동화 완료(`automation`)·승인/질문(분류 선택 우회)·기기별 권한·프로젝트 범위·공유 토큰·조용한 시간·재시작 중복 방지·기존 인증/권한 정책은 바꾸지 않는다. 새 설치(`agentflow.db`와 `settings.json`이 모두 없던 최초 기동으로 확인된 경우)만 `turn_completed` 기본값을 `false`로 적용한다. 같은 신규 판정을 사용하는 웹 채널은 앱 안 표시(`toasts`)만 켜고 시스템 알림(`browser`)과 소리(`sound`)는 꺼 둔다(`#4743`). 기존 설치의 채널 미지정은 그대로 유지한다. 같은 서버에 기기를 추가하거나 서버를 재시작할 때 저장한 선택이 우선한다. 설정 파일 읽기나 해석에 실패하면 일반 완료 푸시는 보내지 않고 기존 파일을 보존한다. 기존 설치(`settings.json` 존재 또는 선행 DB 존재)와 신규/기존 판별 불가(메모리 DB·표지 누락)에는 새 기본값 `false`를 강제하지 않고, `turn_completed`가 명시 저장되지 않은 동안 기존 `notifications.categories.needs_you` 값(미저장 시 `true`)을 그대로 따른다. 구버전 클라이언트가 `turn_completed`를 생략해 `PATCH /api/settings`를 보내도 저장된 `turn_completed`와 다른 설정 키를 지우지 않는다.
 - `/ws/live-surface`는 `POST /api/live-surfaces/:id/ticket`으로 발급한 전용 단기 티켓(`ticketScope: "live_surface"`, 기본 TTL `30`초)만 허용하며 `GET /ws/live-surface?surfaceId=:id&ticket=<ticket>` 쿼리로 전달한다. 일반 `/ws` 티켓 재사용과 서버 로그·프록시 출력의 티켓 원문 노출을 금지한다. REST 조회·생성·삭제·티켓 발급, WebSocket 업그레이드, 활성 스트림 유지 중 모두 모바일 세션 철회와 `allowed_project_ids` 프로젝트 스코프를 강제한다. `mobile:readonly`는 허용 프로젝트의 활성 세션에 한해 관측 전용 티켓(`canControl: false`) 발급과 WS 구독(`watch`/`frame.ack`)만 가능하고 생성·삭제·제어 획득(`control.claim`)·입력(`input`)은 `403 forbidden`으로 거절한다. 자격증명·로그인 벽·민감 인증 화면의 원격 미러링과 호스트 클립보드 동기화는 금지한다(세부 계약은 §27.8).
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
@@ -2586,6 +2593,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
   - `sessions.limit_resume_policy`(`CapabilityId::SessionsLimitResumePolicy`, `routes: []`): `#4738`에서 일시 오류 재시도(`sessions.autoRetry`)와 한도 후 동작(`sessions.limitResumeMode`) 분리, 6상태 해석표·구버전 쓰기 차단·롤백 동의 일관성·실행 직전 재검증 구현과 검증을 마친 뒤 `Available`로 연다.
   - `sessions.limit_reset_notify`(`CapabilityId::SessionsLimitResetNotify`, 미구현 단계 `routes: []`, `#4739` 라우트 도입 시 `POST /api/sessions/*/limit-resume/cancel`과 `POST /api/sessions/*/limit-resume/change` 두 단건 예약 경로를 게이트): `#4739`에서 한도 초기화 알림 예약(`session_limit_notifications`), `limitNotification` 응답, 확인함·허용 채널 1회 발송, 이번 예약 1건 취소·변경 및 늦은 요청 `409` 구현과 검증을 모두 마친 뒤에만 `Available`로 연다.
   - 구버전 앱에는 실제 자동 실행 예약만 `limitResume`으로 노출하고, 알림 예약(`limitNotification`)은 `sessions.limit_reset_notify`를 지원하는 앱에만 보인다. 클라이언트는 두 표지가 모두 `available`일 때만 3선택(직접 계속·알림만·자동 계속)과 이번 예약 취소·변경 전체 UI(`#4740`, `ADR-0008 §3.5` 별도 승인)를 노출한다. 표지가 없거나 `unavailable`인 구형·전환기 서버에서는 `#4730` 안내와 서버가 지원하는 조작만 노출한다. `AFDESK_B_OFF=1`은 Class A 권한 분리·읽기 실패 보류·자동 권한 확대 차단·알림 전용 실행 `0`건 불변식을 끄지 않는다.
+- **일반 대화 완료 알림 분류 표지 (`notifications.turn_completed_category`, `#4741`, §7.6, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `notifications.turn_completed_category`(`CapabilityId::NotificationsTurnCompletedCategory`, `routes: []`, `capabilities.schema` `1` 유지)를 등록해 서버가 독립 영속 키 `notifications.categories.turn_completed` 저장·소비와 기존 `needs_you` 호환 규칙을 지원함을 알린다. 새 라우트나 권한/인증 정책을 추가하지 않으며 기본 상태는 `Available`이다. 구형 서버(`items` 부재)에서는 클라이언트가 이 키를 지원하지 않는 것으로 본다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2721,6 +2729,16 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
 
 `GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 활성 등록부(`SupportedProvider::ALL`: `claude`, `codex`, `agy`, `grok`, 개발용 기능 플래그 활성 시 해당 시험 제공자 포함)의 설치형 구독 CLI로 하며, 은퇴 ID(`cursor`, `gemini`)는 포함하지 않는다. 직접 API 런타임은 `executionMatrix`에 행을 넣지 않으며 행 추가는 후속 절에서 정한다. 직접 API의 결정은 `POST /api/policy/evaluate`의 `provider`에 런타임 id(§26.6)를 넣어 조회한다. 이 조회 요청에는 봇·방·발신자를 식별하는 입력이 없으므로 순서 4(시작 주체)·순서 5(선호·바인딩 일치와 후속 호출 고정)는 이 조회에서 판정하지 않고 실행 지점에서만 판정한다. 조회는 순서 1–3과 6–8까지만 답하며 요청 계약은 바꾸지 않는다. 다만 직접 API 요청이 앞선 검사를 모두 통과했는데 공유 단가 카탈로그에 `(runtime, model)`의 검증된 정수 단가가 없으면 `allowed=false`, `code: "direct_api_pricing_unavailable"`로 답한다(바인딩 저장 (8)·실행 지점 순서 9와 같은 조회 함수). 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
+
+- **권한 선택 출처와 제한 사유 (`#4728`, 가산 조회 필드).** `POST /api/policy/evaluate`의 200 응답 슬롯(및 같은 평가기를 쓰는 `executionMatrix[provider][surface]`)은 기존 4필드(`allowed`, `code`, `reason`, `effectiveAutonomy`), 판정 결과, 실행 동작, 인증·권한 경계, 요청 스키마(`deny_unknown_fields`)를 바꾸지 않고 아래 가산 읽기 필드를 함께 싣는다.
+  - `requestedAutonomy`: `"read_only" | "supervised" | "auto" | "full"` — `effective_policy`에 넘기는 실제 해석 요청 권한(`autonomy.requested`).
+  - `requestedAutonomySource`: 닫힌 열거형(`"request" | "project_override" | "global_default" | "role_default" | "automation_approved" | "surface_default"`). 실제 정책 경로 그대로 판정하며 신뢰할 수 없는 클라이언트 주장으로 추측하지 않는다.
+    1. `surface == "session"`(설치형 런타임): 요청 본문 `autonomy`가 정규화되면 `"request"`, 아니면 `role == "pm"`(대소문자 무시, `projectId`가 있고 `role` 생략 시 기본 `"pm"` 포함)이면 `"role_default"`(`"read_only"`), 아니면 `projectId`의 `projects.autonomy` 또는 `settings.projects[projectId].autonomy`가 정규화되면 `"project_override"`, 아니면 `settings.autonomy.default`가 정규화되면 `"global_default"`, 모두 없으면 `"surface_default"`(`"auto"`).
+    2. `surface == "session"`(직접 API 런타임): 요청 `autonomy`가 있으면 `"request"`, 없으면 `"surface_default"`(`"auto"`).
+    3. `surface == "automation"`: 요청 `autonomy`가 있으면 `"request"`, 없고 `automationId`의 `approved_autonomy`가 유효하면 `"automation_approved"`, 아니면 `"surface_default"`(`"supervised"`).
+    4. `bot`·`room`·`workflow`·`swarm`: 요청 `autonomy`가 있으면 `"request"`, 없으면 `"surface_default"`(`"read_only"`).
+  - `autonomyRestrictions`: `Array<{ reason, cap }>` — `effective_autonomy`에서 실제로 적용되는 상한 가운데 `cap < requestedAutonomy`인 항목을 결정적 순서로 싣는다(`reason` 닫힌 열거형: `"plan_mode"` → `"role_read_only"` → `"owner_cap"` → `"unattended_cap"` → `"blackbox_cap"` → `"parent_cap"` → `"non_owner_grant"`, `cap`: `"read_only" | "supervised" | "auto" | "full"`). `autonomyRestrictions`가 비어 있는 것은 `effective_autonomy == requestedAutonomy`와 필요충분조건이며, 비어 있지 않으면 `cap`의 최솟값이 `effective_autonomy`와 같다. `allowed=false`에서도 `effectiveAutonomy`는 기존처럼 `null`로 두고 이미 해석된 `requestedAutonomy`·`requestedAutonomySource`·`autonomyRestrictions`만 같은 형식으로 반환한다.
+  - **경계와 보류 항목.** 조회는 설정·정책 쓰기 `0`건, 작업 시작 `0`건, 모델 호출 `0`건이며 새 권한·인증 경로·설정 키를 추가하지 않는다. 프로젝트 이름·경로·자동화 이름·부모 세션 제목 같은 대상 메타데이터는 응답에 싣지 않는다. 기존 요청 계약(`Target`)에 없는 `sessionId` 기반 기존 대화 직접 조회(저장된 `forkedFrom`·`startMeta.elevationGrant`·`automation_runs` 반영)는 다른 대상 열람과 프로젝트 제한 모바일 권한 경계 확장이 필요하므로 보류한다. 이 가산 필드가 없는 구형 서버 응답에서는 클라이언트가 출처·사유를 추측하지 않고 `미확인`으로 다룬다.
 
 §30.2 판정을 통과한 실행의 유효 권한이 `read_only`이면 §28의 호스트 기능 잠금을 적용한다. 도구를 차단한 `UnattendedReject`도 이 권한에 해당한다. 무인 쓰기 작업의 `supervised`와 `auto`에는 §30.5의 승인 질문 거절 규칙을 적용한다. 필요한 기능이 없으면 조회 결과는 `capability_unavailable`이다. macOS 소유자는 `providers.agyReadOnlySandbox=true`로 Seatbelt를 켤 수 있다. 기존 `AFDESK_AGY_PM_SANDBOX=1`도 지원한다. 두 경로 모두 실행 가능한 `/usr/bin/sandbox-exec`가 필요하며 Class B 차단을 따른다.
 
@@ -4817,7 +4835,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **프로젝트의 답.** 읽기 전용 `GET /api/projects/:id/coding-workers`는 `{"selected", "workers":[{"provider","attached":B,"managed":B}], "dailyUnpricedRuns":{"limit","used"}}`다. `B`는 `{"state":"available","notice"}` 또는 위와 같은 `unavailable`이며 1–10을 사람의 시작 기준으로 본다. `notice`는 `null`이거나 시작한 뒤 사람이 할 일이다(요구사항 확인, 터미널에서 잇기). 화면은 이 값을 그대로 보이고 판정하지 않는다. 서버는 시작 요청에서 다시 판정한다. 이 API가 없는 옛 서버에서는 `afCodingDelegation`을 따른다.
 - 클라이언트는 쓸 수 없는 프로바이더를 숨기지 않고 `message`를 보인다. 다른 프로바이더를 대신 고르지 않는다.
 - 프로바이더 기록이 없는 진행 중 run은 `unrecorded_worker`가 이어받고 화면에 그 사실을 보인다. 끝난 run은 바꾸지 않는다.
-- PM 병렬 작업(`start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`)도 모두 `select_coding_worker`를 탄다. 비활성 프로바이더는 `409 provider_disabled`, 등록되지 않은 id는 `400 unknown_provider`, 코딩 위임 능력이 없는 프로바이더는 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절하고 `af start`를 0회 호출한다. 작업 세션(`desk_session`)의 결과 제출 가능 여부는 §54.3에서 별도로 확인한다. 스킬 조회 경로만으로 제출 가능 여부를 추정하지 않는다.
+- PM은 `start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`에서 지정한 프로바이더의 등록과 활성 상태를 먼저 확인한다. 작업자를 선택하지 않으면 `400 provider_not_selected`로 거절한다. 미등록이면 `400 unknown_provider`, 비활성이면 `409 provider_disabled`로 거절한다. 다른 프로바이더로 바꾸지 않는다.
+- 단일 코딩 시작(`start_session`)과 `completion=checks`는 `select_coding_worker`를 거친다. 붙이기 능력이 없으면 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절한다. 거절 시 `af start`와 제공자 호출은 0회다.
+- `human_choice`와 `human_approval`은 작업 세션(`desk_session`)을 쓴다. 코딩 붙이기 능력을 요구하지 않는다. §54.3의 결과 제출과 격리를 둘 다 확인해야 실행할 수 있다. 혼합 계획에서도 각 항목의 `completion`으로 판정한다. 표시용 `kind`와 선택형 스킬 조회 가능 여부는 이 판정에 쓰지 않는다.
 - Desk의 선택은 허가가 아니다. 코어는 띄우기 직전에 켜짐, 주체, 고정 해시, 샌드박스, 실측 기록을 다시 본다.
 
 ### 53.4 코어 답과 기록 (`afdesk/10`)
@@ -4947,7 +4967,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.3 시작 근거
 
-결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk.session.work.submit_result` 전송 능력과 허가를 확인한다. 제출 경로가 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
+결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk.session.work.submit_result` 전송 능력과 허가를 확인한다. 해당 작업자·시도·프로젝트에만 도구와 자료를 허용하는 격리도 확인한다. 제출이나 격리를 확인할 수 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
+
+메시지를 세션에 인계한 뒤 실제 연결 준비가 실패하면 해당 시도를 실패로 남긴다. 일반 대화 권한으로 바꾸거나 인계한 메시지를 자동으로 다시 보내지 않는다. 재개는 §54.7을 따른다. 게시·메일에는 §54.6의 별도 승인이 필요하다.
 
 `af start`와 작업 세션의 첫 턴은 아래 근거 가운데 하나를 갖는다. 호스트가 DB에서 정한다. 도구 인자, 요청 본문, 환경 변수에서 읽지 않는다.
 
@@ -4961,7 +4983,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - 정지로 풀린 승인은 사람이 `이어서`를 눌러 지금 `estop_epoch`로 다시 묶는다. 그 조작이 같은 `plan_sha`에 대한 새 승인이다.
 - **시작할 수 있는가만 정한다.** 유효 권한, 무인 상한, 승인 질문의 처리(§30.5)는 바꾸지 않는다. PM이 시작한 실행은 계속 사람이 지켜보지 않는 실행이다.
-- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–4번과 6–10번은 그대로 본다.
+- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–3번은 모든 작업에 적용한다. 코딩 시작에는 4번을 적용한다. 작업 세션에는 4번 대신 §54.3의 결과 제출·격리 확인을 적용한다. 6–10번의 적용 조건과 각 실행 경로의 기존 보호 규칙은 그대로 유지한다.
 - **`AF_HUMAN_SURFACE`를 붙이지 않는다.** 근거를 따로 넘긴다. 이 호출은 계속 `human: false`다.
 
 | 방법 | 넘어가는 권한 | 판단 |
@@ -4990,7 +5012,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `done` | 완료 | `null` |
 
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
-- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 제출 불가로 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
+- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
@@ -5229,6 +5251,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-31 · PM 작업의 실행 조건 분리 (#4804)
+
+소유자 승인에 따라 §53.3과 §54.3에서 코딩 시작은 붙이기 능력을, 작업 세션은 결과 제출과 격리를 확인한다. 활성 상태, 승인, 중단, 외부 발송과 완료 규칙을 유지한다.
 
 ### 2026-12-31 · 작업자가 선택한 파일만 조회 (#4794)
 
@@ -6204,3 +6230,15 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | `§20.2`·`§23.1`·`§28`·`§30.1`·`§30.9`에 `#4737` 소유자 결정(04:18 KST Option A + 07:56 KST 구버전 응답·쓰기·롤백 규칙, `#4734` `963fa82557` 정합, Class A)을 반영했다: `sessions.autoRetry`(일시 오류 단기 재시도, 신규 기본 `true`)와 `sessions.limitResumeMode`(`"manual"`\|`"notify"`\|`"auto_resume"`, 신규 기본 `"notify"`·자동 모델 호출 `0`건, `"auto_resume"` 상향 소유자 전용)를 분리하고, 6+1 설치·설정 해석표, 구버전 `autoRetry` 쓰기(켬은 자동 실행 미확대·무관한 저장 미승격·끄면 자동 실행도 끔)와 구형 서버 되돌리기(자동 실행 미동의 시 `autoRetry`도 명시적 `false`로 꺼 미동의 실행 `0`건) 표, `session_limit_resumes` vs `session_limit_notifications` 테이블 분리, 기대 전이표(재시작은 새 동의 아님), 이번 예약 1건 취소·변경 및 늦은 요청 `409` 규칙, `limitResume`(구버전에는 실제 `auto_resume` 대기만 `"scheduled"`, 읽기 오류 시 `"scheduled"` 노출 금지) + 지원 앱 전용 선택 `limitNotification` 분리, 표지 2종(`sessions.limit_resume_policy`, `sessions.limit_reset_notify`)을 확정했다(화면 `#4740`은 `ADR-0008 §3.5` 별도 승인) | 단일 `sessions.autoRetry` 스위치가 단기 일시 오류 재시도와 장기 한도 해제 후 자동 모델 호출 권한을 결합하고 있고, 현행 `session_extensions.rs`가 설정 읽기 오류에서도 `limitResume.state="scheduled"`를 노출하는 반례가 확인되어 권한 분리·알림 전용 선택·구버전 응답 격리·롤백 동의 일관성 계약을 확정하기 위함(`#4737`) | `#4738`·`#4739`·`#4740`(`design/model`, `af-protocol`, `af-desk-db-core`, `af-desk-db-base`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`, Mac·웹·모바일) |
+
+### 2026-12-31 · #4728 정책 조회(`POST /api/policy/evaluate`) 선택 출처와 제한 사유 가산 필드
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§30.1`에 `POST /api/policy/evaluate`(및 동일 평가기를 쓰는 `executionMatrix[provider][surface]`) 응답의 가산 읽기 필드 `requestedAutonomy`, `requestedAutonomySource`(`request` \| `project_override` \| `global_default` \| `role_default` \| `automation_approved` \| `surface_default`), `autonomyRestrictions`(`{ reason, cap }[]`, `reason` 7종 `plan_mode` \| `role_read_only` \| `owner_cap` \| `unattended_cap` \| `blackbox_cap` \| `parent_cap` \| `non_owner_grant`)를 추가했다. 기존 4필드·판정·실행·인증·권한·요청 계약(`Target`, `deny_unknown_fields`)은 유지하고, `sessionId` 기반 기존 세션 직접 조회는 새 요청 범위·권한 경계가 필요해 보류하며, 구형 서버의 필드 부재는 `미확인`으로 다룬다 | 승인된 `#4728` 화면(`settings-limit-access.js`)이 클라이언트 추측 없이 실제 서버 정책 경로(프로젝트 예외·전체 기본·역할 규칙·소유자/무인/부모/블랙박스/비소유자 상한)에 근거해 선택 출처와 제한 사유를 표시할 수 있게 하기 위함 | `af-protocol`, `af-desk-server`, 후속 클라이언트 계약·화면 |
+
+### 2026-12-31 · #4741 일반 대화 완료 알림 분류·영속·지원 표지 (07:56 KST 소유자 승인)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.6`·`§28`에 일반 대화 완료 모바일 푸시 독립 영속 키 `notifications.categories.turn_completed`와 스냅샷 전용 표지 `notifications.turn_completed_category`(`routes: []`, `capabilities.schema` `1`, 권한/인증 무변경)를 명시했다. 새 설치만 기본 `false`를 적용하고, 기존 설치·판별 불가 설치는 `needs_you` 선택과 명시 끔을 보존하며, 구버전 `PATCH` 시 저장된 키를 잃지 않는다. 승인·질문 우회, 실패·자동화 1회 분류, 중단·보관·실행 중 제외와 기기 권한·프로젝트 범위·공유 토큰·조용한 시간·재시작 동작을 유지한다 | 일반 대화 완료가 `needs_you`를 공유해 성공 알림만 독립적으로 끄거나 기존 사용자의 선택을 깨뜨리지 않고 분리하기 위함(`#4741`, 07:56 KST 승인) | `af-desk-db-base`, `af-desk-db`, `af-protocol`, `af-desk-server`, `app/packages/contracts`, `tools/g3-settings-registry.json` |

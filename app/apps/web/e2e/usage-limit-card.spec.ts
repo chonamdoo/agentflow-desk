@@ -27,6 +27,8 @@ case " $* " in
 esac
 `;
 
+test.use({ timezoneId: "Asia/Seoul" });
+
 for (const multiAccountLogin of [true, false]) {
   test(`a conversation stopped by a usage limit tells when it can go on and ${multiAccountLogin ? "starts over on another account" : "goes on with another account"}`, async ({
     page,
@@ -55,10 +57,14 @@ for (const multiAccountLogin of [true, false]) {
         return res.json();
       };
       await api("POST", "/setup/complete", {});
-      await api("PATCH", "/settings", {
+      const legacyEnabled = await api("PATCH", "/settings", {
         appearance: { language: "ko" },
         sessions: { autoRetry: true },
         providers: { multiAccountLogin },
+      });
+      expect(legacyEnabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "notify",
       });
       const { project } = await api("POST", "/projects", {
         source: { type: "local", path: server.repo },
@@ -93,6 +99,16 @@ for (const multiAccountLogin of [true, false]) {
         verificationState: "unverified",
         failureClass: "account_org_mismatch",
       });
+      const notifySession = (
+        await api("POST", "/sessions", {
+          projectId: project.id,
+          role: "agent",
+          provider: "claude",
+          purpose: "알림 전용 한도 시험",
+          workKey: "task:limit-notify",
+          accountId: multiAccountLogin ? own : undefined,
+        })
+      ).session;
       const created = await api("POST", "/sessions", {
         projectId: project.id,
         role: "agent",
@@ -104,7 +120,7 @@ for (const multiAccountLogin of [true, false]) {
       const session = created.session;
 
       await page.goto(server.launchUrl);
-      await page.goto(`${server.url}/sessions/${session.id}`);
+      await page.goto(`${server.url}/sessions/${notifySession.id}`);
       const box = page.getByRole("combobox", { name: "메시지" });
       const card = page.getByTestId("usage-limit-card").last();
       const outlook = card.getByTestId("usage-limit-outlook");
@@ -112,7 +128,46 @@ for (const multiAccountLogin of [true, false]) {
         await box.fill(text);
         await page.getByRole("button", { name: "전송", exact: true }).click();
       };
+      const labelAt = (iso: string) =>
+        page.evaluate((value) => {
+          const time = new Date(value);
+          const today = new Date();
+          const day = time.toDateString() === today.toDateString() ? "오늘" : "내일";
+          const year = time.getFullYear() === today.getFullYear() ? "" : `${time.getFullYear()}.`;
+          const clock = time.toLocaleTimeString("ko-KR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+          });
+          return `${day} ${year}${time.getMonth() + 1}/${time.getDate()} ${clock} KST (UTC+9)`;
+        }, iso);
 
+      await say("알림만 확인해 주세요");
+      await expect(outlook).toContainText("직접 이어 갈 때까지 작업은 멈춰 있어요.");
+      const notifyDetail = await api("GET", `/sessions/${notifySession.id}`);
+      expect(notifyDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "notify_only",
+      });
+      expect(notifyDetail.session.limitNotification).toMatchObject({
+        state: "scheduled",
+        reason: null,
+      });
+      const notifyAt = await labelAt(notifyDetail.session.limitNotification.notifyAt as string);
+      await expect(outlook).toHaveText(
+        `한도가 풀리면 ${notifyAt}에 알려 드려요. 직접 이어 갈 때까지 작업은 멈춰 있어요.`,
+      );
+      await expect(outlook).not.toContainText("저절로 이어서 해요.");
+
+      const autoResumeEnabled = await api("PATCH", "/settings", {
+        sessions: { limitResumeMode: "auto_resume" },
+      });
+      expect(autoResumeEnabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "auto_resume",
+      });
+
+      await page.goto(`${server.url}/sessions/${session.id}`);
       await say("안내문을 써 주세요");
       await expect(outlook).toContainText("저절로 이어서 해요.");
       const scheduledDetail = await api("GET", `/sessions/${session.id}`);
@@ -122,24 +177,8 @@ for (const multiAccountLogin of [true, false]) {
       });
       const resumeAt = scheduledDetail.session.limitResume.resumeAt as string;
       const resetAt = scheduledDetail.turns.at(-1).error.resetsAt as string;
-      const clockOf = (iso: string) =>
-        page.evaluate(
-          (value) =>
-            new Date(value).toLocaleTimeString("ko-KR", {
-              hour: "2-digit",
-              minute: "2-digit",
-              hourCycle: "h23",
-            }),
-          iso,
-        );
-      const expectedClock = await clockOf(resumeAt);
-      const expectedResetClock = await clockOf(resetAt);
-      const expectedResume = new RegExp(
-        `Nara를 켜 두면 (오늘|내일) ${expectedClock}에 저절로 이어서 해요\\.`,
-      );
-      const expectedManual = new RegExp(
-        `(오늘|내일) ${expectedResetClock}에 다시 쓸 수 있어요\\. 자동 이어 하기가 꺼져 있어요\\. 직접 다시 보내 주세요\\.`,
-      );
+      const expectedResume = `Nara를 켜 두면 ${await labelAt(resumeAt)}에 저절로 이어서 해요.`;
+      const expectedManual = `${await labelAt(resetAt)}에 다시 쓸 수 있어요. 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`;
       await expect(outlook).toContainText(expectedResume);
       await expect(card).not.toContainText("중복 신원 계정");
       await expect(
@@ -159,14 +198,54 @@ for (const multiAccountLogin of [true, false]) {
       await expect(card).toBeVisible();
       await expect(outlook).toContainText(expectedResume);
 
-      await api("PATCH", "/settings", { sessions: { autoRetry: false } });
+      const legacyDisabled = await api("PATCH", "/settings", { sessions: { autoRetry: false } });
+      expect(legacyDisabled.sessions).toMatchObject({
+        autoRetry: false,
+        limitResumeMode: "manual",
+      });
       await expect(outlook).toContainText(expectedManual);
+      const disabledDetail = await api("GET", `/sessions/${session.id}`);
+      expect(disabledDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "setting_off",
+      });
+
+      const legacyReenabled = await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+      expect(legacyReenabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "manual",
+      });
+      const reenabledDetail = await api("GET", `/sessions/${session.id}`);
+      expect(reenabledDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "setting_off",
+      });
+      await expect(outlook).toContainText(expectedManual);
+      await expect(outlook).not.toContainText("저절로 이어서 해요.");
       if (!multiAccountLogin) {
-        await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+        const autoResumeRestored = await api("PATCH", "/settings", {
+          sessions: { limitResumeMode: "auto_resume" },
+        });
+        expect(autoResumeRestored.sessions).toMatchObject({
+          autoRetry: true,
+          limitResumeMode: "auto_resume",
+        });
+        const beforeSecondTurn = await api("GET", `/sessions/${session.id}`);
+        expect(beforeSecondTurn.session.limitResume).toMatchObject({
+          state: "not_scheduled",
+          reason: "setting_off",
+        });
+        await expect(outlook).toContainText(expectedManual);
       }
       await say("다시 해 주세요");
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
       await expect(outlook).toContainText(multiAccountLogin ? expectedManual : expectedResume);
+      const secondDetail = await api("GET", `/sessions/${session.id}`);
+      expect(secondDetail.session.limitResume).toMatchObject(
+        multiAccountLogin
+          ? { state: "not_scheduled", reason: "setting_off" }
+          : { state: "scheduled", reason: null },
+      );
       await expect(page.getByTestId("usage-limit-outlook")).toHaveCount(1);
       await page.setViewportSize({ width: 390, height: 844 });
       await page.screenshot({ path: info.outputPath("limit-narrow.png") });
@@ -196,7 +275,7 @@ for (const multiAccountLogin of [true, false]) {
         await expect(outlook).toHaveText(
           "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
         );
-        await expect(outlook).not.toContainText(expectedResetClock);
+        await expect(outlook).not.toContainText(/\d{2}:\d{2}/);
         await expectComposerValue(box, draftText);
         await expect(card.getByRole("button", { name: "다시 시도하기" })).toBeVisible();
         await expect(page).toHaveURL(new RegExp(session.id));

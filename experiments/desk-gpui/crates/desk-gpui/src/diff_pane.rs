@@ -3310,8 +3310,6 @@ impl DiffPane {
                 .p(px(space::S5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .shadow(palette.lift_2())
                 .flex()
                 .flex_col()

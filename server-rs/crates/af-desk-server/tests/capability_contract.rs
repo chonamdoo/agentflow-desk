@@ -116,6 +116,8 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.multi_account_login",
     "skills.sync",
     "sessions.pm_work_tasks",
+    "sessions.limit_resume_policy",
+    "sessions.limit_reset_notify",
     "sessions.inline_reports",
     "sessions.results",
     "host.managed_coding_worker",
@@ -126,16 +128,19 @@ const EXPECTED_IDS: &[&str] = &[
     "live.chrome",
     "live.remote_control",
     "remote.encrypted",
+    "notifications.turn_completed_category",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
 
 const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &[
+    "sessions.limit_resume_policy",
     "voice.stt_explicit_engine",
     "automations.extended_guards",
     "sessions.pr_feedback",
     "settings.utility_model",
     "projects.modes",
+    "notifications.turn_completed_category",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -206,6 +211,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
     ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    (
+        "POST",
+        "/api/sessions/s-1/limit-resume/cancel",
+        "sessions.limit_reset_notify",
+    ),
+    (
+        "POST",
+        "/api/sessions/s-1/limit-resume/change",
+        "sessions.limit_reset_notify",
+    ),
     (
         "GET",
         "/api/sessions/s-1/work-tasks",
@@ -707,6 +722,20 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
     assert_eq!(expected.len(), EXPECTED_IDS.len());
     assert_eq!(snapshot_ids, expected);
     assert_eq!(enum_ids, expected);
+    let disabled = af_desk_server::capability::snapshot_value(
+        &af_desk_server::capability::ProbeCtx::default(),
+    );
+    for id in [
+        "sessions.limit_resume_policy",
+        "sessions.limit_reset_notify",
+    ] {
+        assert_eq!(items[id], json!({ "state": "available" }), "{id}");
+        assert_eq!(
+            disabled["items"][id],
+            json!({ "state": "unavailable", "reason": "disabled" }),
+            "{id}"
+        );
+    }
 
     for (id, item) in &items {
         match item["state"].as_str() {

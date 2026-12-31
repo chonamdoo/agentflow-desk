@@ -55,8 +55,11 @@ fn with_limit_resume(
     session: &SessionRecord,
 ) -> Result<Value, DbError> {
     let mut detail = serde_json::to_value(session)?;
-    detail["limitResume"] =
-        crate::session_extensions::limit_resume_view(db, data_dir, &session.id)?;
+    let views = crate::session_extensions::limit_session_views(db, data_dir, &session.id)?;
+    detail["limitResume"] = views.limit_resume;
+    if !views.limit_notification.is_null() {
+        detail["limitNotification"] = views.limit_notification;
+    }
     Ok(detail)
 }
 

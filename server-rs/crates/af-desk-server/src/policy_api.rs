@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use af_desk_db::{DbError, DeskDb, settings};
+use af_desk_db::{AutomationRecord, DbError, DeskDb, settings};
 use af_policy::{
-    AutonomyLevel, ElevationGrant, HostMode, ModelResolutionInput, PolicyDecision,
+    AutonomyInput, AutonomyLevel, ElevationGrant, HostMode, ModelResolutionInput, PolicyDecision,
     PolicyDenyReason, PolicyModelTarget, StopInput,
+};
+use af_protocol::policy::{
+    PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
+    PolicyAutonomySource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -130,6 +134,12 @@ pub(crate) struct DirectApiInputs<'a> {
     pub(crate) pricing: Option<&'a dyn crate::direct_api::DirectApiPricingCatalog>,
 }
 
+struct AutonomyExplanation {
+    requested: PolicyAutonomyLevel,
+    source: PolicyAutonomySource,
+    restrictions: Vec<PolicyAutonomyRestriction>,
+}
+
 struct Context<'a> {
     db: &'a DeskDb,
     data_dir: &'a Path,
@@ -141,6 +151,59 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn requested_autonomy_source(
+        &self,
+        target: &Target,
+        installed_runtime: bool,
+        project_id: Option<&str>,
+        role: &str,
+        automation: Option<&AutomationRecord>,
+    ) -> PolicyAutonomySource {
+        if target.surface == Surface::Session && installed_runtime {
+            if af_desk_db::normalize_autonomy_level(target.autonomy.as_deref()).is_some() {
+                return PolicyAutonomySource::Request;
+            }
+            if role.trim().eq_ignore_ascii_case("pm") {
+                return PolicyAutonomySource::RoleDefault;
+            }
+            let has_project_override = project_id.is_some_and(|pid| {
+                self.db
+                    .get_project(pid)
+                    .ok()
+                    .and_then(|p| af_desk_db::normalize_autonomy_level(p.autonomy.as_deref()))
+                    .is_some()
+                    || af_desk_db::normalize_autonomy_level(
+                        settings::read_project_settings_entry(self.settings, pid)
+                            .and_then(|entry| entry.get("autonomy").and_then(Value::as_str)),
+                    )
+                    .is_some()
+            });
+            if has_project_override {
+                return PolicyAutonomySource::ProjectOverride;
+            }
+            if af_desk_db::normalize_autonomy_level(
+                self.settings
+                    .get("autonomy")
+                    .and_then(|a| a.get("default"))
+                    .and_then(Value::as_str),
+            )
+            .is_some()
+            {
+                return PolicyAutonomySource::GlobalDefault;
+            }
+            return PolicyAutonomySource::SurfaceDefault;
+        }
+        if target.autonomy.is_some() {
+            return PolicyAutonomySource::Request;
+        }
+        if automation.is_some_and(|auto| {
+            AutonomyLevel::from_str_lossy(auto.approved_autonomy.as_deref()).is_some()
+        }) {
+            return PolicyAutonomySource::AutomationApproved;
+        }
+        PolicyAutonomySource::SurfaceDefault
+    }
+
     fn evaluate(&self, target: &Target) -> Result<Evaluation, DbError> {
         let runtime = Runtime::resolve(&target.provider)?;
         let mut body = serde_json::to_value(target)?;
@@ -195,7 +258,15 @@ impl Context<'_> {
             .map(str::trim)
             .filter(|role| !role.is_empty())
             .unwrap_or(default_role);
-        if target.surface == Surface::Session && matches!(runtime, Runtime::Installed(_)) {
+        let installed_runtime = matches!(runtime, Runtime::Installed(_));
+        let requested_source = self.requested_autonomy_source(
+            target,
+            installed_runtime,
+            project_id,
+            role,
+            automation.as_ref(),
+        );
+        if target.surface == Surface::Session && installed_runtime {
             body = settings::resolve_session_body_from_settings(
                 self.db,
                 self.settings,
@@ -238,6 +309,11 @@ impl Context<'_> {
             autonomy.attended = defaults.attended;
             autonomy.grant = defaults.grant;
         }
+        let explanation = AutonomyExplanation {
+            requested: PolicyAutonomyLevel::from(autonomy.requested),
+            source: requested_source,
+            restrictions: autonomy_restrictions(&autonomy, role, target.plan_mode.unwrap_or(false)),
+        };
         let project_id = body["projectId"].take();
         let mut write_targets =
             policy_shadow::resolve_session_body_write_targets_on_db(self.db, &body, &autonomy);
@@ -303,7 +379,7 @@ impl Context<'_> {
                 | PolicyDenyReason::ProviderDisabled),
             ) = decision
             {
-                return Ok(Evaluation::Slot(deny_slot(deny)));
+                return Ok(Evaluation::Slot(deny_slot(deny, &explanation)));
             }
             let probe = match self.direct_api.probe {
                 Some(data) => capability::ProbeCtx::default().with_direct_api(data),
@@ -315,36 +391,39 @@ impl Context<'_> {
                 return Ok(Evaluation::CapabilityUnavailable(capability, reason));
             }
             if target.surface != Surface::Bot || self.grant != ElevationGrant::Owner {
-                return Ok(Evaluation::Slot(json!({
-                    "allowed": false,
-                    "code": "direct_api_owner_only_required",
-                    "reason": "Direct API runtimes are restricted to interactive owner chat.",
-                    "effectiveAutonomy": null
-                })));
+                return Ok(Evaluation::Slot(slot_json(
+                    false,
+                    Some("direct_api_owner_only_required"),
+                    Some("Direct API runtimes are restricted to interactive owner chat."),
+                    None,
+                    &explanation,
+                )));
             }
             let runtime_id = capability.direct_api_runtime_id().unwrap_or_default();
             if !af_desk_db::direct_api_binding::direct_api_host_allowed(
                 Some(self.data_dir),
                 runtime_id,
             ) {
-                return Ok(Evaluation::Slot(json!({
-                    "allowed": false,
-                    "code": af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED,
-                    "reason": "Direct API runtime host is not in providers.httpEndpointHosts",
-                    "effectiveAutonomy": null
-                })));
+                return Ok(Evaluation::Slot(slot_json(
+                    false,
+                    Some(af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED),
+                    Some("Direct API runtime host is not in providers.httpEndpointHosts"),
+                    None,
+                    &explanation,
+                )));
             }
             let model_clean = body["model"]
                 .as_str()
                 .map(str::trim)
                 .filter(|m| !m.is_empty());
             if model_clean.is_none_or(|m| m.eq_ignore_ascii_case("default")) {
-                return Ok(Evaluation::Slot(json!({
-                    "allowed": false,
-                    "code": af_desk_db::direct_api_binding::DIRECT_MODEL_REQUIRED,
-                    "reason": "Direct API calls require an explicit model",
-                    "effectiveAutonomy": null
-                })));
+                return Ok(Evaluation::Slot(slot_json(
+                    false,
+                    Some(af_desk_db::direct_api_binding::DIRECT_MODEL_REQUIRED),
+                    Some("Direct API calls require an explicit model"),
+                    None,
+                    &explanation,
+                )));
             }
             if matches!(decision, PolicyDecision::Allow { .. })
                 && let Some(model) = model_clean
@@ -362,26 +441,105 @@ impl Context<'_> {
                     )),
                 };
                 if let Some(err) = pricing_err {
-                    return Ok(Evaluation::Slot(json!({
-                        "allowed": false,
-                        "code": err.code(),
-                        "reason": err.message(),
-                        "effectiveAutonomy": null
-                    })));
+                    return Ok(Evaluation::Slot(slot_json(
+                        false,
+                        Some(err.code()),
+                        Some(err.message()),
+                        None,
+                        &explanation,
+                    )));
                 }
             }
         }
         Ok(Evaluation::Slot(match decision {
             PolicyDecision::Allow { autonomy, .. } => {
-                json!({"allowed": true, "code": null, "reason": null, "effectiveAutonomy": autonomy.as_str()})
+                slot_json(true, None, None, Some(autonomy.as_str()), &explanation)
             }
-            PolicyDecision::Deny(reason) => deny_slot(reason),
+            PolicyDecision::Deny(reason) => deny_slot(reason, &explanation),
         }))
     }
 }
 
-fn deny_slot(reason: PolicyDenyReason) -> Value {
-    json!({"allowed": false, "code": reason.as_str(), "reason": policy_shadow::stop_deny_message(reason), "effectiveAutonomy": null})
+fn autonomy_restrictions(
+    autonomy: &AutonomyInput,
+    role: &str,
+    plan_mode: bool,
+) -> Vec<PolicyAutonomyRestriction> {
+    let requested = autonomy.requested;
+    let mut restrictions = Vec::new();
+    let role_read_only = crate::session_runner::tool_profile_for_session_role(role)
+        != crate::session_runner::ToolProfile::WriteWorker;
+    if plan_mode && AutonomyLevel::ReadOnly < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::PlanMode,
+            cap: PolicyAutonomyLevel::ReadOnly,
+        });
+    }
+    if role_read_only && AutonomyLevel::ReadOnly < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::RoleReadOnly,
+            cap: PolicyAutonomyLevel::ReadOnly,
+        });
+    }
+    if autonomy.owner_cap < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::OwnerCap,
+            cap: PolicyAutonomyLevel::from(autonomy.owner_cap),
+        });
+    }
+    if !autonomy.attended && autonomy.unattended_cap < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::UnattendedCap,
+            cap: PolicyAutonomyLevel::from(autonomy.unattended_cap),
+        });
+    }
+    if autonomy.is_blackbox && AutonomyLevel::WorkspaceAuto < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::BlackboxCap,
+            cap: PolicyAutonomyLevel::Auto,
+        });
+    }
+    if autonomy.parent_cap < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::ParentCap,
+            cap: PolicyAutonomyLevel::from(autonomy.parent_cap),
+        });
+    }
+    if autonomy.grant != ElevationGrant::Owner && AutonomyLevel::Supervised < requested {
+        restrictions.push(PolicyAutonomyRestriction {
+            reason: PolicyAutonomyRestrictionReason::NonOwnerGrant,
+            cap: PolicyAutonomyLevel::Supervised,
+        });
+    }
+    restrictions
+}
+
+fn slot_json(
+    allowed: bool,
+    code: Option<&str>,
+    reason: Option<&str>,
+    effective_autonomy: Option<&str>,
+    explanation: &AutonomyExplanation,
+) -> Value {
+    json!({
+        "allowed": allowed,
+        "code": code,
+        "reason": reason,
+        "effectiveAutonomy": effective_autonomy,
+        "requestedAutonomy": explanation.requested,
+        "requestedAutonomySource": explanation.source,
+        "autonomyRestrictions": explanation.restrictions,
+    })
+}
+
+fn deny_slot(reason: PolicyDenyReason, explanation: &AutonomyExplanation) -> Value {
+    slot_json(
+        false,
+        Some(reason.as_str()),
+        Some(policy_shadow::stop_deny_message(reason)),
+        None,
+        explanation,
+    )
 }
 
 fn context<'a>(

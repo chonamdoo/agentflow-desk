@@ -580,6 +580,14 @@ pub(super) fn holds_conversation(mode: CenterMode) -> bool {
     )
 }
 
+pub(super) fn overview_override_matches_mode(
+    override_mode: CenterMode,
+    center_mode: CenterMode,
+) -> bool {
+    override_mode == center_mode
+        || (holds_conversation(override_mode) && holds_conversation(center_mode))
+}
+
 pub(super) fn is_workflow_chat_mode(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
     center_mode == CenterMode::Home
         || (center_mode == CenterMode::Project && project_tab == ProjectTab::Chat)
@@ -601,12 +609,7 @@ pub(super) fn should_open_overview(
         return false;
     }
     match overview_override {
-        Some((mode, open))
-            if mode == center_mode
-                || (holds_conversation(mode) && holds_conversation(center_mode)) =>
-        {
-            open
-        }
+        Some((mode, open)) if overview_override_matches_mode(mode, center_mode) => open,
         _ => {
             viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
                 && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
@@ -652,11 +655,16 @@ impl DeskApp {
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
+        let narrow_left_drawer_open = self.narrow_start_rail_expanded
+            && crate::ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            ) == crate::ui_components::nara::NaraDesktopTier::Narrow;
         should_open_overview(
             self.center_mode,
             self.project_tab,
             self.show_target_switcher_menu,
-            self.right_drawer_hides_overview(),
+            self.right_drawer_hides_overview() || narrow_left_drawer_open,
             self.overview_override,
             viewport_width,
             viewport_height,
@@ -893,12 +901,12 @@ impl DeskApp {
                         crate::theme::transparent()
                     })
                     .when(overview_toggle_blocked, |button| {
-                        button
-                            .opacity(crate::theme::opacity::DISABLED)
-                            .tooltip(crate::ui_components::build_room_hint_tooltip(
+                        button.opacity(crate::theme::opacity::DISABLED).tooltip(
+                            crate::ui_components::build_room_hint_tooltip(
                                 UiCopyKey::ShellThreadBlockedByMirror.text(lang),
                                 palette,
-                            ))
+                            ),
+                        )
                     })
                     .when(!overview_toggle_blocked, |button| {
                         button
@@ -1176,10 +1184,8 @@ impl DeskApp {
         } else {
             None
         };
-        let active_sid = overview_conversation_session_id(
-            self.center_mode,
-            self.active_session_id.as_deref(),
-        );
+        let active_sid =
+            overview_conversation_session_id(self.center_mode, self.active_session_id.as_deref());
         let active_session_entry = active_sid.and_then(|sid| {
             self.task_pane
                 .read(cx)

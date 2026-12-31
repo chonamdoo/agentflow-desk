@@ -593,6 +593,23 @@ fn coding_provider_schema() -> Value {
     })
 }
 
+pub(super) fn registered_provider_schema() -> Value {
+    let ids: Vec<&'static str> = crate::providers::SupportedProvider::ALL
+        .into_iter()
+        .map(crate::providers::SupportedProvider::id)
+        .collect();
+    let label = ids.join(", ");
+    json!({
+        "type": "string",
+        "description": format!(
+            "Worker provider: {label}. `checks` slices require coding delegation; `human_choice` and `human_approval` only require a registered, enabled provider that supports work sessions."
+        ),
+        "minLength": 1,
+        "maxLength": 63,
+        "enum": ids,
+    })
+}
+
 /// Returns the canonical `tools/list` definitions for the `afdesk_pm` server.
 pub fn pm_tool_definitions() -> Vec<Value> {
     let providers_label = coding_providers_label();
@@ -1029,14 +1046,29 @@ pub(crate) fn require_supported_provider(
     provider: &str,
     settings: &Value,
 ) -> Result<String, PmToolError> {
+    require_provider_for_slice(provider, true, settings)
+}
+
+pub(crate) fn require_provider_for_slice(
+    provider: &str,
+    uses_checks: bool,
+    settings: &Value,
+) -> Result<String, PmToolError> {
+    use crate::features::af_cli::coding_worker::{select_coding_worker, select_enabled_provider};
+
     let trimmed = provider.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         return Err(PmToolError::new(
             "provider_not_selected",
-            "코딩 작업자를 골라 주세요.",
+            "작업자를 골라 주세요.",
         ));
     }
-    crate::features::af_cli::coding_worker::select_coding_worker(Some(trimmed), None, settings)
+    let selected = if uses_checks {
+        select_coding_worker(Some(trimmed), None, settings)
+    } else {
+        select_enabled_provider(Some(trimmed), None, settings)
+    };
+    selected
         .map(|official| official.id().to_string())
         .map_err(|refusal| PmToolError {
             code: refusal.code,
@@ -1761,7 +1793,11 @@ impl PmShared {
                 task,
                 owned_paths,
                 acceptance_command,
-                provider: require_supported_provider(&req_str(slice, "provider", 63)?, &settings)?,
+                provider: require_provider_for_slice(
+                    &req_str(slice, "provider", 63)?,
+                    work.uses_checks(),
+                    &settings,
+                )?,
                 model: req_str(slice, "model", MAX_ID_LEN)?,
                 effort: opt_str(slice, "effort", 32)?,
                 composition: None,
@@ -2499,6 +2535,14 @@ mod tests {
             .find(|t| t["name"] == PM_TOOL_PLAN_SLICES)
             .unwrap();
         assert_eq!(wt_plan["inputSchema"]["required"], json!(["slices"]));
+        let work_providers: Vec<_> = crate::providers::SupportedProvider::ALL
+            .into_iter()
+            .map(|p| p.id())
+            .collect();
+        assert_eq!(
+            wt_plan["inputSchema"]["properties"]["slices"]["items"]["properties"]["provider"]["enum"],
+            json!(work_providers)
+        );
         assert_eq!(
             wt_plan["inputSchema"]["properties"]["slices"]["items"]["required"],
             json!(["ref", "task", "provider", "model"])
@@ -3287,6 +3331,11 @@ mod tests {
         );
         let enabled = Value::Null;
         for provider in crate::providers::SupportedProvider::ALL {
+            let work = require_provider_for_slice(provider.id(), false, &enabled).unwrap();
+            assert_eq!(work, provider.id());
+            let disabled_work = json!({ "providers": { "disabled": [provider.id()] } });
+            let err = require_provider_for_slice(provider.id(), false, &disabled_work).unwrap_err();
+            assert_eq!(err.code, "provider_disabled");
             let res = require_supported_provider(provider.id(), &enabled);
             if provider.descriptor().capabilities.af_coding_delegation {
                 assert_eq!(res.as_deref(), Ok(provider.id()));

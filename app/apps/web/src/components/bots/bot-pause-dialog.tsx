@@ -121,7 +121,7 @@ export function useBotStateConfirmations(
       <p className="break-words text-[length:var(--t-ui)] text-fg3 leading-[var(--lh-body)]">
         {t(isArchive ? "bots.archiveScope" : "bots.pauseScope", { name: target?.name ?? "" })}
       </p>
-      <div className="flex flex-wrap justify-end gap-[var(--s2u)] border-line border-t pt-[var(--s3u)] pb-[var(--s4u)]">
+      <div className="flex flex-wrap justify-end gap-[var(--s2u)] pt-[var(--s3u)] pb-[var(--s4u)]">
         {isArchive ? (
           <>
             <Button

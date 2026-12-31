@@ -656,6 +656,46 @@ impl Default for FollowupsSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeMode {
+    Manual,
+    Notify,
+    AutoResume,
+}
+
+impl LimitResumeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "manual" => Some(Self::Manual),
+            "notify" => Some(Self::Notify),
+            "auto_resume" => Some(Self::AutoResume),
+            _ => None,
+        }
+    }
+}
+
+fn deserialize_opt_limit_resume_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<LimitResumeMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::String(raw)) = value else {
+        return Ok(None);
+    };
+    Ok(LimitResumeMode::parse(&raw))
+}
+
 /// Session recovery and PR feedback behavior under `settings.sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -664,6 +704,12 @@ pub struct SessionBehaviorSettings {
     pub pr_feedback: bool,
     #[serde(default = "default_true")]
     pub auto_retry: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_limit_resume_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit_resume_mode: Option<LimitResumeMode>,
     #[serde(default)]
     pub conversation_quote: bool,
     #[serde(default)]
@@ -675,6 +721,7 @@ impl Default for SessionBehaviorSettings {
         Self {
             pr_feedback: true,
             auto_retry: true,
+            limit_resume_mode: None,
             conversation_quote: false,
             approved_recall: false,
         }
@@ -1198,8 +1245,12 @@ pub struct ProjectSettingsPatch {
     pub default_effort: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autonomy: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub autonomy: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_mode: Option<String>,
     #[serde(
@@ -2840,5 +2891,25 @@ mod tests {
         let serialized = serde_json::to_value(&unattended_only).expect("serialize");
         assert_eq!(serialized["ownerCap"], json!("full"));
         assert_eq!(serialized["unattendedCap"], json!("supervised"));
+    }
+
+    #[test]
+    fn project_settings_patch_serializes_autonomy_clear_as_null() {
+        let omitted = serde_json::to_value(ProjectSettingsPatch::default()).expect("omitted");
+        assert!(omitted.get("autonomy").is_none());
+
+        let cleared = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(None),
+            ..Default::default()
+        })
+        .expect("cleared");
+        assert_eq!(cleared.get("autonomy"), Some(&Value::Null));
+
+        let overridden = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(Some("supervised".to_string())),
+            ..Default::default()
+        })
+        .expect("overridden");
+        assert_eq!(overridden.get("autonomy"), Some(&json!("supervised")));
     }
 }

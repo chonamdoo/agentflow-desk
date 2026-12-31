@@ -76,7 +76,22 @@ impl Desk {
             root,
         };
         desk.install_cli();
-        desk.set_auto_retry(true).await;
+        desk.set_limit_resume_mode("auto_resume").await;
+        desk
+    }
+
+    async fn start_default(label: &str) -> Self {
+        let root = unique_temp_dir(label);
+        fs::create_dir_all(root.join("repo")).expect("repo dir");
+        fake_provider::write_executable(
+            &root.join("limit-cli"),
+            &LIMIT_CLI.replace("@DIR@", &root.display().to_string()),
+        );
+        let desk = Self {
+            srv: spawn_test_server(&root, None).await,
+            root,
+        };
+        desk.install_cli();
         desk
     }
 
@@ -123,6 +138,34 @@ impl Desk {
             })),
         )
         .await;
+    }
+
+    async fn set_limit_resume_mode(&self, mode: &str) {
+        self.call(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "sessions": { "autoRetry": true, "limitResumeMode": mode },
+                "providers": { "autoSwitchOnLimit": false }
+            })),
+        )
+        .await;
+    }
+
+    fn make_notification_due(&self, sid: &str, late: TimeDelta) {
+        let at = (Utc::now() - late).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let updated = self
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.execute(
+                    "UPDATE session_limit_notifications SET notify_at = ?2 \
+                     WHERE session_id = ?1 AND notify_at IS NOT NULL",
+                    [sid, at.as_str()],
+                )?)
+            })
+            .expect("make notification due");
+        assert_eq!(updated, 1, "{sid}");
+        self.srv.notify_limit_resume_loop();
     }
 
     fn limit_until(&self, reset: Option<DateTime<Utc>>) {
@@ -306,6 +349,11 @@ impl Desk {
 
     fn make_due(&self, sid: &str, late: TimeDelta) {
         self.edit_reservation(sid, &resume_at(late));
+    }
+
+    fn make_due_if_pending(&self, sid: &str, late: TimeDelta) {
+        let _ = self.update_reservations(&resume_at(late), sid);
+        self.srv.notify_limit_resume_loop();
     }
 
     fn make_all_due(&self) {
@@ -981,13 +1029,20 @@ async fn turning_the_setting_off_cancels_a_due_resume_for_every_provider() {
                 desk.set_auto_retry(false).await;
                 let shown = desk.limit_resume(&back_on).await;
                 assert_eq!(shown["reason"], "setting_off", "{id}: {shown}");
-                desk.make_due(&off, TimeDelta::minutes(1));
+                desk.make_due_if_pending(&off, TimeDelta::minutes(1));
                 desk.assert_never_resumes(&off, "setting_off", id).await;
 
                 desk.set_auto_retry(true).await;
                 desk.assert_never_resumes(&off, "setting_off", id).await;
-                desk.make_due(&back_on, TimeDelta::minutes(1));
-                desk.assert_resumes(&back_on, id).await;
+                desk.assert_never_resumes(&back_on, "setting_off", id).await;
+
+                desk.set_limit_resume_mode("auto_resume").await;
+                desk.assert_never_resumes(&back_on, "setting_off", id).await;
+                desk.limit_until(Some(in_one_hour()));
+                let fresh = desk.scheduled_chat(id).await;
+                desk.lift_limit();
+                desk.make_due(&fresh, TimeDelta::minutes(1));
+                desk.assert_resumes(&fresh, id).await;
                 desk.stop().await;
             }),
     )
@@ -1114,7 +1169,9 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
     tokio::time::sleep(QUIET).await;
     for sid in [&sid_ok, &sid_off] {
         assert_eq!(turn_statuses(&desk.detail(sid).await), ["failed"], "{sid}");
-        assert_eq!(desk.limit_resume(sid).await["state"], "scheduled", "{sid}");
+        let view = desk.limit_resume(sid).await;
+        assert_eq!(view["state"], "not_scheduled", "{sid}: {view}");
+        assert_eq!(view["reason"], "policy_denied", "{sid}: {view}");
     }
     assert_eq!(desk.turns_run(), ran);
     assert_eq!(
@@ -1130,13 +1187,13 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
 
     desk.edit_reservation(&sid_ok, &resume_at(TimeDelta::hours(-1)));
     let mut off_settings = recovered.clone();
-    off_settings["sessions"]["autoRetry"] = json!(false);
+    off_settings["sessions"]["limitResumeMode"] = json!("manual");
     fs::write(&settings_path, off_settings.to_string()).expect("restore off settings");
     desk.assert_never_resumes(&sid_off, "setting_off", "recover-off")
         .await;
     assert_eq!(desk.turns_run(), ran);
 
-    recovered.as_object_mut().unwrap().remove("sessions");
+    recovered["sessions"] = json!({ "autoRetry": true, "limitResumeMode": "auto_resume" });
     recovered["providers"]["disabled"] = json!([id2]);
     recovered["providers"]["autoSwitchOnLimit"] = json!(false);
     fs::write(&settings_path, recovered.to_string()).expect("restore recovered settings");
@@ -1169,11 +1226,233 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
         fs::remove_file(&settings_path).expect("remove settings for fresh install");
     }
     desk.limit_until(Some(in_one_hour()));
-    let sid_fresh = desk.scheduled_chat(id).await;
-    fs::remove_file(&settings_path).expect("missing settings at resume");
+    let (sid_fresh, fresh_detail) = desk.limited_chat(id).await;
+    assert_eq!(
+        fresh_detail["session"]["limitNotification"]["state"], "scheduled",
+        "{fresh_detail}"
+    );
+    assert_eq!(
+        fresh_detail["session"]["limitResume"]["reason"], "notify_only",
+        "{fresh_detail}"
+    );
+    let ran_before_fresh = desk.turns_run();
     desk.lift_limit();
-    desk.make_due(&sid_fresh, TimeDelta::minutes(1));
-    desk.assert_resumes(&sid_fresh, "fresh-default-on").await;
+    desk.make_notification_due(&sid_fresh, TimeDelta::minutes(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = desk.detail(&sid_fresh).await;
+        if d["session"]["limitNotification"]["state"] == "notified" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{d}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(desk.turns_run(), ran_before_fresh);
 
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn leaving_automatic_resume_clears_preexisting_notifications_across_reenable() {
+    let desk = Desk::start_default("limit-disable-notify").await;
+    desk.limit_until(Some(in_one_hour()));
+    for mode in ["notify", "manual", "legacy"] {
+        desk.set_limit_resume_mode("notify").await;
+        let (sid, detail) = desk.limited_chat(SupportedProvider::ALL[0].id()).await;
+        assert_eq!(
+            detail["session"]["limitNotification"]["state"], "scheduled",
+            "{mode}"
+        );
+        desk.set_limit_resume_mode("auto_resume").await;
+        if mode == "legacy" {
+            desk.set_auto_retry(false).await;
+        } else {
+            desk.set_limit_resume_mode(mode).await;
+        }
+        desk.set_limit_resume_mode("notify").await;
+        assert_eq!(
+            desk.detail(&sid).await["session"]["limitNotification"]["reason"],
+            "setting_off",
+            "{mode}"
+        );
+    }
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn new_install_notify_mode_cancel_change_and_late_conflicts_work_end_to_end() {
+    let id = SupportedProvider::ALL[0].id();
+    let desk = Desk::start_default("limit-notify-e2e").await;
+
+    let settings = desk.call(Method::GET, "/api/settings", None).await;
+    assert_eq!(settings["sessions"]["autoRetry"], true);
+    assert_eq!(settings["sessions"]["limitResumeMode"], "notify");
+
+    desk.set_auto_retry(true).await;
+    let after_legacy = desk.call(Method::GET, "/api/settings", None).await;
+    assert_eq!(after_legacy["sessions"]["limitResumeMode"], "notify");
+
+    desk.limit_until(Some(in_one_hour()));
+    let (sid_notify, detail_notify) = desk.limited_chat(id).await;
+    let notify_turn = detail_notify["turns"][0]["id"]
+        .as_str()
+        .expect("notify turn")
+        .to_string();
+    assert_eq!(
+        detail_notify["session"]["limitNotification"]["state"],
+        "scheduled"
+    );
+    assert_eq!(
+        detail_notify["session"]["limitResume"]["reason"],
+        "notify_only"
+    );
+
+    let (sid_upgrade, detail_upgrade) = desk.limited_chat(id).await;
+    let upgrade_turn = detail_upgrade["turns"][0]["id"]
+        .as_str()
+        .expect("upgrade turn")
+        .to_string();
+    let upgrade_rev = detail_upgrade["session"]["limitNotification"]["revision"]
+        .as_str()
+        .expect("upgrade rev")
+        .to_string();
+
+    let (sid_cancel, detail_cancel) = desk.limited_chat(id).await;
+    let cancel_turn = detail_cancel["turns"][0]["id"]
+        .as_str()
+        .expect("cancel turn")
+        .to_string();
+
+    let (st_stale, body_stale) = http_req(
+        desk.srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid_upgrade}/limit-resume/change"),
+        Some(json!({
+            "failedTurnId": upgrade_turn,
+            "mode": "auto_resume",
+            "expectedRevision": "wrong-revision"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT, "{body_stale}");
+    assert_eq!(body_stale["error"]["code"], "limit_resume_not_pending");
+
+    let upgraded = desk
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid_upgrade}/limit-resume/change"),
+            Some(json!({
+                "failedTurnId": upgrade_turn,
+                "mode": "auto_resume",
+                "expectedRevision": upgrade_rev
+            })),
+        )
+        .await;
+    assert_eq!(upgraded["limitResume"]["state"], "scheduled", "{upgraded}");
+
+    let cancelled1 = desk
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid_cancel}/limit-resume/cancel"),
+            Some(json!({ "failedTurnId": cancel_turn })),
+        )
+        .await;
+    assert_eq!(cancelled1["limitNotification"]["reason"], "cancelled");
+    let cancelled2 = desk
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{sid_cancel}/limit-resume/cancel"),
+            Some(json!({ "failedTurnId": cancel_turn })),
+        )
+        .await;
+    assert_eq!(cancelled2["limitNotification"]["reason"], "cancelled");
+
+    let desk = desk.restart(HostMode::Normal).await;
+    desk.install_cli();
+    desk.lift_limit();
+
+    let ran_before = desk.turns_run();
+    desk.make_notification_due(&sid_notify, TimeDelta::minutes(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let d = desk.detail(&sid_notify).await;
+        if d["session"]["limitNotification"]["state"] == "notified" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{d}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(desk.turns_run(), ran_before);
+    let inbox = desk.call(Method::GET, "/api/inbox", None).await;
+    let expected_inbox_id = format!("limit-reset:{sid_notify}:{notify_turn}");
+    let matched: Vec<&Value> = inbox
+        .as_array()
+        .expect("inbox items")
+        .iter()
+        .filter(|it| it["id"] == expected_inbox_id)
+        .collect();
+    assert_eq!(matched.len(), 1, "{inbox}");
+    assert!(matched[0]["body"].is_null());
+
+    let (st_late_notif, body_late_notif) = http_req(
+        desk.srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid_notify}/limit-resume/cancel"),
+        Some(json!({ "failedTurnId": notify_turn })),
+    )
+    .await;
+    assert_eq!(st_late_notif, StatusCode::CONFLICT, "{body_late_notif}");
+    assert_eq!(
+        body_late_notif["error"]["code"],
+        "limit_resume_already_notified"
+    );
+
+    desk.make_due(&sid_upgrade, TimeDelta::minutes(1));
+    desk.assert_resumes(&sid_upgrade, "single-exec-grant-under-notify")
+        .await;
+    assert_eq!(desk.turns_run(), ran_before + 1);
+
+    let (st_late_started, body_late_started) = http_req(
+        desk.srv.port(),
+        Method::POST,
+        &format!("/api/sessions/{sid_upgrade}/limit-resume/cancel"),
+        Some(json!({ "failedTurnId": upgrade_turn })),
+    )
+    .await;
+    assert_eq!(st_late_started, StatusCode::CONFLICT, "{body_late_started}");
+    assert_eq!(
+        body_late_started["error"]["code"],
+        "limit_resume_already_started"
+    );
+
+    let cancel_after_restart = desk.detail(&sid_cancel).await;
+    assert_eq!(
+        cancel_after_restart["session"]["limitNotification"]["reason"],
+        "cancelled"
+    );
+    assert_eq!(turn_statuses(&cancel_after_restart), ["failed"]);
+
+    desk.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_rollback_and_reupgrade_preserve_consent_without_expanding_auto_resume() {
+    let desk = Desk::start_default("limit-rollback-e2e").await;
+    let data_dir = desk.root.join("data");
+    let report = desk
+        .db()
+        .execute_legacy_server_rollback(&data_dir)
+        .expect("rollback");
+    assert!(!report.record.combined_legacy_auto_retry);
+    let legacy_disk: Value =
+        serde_json::from_str(&fs::read_to_string(data_dir.join("settings.json")).expect("disk"))
+            .expect("json");
+    assert_eq!(legacy_disk["sessions"]["autoRetry"], false);
+    assert!(legacy_disk["sessions"].get("limitResumeMode").is_none());
+
+    let desk = desk.restart(HostMode::Normal).await;
+    let settings = desk.call(Method::GET, "/api/settings", None).await;
+    assert_eq!(settings["sessions"]["autoRetry"], true);
+    assert_eq!(settings["sessions"]["limitResumeMode"], "notify");
     desk.stop().await;
 }

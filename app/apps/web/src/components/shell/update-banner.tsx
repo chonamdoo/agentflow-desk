@@ -9,9 +9,13 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import {
   updateDismissed,
   updatedTo,
-  updatesKey,
+  updatesHostKey,
   useHandover,
   useHandoverStore,
   useUpdates,
@@ -103,8 +107,16 @@ function BannerRetryButton() {
   const client = useClient();
   const queryClient = useQueryClient();
   const install = useMutation({
-    mutationFn: () => installSelfUpdate(client.updates),
-    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+    mutationFn: async () => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const status = await installSelfUpdate(client.updates);
+      return { guard, requestHostKey, status };
+    },
+    onSuccess: ({ guard, requestHostKey, status }) => {
+      if (!isConnectionResponseGuardCurrent(guard)) return;
+      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
+    },
   });
   return (
     <Button size="xs" onClick={() => install.mutate()} disabled={install.isPending}>
@@ -118,8 +130,16 @@ function InstalledRestartBar({ version, onClose }: { version: string; onClose: (
   const client = useClient();
   const queryClient = useQueryClient();
   const restart = useMutation({
-    mutationFn: () => restartSelfUpdate(client.updates),
-    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+    mutationFn: async () => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const status = await restartSelfUpdate(client.updates);
+      return { guard, requestHostKey, status };
+    },
+    onSuccess: ({ guard, requestHostKey, status }) => {
+      if (!isConnectionResponseGuardCurrent(guard)) return;
+      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
+    },
   });
   return (
     <Bar

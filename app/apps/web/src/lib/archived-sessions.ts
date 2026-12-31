@@ -106,7 +106,8 @@ export function syncSessionQueries(
       previous.accountId !== session.accountId ||
       previous.model !== session.model ||
       previous.provider !== session.provider ||
-      useTranscriptsStore.getState().byId[session.id]?.limitResume?.state === "scheduled")
+      useTranscriptsStore.getState().byId[session.id]?.limitResume?.state === "scheduled" ||
+      useTranscriptsStore.getState().byId[session.id]?.limitNotification?.state === "scheduled")
   ) {
     void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
   }

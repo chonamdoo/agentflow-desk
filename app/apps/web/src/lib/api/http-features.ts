@@ -231,9 +231,10 @@ export function httpImagesApi(http: Fetcher): ImagesApi {
 export function httpVoiceApi(http: Fetcher): VoiceApi {
   return {
     voices: () => http.get("/voice/voices", (v) => VoiceListResponse.parse(v)),
-    async tts(req) {
+    async tts(req, signal) {
       const res = await http.raw("POST", "/tts", {
         body: JSON.stringify(req),
+        signal,
         contentType: "application/json",
       });
       return res.blob();

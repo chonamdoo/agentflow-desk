@@ -1252,7 +1252,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.archivedSuffix": " · 보관됨",
   "thread.base": "기준 브랜치: {branch}",
   "thread.worktreeCleaned":
-    "워크트리가 정리되었습니다. 메시지를 보내면 {branch}에서 다시 생성됩니다.",
+    "작업 폴더는 이미 정리됐어요. 대화를 복구해도 이전 폴더는 돌아오지 않으며, 메시지를 보내면 {branch}에서 새 작업 폴더를 만듭니다.",
   "thread.itsBranch": "해당 브랜치",
   "thread.anotherSession": "다른 세션",
   "thread.toggleRightPanel": "오른쪽 패널 토글",
@@ -1342,6 +1342,29 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "answer.quote": "이 답변으로 이어 묻기",
   "answer.quoteEmpty": "인용할 글이 없어요.",
   "answer.quoteNeedsLatest": "최신 대화로 돌아가면 쓸 수 있어요.",
+  "answer.readAloud.group": "이 답변 읽기 (수동 · 자동 안 바뀜)",
+  "answer.readAloud.playOnce": "지금 한 번 읽기",
+  "answer.readAloud.stop": "읽기 정지",
+  "answer.readAloud.destDevice": "기기 내",
+  "answer.readAloud.destDeviceSummary": "기기 내 · 요약 서버",
+  "answer.readAloud.destBrowserRemote": "브라우저 원격 음성",
+  "answer.readAloud.destBrowserRemoteSummary": "브라우저 원격 · 요약 서버",
+  "answer.readAloud.destBrowserUnknown": "브라우저 음성 (확인 불가)",
+  "answer.readAloud.destBrowserUnknownSummary": "브라우저 음성 · 요약 서버",
+  "answer.readAloud.destExternal": "외부 전송",
+  "answer.readAloud.destExternalBlocked": "외부 전송 불가",
+  "answer.readAloud.serverReadOnly": "보기 전용 연결이라 서버 음성 요청을 보내지 않아요.",
+  "answer.readAloud.serverUnavailable": "연결된 서버가 음성 요청을 지원하지 않아요.",
+  "answer.readAloud.preparing": "읽기 준비 중",
+  "answer.readAloud.playing": "이 답변 읽는 중",
+  "answer.readAloud.errorUnsupported":
+    "이 브라우저에서 음성을 재생할 수 없어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorSummary":
+    "요약을 만들지 못해 외부 음성 합성을 진행하지 않았어요. 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorSynthesis":
+    "음성을 만들지 못했어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorPlayback":
+    "음성을 재생하지 못했어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
   "answer.copy": "복사하기",
   "answer.copyThis": "이 답변",
   "answer.copyMarkdown": "대화 전체 · Markdown",
@@ -1479,7 +1502,78 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
   "limit.resume.reason.policy_denied":
     "현재 권한이나 설정으로 이어 할 수 없어요. 직접 다시 보내 주세요.",
+  "limit.resume.reason.notify_only":
+    "한도가 풀리면 알림만 보내도록 설정돼 있어요. 직접 이어 갈 때까지 작업은 멈춰 있어요.",
+  "limit.resume.reason.cancelled":
+    "이 대화의 이번 예약 1건을 취소했어요. 한도 설정과 다른 대화의 예약은 바뀌지 않았어요.",
   "limit.resume.reason.unknown": "저절로 이어 하지 않아요. 직접 다시 보내 주세요.",
+  "limit.notification.scheduled":
+    "한도가 풀리면 {when}에 알려 드려요. 직접 이어 갈 때까지 작업은 멈춰 있어요.",
+  "limit.notification.notified":
+    "{when}에 한도 초기화 알림을 보냈어요. 직접 다시 보내 주세요.",
+  "limit.notification.reason.setting_off":
+    "한도 초기화 알림이 꺼져 있어요. 직접 다시 보내 주세요.",
+  "limit.notification.reason.reset_unknown":
+    "언제 풀리는지 몰라서 알림을 예약하지 않았어요. 계정 사용량을 직접 확인한 뒤 다시 보내 주세요.",
+  "limit.notification.reason.cancelled":
+    "이 대화의 이번 알림 1건을 취소했어요. 한도 설정과 다른 대화의 예약은 바뀌지 않았어요.",
+  "limit.notification.reason.stopped":
+    "대화가 멈추거나 보관돼서 알림을 보내지 않아요.",
+  "limit.notification.reason.expired":
+    "알림 시각이 너무 지나 보내지 않았어요. 직접 다시 보내 주세요.",
+  "limit.notification.reason.account_changed":
+    "계정이나 로그인, 모델이 바뀌어 알림을 보내지 않아요.",
+  "limit.notification.reason.policy_denied":
+    "현재 권한이나 설정으로 알림을 예약할 수 없어요.",
+  "limit.notification.reason.auto_resume_active":
+    "이 대화는 자동 실행 예약이 활성화돼 있어요.",
+  "limit.notification.reason.unknown": "한도 초기화 알림이 예약되지 않았어요.",
+  "limit.reservation.resetTimeLabel": "한도 해제 예상 시각",
+  "limit.reservation.execTimeLabel": "실행 예정 시각",
+  "limit.reservation.notifyTimeLabel": "알림 예정 시각",
+  "limit.reservation.notifiedTimeLabel": "알림 보낸 시각",
+  "limit.reservation.accountLabel": "대상 계정",
+  "limit.reservation.scopeLabel": "예약 범위",
+  "limit.reservation.scopeOne": "이 대화의 이번 요청 1건만",
+  "limit.reservation.autoExecLabel": "자동 실행",
+  "limit.reservation.autoExecZero": "0건 (알림만)",
+  "limit.reservation.statusLabel": "예약 상태",
+  "limit.reservation.statusNone": "예약 없음",
+  "limit.reservation.statusCancelled": "취소됨 (이 대화 1건만)",
+  "limit.reservation.statusRunning": "재개 턴 실행 중 (예약 소비됨)",
+  "limit.reservation.globalSettingLabel": "전역 한도 설정",
+  "limit.reservation.globalSettingUnchanged": "변경 없음",
+  "limit.reservation.resetUnknown": "미상 (서버 값 없음)",
+  "limit.reservation.manualCheckLabel": "직접 확인 방법",
+  "limit.reservation.manualCheckGuide":
+    "프로바이더의 계정 사용량 화면에서 한도 해제 여부를 직접 확인한 뒤 다시 보내 주세요.",
+  "limit.reservation.costWarning":
+    "자동 실행 시 추가 모델 요청과 사용량·비용이 발생할 수 있어요.",
+  "limit.reservation.cancelAuto": "이번 예약만 취소",
+  "limit.reservation.cancelNotify": "이번 알림만 취소",
+  "limit.reservation.changeToNotify": "알림만으로 바꾸기",
+  "limit.reservation.changeToAuto": "자동 실행으로 바꾸기",
+  "limit.reservation.cancelledToast": "이 대화의 이번 예약 1건을 취소했어요",
+  "limit.reservation.changedToNotifyToast": "이 대화의 이번 예약을 알림만으로 바꿨어요",
+  "limit.reservation.changedToAutoToast": "이 대화의 이번 예약을 자동 실행으로 바꿨어요",
+  "limit.reservation.stopTurn": "실행 중단",
+  "limit.reservation.stopTurnError": "실행을 중단하지 못했어요",
+  "limit.reservation.alreadyStarted":
+    "재개 턴이 이미 실행 중이라 예약 취소로 되돌릴 수 없어요. 멈추려면 실행 중단을 사용하세요.",
+  "limit.reservation.alreadyNotified":
+    "한도 초기화 알림이 이미 발송돼 취소할 수 없어요. 최신 상태를 확인하세요.",
+  "limit.reservation.notPending":
+    "이 예약은 이미 처리됐거나 다른 곳에서 바뀌어 취소·변경할 수 없어요. 최신 상태를 확인하세요.",
+  "limit.reservation.ownerRequired":
+    "자동 실행으로 바꾸는 변경은 소유자만 할 수 있어요.",
+  "limit.reservation.actionFailed":
+    "예약 변경을 완료하지 못했어요. 저장 실패·연결 단절·해결된 사건은 성공으로 표시하지 않아요.",
+  "limit.reservation.recheck": "상태 다시 확인",
+  "limit.reservation.notifDeniedBanner":
+    "이 브라우저의 알림 권한이 거부되어도 이 한도 카드와 확인함에서 해제 시각과 예약 상태를 계속 볼 수 있어요.",
+  "limit.reservation.openInbox": "확인함 보기",
+  "limit.reservation.legacyNote":
+    "이 서버는 이번 예약만 따로 취소하는 기능을 지원하지 않아요.",
   "limit.otherAccount":
     "기다리지 않으려면 다른 계정으로 새 대화를 시작하세요. 이전 대화 내용은 넘어가지 않고 여기에 그대로 남아요.",
   "limit.pick": "새 대화에 쓸 계정",
@@ -1934,6 +2028,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "이 경로를 사용하는 실행 중인 세션이나 턴이 있어 삭제할 수 없습니다.",
   "worktree.removal.locked": "Git 잠금 또는 다른 정리 작업이 진행 중이어서 삭제할 수 없습니다.",
   "worktree.removal.missing": "등록된 워크트리 폴더를 찾을 수 없습니다.",
+  "worktree.removal.none": "정리할 작업 폴더가 없어요.",
   "worktree.removal.alreadyRemoved": "이미 삭제가 완료된 워크트리입니다.",
   "worktree.removal.identityUnavailable": "등록 지문을 확인할 수 없어 안전하게 삭제할 수 없습니다.",
   "worktree.removal.forbidden": "이 워크트리는 수동 삭제할 수 없습니다.",
@@ -1946,6 +2041,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "worktree.removal.failed":
     "워크트리 폴더를 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
   "worktree.removal.sessionNotFound": "세션을 찾을 수 없습니다.",
+  "worktree.removal.folderRemovedBadge": "작업 폴더는 정리됨",
+  "worktree.removal.outcomeUnknown": "대화를 보관했어요. 작업 폴더 정리 결과를 확인하지 못했어요.",
   "bots.workflows.predicate.stateKey": "상태 키",
   "bots.workflows.predicate.op": "연산자",
   "bots.workflows.predicate.valueType": "값 타입",
@@ -3079,9 +3176,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "checkRun.round": "{max}회 중 {round}회",
   "sessionMenu.delete": "영구 삭제…",
   "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
-  "sessionMenu.deleteBody": "대화와 기록이 Nara에서 완전히 지워져요. 되돌릴 수 없어요.",
+  "sessionMenu.deleteBody":
+    "대화와 기록이 Nara에서 완전히 지워져요. 되돌릴 수 없어요. 남아 있는 작업 폴더는 디스크에 그대로 둬요.",
   "sessionMenu.deleteConfirm": "영구 삭제",
   "sessionMenu.deleteDone": "대화를 삭제했어요",
+  "sessionMenu.deleteWorktreeRemoved": "작업 폴더도 함께 정리했어요.",
+  "sessionMenu.deleteWorktreeKept": "작업 폴더는 디스크에 그대로 남겼어요.",
+  "sessionMenu.unarchiveDone": "대화를 사이드바에 복구했어요",
+  "sessionMenu.unarchiveRemovedWorktreeNote": "이미 삭제한 작업 폴더는 복원되지 않아요.",
   "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",
   "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
   "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",

@@ -2,9 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::limit_resume::{LimitResumeReason, LimitResumeRequest, LimitResumeTarget};
-use af_desk_db::settings::try_read_settings_json;
-use af_desk_db::{DbError, DeskDb, read_sessions_settings};
+use af_desk_db::limit_resume::{
+    LimitFailureAction, LimitFailurePlan, LimitNotificationReason, LimitNotificationRequest,
+    LimitPolicyAccess, LimitResumeMode, LimitResumeReason, LimitResumeRequest, LimitResumeTarget,
+    LimitSessionViews,
+};
+use af_desk_db::settings::{EffectiveSessionsLimitPolicy, LimitResumeMode as SettingsLimitMode};
+use af_desk_db::{DbError, DeskDb};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
@@ -35,19 +39,46 @@ pub struct PendingLimitResume {
 }
 
 impl PendingLimitResume {
-    pub fn into_request(self) -> LimitResumeRequest {
-        LimitResumeRequest {
-            resume_at: self.resume_at(Utc::now()),
-            provenance: self.provenance.encode(),
-            turn_wake: self.turn_wake.as_ref().and_then(TurnWake::encode),
-            target: self.target,
-        }
+    pub fn into_plan(self, db: &DeskDb) -> LimitFailurePlan {
+        let now = Utc::now();
+        let resets_at = self.resets_at.clone();
+        let mode = match effective_sessions_limit_policy(db, &self.data_dir) {
+            EffectiveSessionsLimitPolicy::Active {
+                limit_resume_mode, ..
+            } => limit_resume_mode,
+            EffectiveSessionsLimitPolicy::Withheld(_) => {
+                return LimitFailurePlan {
+                    resets_at,
+                    action: LimitFailureAction::None,
+                };
+            }
+        };
+        let action = match mode {
+            SettingsLimitMode::Manual => LimitFailureAction::None,
+            SettingsLimitMode::Notify => {
+                let notify_at = self.scheduled_at(now).map_err(|reason| match reason {
+                    LimitResumeReason::PolicyDenied => LimitNotificationReason::PolicyDenied,
+                    LimitResumeReason::ResetUnknown => LimitNotificationReason::ResetUnknown,
+                    _ => LimitNotificationReason::SettingOff,
+                });
+                LimitFailureAction::Notify(LimitNotificationRequest {
+                    notify_at,
+                    provenance: self.provenance.encode(),
+                    turn_wake: self.turn_wake.as_ref().and_then(TurnWake::encode),
+                    target: self.target,
+                })
+            }
+            SettingsLimitMode::AutoResume => LimitFailureAction::AutoResume(LimitResumeRequest {
+                resume_at: self.scheduled_at(now),
+                provenance: self.provenance.encode(),
+                turn_wake: self.turn_wake.as_ref().and_then(TurnWake::encode),
+                target: self.target,
+            }),
+        };
+        LimitFailurePlan { resets_at, action }
     }
 
-    fn resume_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, LimitResumeReason> {
-        if !auto_retry_setting(&self.data_dir).map_err(|_| LimitResumeReason::PolicyDenied)? {
-            return Err(LimitResumeReason::SettingOff);
-        }
+    fn scheduled_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, LimitResumeReason> {
         if self.is_excluded {
             return Err(LimitResumeReason::PolicyDenied);
         }
@@ -76,16 +107,52 @@ pub fn known_reset(resets_at: Option<&str>, message: &str) -> Option<String> {
         .filter(|reset| DateTime::parse_from_rfc3339(reset).is_ok())
 }
 
-pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Result<Value, DbError> {
-    db.limit_resume_view(
+pub fn effective_sessions_limit_policy(
+    db: &DeskDb,
+    data_dir: &Path,
+) -> EffectiveSessionsLimitPolicy {
+    db.resolve_effective_sessions_limit_policy(data_dir)
+}
+
+pub fn to_db_limit_resume_mode(mode: SettingsLimitMode) -> LimitResumeMode {
+    match mode {
+        SettingsLimitMode::Manual => LimitResumeMode::Manual,
+        SettingsLimitMode::Notify => LimitResumeMode::Notify,
+        SettingsLimitMode::AutoResume => LimitResumeMode::AutoResume,
+    }
+}
+
+pub fn limit_policy_access(db: &DeskDb, data_dir: &Path) -> LimitPolicyAccess {
+    match effective_sessions_limit_policy(db, data_dir) {
+        EffectiveSessionsLimitPolicy::Active {
+            limit_resume_mode, ..
+        } => LimitPolicyAccess::Mode(to_db_limit_resume_mode(limit_resume_mode)),
+        EffectiveSessionsLimitPolicy::Withheld(_) => LimitPolicyAccess::Unavailable,
+    }
+}
+
+pub fn transient_auto_retry_enabled(db: &DeskDb, data_dir: &Path) -> bool {
+    effective_sessions_limit_policy(db, data_dir).transient_auto_retry_enabled()
+}
+
+pub fn limit_session_views(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<LimitSessionViews, DbError> {
+    db.limit_session_views(
         session_id,
-        auto_retry_setting(data_dir).unwrap_or(true),
+        limit_policy_access(db, data_dir),
         crate::session_runner::next_turn_account,
     )
 }
 
-pub fn auto_retry_setting(data_dir: &Path) -> Result<bool, DbError> {
-    try_read_settings_json(data_dir).map(|settings| read_sessions_settings(&settings).auto_retry)
+pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Result<Value, DbError> {
+    db.limit_resume_view_for_policy(
+        session_id,
+        limit_policy_access(db, data_dir),
+        crate::session_runner::next_turn_account,
+    )
 }
 
 pub trait AfAttachNotifier: Send + Sync {

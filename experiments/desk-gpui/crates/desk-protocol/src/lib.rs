@@ -56,6 +56,7 @@ pub mod parity;
 pub mod personal_assist;
 pub mod personal_connections;
 pub mod pm_work_tasks;
+pub mod policy;
 pub mod provider_accounts;
 pub mod provider_cli_update;
 pub mod pty;
@@ -378,6 +379,10 @@ pub use pm_work_tasks::{
     WorkTaskSendContent, WorkTaskStatus, WorkTaskTodo, WorkTaskWaitTarget, WorkTasksRealtimeEvent,
     is_pm_work_tasks_available,
 };
+pub use policy::{
+    PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
+    PolicyAutonomySource, PolicyEvaluateRequest, PolicyEvaluateResponse, PolicySurface,
+};
 pub use provider_accounts::{
     AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,
     AccountQuotaSnapshot, AccountUsageMeta, AccountVerificationState, AutoFailoverScopes,
@@ -477,7 +482,8 @@ pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
     SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
-    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
+    WorktreeCleanupStatus,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{
@@ -488,9 +494,9 @@ pub use settings_ext::{
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
     ImageArtifactRef, ImageEngineInfo, ImageEnginesResponse, ImageGenerationOverride,
     ImageGenerationSettings, ImageTestError, ImageTestResponse, ImageUsageSummary,
-    InstalledVersionInfo, KillSwitchResponse, LocalDictationSettings, LocalVoiceModel,
-    MAX_RESPONSE_STYLE_CUSTOM_CHARS, MobileSettings, ModelPickerSettings, NetworkPutRequest,
-    NetworkSettingsResponse, NotificationCategories, NotificationSettings,
+    InstalledVersionInfo, KillSwitchResponse, LimitResumeMode, LocalDictationSettings,
+    LocalVoiceModel, MAX_RESPONSE_STYLE_CUSTOM_CHARS, MobileSettings, ModelPickerSettings,
+    NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, NotificationSettings,
     PROACTIVE_SWITCH_PRESET_PCTS, ProjectPatchResult, ProjectSettingsPatch,
     ProviderAccountFailoverPolicy, ProvidersSettings, PutSecretResponse, QuietHoursWindow,
     RESPONSE_STYLE_PRESETS, ReadAloudSettings, RefreshProviderModelsResponse,
@@ -559,14 +565,18 @@ pub use types::{
     DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo, HealthResponse,
     HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
-    HostStatusResponse, IngressKind, LimitResume, LimitResumeState, LiveStreamSupport,
-    ModelRefreshDto, PROJECTS_MODES_CAPABILITY_ID, Project, ProviderCapabilitiesDto,
-    ProviderDescriptorDto, ProviderInfo, ProviderRegistry, RawEventEnvelope, RestoreFilesRequest,
-    RestoreFilesResponse, ResyncReason, RunnerConnectionStatus, RunnerRecord, RunnerState,
-    ServerErrorInfo, ServiceTierOption, Session, SessionScope, SessionStatus, SlashCommand,
-    SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
-    WsClientMessage, WsServerMessage, filter_af_efforts, is_capability_available,
-    is_projects_modes_available, resolve_capability_state,
+    HostStatusResponse, IngressKind, LimitNotification, LimitNotificationState, LimitResume,
+    LimitResumeChangeMode, LimitResumeMutationErrorKind, LimitResumeMutationResponse,
+    LimitResumeState, LiveStreamSupport, ModelRefreshDto, PROJECTS_MODES_CAPABILITY_ID, Project,
+    ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
+    RawEventEnvelope, RestoreFilesRequest, RestoreFilesResponse, ResyncReason,
+    RunnerConnectionStatus, RunnerRecord, RunnerState, SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID,
+    SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID, ServerErrorInfo, ServiceTierOption, Session,
+    SessionScope, SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
+    StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
+    filter_af_efforts, is_capability_available, is_limit_resume_split_available,
+    is_projects_modes_available, is_sessions_limit_reset_notify_available,
+    is_sessions_limit_resume_policy_available, resolve_capability_state,
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, QuotaOrigin, QuotaScope,

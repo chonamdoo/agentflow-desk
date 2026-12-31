@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::types::Session;
+use crate::types::{ArchivedSession, Session};
 
 /// Source of bytes for an image attachment on a session message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +365,13 @@ pub struct WorktreeCleanupOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveSessionResponse {
     pub session: Session,
+    pub worktree: WorktreeCleanupOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnarchiveSessionResponse {
+    pub session: ArchivedSession,
     pub worktree: WorktreeCleanupOutcome,
 }
 

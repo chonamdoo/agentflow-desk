@@ -1,7 +1,8 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useSyncExternalStore } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -12,6 +13,12 @@ import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-p
 import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+  isArchiveServerIdentityCertain,
+  isWorktreeSaveAborted,
+} from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
@@ -22,6 +29,8 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { AgentEnvironmentSettings } from "./agent-environment";
@@ -29,6 +38,7 @@ import { CompactionSettings } from "./compaction-settings";
 import { CustomModelSettings } from "./custom-models";
 import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
+import { LimitResumeSettings } from "./limit-resume-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
 import { ProviderDiagnosticsSection } from "./provider-diagnostics";
@@ -82,13 +92,123 @@ function StopAllSettingRow() {
   );
 }
 
+type SaveWorktreeDays = ReturnType<typeof useSettings>["updateAsync"];
+
+function createWorktreeDaysStore() {
+  type Save = {
+    scope: ArchiveConnectionGuard;
+    days: number;
+    update: SaveWorktreeDays;
+    inFlight: boolean;
+  };
+  let pending: Save | null = null;
+  const listeners = new Set<() => void>();
+  let detach: (() => void) | undefined;
+  function changed() {
+    for (const listener of listeners) listener();
+  }
+  function clear() {
+    pending = null;
+    detach?.();
+    detach = undefined;
+    changed();
+  }
+  async function flush() {
+    const save = pending;
+    if (!save) return;
+    if (isWorktreeSaveAborted(save.scope)) return clear();
+    if (
+      save.inFlight ||
+      !isArchiveServerIdentityCertain(save.scope) ||
+      useConnectionStore.getState().disconnected
+    )
+      return;
+    save.inFlight = true;
+    const afterDays = save.days;
+    try {
+      await save.update({ worktrees: { afterDays } });
+    } catch {
+      if (pending === save) clear();
+      return;
+    } finally {
+      save.inFlight = false;
+    }
+    if (pending !== save) return;
+    if (afterDays === save.days) return clear();
+    await flush();
+  }
+  return {
+    read: () => pending?.days ?? null,
+    subscribe(onChange: () => void) {
+      listeners.add(onChange);
+      return () => {
+        listeners.delete(onChange);
+      };
+    },
+    save(days: number, update: SaveWorktreeDays) {
+      if (pending && !isWorktreeSaveAborted(pending.scope)) {
+        pending.days = days;
+      } else {
+        pending = { scope: captureArchiveConnectionGuard(), days, update, inFlight: false };
+      }
+      if (!detach) {
+        const offConnection = useConnectionStore.subscribe(flush);
+        const offEpoch = useComposerDraftAuthEpoch.subscribe(flush);
+        detach = () => {
+          offConnection();
+          offEpoch();
+        };
+      }
+      changed();
+      return flush();
+    },
+  };
+}
+
+const daysByClient = new WeakMap<QueryClient, ReturnType<typeof createWorktreeDaysStore>>();
+
+function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
+  const client = useQueryClient();
+  let store = daysByClient.get(client);
+  if (!store) {
+    store = createWorktreeDaysStore();
+    daysByClient.set(client, store);
+  }
+  const draft = useSyncExternalStore(store.subscribe, store.read, store.read);
+  return [draft ?? saved, (days: number) => store.save(days, update)] as const;
+}
+
+function followupHelpKey(
+  showFollowups: boolean,
+  jobEnabled: boolean,
+  utilityProvider: string,
+  providers: readonly { id: string; capabilities: { oneShot?: boolean } }[],
+) {
+  if (!showFollowups && !jobEnabled) return "settings.general.followupsOffBothHelp" as const;
+  if (!showFollowups) return "settings.general.followupsOffShowHelp" as const;
+  if (!jobEnabled) return "settings.general.followupsOffJobHelp" as const;
+  if (utilityProvider === "auto") return "settings.general.followupsAutoHelp" as const;
+  const selected = providers.find((p) => p.id === utilityProvider);
+  return selected?.capabilities.oneShot === true
+    ? ("settings.general.followupsReadyHelp" as const)
+    : ("settings.general.followupsUnsupportedHelp" as const);
+}
+
 export function GeneralSettings() {
-  const { settings, update } = useSettings();
+  const { settings, update, updateAsync } = useSettings();
+  const [days, changeDays] = useWorktreeDays(settings.worktrees.afterDays, updateAsync);
   const afState = useSnapshotData((s) => s.af, undefined);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const providers = useEnabledProviders();
   const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
   const showUtilityModel = isCapabilityAvailable(capabilities, "settings.utility_model");
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const followupStatusKey = followupHelpKey(
+    settings.followups.enabled,
+    settings.utilityModel.jobs.followups,
+    settings.utilityModel.provider,
+    providers,
+  );
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
   const { lang, t } = useI18n();
@@ -131,25 +251,25 @@ export function GeneralSettings() {
         <SettingRow
           label={t("settings.general.followupsShow")}
           help={
-            utilityAuto ? (
-              <span
-                data-testid="settings-followups-auto-help"
-                className="flex flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)]"
-              >
-                <span>{t("settings.general.followupsAutoHelp")}</span>
-                {showUtilityModel && (
-                  <Link
-                    to="/settings/$section"
-                    params={{ section: "utility" }}
-                    replace
-                    data-testid="settings-followups-utility-link"
-                    className="inline-flex items-center font-medium text-foreground underline underline-offset-2 hover:text-fg2 pointer-coarse:min-h-[var(--sz-control-lg)]"
-                  >
-                    {t("settings.general.followupsAutoLink")}
-                  </Link>
-                )}
-              </span>
-            ) : undefined
+            <span
+              data-testid={
+                utilityAuto ? "settings-followups-auto-help" : "settings-followups-state-help"
+              }
+              className="flex flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)]"
+            >
+              <span>{t(followupStatusKey)}</span>
+              {showUtilityModel && (
+                <Link
+                  to="/settings/$section"
+                  params={{ section: "utility" }}
+                  replace
+                  data-testid="settings-followups-utility-link"
+                  className="inline-flex items-center font-medium text-foreground underline underline-offset-2 hover:text-fg2 pointer-coarse:min-h-[var(--sz-control-lg)]"
+                >
+                  {t("settings.general.followupsAutoLink")}
+                </Link>
+              )}
+            </span>
           }
         >
           <Switch
@@ -185,15 +305,7 @@ export function GeneralSettings() {
             </SettingRow>
           </div>
         )}
-        <SettingRow
-          label={t("settings.general.autoRetry")}
-          help={t("settings.general.autoRetryHelp")}
-        >
-          <Switch
-            checked={settings.sessions.autoRetry}
-            onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
-          />
-        </SettingRow>
+        <LimitResumeSettings />
         <CompactionSettings />
       </SettingsSection>
       <SkillAutoLoadSetting />
@@ -215,15 +327,17 @@ export function GeneralSettings() {
         <StopAllSettingRow />
         <UpdateModeSummaryRow />
       </SettingsSection>
-      <SettingsSection
-        title={t("settings.general.worktreesTitle")}
-        description={t("settings.general.worktreesDesc")}
-      >
+      <SettingsSection title={t("settings.general.worktreesTitle")}>
+        <SettingRow
+          label={t("settings.general.worktreesImmediateTitle")}
+          help={t("settings.general.worktreesImmediateHelp")}
+        />
         <SettingRow
           label={t("settings.general.worktreesCleanup")}
           help={t("settings.general.worktreesCleanupHelp")}
         >
           <Switch
+            aria-label={t("settings.general.worktreesCleanup")}
             checked={settings.worktrees.cleanup}
             onCheckedChange={(v) => update({ worktrees: { cleanup: v } })}
           />
@@ -232,18 +346,40 @@ export function GeneralSettings() {
           label={t("settings.general.inactiveFor")}
           help={t("settings.general.inactiveForHelp")}
         >
-          <div className="flex items-baseline gap-[var(--s2u)] text-xs text-muted-foreground">
+          <div className="flex items-center gap-[var(--s1_5u)] text-xs text-muted-foreground">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label={t("settings.general.daysDecrease")}
+              title={t("settings.general.daysDecrease")}
+              disabled={!settings.worktrees.cleanup || days <= 1}
+              onClick={() => void changeDays(Math.max(1, days - 1))}
+            >
+              −
+            </Button>
             <NumberField
               min={1}
               max={365}
               aria-label={t("settings.general.daysBeforeCleanup")}
               disabled={!settings.worktrees.cleanup}
-              value={settings.worktrees.afterDays}
-              onChange={(afterDays) => update({ worktrees: { afterDays } })}
+              value={days}
+              onChange={changeDays}
               wrapperClassName="w-20"
               className="h-8 text-xs"
             />
-            {t("settings.general.days")}
+            <span>{t("settings.general.days")}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label={t("settings.general.daysIncrease")}
+              title={t("settings.general.daysIncrease")}
+              disabled={!settings.worktrees.cleanup || days >= 365}
+              onClick={() => void changeDays(Math.min(365, days + 1))}
+            >
+              +
+            </Button>
           </div>
         </SettingRow>
       </SettingsSection>
@@ -486,6 +622,12 @@ export function UtilitySettings() {
     ],
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const followupStatusKey = followupHelpKey(
+    settings.followups.enabled,
+    settings.utilityModel.jobs.followups,
+    settings.utilityModel.provider,
+    providers,
+  );
   const capable = providers.filter((p) => p.capabilities.oneShot === true);
   const hasConnectedNonOneShot = providers.length > 0 && capable.length === 0;
   const incapable = providers.find(
@@ -554,7 +696,22 @@ export function UtilitySettings() {
           </div>
         </SettingRow>
         {jobs.map(([key, label, help]) => (
-          <SettingRow key={key} label={label} help={help}>
+          <SettingRow
+            key={key}
+            label={label}
+            help={
+              key === "followups" ? (
+                <span className="flex flex-col gap-[var(--s1u)]">
+                  <span>{help}</span>
+                  <span data-testid="settings-utility-followups-status">
+                    {t(followupStatusKey)}
+                  </span>
+                </span>
+              ) : (
+                help
+              )
+            }
+          >
             <Switch
               aria-label={label}
               checked={settings.utilityModel.jobs[key]}

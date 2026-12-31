@@ -3,10 +3,64 @@ import type { CodeDenClient } from "@/lib/api";
 import { tts } from "./engines";
 import { SpeechQueue } from "./speech-queue";
 
+export type ReadAloudErrorCode =
+  | "unsupported"
+  | "summary_failed"
+  | "synthesis_failed"
+  | "playback_failed";
+
+export class ReadAloudError extends Error {
+  constructor(
+    readonly code: ReadAloudErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ReadAloudError";
+  }
+}
+
+export function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function createAbortError(): Error {
+  const err = new Error("Read-aloud aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(createAbortError());
+        else resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) reject(createAbortError());
+        else reject(error);
+      },
+    );
+  });
+}
+
 let current: HTMLAudioElement | null = null;
 let currentUrl: string | null = null;
-/** Resolves the promise of the `speak` call that owns the audio right now. */
-let finish: (() => void) | null = null;
+let activeToken = 0;
+let active: { token: number; resolve: () => void; reject: (error: unknown) => void } | null = null;
 
 function stopAudio(): void {
   current?.pause();
@@ -15,69 +69,157 @@ function stopAudio(): void {
   currentUrl = null;
 }
 
-function settle(): void {
-  const done = finish;
-  finish = null;
-  done?.();
+function settleActive(token?: number): void {
+  if (!active) return;
+  if (token !== undefined && active.token !== token) return;
+  const done = active;
+  active = null;
+  done.resolve();
 }
 
-/** Stop whatever is being read aloud right now (the queue moves on to its next item). */
+function failActive(token: number, error: unknown): void {
+  if (!active || active.token !== token) return;
+  const done = active;
+  active = null;
+  done.reject(error);
+}
+
 export function cancelSpeech(): void {
+  activeToken += 1;
   stopAudio();
   tts.cancel();
-  settle();
+  settleActive();
 }
 
-/**
- * The global read-aloud queue (§11.3): finished turns from every session play one after
- * another instead of cutting each other off.
- */
-export const speechQueue = new SpeechQueue({ stopAudio: cancelSpeech });
+export const speechQueue = new SpeechQueue({
+  stopAudio: () => {
+    if (active || current) cancelSpeech();
+  },
+});
 
-/**
- * Speak `text` now with the read-aloud engine from Settings (§11.3): the browser's
- * `speechSynthesis` by default, or ElevenLabs through the server's `/api/tts` proxy (the key
- * never reaches the browser). Replaces anything playing; resolves when playback ends or is
- * stopped. Finished turns go through `speechQueue` rather than calling this directly.
- * `voice` overrides the configured voice.
- */
 export async function speak(
-  client: CodeDenClient,
+  client: { voice: Pick<CodeDenClient["voice"], "tts"> },
   settings: Settings,
   text: string,
-  opts: { voice?: string | null } = {},
+  opts: {
+    voice?: string | null;
+    signal?: AbortSignal;
+    onStart?: () => void;
+    canStart?: () => boolean;
+  } = {},
 ): Promise<void> {
+  if (opts.signal?.aborted) return;
   const ra = settings.voice.readAloud;
   const voice = opts.voice === undefined ? ra.voice : opts.voice;
   cancelSpeech();
-  const done = new Promise<void>((resolve) => {
-    finish = resolve;
+  const token = ++activeToken;
+  const onAbort = () => {
+    if (activeToken === token) {
+      activeToken += 1;
+      stopAudio();
+      tts.cancel();
+      settleActive(token);
+    }
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const done = new Promise<void>((resolve, reject) => {
+    active = { token, resolve, reject };
   });
-  const mine = finish;
-  const end = () => {
-    if (finish === mine) settle();
-  };
-  if (ra.engine !== "elevenlabs") {
-    tts.speak(text, { voice, onEnd: end });
-    return done;
-  }
-  const audio = await client.voice.tts({ text: text.slice(0, 5_000), voiceId: voice ?? undefined });
-  // Stopped (or replaced) while the audio was being fetched.
-  if (finish !== mine) return;
-  const url = URL.createObjectURL(audio);
-  const el = new Audio(url);
-  current = el;
-  currentUrl = url;
-  el.onended = el.onerror = () => {
-    if (current === el) stopAudio();
-    end();
-  };
+  void done.catch(() => undefined);
+
   try {
-    await el.play();
-  } catch (error) {
-    if (current === el) stopAudio();
-    end();
-    throw error;
+    if (ra.engine !== "elevenlabs") {
+      if (opts.canStart && !opts.canStart()) {
+        settleActive(token);
+        return;
+      }
+      if (!tts.supported) {
+        const err = new ReadAloudError("unsupported", "Browser speech synthesis is unavailable.");
+        failActive(token, err);
+        return await done;
+      }
+      opts.onStart?.();
+      tts.speak(text, {
+        voice,
+        onEnd: () => settleActive(token),
+        onError: (reason) => {
+          const code: ReadAloudErrorCode =
+            reason === "unsupported" || reason === "voice-unavailable"
+              ? "unsupported"
+              : "playback_failed";
+          failActive(token, new ReadAloudError(code, reason));
+        },
+      });
+      return await done;
+    }
+
+    let audio: Blob;
+    try {
+      audio = await raceAbort(
+        client.voice.tts({ text: text.slice(0, 5_000), voiceId: voice ?? undefined }, opts.signal),
+        opts.signal,
+      );
+    } catch (error) {
+      if (isAbortLikeError(error, opts.signal) || activeToken !== token) {
+        settleActive(token);
+        return;
+      }
+      const err = new ReadAloudError(
+        "synthesis_failed",
+        error instanceof Error ? error.message : String(error),
+      );
+      failActive(token, err);
+      return await done;
+    }
+
+    if (opts.signal?.aborted || activeToken !== token || (opts.canStart && !opts.canStart())) {
+      settleActive(token);
+      return;
+    }
+
+    const url = URL.createObjectURL(audio);
+    const el = new Audio(url);
+    current = el;
+    currentUrl = url;
+    el.onended = () => {
+      if (current === el) stopAudio();
+      settleActive(token);
+    };
+    el.onerror = () => {
+      if (current === el) stopAudio();
+      failActive(token, new ReadAloudError("playback_failed", "Audio playback failed."));
+    };
+    opts.onStart?.();
+    if (opts.signal?.aborted || activeToken !== token || (opts.canStart && !opts.canStart())) {
+      if (current === el) stopAudio();
+      settleActive(token);
+      return;
+    }
+    try {
+      await raceAbort(el.play(), opts.signal);
+    } catch (error) {
+      if (current === el) stopAudio();
+      if (isAbortLikeError(error, opts.signal) || activeToken !== token) {
+        el.pause();
+        settleActive(token);
+        return;
+      }
+      const err = new ReadAloudError(
+        "playback_failed",
+        error instanceof Error ? error.message : String(error),
+      );
+      failActive(token, err);
+      return await done;
+    }
+    if (opts.signal?.aborted || activeToken !== token) {
+      el.pause();
+      if (current === el) stopAudio();
+      settleActive(token);
+      return;
+    }
+    return await done;
+  } finally {
+    opts.signal?.removeEventListener("abort", onAbort);
   }
-  return done;
 }

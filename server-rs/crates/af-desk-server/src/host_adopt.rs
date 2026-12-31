@@ -3641,9 +3641,10 @@ mod tests {
 
     use super::{
         AdoptGlobalHold, AdoptRestoredHostOptions, HostAdoptErrorCode, LiveCredentialSnapshot,
-        PROVIDER_ACCOUNT_KEY_GENERATIONS_DDL, SqliteRestoreSanitizationReport,
-        StagedCredentialExpectations, adopt_restored_host, list_sqlite_tables,
-        sanitize_restored_credentials, verify_staged_credentials_read_only,
+        OfflineBackupRestoreOptions, PROVIDER_ACCOUNT_KEY_GENERATIONS_DDL,
+        SqliteRestoreSanitizationReport, StagedCredentialExpectations, adopt_restored_host,
+        list_sqlite_tables, restore_backup_offline, sanitize_restored_credentials,
+        verify_staged_credentials_read_only,
     };
 
     fn migrations_dir() -> PathBuf {
@@ -4186,5 +4187,168 @@ mod tests {
             )
             .expect("query identity");
         assert_eq!(row, (None, None, None, None, None));
+    }
+
+    fn copy_pre_limit_notifications_migrations(dest: &std::path::Path) {
+        for entry in fs::read_dir(migrations_dir()).expect("read migrations dir") {
+            let entry = entry.expect("migration entry");
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "meta" || name >= "20261231090000_session_limit_notifications" {
+                continue;
+            }
+            let sql_path = path.join("migration.sql");
+            if !sql_path.is_file() {
+                continue;
+            }
+            let target_dir = dest.join(name);
+            fs::create_dir_all(&target_dir).expect("mkdir migration");
+            fs::copy(&sql_path, target_dir.join("migration.sql")).expect("copy migration sql");
+        }
+    }
+
+    #[test]
+    fn restore_and_adopt_preserve_pre_upgrade_install_origin_without_guessing_lost_marker() {
+        let root = temp_home("limit-origin-restore-adopt");
+        let pre_mig = root.join("pre-migrations");
+        copy_pre_limit_notifications_migrations(&pre_mig);
+
+        let backup_path = root.join("pre-upgrade-backup.db");
+        {
+            let pre_db = DeskDb::open(&backup_path, Some(&pre_mig)).expect("seed pre-upgrade db");
+            pre_db.close().expect("close pre-upgrade db");
+        }
+        Connection::open(&backup_path)
+            .expect("open backup for delete mode")
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("switch backup journal mode");
+
+        let restore_home = root.join("restore-home");
+        fs::create_dir_all(&restore_home).expect("mkdir restore home");
+        let mut restore_opts =
+            OfflineBackupRestoreOptions::new(restore_home.clone(), backup_path.clone());
+        restore_opts.migrations_dir = Some(migrations_dir());
+        let restored = restore_backup_offline(restore_opts).expect("offline restore succeeds");
+        assert!(restored.ok);
+
+        let restored_db = DeskDb::open(&restore_home.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open restored db");
+        assert_eq!(
+            restored_db
+                .read_limit_resume_install_origin()
+                .expect("restored origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        let restored_policy = restored_db.resolve_effective_sessions_limit_policy(&restore_home);
+        assert!(restored_policy.allows_auto_resume());
+        let patched = restored_db
+            .patch_settings_json_for_server_with_reply_style(
+                &restore_home,
+                &json!({ "theme": "dark" }),
+                af_desk_db::settings::SettingsWriter::LocalOwner,
+                false,
+            )
+            .expect("settings save must not fail with install_origin_unknown");
+        assert_eq!(patched["sessions"]["limitResumeMode"], json!("auto_resume"));
+        restored_db.close().expect("close restored db");
+        drop(restored_db);
+
+        let adopt_home = root.join("adopt-home");
+        fs::create_dir_all(&adopt_home).expect("mkdir adopt home");
+        fs::copy(&backup_path, adopt_home.join("agentflow.db")).expect("copy pre-upgrade db");
+        let hold = Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        });
+        let mut adopt_opts = AdoptRestoredHostOptions::new(adopt_home.clone(), hold.clone());
+        adopt_opts.migrations_dir = Some(migrations_dir());
+        let adopted = adopt_restored_host(adopt_opts).expect("adopt pre-upgrade db succeeds");
+        assert!(adopted.ok);
+
+        let adopted_db = DeskDb::open(&adopt_home.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open adopted db");
+        assert_eq!(
+            adopted_db
+                .read_limit_resume_install_origin()
+                .expect("adopted origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        let adopted_policy = adopted_db.resolve_effective_sessions_limit_policy(&adopt_home);
+        assert!(adopted_policy.allows_auto_resume());
+        adopted_db.close().expect("close adopted db");
+        drop(adopted_db);
+
+        let lost_backup_path = root.join("migrated-lost-marker-backup.db");
+        {
+            let db = DeskDb::open(&lost_backup_path, Some(&migrations_dir()))
+                .expect("seed migrated backup");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+                )?;
+                Ok(())
+            })
+            .expect("delete origin marker");
+            db.close().expect("close migrated backup");
+        }
+        Connection::open(&lost_backup_path)
+            .expect("open lost backup for delete mode")
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("switch lost backup journal mode");
+
+        let lost_restore_home = root.join("lost-restore-home");
+        fs::create_dir_all(&lost_restore_home).expect("mkdir lost restore home");
+        let mut lost_restore_opts =
+            OfflineBackupRestoreOptions::new(lost_restore_home.clone(), lost_backup_path.clone());
+        lost_restore_opts.migrations_dir = Some(migrations_dir());
+        restore_backup_offline(lost_restore_opts).expect("restore lost-marker backup");
+        let lost_restored_db = DeskDb::open(
+            &lost_restore_home.join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open lost restored db");
+        assert_eq!(
+            lost_restored_db
+                .read_limit_resume_install_origin()
+                .expect("lost restored origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+        );
+        let lost_restored_policy =
+            lost_restored_db.resolve_effective_sessions_limit_policy(&lost_restore_home);
+        assert!(!lost_restored_policy.allows_auto_resume());
+        lost_restored_db.close().expect("close lost restored db");
+        drop(lost_restored_db);
+
+        let lost_adopt_home = root.join("lost-adopt-home");
+        fs::create_dir_all(&lost_adopt_home).expect("mkdir lost adopt home");
+        fs::copy(&lost_backup_path, lost_adopt_home.join("agentflow.db"))
+            .expect("copy lost-marker db");
+        let mut lost_adopt_opts = AdoptRestoredHostOptions::new(lost_adopt_home.clone(), hold);
+        lost_adopt_opts.migrations_dir = Some(migrations_dir());
+        adopt_restored_host(lost_adopt_opts).expect("adopt lost-marker db");
+        let lost_adopted_db = DeskDb::open(
+            &lost_adopt_home.join("agentflow.db"),
+            Some(&migrations_dir()),
+        )
+        .expect("open lost adopted db");
+        assert_eq!(
+            lost_adopted_db
+                .read_limit_resume_install_origin()
+                .expect("lost adopted origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+        );
+        let lost_adopted_policy =
+            lost_adopted_db.resolve_effective_sessions_limit_policy(&lost_adopt_home);
+        assert!(!lost_adopted_policy.allows_auto_resume());
+        lost_adopted_db.close().expect("close lost adopted db");
+        drop(lost_adopted_db);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

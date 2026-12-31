@@ -117,6 +117,8 @@ define_capability_ids!(
     ProvidersMultiAccountLogin => "providers.multi_account_login",
     SkillsSync => "skills.sync",
     SessionsPmWorkTasks => "sessions.pm_work_tasks",
+    SessionsLimitResumePolicy => "sessions.limit_resume_policy",
+    SessionsLimitResetNotify => "sessions.limit_reset_notify",
     SessionsCompletionChecks => "sessions.completion_checks",
     SessionsInlineReports => "sessions.inline_reports",
     SessionsResults => "sessions.results",
@@ -129,6 +131,7 @@ define_capability_ids!(
     LiveChrome => "live.chrome",
     LiveRemoteControl => "live.remote_control",
     RemoteEncrypted => "remote.encrypted",
+    NotificationsTurnCompletedCategory => "notifications.turn_completed_category",
 );
 
 impl CapabilityId {

@@ -128,8 +128,8 @@ interface UpdateNoticeState {
   clearDeferral: () => void;
   deferItem: (itemKey: string, version: string) => void;
   clearItemDeferral: (itemKey: string) => void;
-  recordSuccess: (entry: WebUpdateLastSuccess) => void;
-  recordFailure: (message: string, atCheckedAt: string | null) => void;
+  recordSuccess: (entry: WebUpdateLastSuccess, expectedHostKey?: string) => void;
+  recordFailure: (message: string, atCheckedAt: string | null, expectedHostKey?: string) => void;
   clearFailure: () => void;
   registerSidebarNoticeOwner: () => () => void;
 }
@@ -208,15 +208,26 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
         deferredByItem: next,
       };
     }),
-  recordSuccess: (entry) =>
-    set({
-      lastSuccess: {
-        ...entry,
-        latest: entry.latest && isStrictSemver(entry.latest) ? entry.latest : null,
-      },
-      checkFailure: null,
+  recordSuccess: (entry, expectedHostKey) =>
+    set((s) => {
+      if (expectedHostKey !== undefined && s.activeHostKey !== expectedHostKey) {
+        return s;
+      }
+      return {
+        lastSuccess: {
+          ...entry,
+          latest: entry.latest && isStrictSemver(entry.latest) ? entry.latest : null,
+        },
+        checkFailure: null,
+      };
     }),
-  recordFailure: (message, atCheckedAt) => set({ checkFailure: { message, atCheckedAt } }),
+  recordFailure: (message, atCheckedAt, expectedHostKey) =>
+    set((s) => {
+      if (expectedHostKey !== undefined && s.activeHostKey !== expectedHostKey) {
+        return s;
+      }
+      return { checkFailure: { message, atCheckedAt } };
+    }),
   clearFailure: () => set({ checkFailure: null }),
   registerSidebarNoticeOwner: () => {
     set((s) => ({ sidebarNoticeOwners: s.sidebarNoticeOwners + 1 }));

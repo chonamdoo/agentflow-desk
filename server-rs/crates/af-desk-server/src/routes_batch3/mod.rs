@@ -15,6 +15,7 @@ pub mod channels_ops;
 pub mod connections_capabilities;
 pub mod connectors_runtime;
 pub mod derived_sessions;
+pub mod limit_resume_routes;
 pub mod live_surface;
 mod messenger_rejection;
 pub mod mobile_crypto;
