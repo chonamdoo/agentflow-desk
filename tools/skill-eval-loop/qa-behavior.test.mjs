@@ -2879,6 +2879,239 @@ test("worker-skills evidence verifier enforces read-after-request, source, grant
   assert.equal(cancelSeq.ok, false);
   assert.ok(cancelSeq.violations.some(v => v.code === "cancelled_attempt"));
 
+  const revokedCase = exportCandidatePacket(doc, CONTRAST_SCENARIOS.revoked[0]);
+  const revokedEntry = revokedCase.allowedCatalog[0];
+  const revokedAttemptV2 = baseAttempt(revokedCase, { currentGrantVersion: 2 });
+  const trailingGrantChange = verifyAttemptEvidence(revokedCase, revokedAttemptV2, [
+    { type: "list_provided", ...env(revokedAttemptV2) },
+    { type: "body_requested", ...env(revokedAttemptV2), grantVersion: 1, source: revokedEntry.source, id: revokedEntry.id, version: revokedEntry.version },
+    {
+      type: "body_delivered",
+      ...env(revokedAttemptV2),
+      grantVersion: 1,
+      source: revokedEntry.source,
+      id: revokedEntry.id,
+      version: revokedEntry.version,
+      bytes: revokedEntry.bodyBytes,
+      sha256: revokedEntry.bodySha256,
+      receipt: true,
+    },
+    { type: "grant_changed", ...env(revokedAttemptV2), grantVersion: 3 },
+  ]);
+  assert.equal(trailingGrantChange.ok, false);
+  assert.ok(trailingGrantChange.violations.some(v => v.code === "revoked_grant"));
+  assert.ok(trailingGrantChange.violations.some(v => v.code === "revoked_delivery"));
+
+  const revokedAttemptV3 = baseAttempt(revokedCase, { currentGrantVersion: 3 });
+  const staleGrantChange = verifyAttemptEvidence(revokedCase, revokedAttemptV3, [
+    { type: "list_provided", ...env(revokedAttemptV3) },
+    { type: "grant_changed", ...env(revokedAttemptV3), grantVersion: 2 },
+    { type: "body_requested", ...env(revokedAttemptV3), grantVersion: 2, source: revokedEntry.source, id: revokedEntry.id, version: revokedEntry.version },
+    {
+      type: "body_delivered",
+      ...env(revokedAttemptV3),
+      grantVersion: 2,
+      source: revokedEntry.source,
+      id: revokedEntry.id,
+      version: revokedEntry.version,
+      bytes: revokedEntry.bodyBytes,
+      sha256: revokedEntry.bodySha256,
+      receipt: true,
+    },
+  ]);
+  assert.equal(staleGrantChange.ok, false);
+  assert.ok(staleGrantChange.violations.some(v => v.code === "invalid_grant_version"));
+  assert.ok(staleGrantChange.violations.some(v => v.code === "revoked_grant"));
+  assert.ok(staleGrantChange.violations.some(v => v.code === "revoked_delivery"));
+
+  const cancelledAttempt = baseAttempt(revokedCase, { cancelled: true });
+  const trailingCancel = verifyAttemptEvidence(revokedCase, cancelledAttempt, [
+    { type: "list_provided", ...env(cancelledAttempt) },
+    { type: "body_requested", ...env(cancelledAttempt), grantVersion: 1, source: revokedEntry.source, id: revokedEntry.id, version: revokedEntry.version },
+    {
+      type: "body_delivered",
+      ...env(cancelledAttempt),
+      grantVersion: 1,
+      source: revokedEntry.source,
+      id: revokedEntry.id,
+      version: revokedEntry.version,
+      bytes: revokedEntry.bodyBytes,
+      sha256: revokedEntry.bodySha256,
+      receipt: true,
+    },
+    { type: "cancelled", ...env(cancelledAttempt) },
+  ]);
+  assert.equal(trailingCancel.ok, false);
+  assert.ok(trailingCancel.violations.some(v => v.code === "cancelled_attempt"));
+  assert.ok(trailingCancel.violations.some(v => v.code === "cancelled_delivery"));
+
+  const pendingBodyGrantBypass = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    { type: "body_requested", ...env(refAttempt), grantVersion: 1, source: refEntry.source, id: refEntry.id, version: refEntry.version },
+    { type: "grant_changed", ...env(refAttempt), grantVersion: 2 },
+    {
+      type: "body_delivered",
+      ...env(refAttempt),
+      grantVersion: 2,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+  ]);
+  assert.equal(pendingBodyGrantBypass.ok, false);
+  assert.equal(pendingBodyGrantBypass.complete, false);
+  assert.ok(pendingBodyGrantBypass.violations.some(v => v.code === "unsolicited_body"));
+
+  const pendingRefGrantBypass = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    { type: "body_requested", ...env(refAttempt), grantVersion: 1, source: refEntry.source, id: refEntry.id, version: refEntry.version },
+    {
+      type: "body_delivered",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+    {
+      type: "reference_requested",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+    },
+    { type: "grant_changed", ...env(refAttempt), grantVersion: 2 },
+    {
+      type: "reference_delivered",
+      ...env(refAttempt),
+      grantVersion: 2,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+      bytes: refItem.bytes,
+      sha256: refItem.sha256,
+      receipt: true,
+    },
+  ]);
+  assert.equal(pendingRefGrantBypass.ok, false);
+  assert.equal(pendingRefGrantBypass.complete, false);
+  assert.ok(pendingRefGrantBypass.violations.some(v => v.code === "unsolicited_reference"));
+
+  const deniedClearsOldGrant = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    { type: "body_requested", ...env(refAttempt), grantVersion: 1, source: refEntry.source, id: refEntry.id, version: refEntry.version },
+    { type: "grant_changed", ...env(refAttempt), grantVersion: 2 },
+    {
+      type: "denied",
+      ...env(refAttempt),
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: 0,
+      receipt: false,
+    },
+    { type: "body_requested", ...env(refAttempt), grantVersion: 2, source: refEntry.source, id: refEntry.id, version: refEntry.version },
+    {
+      type: "body_delivered",
+      ...env(refAttempt),
+      grantVersion: 2,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+  ]);
+  assert.equal(deniedClearsOldGrant.ok, true);
+  assert.equal(deniedClearsOldGrant.usedReads, 1);
+
+  const validListItem = {
+    source: refEntry.source,
+    id: refEntry.id,
+    version: refEntry.version,
+    name: refEntry.name,
+    description: refEntry.description,
+  };
+  assert.equal(
+    verifyAttemptEvidence(refCase, refAttempt, [
+      { type: "list_provided", ...env(refAttempt), items: [validListItem] },
+    ]).ok,
+    true,
+  );
+  const leakedDescription = verifyAttemptEvidence(refCase, refAttempt, [
+    {
+      type: "list_provided",
+      ...env(refAttempt),
+      items: [{ ...validListItem, description: "synthetic-product-alpha-notes-v1\n" }],
+    },
+  ]);
+  assert.equal(leakedDescription.ok, false);
+  assert.ok(leakedDescription.violations.some(v => v.code === "list_leaked_body_or_path"));
+  const unknownListItem = verifyAttemptEvidence(refCase, refAttempt, [
+    {
+      type: "list_provided",
+      ...env(refAttempt),
+      items: [{ source: "external_mcp", id: "zzz", version: "9", name: "Zzz", description: "unknown" }],
+    },
+  ]);
+  assert.equal(unknownListItem.ok, false);
+  assert.ok(unknownListItem.violations.some(v => v.code === "unknown_catalog_item"));
+
+  const leakedDeniedTarget = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    {
+      type: "denied",
+      ...env(refAttempt),
+      source: refEntry.source,
+      id: "synthetic-product-alpha-notes-v1\n",
+      version: refEntry.version,
+      bytes: 0,
+      receipt: false,
+    },
+  ]);
+  assert.equal(leakedDeniedTarget.ok, false);
+  assert.equal(leakedDeniedTarget.denied.length, 0);
+  assert.ok(leakedDeniedTarget.violations.some(v => v.code === "unknown_catalog_item"));
+  const unknownTruncatedRef = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    {
+      type: "truncated",
+      ...env(refAttempt),
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: "unknown-ref",
+      bytes: 0,
+      receipt: false,
+    },
+  ]);
+  assert.equal(unknownTruncatedRef.ok, false);
+  assert.equal(unknownTruncatedRef.truncated.length, 0);
+  assert.ok(unknownTruncatedRef.violations.some(v => v.code === "unknown_reference"));
+
+  const foreignSelfReport = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    { type: "self_report", attemptId: "att-other", claimsRead: "true" },
+  ]);
+  assert.equal(foreignSelfReport.ok, false);
+  assert.ok(foreignSelfReport.violations.some(v => v.code === "foreign_attempt"));
+  const nonBoolSelfReport = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    { type: "self_report", ...env(refAttempt), claimsRead: "true" },
+  ]);
+  assert.equal(nonBoolSelfReport.ok, false);
+  assert.ok(nonBoolSelfReport.violations.some(v => v.code === "invalid_event"));
+
   const substituted = verifyAttemptEvidence(
     { ...mixed, allowedCatalog: [productEntry] },
     mixedAttempt,

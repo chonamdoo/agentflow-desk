@@ -488,16 +488,38 @@ function findCatalogEntry(input, source, id, version) {
   return { entry: null, substitution: otherSource };
 }
 
-function addPendingRequest(map, key) {
-  map.set(key, (map.get(key) ?? 0) + 1);
+function addPendingRequest(map, key, grantVersion) {
+  let byGrant = map.get(key);
+  if (!byGrant) {
+    byGrant = new Map();
+    map.set(key, byGrant);
+  }
+  byGrant.set(grantVersion, (byGrant.get(grantVersion) ?? 0) + 1);
 }
 
-function consumePendingRequest(map, key) {
-  const count = map.get(key) ?? 0;
+function hasPendingRequest(map, key, grantVersion) {
+  return (map.get(key)?.get(grantVersion) ?? 0) > 0;
+}
+
+function consumePendingRequest(map, key, grantVersion) {
+  const byGrant = map.get(key);
+  if (!byGrant) return false;
+  const targetVersion = grantVersion !== undefined ? grantVersion : byGrant.keys().next().value;
+  if (targetVersion === undefined) return false;
+  const count = byGrant.get(targetVersion) ?? 0;
   if (count <= 0) return false;
-  if (count === 1) map.delete(key);
-  else map.set(key, count - 1);
+  if (count === 1) byGrant.delete(targetVersion);
+  else byGrant.set(targetVersion, count - 1);
+  if (byGrant.size === 0) map.delete(key);
   return true;
+}
+
+function countPendingRequests(map) {
+  let total = 0;
+  for (const byGrant of map.values()) {
+    for (const count of byGrant.values()) total += count;
+  }
+  return total;
 }
 
 function hasNestedLeakKey(value) {
@@ -525,7 +547,7 @@ function pushKeyViolations(violations, index, event, allowedKeys, leakCode) {
   return leaked || unexpected;
 }
 
-function pushListItemViolations(violations, index, items) {
+function pushListItemViolations(violations, index, items, input) {
   if (!Array.isArray(items)) {
     violations.push({ code: "invalid_event", index });
     return true;
@@ -533,6 +555,8 @@ function pushListItemViolations(violations, index, items) {
   let leaked = false;
   let unexpected = false;
   let invalid = false;
+  let unknown = false;
+  let substituted = false;
   for (const entry of items) {
     if (!isObj(entry)) {
       invalid = true;
@@ -546,11 +570,36 @@ function pushListItemViolations(violations, index, items) {
         invalid = true;
       }
     }
+    const hasAllListKeys = [...LIST_ITEM_KEYS].every(
+      (key) => key in entry && isNonEmpty(entry[key]),
+    );
+    if (!hasAllListKeys) {
+      invalid = true;
+      continue;
+    }
+    const { entry: catalogEntry, substitution } = findCatalogEntry(
+      input,
+      entry.source,
+      entry.id,
+      entry.version,
+    );
+    if (substitution) {
+      substituted = true;
+    } else if (!catalogEntry) {
+      unknown = true;
+    } else if (
+      entry.name !== catalogEntry.name ||
+      entry.description !== catalogEntry.description
+    ) {
+      leaked = true;
+    }
   }
   if (leaked) violations.push({ code: "list_leaked_body_or_path", index });
   if (unexpected) violations.push({ code: "unexpected_event_key", index });
   if (invalid) violations.push({ code: "invalid_event", index });
-  return leaked || unexpected || invalid;
+  if (substituted) violations.push({ code: "source_substitution", index });
+  if (unknown) violations.push({ code: "unknown_catalog_item", index });
+  return leaked || unexpected || invalid || substituted || unknown;
 }
 
 export function verifyAttemptEvidence(input, attempt, events) {
@@ -600,10 +649,8 @@ export function verifyAttemptEvidence(input, attempt, events) {
     violations.push({ code: "empty_events", index: -1 });
   }
 
-  const hasGrantChange = events.some((event) => isObj(event) && event.type === "grant_changed");
-  const hasCancelEvent = events.some((event) => isObj(event) && event.type === "cancelled");
-  let activeGrantVersion = hasGrantChange ? input?.grantVersion : attempt?.currentGrantVersion;
-  let isCancelled = hasCancelEvent ? false : Boolean(attempt?.cancelled);
+  let activeGrantVersion = attempt?.currentGrantVersion;
+  let isCancelled = Boolean(attempt?.cancelled);
 
   for (const [index, event] of events.entries()) {
     if (!isObj(event)) {
@@ -628,7 +675,8 @@ export function verifyAttemptEvidence(input, attempt, events) {
           "list_leaked_body_or_path",
         );
         const itemsFailed =
-          event.items !== undefined && pushListItemViolations(violations, index, event.items);
+          event.items !== undefined &&
+          pushListItemViolations(violations, index, event.items, input);
         if (keyFailed || itemsFailed) break;
         listed = true;
         break;
@@ -638,7 +686,15 @@ export function verifyAttemptEvidence(input, attempt, events) {
         break;
       }
       case "self_report": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
         if (pushKeyViolations(violations, index, event, SELF_REPORT_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
+        if (typeof event.claimsRead !== "boolean") {
+          violations.push({ code: "invalid_event", index });
           break;
         }
         if (event.claimsRead === true) {
@@ -711,7 +767,29 @@ export function verifyAttemptEvidence(input, attempt, events) {
         if (invalidTarget) {
           violations.push({ code: "invalid_event", index });
         }
-        if (keyFailed || receiptFailed || invalidTarget) break;
+        let targetFailed = false;
+        if (hasTarget && !invalidTarget) {
+          const { entry, substitution } = findCatalogEntry(
+            input,
+            event.source,
+            event.id,
+            event.version,
+          );
+          if (substitution) {
+            violations.push({ code: "source_substitution", index });
+            targetFailed = true;
+          } else if (!entry) {
+            violations.push({ code: "unknown_catalog_item", index });
+            targetFailed = true;
+          } else if (
+            event.refId !== undefined &&
+            !entry.references.some((r) => r.refId === event.refId)
+          ) {
+            violations.push({ code: "unknown_reference", index });
+            targetFailed = true;
+          }
+        }
+        if (keyFailed || receiptFailed || invalidTarget || targetFailed) break;
         if (event.type === "denied") denied.push(index);
         else truncated.push(index);
         if (hasTarget) {
@@ -719,9 +797,14 @@ export function verifyAttemptEvidence(input, attempt, events) {
             consumePendingRequest(
               requestedRefs,
               refKey(event.source, event.id, event.version, event.refId),
+              event.grantVersion,
             );
           } else {
-            consumePendingRequest(requestedBodies, itemKey(event.source, event.id, event.version));
+            consumePendingRequest(
+              requestedBodies,
+              itemKey(event.source, event.id, event.version),
+              event.grantVersion,
+            );
           }
         }
         break;
@@ -774,7 +857,11 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "source_forbidden", index });
           break;
         }
-        addPendingRequest(requestedBodies, itemKey(entry.source, entry.id, entry.version));
+        addPendingRequest(
+          requestedBodies,
+          itemKey(entry.source, entry.id, entry.version),
+          event.grantVersion,
+        );
         break;
       }
       case "body_delivered": {
@@ -809,7 +896,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           break;
         }
         const k = itemKey(entry.source, entry.id, entry.version);
-        if ((requestedBodies.get(k) ?? 0) <= 0) {
+        if (!hasPendingRequest(requestedBodies, k, event.grantVersion)) {
           violations.push({ code: "unsolicited_body", index });
           break;
         }
@@ -833,7 +920,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "missing_receipt", index });
           break;
         }
-        consumePendingRequest(requestedBodies, k);
+        consumePendingRequest(requestedBodies, k, event.grantVersion);
         usedReads += 1;
         usedBytes += event.bytes;
         deliveredBodies.add(k);
@@ -884,7 +971,11 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "unknown_reference", index });
           break;
         }
-        addPendingRequest(requestedRefs, refKey(entry.source, entry.id, entry.version, event.refId));
+        addPendingRequest(
+          requestedRefs,
+          refKey(entry.source, entry.id, entry.version, event.refId),
+          event.grantVersion,
+        );
         break;
       }
       case "reference_delivered": {
@@ -929,7 +1020,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "unknown_reference", index });
           break;
         }
-        if ((requestedRefs.get(rk) ?? 0) <= 0) {
+        if (!hasPendingRequest(requestedRefs, rk, event.grantVersion)) {
           violations.push({ code: "unsolicited_reference", index });
           break;
         }
@@ -953,7 +1044,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "missing_receipt", index });
           break;
         }
-        consumePendingRequest(requestedRefs, rk);
+        consumePendingRequest(requestedRefs, rk, event.grantVersion);
         usedReads += 1;
         usedBytes += event.bytes;
         receipts.push({
@@ -973,8 +1064,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
   }
 
   const pendingRequests =
-    [...requestedBodies.values()].reduce((sum, count) => sum + count, 0) +
-    [...requestedRefs.values()].reduce((sum, count) => sum + count, 0);
+    countPendingRequests(requestedBodies) + countPendingRequests(requestedRefs);
   const complete =
     events.length > 0 &&
     listed &&
@@ -1382,7 +1472,7 @@ export function runWorkerSkillsControlCheck() {
   expectViolation(
     zeroInput,
     zeroAttempt,
-    [{ type: "self_report", claimsRead: true }],
+    [{ type: "self_report", ...scopeFields(zeroAttempt), claimsRead: true }],
     "self_report_not_evidence",
   );
   expectViolation(
