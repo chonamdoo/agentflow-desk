@@ -60,6 +60,8 @@ pub struct ProductSkillCatalogEvent {
     pub source: Option<String>,
     pub version: Option<String>,
     pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub approval_version: Option<u64>,
     pub truncated: bool,
     pub unobservable: bool,
     pub reason: Option<&'static str>,
@@ -77,6 +79,8 @@ pub(super) struct PendingReadReceipt {
     pub(super) source: String,
     pub(super) version: String,
     pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) approval_version: Option<u64>,
     pub(super) reservations: VecDeque<PendingReadReservation>,
 }
 
@@ -87,6 +91,8 @@ pub(super) struct ExpiredPendingRead {
     pub(super) source: String,
     pub(super) version: String,
     pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) approval_version: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -270,6 +276,8 @@ pub(super) fn prune_expired_pending_reads(
                     source: entry.source.clone(),
                     version: entry.version.clone(),
                     bytes: entry.bytes,
+                    sha256: entry.sha256.clone(),
+                    approval_version: entry.approval_version,
                 });
             } else {
                 break;
@@ -618,12 +626,35 @@ fn handle_client_stream(
     }
     match dispatch_rpc_request(req, catalog) {
         DispatchOutcome::ListAllowed => {
-            let allowed = catalog.can_send_reply_for_list();
-            let _ = write_reply(stream, allowed);
+            if !catalog.can_send_reply_for_list() {
+                catalog.record_denied(ProductSkillCatalogOpKind::List, None, None, "revoked");
+                let _ = write_reply(stream, false);
+            } else if !write_reply(stream, true) {
+                catalog.record_denied_unobservable(
+                    ProductSkillCatalogOpKind::List,
+                    None,
+                    None,
+                    "reply_send_failed",
+                );
+            }
         }
-        DispatchOutcome::DeliveredAllowed { name } => {
-            let allowed = catalog.can_send_reply_for_item(&name);
-            let _ = write_reply(stream, allowed);
+        DispatchOutcome::DeliveredAllowed { name, rel } => {
+            if !catalog.can_send_reply_for_item(&name) {
+                catalog.record_denied_unobservable(
+                    ProductSkillCatalogOpKind::Delivered,
+                    catalog.safe_known_skill_id(&name),
+                    classify_file_kind(&rel),
+                    "revoked",
+                );
+                let _ = write_reply(stream, false);
+            } else if !write_reply(stream, true) {
+                catalog.record_denied_unobservable(
+                    ProductSkillCatalogOpKind::Delivered,
+                    catalog.safe_known_skill_id(&name),
+                    classify_file_kind(&rel),
+                    "reply_send_failed",
+                );
+            }
         }
         DispatchOutcome::Denied => {
             let _ = write_reply(stream, false);
@@ -763,6 +794,7 @@ enum DispatchOutcome {
     ListAllowed,
     DeliveredAllowed {
         name: String,
+        rel: String,
     },
     ReadReserved {
         name: String,
@@ -803,7 +835,7 @@ fn dispatch_rpc_request(
         }
         ParsedRpcRequest::Delivered { grant, name, rel } => {
             if catalog.confirm_delivered(&grant, &name, &rel).is_ok() {
-                DispatchOutcome::DeliveredAllowed { name }
+                DispatchOutcome::DeliveredAllowed { name, rel }
             } else {
                 DispatchOutcome::Denied
             }

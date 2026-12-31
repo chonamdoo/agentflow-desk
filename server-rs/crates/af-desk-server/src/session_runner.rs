@@ -5006,6 +5006,8 @@ struct SkillEntryObservation {
     source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
     status: &'static str,
     reason: &'static str,
     missing: bool,
@@ -5207,6 +5209,10 @@ fn build_skill_entry_observations(
                 .or_else(|| matched_receipt.and_then(|r| sanitize_skill_source_label(&r.source)))
         };
         let version = matched_receipt.and_then(|r| sanitize_skill_version_label(&r.version));
+        let sha256 = matched_receipt
+            .map(|r| r.sha256.as_str())
+            .filter(|h| af_skill_bundle::lock::is_lower_hex(h, 64))
+            .map(ToOwned::to_owned);
         let missing = failed || channel.is_none();
         let body_delivered_to_worker = delivered_allowed
             && inline_bodies_sent
@@ -5215,6 +5221,7 @@ fn build_skill_entry_observations(
             slug: sanitize_skill_slug_label(&diag.slug),
             source,
             version,
+            sha256,
             status,
             reason: sanitize_skill_pin_reason(&diag.reason),
             missing,
@@ -5241,6 +5248,9 @@ fn build_skill_entry_observations(
             slug: sanitize_skill_slug_label(&receipt.slug),
             source: sanitize_skill_source_label(&receipt.source),
             version: sanitize_skill_version_label(&receipt.version),
+            sha256: Some(receipt.sha256.as_str())
+                .filter(|h| af_skill_bundle::lock::is_lower_hex(h, 64))
+                .map(ToOwned::to_owned),
             status: "selected",
             reason: "auto_resolved",
             missing: channel.is_none(),

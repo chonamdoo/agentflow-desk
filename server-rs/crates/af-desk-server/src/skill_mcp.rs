@@ -26,8 +26,8 @@ use crate::af_exec::resolve_af_executable;
 use crate::agent_instructions::project_skill_trust::{
     Approval as ProjectSkillApproval, ApprovedProjectSkillPin, PROJECT_APPROVED_CATALOG_SOURCE,
     ProjectSkillApprovalBinding, ProjectSkillExposureSnapshot, ProjectSkillVerifyError,
-    catalog_origin_for_source, persist_project_skill_exposures,
-    verify_and_read_project_skill_file, verify_project_approval_for_list,
+    catalog_origin_for_source, persist_project_skill_exposures, verify_and_read_project_skill_file,
+    verify_project_approval_for_list,
 };
 use crate::agent_instructions::{
     AutoSkillsInjection, SkillDeliveryChannel, WorkerSkillCatalogSnapshot,
@@ -245,6 +245,10 @@ pub struct ObservedProductSkillCatalogEvent {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_version: Option<u64>,
     pub truncated: bool,
     pub unobservable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,6 +269,10 @@ pub struct ProductSkillCatalogSkillSummary {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_bytes: Option<u64>,
     pub body_read_allowed_count: u64,
@@ -288,6 +296,10 @@ pub struct ProductSkillCatalogSkillSummary {
 pub struct ProductSkillCatalogObservation {
     pub catalog_attached: bool,
     pub catalog_entry_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_approval_version: Option<u64>,
     pub status: ProductSkillDeliveryStatus,
     pub list_allowed_count: u64,
     pub list_denied_count: u64,
@@ -331,6 +343,8 @@ struct SkillEventAccumulator {
     matched_body_source: Option<String>,
     matched_body_version: Option<String>,
     matched_body_bytes: Option<u64>,
+    matched_body_sha256: Option<String>,
+    matched_body_approval_version: Option<u64>,
     matched_ref_bytes: u64,
     unmatched_body_delivery: u64,
     unmatched_ref_delivery: u64,
@@ -370,7 +384,15 @@ pub fn summarize_product_catalog_events(
     events_truncated: bool,
     catalog_entry_count: usize,
 ) -> ProductSkillCatalogObservation {
-    type PendingKey = (String, &'static str, String, String, u64);
+    type PendingKey = (
+        String,
+        &'static str,
+        String,
+        String,
+        u64,
+        Option<String>,
+        Option<u64>,
+    );
 
     let mut list_allowed_count = 0u64;
     let mut list_denied_count = 0u64;
@@ -419,6 +441,19 @@ pub fn summarize_product_catalog_events(
             .version
             .as_deref()
             .filter(|v| catalog_host::validate_catalog_version(v));
+        let sha256_valid = event.sha256.as_deref().is_none_or(|h| is_lower_hex(h, 64));
+        let raw_sha256 = event.sha256.as_deref().filter(|h| is_lower_hex(h, 64));
+        let approval_version_valid = match (raw_source, event.approval_version) {
+            (Some(PROJECT_APPROVED_CATALOG_SOURCE), Some(v)) => v > 0,
+            (Some(PROJECT_APPROVED_CATALOG_SOURCE), None) => true,
+            (_, None) => true,
+            (_, Some(_)) => false,
+        };
+        let raw_approval_version = if raw_source == Some(PROJECT_APPROVED_CATALOG_SOURCE) {
+            event.approval_version.filter(|&v| v > 0)
+        } else {
+            None
+        };
         let out_source = is_allowed_transfer
             .then_some(raw_source)
             .flatten()
@@ -428,6 +463,36 @@ pub fn summarize_product_catalog_events(
             .flatten()
             .map(ToOwned::to_owned);
         let out_bytes = is_allowed_transfer.then_some(event.bytes).flatten();
+        let out_sha256 = is_allowed_transfer
+            .then_some(raw_sha256)
+            .flatten()
+            .map(ToOwned::to_owned);
+        let out_approval_version = is_allowed_transfer
+            .then_some(raw_approval_version)
+            .flatten();
+        let pending_key = if sha256_valid && approval_version_valid {
+            if let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
+                &skill_id,
+                event.file_kind,
+                raw_source,
+                raw_version,
+                event.bytes,
+            ) {
+                Some((
+                    sid.clone(),
+                    catalog_file_kind_str(kind),
+                    src.to_owned(),
+                    ver.to_owned(),
+                    bytes,
+                    raw_sha256.map(ToOwned::to_owned),
+                    raw_approval_version,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         if event.truncated {
             event_truncated_count = event_truncated_count.saturating_add(1);
@@ -493,20 +558,7 @@ pub fn summarize_product_catalog_events(
                     }
                     None => {}
                 }
-                if let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
-                    &skill_id,
-                    event.file_kind,
-                    raw_source,
-                    raw_version,
-                    event.bytes,
-                ) {
-                    let key = (
-                        sid.clone(),
-                        catalog_file_kind_str(kind),
-                        src.to_owned(),
-                        ver.to_owned(),
-                        bytes,
-                    );
+                if let Some(key) = pending_key {
                     let slot = pending.entry(key).or_insert(0);
                     *slot = slot.saturating_add(1);
                 }
@@ -533,20 +585,7 @@ pub fn summarize_product_catalog_events(
                 }
             }
             (ProductSkillCatalogOpKind::Delivered, ProductSkillCatalogOutcome::Allowed) => {
-                let matched = if let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
-                    &skill_id,
-                    event.file_kind,
-                    raw_source,
-                    raw_version,
-                    event.bytes,
-                ) {
-                    let key = (
-                        sid.clone(),
-                        catalog_file_kind_str(kind),
-                        src.to_owned(),
-                        ver.to_owned(),
-                        bytes,
-                    );
+                let matched = if let Some(key) = pending_key {
                     if let Some(count) = pending.get_mut(&key) {
                         *count = count.saturating_sub(1);
                         if *count == 0 {
@@ -572,6 +611,8 @@ pub fn summarize_product_catalog_events(
                                 acc.matched_body_source = out_source.clone();
                                 acc.matched_body_version = out_version.clone();
                                 acc.matched_body_bytes = out_bytes;
+                                acc.matched_body_sha256 = out_sha256.clone();
+                                acc.matched_body_approval_version = out_approval_version;
                             } else {
                                 unmatched_delivery_count =
                                     unmatched_delivery_count.saturating_add(1);
@@ -630,25 +671,12 @@ pub fn summarize_product_catalog_events(
                 if matches!(
                     event.reason,
                     Some("reply_send_failed" | "pending_read_expired" | "budget_exhausted")
-                ) && let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
-                    &skill_id,
-                    event.file_kind,
-                    raw_source,
-                    raw_version,
-                    event.bytes,
-                ) {
-                    let key = (
-                        sid.clone(),
-                        catalog_file_kind_str(kind),
-                        src.to_owned(),
-                        ver.to_owned(),
-                        bytes,
-                    );
-                    if let Some(count) = pending.get_mut(&key) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            pending.remove(&key);
-                        }
+                ) && let Some(key) = pending_key
+                    && let Some(count) = pending.get_mut(&key)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        pending.remove(&key);
                     }
                 }
                 match event.file_kind {
@@ -689,6 +717,8 @@ pub fn summarize_product_catalog_events(
             source: out_source,
             version: out_version,
             bytes: out_bytes,
+            sha256: out_sha256,
+            approval_version: out_approval_version,
             truncated: event.truncated,
             unobservable: event.unobservable,
             reason: event.reason,
@@ -698,7 +728,7 @@ pub fn summarize_product_catalog_events(
     let mut pending_by_skill_body: BTreeMap<String, u64> = BTreeMap::new();
     let mut pending_by_skill_ref: BTreeMap<String, u64> = BTreeMap::new();
     let mut pending_read_count = 0u64;
-    for ((sid, kind, _, _, _), count) in &pending {
+    for ((sid, kind, _, _, _, _, _), count) in &pending {
         pending_read_count = pending_read_count.saturating_add(*count);
         let target = if *kind == "body" {
             &mut pending_by_skill_body
@@ -804,6 +834,10 @@ pub fn summarize_product_catalog_events(
             source: body_ok.then_some(acc.matched_body_source).flatten(),
             version: body_ok.then_some(acc.matched_body_version).flatten(),
             body_bytes: body_ok.then_some(acc.matched_body_bytes).flatten(),
+            body_sha256: body_ok.then_some(acc.matched_body_sha256).flatten(),
+            approval_version: body_ok
+                .then_some(acc.matched_body_approval_version)
+                .flatten(),
             reference_bytes: ref_ok.then_some(acc.matched_ref_bytes),
             body_read_allowed_count: acc.body_read_allowed,
             body_read_denied_count: acc.body_read_denied,
@@ -865,6 +899,8 @@ pub fn summarize_product_catalog_events(
     ProductSkillCatalogObservation {
         catalog_attached: true,
         catalog_entry_count,
+        snapshot_sha256: None,
+        project_approval_version: None,
         status: overall_status,
         list_allowed_count,
         list_denied_count,
@@ -2213,6 +2249,8 @@ impl ProductSkillCatalogState {
                 source: Some(item.source),
                 version: Some(item.version),
                 bytes: Some(item.bytes),
+                sha256: Some(item.sha256),
+                approval_version: item.approval_version,
                 truncated: false,
                 unobservable: true,
                 reason: Some("pending_read_expired"),
@@ -2236,8 +2274,35 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
+                reason: Some(reason),
+            });
+        }
+    }
+
+    fn record_denied_unobservable(
+        &self,
+        op: ProductSkillCatalogOpKind,
+        skill_id: Option<String>,
+        file_kind: Option<ProductSkillCatalogFileKind>,
+        reason: &'static str,
+    ) {
+        if let Ok(mut state) = self.read_state.lock() {
+            state.push_event(ProductSkillCatalogEvent {
+                op,
+                outcome: ProductSkillCatalogOutcome::Denied,
+                skill_id,
+                file_kind,
+                source: None,
+                version: None,
+                bytes: None,
+                sha256: None,
+                approval_version: None,
+                truncated: false,
+                unobservable: true,
                 reason: Some(reason),
             });
         }
@@ -2356,6 +2421,8 @@ impl ProductSkillCatalogState {
                         source: None,
                         version: None,
                         bytes: None,
+                        sha256: None,
+                        approval_version: None,
                         truncated: false,
                         unobservable: false,
                         reason: None,
@@ -2623,14 +2690,28 @@ impl ProductSkillCatalogState {
                 }
                 return Err(ProductSkillCatalogError::PendingLimitExceeded);
             }
+            let approval_version = (item.source == PROJECT_APPROVED_CATALOG_SOURCE)
+                .then(|| self.project_binding.as_ref().map(|b| b.approval_version))
+                .flatten();
             let key = (item.id.clone(), rel_path.to_owned());
-            if let Some(existing) = state.pending_reads.get(&key)
-                && !catalog_host::grant_matches(&existing.grant, grant)
-            {
-                if wrote_new_file {
-                    let _ = fs::remove_file(target_path);
+            if let Some(existing) = state.pending_reads.get(&key) {
+                if !catalog_host::grant_matches(&existing.grant, grant) {
+                    if wrote_new_file {
+                        let _ = fs::remove_file(target_path);
+                    }
+                    return Err(ProductSkillCatalogError::Revoked);
                 }
-                return Err(ProductSkillCatalogError::Revoked);
+                if existing.source != item.source
+                    || existing.version != item.version
+                    || existing.sha256 != target_sha256
+                    || existing.bytes != target_bytes
+                    || existing.approval_version != approval_version
+                {
+                    if wrote_new_file {
+                        let _ = fs::remove_file(target_path);
+                    }
+                    return Err(ProductSkillCatalogError::IntegrityMismatch);
+                }
             }
             let res_id = state.next_pending_id;
             state.next_pending_id = state.next_pending_id.wrapping_add(1);
@@ -2650,6 +2731,8 @@ impl ProductSkillCatalogState {
                             source: item.source.clone(),
                             version: item.version.clone(),
                             bytes: target_bytes,
+                            sha256: target_sha256.to_owned(),
+                            approval_version,
                             reservations,
                         },
                     );
@@ -2663,6 +2746,8 @@ impl ProductSkillCatalogState {
                 source: Some(item.source.clone()),
                 version: Some(item.version.clone()),
                 bytes: Some(target_bytes),
+                sha256: Some(target_sha256.to_owned()),
+                approval_version,
                 truncated: false,
                 unobservable: false,
                 reason: None,
@@ -2709,14 +2794,20 @@ impl ProductSkillCatalogState {
                 .position(|res| res.id == reservation_id)
             {
                 entry.reservations.remove(pos);
-                removed = Some((entry.source.clone(), entry.version.clone(), entry.bytes));
+                removed = Some((
+                    entry.source.clone(),
+                    entry.version.clone(),
+                    entry.bytes,
+                    entry.sha256.clone(),
+                    entry.approval_version,
+                ));
             }
             empty = entry.reservations.is_empty();
         }
         if empty {
             state.pending_reads.remove(&key);
         }
-        if let Some((source, version, bytes)) = removed {
+        if let Some((source, version, bytes, sha256, approval_version)) = removed {
             state.push_event(ProductSkillCatalogEvent {
                 op: ProductSkillCatalogOpKind::Delivered,
                 outcome: ProductSkillCatalogOutcome::Denied,
@@ -2725,6 +2816,8 @@ impl ProductSkillCatalogState {
                 source: Some(source),
                 version: Some(version),
                 bytes: Some(bytes),
+                sha256: Some(sha256),
+                approval_version,
                 truncated: false,
                 unobservable: true,
                 reason: Some("reply_send_failed"),
@@ -2789,6 +2882,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some(catalog_host::error_reason(&err)),
@@ -2804,6 +2899,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some("unknown_skill"),
@@ -2820,6 +2917,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some("revoked"),
@@ -2836,6 +2935,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some("read_not_recorded"),
@@ -2851,6 +2952,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some("grant_mismatch"),
@@ -2867,6 +2970,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some("read_not_recorded"),
@@ -2876,7 +2981,25 @@ impl ProductSkillCatalogState {
         let source = pending.source.clone();
         let version = pending.version.clone();
         let bytes = pending.bytes;
-        if pending.source != item.source || pending.version != item.version {
+        let sha256 = pending.sha256.clone();
+        let approval_version = pending.approval_version;
+        let expected_file = if rel_path == "SKILL.md" {
+            Some((item.skill_md_sha256.as_str(), item.skill_md_bytes))
+        } else {
+            item.files
+                .get(rel_path)
+                .map(|file_plan| (file_plan.sha256.as_str(), file_plan.bytes))
+        };
+        let expected_approval_version = (item.source == PROJECT_APPROVED_CATALOG_SOURCE)
+            .then(|| self.project_binding.as_ref().map(|b| b.approval_version))
+            .flatten();
+        if pending.source != item.source
+            || pending.version != item.version
+            || pending.approval_version != expected_approval_version
+            || expected_file.is_some_and(|(exp_sha, exp_bytes)| {
+                pending.sha256 != exp_sha || pending.bytes != exp_bytes
+            })
+        {
             state.push_event(ProductSkillCatalogEvent {
                 op: ProductSkillCatalogOpKind::Delivered,
                 outcome: ProductSkillCatalogOutcome::Denied,
@@ -2885,6 +3008,8 @@ impl ProductSkillCatalogState {
                 source: Some(source),
                 version: Some(version),
                 bytes: Some(bytes),
+                sha256: Some(sha256),
+                approval_version,
                 truncated: false,
                 unobservable: false,
                 reason: Some("integrity_mismatch"),
@@ -2900,6 +3025,8 @@ impl ProductSkillCatalogState {
                 source: Some(source),
                 version: Some(version),
                 bytes: Some(bytes),
+                sha256: Some(sha256),
+                approval_version,
                 truncated: false,
                 unobservable: false,
                 reason: Some("body_not_yet_read"),
@@ -2922,6 +3049,8 @@ impl ProductSkillCatalogState {
                 source: Some(source),
                 version: Some(version),
                 bytes: Some(bytes),
+                sha256: Some(sha256),
+                approval_version,
                 truncated: false,
                 unobservable: false,
                 reason: Some("budget_exhausted"),
@@ -2940,6 +3069,8 @@ impl ProductSkillCatalogState {
                 source: None,
                 version: None,
                 bytes: None,
+                sha256: None,
+                approval_version: None,
                 truncated: false,
                 unobservable: false,
                 reason: Some(catalog_host::error_reason(&err)),
@@ -2957,6 +3088,8 @@ impl ProductSkillCatalogState {
                     source: None,
                     version: None,
                     bytes: None,
+                    sha256: None,
+                    approval_version: None,
                     truncated: false,
                     unobservable: false,
                     reason: Some("revoked"),
@@ -2973,6 +3106,8 @@ impl ProductSkillCatalogState {
                     source: None,
                     version: None,
                     bytes: None,
+                    sha256: None,
+                    approval_version: None,
                     truncated: false,
                     unobservable: false,
                     reason: Some("revoked"),
@@ -2997,6 +3132,8 @@ impl ProductSkillCatalogState {
                         source: Some(source),
                         version: Some(version),
                         bytes: Some(bytes),
+                        sha256: Some(sha256),
+                        approval_version,
                         truncated: false,
                         unobservable: false,
                         reason: Some("unknown_file"),
@@ -3024,6 +3161,8 @@ impl ProductSkillCatalogState {
                         source: None,
                         version: None,
                         bytes: None,
+                        sha256: None,
+                        approval_version: None,
                         truncated: false,
                         unobservable: false,
                         reason: Some("revoked"),
@@ -3045,6 +3184,8 @@ impl ProductSkillCatalogState {
                         source: Some(source),
                         version: Some(version),
                         bytes: Some(bytes),
+                        sha256: Some(sha256),
+                        approval_version,
                         truncated: false,
                         unobservable: false,
                         reason: Some("integrity_mismatch"),
@@ -3054,10 +3195,9 @@ impl ProductSkillCatalogState {
             }
         }
         let exposed_project = if item.source == PROJECT_APPROVED_CATALOG_SOURCE {
-            let (Some(binding), Some(pin)) = (
-                self.project_binding.as_ref(),
-                item.project_pin.as_ref(),
-            ) else {
+            let (Some(binding), Some(pin)) =
+                (self.project_binding.as_ref(), item.project_pin.as_ref())
+            else {
                 state.revoke_project();
                 state.push_event(ProductSkillCatalogEvent {
                     op: ProductSkillCatalogOpKind::Delivered,
@@ -3067,6 +3207,8 @@ impl ProductSkillCatalogState {
                     source: None,
                     version: None,
                     bytes: None,
+                    sha256: None,
+                    approval_version: None,
                     truncated: false,
                     unobservable: false,
                     reason: Some("revoked"),
@@ -3105,6 +3247,8 @@ impl ProductSkillCatalogState {
                     source: None,
                     version: None,
                     bytes: None,
+                    sha256: None,
+                    approval_version: None,
                     truncated: false,
                     unobservable: false,
                     reason: Some("revoked"),
@@ -3138,6 +3282,8 @@ impl ProductSkillCatalogState {
             source: Some(source),
             version: Some(version),
             bytes: Some(bytes),
+            sha256: Some(sha256),
+            approval_version,
             truncated: false,
             unobservable: false,
             reason: None,
@@ -3161,6 +3307,8 @@ impl ProductSkillCatalogState {
                     source: None,
                     version: None,
                     bytes: None,
+                    sha256: None,
+                    approval_version: None,
                     truncated: false,
                     unobservable: had_pending,
                     reason: Some(if had_pending {
@@ -3232,24 +3380,25 @@ impl ActiveSkillMcpSession {
         if catalog.observation_consumed.swap(true, Ordering::AcqRel) {
             return None;
         }
-        let (events, events_truncated) = match catalog.read_state.lock() {
-            Ok(state) => (
-                state.events.iter().cloned().collect::<Vec<_>>(),
-                state.events_truncated,
-            ),
-            Err(_) => {
-                return Some(summarize_product_catalog_events(
-                    &[],
-                    true,
-                    catalog.entries.len(),
-                ));
+        let snapshot_sha256 = catalog_host::is_valid_real_snapshot_sha256(&catalog.snapshot_sha256)
+            .then(|| catalog.snapshot_sha256.clone());
+        let project_approval_version = catalog
+            .project_binding
+            .as_ref()
+            .map(|binding| binding.approval_version)
+            .filter(|&v| v > 0);
+        let mut obs = match catalog.read_state.lock() {
+            Ok(state) => {
+                let events = state.events.iter().cloned().collect::<Vec<_>>();
+                let events_truncated = state.events_truncated;
+                drop(state);
+                summarize_product_catalog_events(&events, events_truncated, catalog.entries.len())
             }
+            Err(_) => summarize_product_catalog_events(&[], true, catalog.entries.len()),
         };
-        Some(summarize_product_catalog_events(
-            &events,
-            events_truncated,
-            catalog.entries.len(),
-        ))
+        obs.snapshot_sha256 = snapshot_sha256;
+        obs.project_approval_version = project_approval_version;
+        Some(obs)
     }
 
     pub fn list_product_catalog_page(
