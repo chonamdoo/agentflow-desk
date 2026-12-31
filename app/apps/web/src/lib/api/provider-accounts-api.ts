@@ -102,6 +102,8 @@ export const ACCOUNT_ALIAS_MAX_LEN = 14;
 const ACCOUNT_ALIAS_PATTERN = /^[\p{L}\p{N} _.-]{1,14}$/u;
 const ACCOUNT_NAME_PATTERN = /^[\p{L}\p{N} _.-]+$/u;
 const ACCOUNT_NAME_HAS_TEXT_PATTERN = /[\p{L}\p{N}]/u;
+const PRIVATE_ACCOUNT_VALUE =
+  /^(?:sk-|gh[pousr]_|xox[baprs]-|aiza[a-z0-9_-]{10,}|ya29\.|(?:basic|bearer)\s+[a-z0-9._-]{6,})/i;
 const RESERVED_ACCOUNT_NUMBER_PATTERN = /^계정 [0-9]+$/;
 const RESERVED_ACCOUNT_NAME_PATTERN = /^(계정|account) *[0-9]+$/i;
 
@@ -118,7 +120,12 @@ export function accountBadgeMark(raw: string): string {
 }
 
 export function publicAccountName(entry: ProviderAccountWithStatus): string {
-  const name = normalizeAccountName(entry.account.displayAlias?.trim() || entry.account.label);
+  const name =
+    [entry.account.displayAlias ?? "", entry.account.label]
+      .map(normalizeAccountName)
+      .find(
+        (value) => value && !PRIVATE_ACCOUNT_VALUE.test(value) && ACCOUNT_ALIAS_PATTERN.test(value),
+      ) ?? "";
   return ACCOUNT_ALIAS_PATTERN.test(name) &&
     ACCOUNT_NAME_HAS_TEXT_PATTERN.test(name) &&
     !RESERVED_ACCOUNT_NAME_PATTERN.test(name)
@@ -181,7 +188,8 @@ export function validateRequiredAccountName(
   if (
     Array.from(name).length > ACCOUNT_ALIAS_MAX_LEN ||
     !ACCOUNT_NAME_HAS_TEXT_PATTERN.test(name) ||
-    !ACCOUNT_NAME_PATTERN.test(name)
+    !ACCOUNT_NAME_PATTERN.test(name) ||
+    PRIVATE_ACCOUNT_VALUE.test(name)
   ) {
     return {
       ok: false,
@@ -247,9 +255,9 @@ export function effectiveAccountDisplayName(
   sameProviderItems: readonly ProviderAccountWithStatus[] = [item],
 ): string {
   const alias = item.account.displayAlias?.trim();
-  if (alias) return alias;
+  if (alias && !PRIVATE_ACCOUNT_VALUE.test(alias) && !/[@/\\~]/.test(alias)) return alias;
   const label = item.account.label.trim();
-  if (label) return label;
+  if (label && !PRIVATE_ACCOUNT_VALUE.test(label) && !/[@/\\~]/.test(label)) return label;
   return defaultAccountNumberLabel(item, sameProviderItems);
 }
 
@@ -274,7 +282,7 @@ export function validateAccountAlias(
   if (normalized.length === 0 || normalized === baseLabel) {
     return { ok: true, alias: null, resolvedDisplay: baseLabel };
   }
-  if (!ACCOUNT_ALIAS_PATTERN.test(normalized) || normalized.length > ACCOUNT_ALIAS_MAX_LEN) {
+  if (!ACCOUNT_ALIAS_PATTERN.test(normalized) || PRIVATE_ACCOUNT_VALUE.test(normalized)) {
     return {
       ok: false,
       reason: "invalid_format",

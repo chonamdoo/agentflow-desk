@@ -36,8 +36,10 @@ export function AccountCornerBadge({
       data-badge-kind={badge.kind}
       aria-hidden
       className={cn(
-        "pointer-events-none absolute -right-1.5 -bottom-0.5 min-w-[15px] rounded-[var(--r-xs)] px-[var(--s1u)] text-center text-[length:var(--t-3xs)] leading-tight font-semibold tracking-normal",
-        surface === "s1" ? "shadow-[0_0_0_1.5px_var(--s1)]" : "shadow-[0_0_0_1.5px_var(--card)]",
+        "pointer-events-none absolute -right-1.5 -bottom-0.5 min-w-[var(--s4u)] rounded-[var(--r-xs)] px-[var(--s1u)] text-center text-[length:var(--t-3xs)] leading-tight font-semibold tracking-normal",
+        surface === "s1"
+          ? "shadow-[0_0_0_var(--border-focus)_var(--s1)]"
+          : "shadow-[0_0_0_var(--border-focus)_var(--card)]",
         badge.kind === "unknown"
           ? "bg-[var(--ambs)] text-[var(--amb)]"
           : "bg-[var(--s3)] text-[var(--fg)]",
@@ -168,12 +170,16 @@ export function PickerTrigger({
           data-account-trigger-label=""
           className={cn(
             accountBadge
-              ? "min-w-0 max-w-28 truncate text-[length:var(--t-ui)] text-[var(--fg3)]"
+              ? "min-w-0 max-w-28 text-[length:var(--t-ui)] text-[var(--fg3)]"
               : "shrink-0 rounded bg-muted px-[var(--s1_5u)] py-[var(--box-stroke)] font-mono text-[length:var(--t-3xs)] text-muted-foreground",
             accountBadge?.kind === "unknown" && "text-[var(--amb)]",
           )}
         >
-          {accountBadge ? `· ${accountLabel}` : accountLabel}
+          {accountBadge ? (
+            <span className="block min-w-0 truncate">· {accountLabel}</span>
+          ) : (
+            accountLabel
+          )}
         </span>
       )}
       {effort && effortName && (

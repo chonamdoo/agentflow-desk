@@ -666,6 +666,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             <DraftOptions
               providers={providers}
               accounts={policy.accounts}
+              projectDefaultAccounts={project?.defaultAccounts}
               choice={liveChoice}
               resolved={resolved}
               checks={checks}
