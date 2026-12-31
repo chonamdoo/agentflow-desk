@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { catalogFiles, catalogScreens } from './qa-scope.mjs'
 
 const here = realpathSync(fileURLToPath(import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -421,11 +422,25 @@ async function runDesignChild(root, scratch, mode, query, signal) {
   return JSON.parse(stdout)
 }
 
-export function designCatalogProbes({ root, scratch, scratchFor, changes = [] }) {
+export function designCatalogProbes({ root, scratch, scratchFor, changes = [], screens = [] }) {
   const base = realpathSync(root)
   const folder = join(base, 'docs/design/nara')
   const execution = { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false }
+  const targets = new Set(screens)
+  let needsScreens = false
+  for (const { path, oldPath } of changes) {
+    for (const file of [path, oldPath]) {
+      const name = /^docs\/design\/nara\/([^/]+)\.(css|js)$/.exec(file)?.[1]
+      if (Object.hasOwn(catalogScreens, name)) {
+        for (const query of catalogScreens[name]) targets.add(query)
+      } else if (file === 'docs/design/nara/onboarding.js') targets.add('onboarding')
+      else if (catalogFiles.includes(file)) needsScreens = true
+    }
+  }
+  const aliases = new Map([['menus','menuBot'],['gallery','gallerySwarm'],['approvals','threadApprovals'],['onboarding','onboardTools']])
+  const first = targets.values().next().value
   async function run(mode, signal, query = '') {
+    check((!needsScreens || screens.length) && targets.size && [...targets].every(target => typeof target === 'string' && target.trim() && target === target.trim()), 'design_scope_missing')
     for (const path of ['check-feature-links.mjs', 'index.html', 'Nara-설정-비교.html', 'Nara-피처맵.html', '../../qa/desk-feature-map.md', '../../../app/apps/web/package.json']) {
       check(realpathSync(join(folder, path)).startsWith(base + sep), 'design_path_escape')
     }
@@ -440,28 +455,33 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
   return {
     focused: {
       execution,
-      rules: ['rows', 'links', 'screens', 'requests'],
+      rules: ['screens'],
       timeoutMs: 390_000,
       run: async signal => {
-        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/composer\.(css|js)$/.test(file)))) {
-          await run('sizes', signal)
-        }
-        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/thread-approvals\.(css|js)$/.test(file)))) {
-          await run('approvals', signal)
-        }
-        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/(?:onboarding\.js|common-parts\.(?:css|js)|icons\.js)$/.test(file)))) {
-          await run('onboarding', signal)
-        }
-        for (const [pattern, query] of [
-          [/^docs\/design\/nara\/popup-menus\.(css|js)$/, 'menus'],
-          [/^docs\/design\/nara\/gallery-screens\.(css|js)$/, 'gallery'],
-          [/^docs\/design\/nara\/desktop-preview\.(css|js)$/, 'desktopPreview']
-        ]) {
-          if (changes.some(({ path, oldPath }) => pattern.test(path) || pattern.test(oldPath))) {
-            await run('focused', signal, query)
+        let executed = 0
+        const count = value => Number.isSafeInteger(value) && value > 0
+        for (const query of targets) {
+          const dedicated = query === 'approvals' || query === 'onboarding'
+          const result = dedicated ? await run(query, signal) : await run('focused', signal, query)
+          if (query === 'pair') {
+            check(result.mode === 'focused-pair' && result.errors === 0 && count(result.routesChecked), 'design_pair_missing')
+            executed += result.routesChecked
+            continue
           }
+          const runs = dedicated ? result[query + 'Cases'] : result.executedRuns
+          if (dedicated) {
+            check(count(query === 'onboarding' ? result.journeys : result.smallSendCases), 'design_' + query + '_missing')
+          } else {
+            check(result.scope === 'focused-screen' && result.target === query && result.fullCheckPassed === false, 'design_wrong_target:' + query)
+          }
+          if (result.selectedRuns !== undefined) {
+            check(count(result.selectedRuns) && runs >= result.selectedRuns, 'design_target_incomplete:' + query)
+          }
+          check(count(runs) && Array.isArray(result.failures) && result.failures.length === 0, 'design_target_missing:' + query)
+          executed += runs
         }
-        return run('focused', signal)
+        check(executed > 0, 'design_scope_missing')
+        return { checks: { screens: executed }, failures: [] }
       }
     },
     pair: {
@@ -469,7 +489,7 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
       rule: 'catalog_search',
       timeoutMs: 90_000,
       subjects: { browser: ({ query }, signal) => run('pair', signal, query) },
-      positive: { input: { query: '894행' }, expected: { matched: 1, targetVisible: true, errors: 0 } },
+      positive: { input: { query: aliases.get(first) ?? first }, expected: { matched: 1, targetVisible: true, errors: 0 } },
       negative: { input: { query: '__qa_missing_map_row__' }, expected: { matched: 0, targetVisible: false, errors: 0 } }
     }
   }

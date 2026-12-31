@@ -40,7 +40,7 @@ function verified(result, request, cwd) {
   })
 }
 
-export async function verifyAdditional({ item, cwd, evidence } = {}) {
+export async function verifyAdditional({ item, cwd, evidence, screens } = {}) {
   if (item?.complete !== true || item.evidence?.state !== 'accepted' || item.runDone?.state !== 'confirmed' ||
       item.runDone.head !== item.evidence.head) return held('managed_completion_required')
   const { base, head, repo } = item.evidence
@@ -49,7 +49,9 @@ export async function verifyAdditional({ item, cwd, evidence } = {}) {
       ![base, head, task, provider, cwd, evidence].every(value => typeof value === 'string' && value) ||
       !isAbsolute(cwd) || !isAbsolute(evidence)) return held('invalid_qa_context')
   try {
-    const request = parseRequest(['run', '--base', base, '--head', head, '--evidence', evidence, '--provider', provider, '--task', task])
+    const argv = ['run', '--base', base, '--head', head, '--evidence', evidence, '--provider', provider, '--task', task]
+    if (screens !== undefined) argv.push('--screens', screens)
+    const request = parseRequest(argv)
     const result = await executeQa(request, cwd)
     if (result.state === 'held') return { ...result, passed: false }
     if (!verified(result, request, cwd)) return held('qa_evidence_invalid')
