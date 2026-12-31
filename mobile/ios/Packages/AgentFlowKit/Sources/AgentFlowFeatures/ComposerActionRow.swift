@@ -17,6 +17,8 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.naraLayoutTier) private var layoutTier
+    @Environment(\.composerAccountDirectory) private var accountDirectory
+    @Environment(\.providerDirectory) private var providers
     @State private var width = ComposerLayoutMetrics.maxWidth
     let showTools: Bool
     let toolsID: String
@@ -70,20 +72,34 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                     let fallbackTitle = ComposerModelFormatters.chipTitle(
                         selection: model.selection.wrappedValue,
                         current: model.currentModel,
-                        currentServiceTier: model.currentServiceTier
+                        currentServiceTier: model.currentServiceTier,
+                        accountDirectory: accountDirectory,
+                        providers: providers
                     )
                     let fallbackProvider = [model.selection.wrappedValue?.provider, model.currentProvider]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .first { !$0.isEmpty }
+                    let fallbackAccountId = model.selection.wrappedValue.flatMap {
+                        $0.isDefaultReset ? nil : $0.accountId
+                    } ?? model.currentAccountId
+                    let fallbackState = ComposerAccountChipState.resolve(
+                        selection: model.selection.wrappedValue,
+                        currentProvider: model.currentProvider,
+                        currentAccountId: model.currentAccountId,
+                        directory: accountDirectory,
+                        providers: providers
+                    )
                     ComposerModelControlLabel(
                         title: fallbackTitle,
                         provider: fallbackProvider,
+                        accountId: fallbackAccountId,
                         compact: compact,
-                        isDisabled: true
+                        isDisabled: true,
+                        accountDirectoryOverride: accountDirectory
                     )
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("대화 모델")
-                    .accessibilityValue(fallbackTitle)
+                    .accessibilityLabel(fallbackState.badgeKind == .none ? "대화 모델" : "모델과 계정 선택")
+                    .accessibilityValue(fallbackState.summaryText(modelTitle: fallbackTitle))
                     .accessibilityIdentifier("composer-model-chip")
                     .composerDisabled(true)
                 }

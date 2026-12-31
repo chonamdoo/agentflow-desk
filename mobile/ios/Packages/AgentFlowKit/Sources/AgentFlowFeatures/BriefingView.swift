@@ -339,6 +339,7 @@ public struct BriefingView: View {
                             repository: repo,
                             target: target,
                             currentProvider: state.currentProvider,
+                            currentAccountId: state.currentAccountId,
                             currentModel: state.currentModel,
                             autonomy: state.currentAutonomy,
                             selection: Binding(

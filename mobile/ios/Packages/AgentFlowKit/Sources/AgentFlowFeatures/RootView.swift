@@ -859,6 +859,13 @@ public struct RootView: View {
                 isConnected: !stores.connection.state.requiresRepair
             )
         })
+        .environment(
+            \.composerAccountDirectory,
+            ComposerAccountDirectory(
+                accounts: stores.accountFailover.state.snapshot.accounts,
+                hasLoaded: stores.accountFailover.state.hasLoadedSnapshot
+            )
+        )
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
     }

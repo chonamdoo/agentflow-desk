@@ -14,7 +14,9 @@ enum ComposerModelFormatters {
     static func chipTitle(
         selection: ComposerModel?,
         current: String?,
-        currentServiceTier: String? = nil
+        currentServiceTier: String? = nil,
+        accountDirectory: ComposerAccountDirectory? = nil,
+        providers: ProviderDirectory? = nil
     ) -> String {
         if selection?.isDefaultReset == true {
             return "기본 모델"
@@ -25,12 +27,29 @@ enum ComposerModelFormatters {
                   !ComposerModel.isDefaultModelName(trimmed) else {
                 return nil
             }
-            return trimmed
+            let stripped = strippingUnsafePrefix(trimmed)
+            return AccountNameRules.isSafeDisplayName(stripped) ? stripped : nil
         }()
-        let values = [selection?.label, selection?.model, normalizedCurrent]
-        let resolved = values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? "기본 모델"
-        let baseTitle = localizedModelLabel(resolved)
+        let baseTitle: String = {
+            if let selection {
+                let providerName = selection.providerLabel ?? providers?.name(for: selection.provider)
+                let accountName = accountDirectory?.account(provider: selection.provider, accountId: selection.accountId)?.displayName
+                let rawAccountLabel = accountDirectory?.rawLabel(provider: selection.provider, accountId: selection.accountId)
+                let safeModel = AccountNameRules.isSafeDisplayName(selection.model) ? selection.model : (normalizedCurrent ?? "기본 모델")
+                return sanitizedModelLabel(
+                    selection.label,
+                    provider: selection.provider,
+                    providerName: providerName,
+                    accountName: accountName,
+                    rawAccountLabel: rawAccountLabel,
+                    fallback: safeModel
+                )
+            }
+            if let normalizedCurrent {
+                return sanitizedModelLabel(normalizedCurrent, fallback: "기본 모델")
+            }
+            return "기본 모델"
+        }()
         if let suffix = serviceTierSuffix(selection: selection, currentServiceTier: currentServiceTier) {
             return baseTitle + suffix
         }
@@ -81,8 +100,68 @@ enum ComposerModelFormatters {
         return " · \(serviceTierLabelKo(id: tierId, in: nil))"
     }
 
-    static func shortChipTitle(_ title: String, provider: String?) -> String {
+    static func strippingUnsafePrefix(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        let parts = trimmed.components(separatedBy: " · ")
+        if parts.count >= 2 {
+            var index = 0
+            while index < parts.count - 1 {
+                let candidate = parts[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.isEmpty || !AccountNameRules.isSafeDisplayName(candidate) {
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            if index > 0 {
+                return parts[index...].joined(separator: " · ")
+            }
+        }
+        return trimmed
+    }
+
+    static func strippingSegmentPrefix(_ title: String, matching prefix: String) -> String {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedPrefix.isEmpty else { return trimmedTitle }
+        guard let range = trimmedTitle.range(of: trimmedPrefix, options: [.anchored, .caseInsensitive]) else {
+            return trimmedTitle
+        }
+        let after = trimmedTitle[range.upperBound...].drop { $0.isWhitespace }
+        guard let separator = after.first, separator == "·" || separator == "•" else {
+            return trimmedTitle
+        }
+        let remainder = after.dropFirst().drop { $0.isWhitespace || $0 == "·" || $0 == "•" }
+        let suffix = String(remainder).trimmingCharacters(in: .whitespacesAndNewlines)
+        return suffix.isEmpty ? trimmedTitle : suffix
+    }
+
+    static func sanitizedModelLabel(
+        _ raw: String,
+        provider: String? = nil,
+        providerName: String? = nil,
+        accountName: String? = nil,
+        rawAccountLabel: String? = nil,
+        fallback: String = "기본 모델"
+    ) -> String {
+        var current = localizedModelLabel(strippingUnsafePrefix(raw))
+        let prefixes = [rawAccountLabel, accountName, providerName, provider]
+        for prefix in prefixes {
+            guard let prefix, !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            current = strippingUnsafePrefix(strippingSegmentPrefix(current, matching: prefix))
+        }
+        current = strippingUnsafePrefix(current)
+        let leadingCleaned = current.drop { $0.isWhitespace || $0 == "·" || $0 == "•" }
+        let cleaned = String(leadingCleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || !AccountNameRules.isSafeDisplayName(cleaned) {
+            return AccountNameRules.isSafeDisplayName(fallback) ? localizedModelLabel(fallback) : "기본 모델"
+        }
+        return localizedModelLabel(cleaned)
+    }
+
+    static func shortChipTitle(_ title: String, provider: String?) -> String {
+        let trimmedTitle = strippingUnsafePrefix(title)
         guard !trimmedTitle.isEmpty else { return title }
         var remainder = trimmedTitle[...]
         if let token = provider?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -101,11 +180,22 @@ enum ComposerModelFormatters {
         return localizedModelLabel(suffix)
     }
 
-    static func displayModelTitle(_ model: ComposerModel, provider: String, providerName: String) -> String {
-        let localized = localizedModelLabel(model.label)
-        let strippedById = shortChipTitle(localized, provider: provider)
-        let strippedByName = shortChipTitle(strippedById, provider: providerName)
-        return strippedByName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? model.label : strippedByName
+    static func displayModelTitle(
+        _ model: ComposerModel,
+        provider: String,
+        providerName: String,
+        accountName: String? = nil,
+        rawAccountLabel: String? = nil
+    ) -> String {
+        let safeFallback = AccountNameRules.isSafeDisplayName(model.model) ? model.model : "모델"
+        return sanitizedModelLabel(
+            model.label,
+            provider: provider,
+            providerName: providerName,
+            accountName: accountName,
+            rawAccountLabel: rawAccountLabel,
+            fallback: safeFallback
+        )
     }
 
     static func isCatalogDefaultDuplicate(_ model: ComposerModel, provider: String, providerName: String) -> Bool {
@@ -328,7 +418,7 @@ enum ComposerModelFormatters {
                 }
                 switch tab {
                 case .favorites: return favorites.contains(ComposerModelFavorites.key(for: model))
-                case .provider(let provider): return provider == group.provider
+                case .provider(let provider), .account(let provider, _): return provider == group.provider
                 case nil: return true
                 }
             }
@@ -433,30 +523,292 @@ enum ComposerModelFormatters {
 
     static func matchesModel(_ lhs: ComposerModel?, _ rhs: ComposerModel) -> Bool {
         guard let lhs, !lhs.isDefaultReset else { return false }
-        return lhs.accountId == rhs.accountId && lhs.model == rhs.model
+        return lhs.accountId == rhs.accountId
+            && lhs.provider.caseInsensitiveCompare(rhs.provider) == .orderedSame
+            && lhs.model == rhs.model
+    }
+
+    static func groupedByAccount(
+        _ models: [ComposerModel],
+        directory: ComposerAccountDirectory,
+        providers: ProviderDirectory
+    ) -> [ComposerAccountModelGroup] {
+        let grouped = Dictionary(grouping: models) {
+            AccountKey(provider: $0.provider, accountId: $0.accountId)
+        }
+        let keys = grouped.keys.filter { key in
+            !directory.hasLoaded || directory.account(provider: key.provider, accountId: key.accountId) != nil
+        }
+        return keys
+            .sorted { lhs, rhs in
+                let leftRank = providers.order(of: lhs.provider)
+                let rightRank = providers.order(of: rhs.provider)
+                if leftRank != rightRank {
+                    return leftRank < rightRank
+                }
+                if lhs.provider != rhs.provider {
+                    return lhs.provider < rhs.provider
+                }
+                let leftAcct = directory.account(provider: lhs.provider, accountId: lhs.accountId)
+                let rightAcct = directory.account(provider: rhs.provider, accountId: rhs.accountId)
+                let leftPrio = leftAcct?.priority ?? Int.max
+                let rightPrio = rightAcct?.priority ?? Int.max
+                if leftPrio != rightPrio {
+                    return leftPrio < rightPrio
+                }
+                let leftOrd = leftAcct?.defaultDisplayNumber ?? Int.max
+                let rightOrd = rightAcct?.defaultDisplayNumber ?? Int.max
+                if leftOrd != rightOrd {
+                    return leftOrd < rightOrd
+                }
+                return lhs.accountId < rhs.accountId
+            }
+            .map { key in
+                let items = grouped[key] ?? []
+                let providerName = providerDisplayName(
+                    key.provider,
+                    providerLabel: items.first?.providerLabel,
+                    providers: providers
+                )
+                let acct = directory.account(provider: key.provider, accountId: key.accountId)
+                let providerCount = keys.filter { $0.provider == key.provider }.count
+                let isMulti = directory.isMultiAccount(provider: key.provider) || providerCount >= 2
+                return ComposerAccountModelGroup(
+                    provider: key.provider,
+                    accountId: key.accountId,
+                    providerName: providerName,
+                    account: acct,
+                    isMultiAccount: isMulti,
+                    models: items
+                )
+            }
+    }
+
+    static func visibleAccountGroups(
+        _ groups: [ComposerAccountModelGroup],
+        tab: ComposerModelRailTab?,
+        query: String,
+        favorites: Set<String>,
+        directory: ComposerAccountDirectory? = nil
+    ) -> [ComposerAccountModelGroup] {
+        groups.compactMap { group in
+            let matches = group.models.filter { model in
+                guard query.isEmpty else {
+                    let displayTitle = displayModelTitle(
+                        model,
+                        provider: group.provider,
+                        providerName: group.providerName,
+                        accountName: group.isMultiAccount ? group.accountDisplayName : nil,
+                        rawAccountLabel: directory?.rawLabel(provider: group.provider, accountId: group.accountId)
+                    )
+                    return [displayTitle, model.model, group.providerName, group.account?.displayName ?? ""]
+                        .contains { $0.localizedCaseInsensitiveContains(query) }
+                }
+                switch tab {
+                case .favorites:
+                    return favorites.contains(ComposerModelFavorites.key(for: model))
+                case .provider(let provider):
+                    return provider == group.provider
+                case .account(let provider, let accountId):
+                    return provider == group.provider && accountId == group.accountId
+                case nil:
+                    return false
+                }
+            }
+            guard !matches.isEmpty else { return nil }
+            return ComposerAccountModelGroup(
+                provider: group.provider,
+                accountId: group.accountId,
+                providerName: group.providerName,
+                account: group.account,
+                isMultiAccount: group.isMultiAccount,
+                models: matches
+            )
+        }
+    }
+}
+
+struct ComposerAccountModelGroup: Identifiable, Equatable {
+    let provider: String
+    let accountId: String
+    let providerName: String
+    let account: ComposerAccountInfo?
+    let isMultiAccount: Bool
+    let models: [ComposerModel]
+
+    var id: String {
+        "\(provider)/\(accountId)"
+    }
+
+    var badgeKind: ProviderAccountBadgeKind {
+        guard isMultiAccount else { return .none }
+        guard let badge = account?.badge, !badge.isEmpty else { return .unknown }
+        return .multi(badge)
+    }
+
+    var accountDisplayName: String {
+        account?.displayName ?? "계정 미확인"
+    }
+
+    var railIdentifier: String {
+        isMultiAccount ? "composer-model-rail-\(provider)-\(accountId)" : "composer-model-rail-\(provider)"
+    }
+
+    var railAccessibilityLabel: String {
+        isMultiAccount ? "\(providerName) · \(accountDisplayName)" : providerName
+    }
+
+    var headerTitle: String {
+        isMultiAccount ? "\(providerName) · \(accountDisplayName)" : providerName
+    }
+}
+
+struct ComposerAccountChipState: Equatable {
+    let provider: String?
+    let providerName: String?
+    let badgeKind: ProviderAccountBadgeKind
+    let accountSuffix: String?
+    let isUnknown: Bool
+
+    static func resolve(
+        selection: ComposerModel?,
+        currentProvider: String?,
+        currentAccountId: String?,
+        directory: ComposerAccountDirectory,
+        providers: ProviderDirectory
+    ) -> ComposerAccountChipState {
+        let activeProvider: String? = {
+            if let selection, !selection.isDefaultReset {
+                return selection.provider
+            }
+            return currentProvider
+        }()
+        let activeAccountId: String? = {
+            if let selection, !selection.isDefaultReset {
+                return selection.accountId
+            }
+            return currentAccountId
+        }()
+        return resolve(
+            provider: activeProvider,
+            accountId: activeAccountId,
+            directory: directory,
+            providers: providers,
+            providerLabel: selection?.providerLabel
+        )
+    }
+
+    static func resolve(
+        provider: String?,
+        accountId: String?,
+        directory: ComposerAccountDirectory,
+        providers: ProviderDirectory,
+        providerLabel: String? = nil
+    ) -> ComposerAccountChipState {
+        let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
+        guard let cleanProvider else {
+            return ComposerAccountChipState(
+                provider: nil,
+                providerName: nil,
+                badgeKind: .none,
+                accountSuffix: nil,
+                isUnknown: false
+            )
+        }
+        let providerName = ComposerModelFormatters.providerDisplayName(
+            cleanProvider,
+            providerLabel: providerLabel,
+            providers: providers
+        )
+        switch directory.resolve(provider: cleanProvider, accountId: accountId) {
+        case .single:
+            return ComposerAccountChipState(
+                provider: cleanProvider,
+                providerName: providerName,
+                badgeKind: .none,
+                accountSuffix: nil,
+                isUnknown: false
+            )
+        case .multi(let info):
+            return ComposerAccountChipState(
+                provider: cleanProvider,
+                providerName: providerName,
+                badgeKind: .multi(info.badge),
+                accountSuffix: info.displayName,
+                isUnknown: false
+            )
+        case .unknown:
+            return ComposerAccountChipState(
+                provider: cleanProvider,
+                providerName: providerName,
+                badgeKind: .unknown,
+                accountSuffix: "계정 미확인",
+                isUnknown: true
+            )
+        case .unspecified:
+            return ComposerAccountChipState(
+                provider: cleanProvider,
+                providerName: providerName,
+                badgeKind: .none,
+                accountSuffix: nil,
+                isUnknown: false
+            )
+        }
+    }
+
+    func labelText(modelTitle: String) -> String {
+        guard let accountSuffix else { return modelTitle }
+        let cleaned = ComposerModelFormatters.strippingSegmentPrefix(modelTitle, matching: accountSuffix)
+        return "\(cleaned) · \(accountSuffix)"
+    }
+
+    func summaryText(modelTitle: String) -> String {
+        let modelPart = labelText(modelTitle: modelTitle)
+        guard let providerName, !providerName.isEmpty else { return modelPart }
+        let cleaned = ComposerModelFormatters.strippingSegmentPrefix(modelPart, matching: providerName)
+        return "\(providerName) · \(cleaned)"
     }
 }
 
 struct ComposerModelChipLabel: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.composerAccountDirectory) private var accountDirectory
     let title: String
     var provider: String? = nil
+    var accountId: String? = nil
     let isDisabled: Bool
+    var accountDirectoryOverride: ComposerAccountDirectory? = nil
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let ringColor = colorScheme == .dark ? palette.lift : palette.composerColors.surface
+        let resolvedDirectory = accountDirectoryOverride ?? accountDirectory
         let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
-        let shortTitle = ComposerModelFormatters.shortChipTitle(title, provider: cleanProvider)
-        let displayTitle = (title == "기본 모델") ? "자동" : shortTitle
+        let safeTitle = ComposerModelFormatters.strippingUnsafePrefix(title)
+        let shortTitle = ComposerModelFormatters.shortChipTitle(safeTitle, provider: cleanProvider)
+        let chipState = ComposerAccountChipState.resolve(
+            provider: cleanProvider,
+            accountId: accountId,
+            directory: resolvedDirectory,
+            providers: providers
+        )
+        let strippedAccountTitle = chipState.accountSuffix.map {
+            ComposerModelFormatters.strippingSegmentPrefix(shortTitle, matching: $0)
+        } ?? shortTitle
+        let baseTitle = (title == "기본 모델") ? "자동" : strippedAccountTitle
+        let displayTitle = chipState.labelText(modelTitle: baseTitle)
         HStack(alignment: .center, spacing: AgentFlowSpace.u1_5) {
             if let cleanProvider {
-                ProviderBrandBadge(
+                ProviderAccountIcon(
                     providerId: cleanProvider,
                     displayName: ComposerModelFormatters.providerDisplayName(cleanProvider, providers: providers),
-                    size: AgentFlowComponentSize.iconSm,
-                    showTile: false
+                    size: chipState.badgeKind == .none ? AgentFlowComponentSize.iconSm : AgentFlowComponentSize.iconMd,
+                    showTile: false,
+                    badgeKind: chipState.badgeKind,
+                    ringColor: ringColor
                 )
             }
             Text(displayTitle)
@@ -483,33 +835,65 @@ struct ComposerModelChipLabel: View {
 struct ComposerModelControlLabel: View {
     let title: String
     var provider: String? = nil
+    var accountId: String? = nil
     let compact: Bool
     let isDisabled: Bool
+    var accountDirectoryOverride: ComposerAccountDirectory? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
+    @Environment(\.composerAccountDirectory) private var accountDirectory
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let ringColor = colorScheme == .dark ? palette.lift : palette.composerColors.surface
+        let resolvedDirectory = accountDirectoryOverride ?? accountDirectory
+        let chipState = ComposerAccountChipState.resolve(
+            provider: provider,
+            accountId: accountId,
+            directory: resolvedDirectory,
+            providers: providers
+        )
         if compact {
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
-                .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
-                .opacity(isDisabled ? 0.55 : 1)
-                .frame(
-                    width: AgentFlowComponentSize.composerCompactButton,
-                    height: AgentFlowComponentSize.composerCompactButton
-                )
-                .contentShape(Rectangle())
-                .accessibilityLabel(title)
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: ComposerActionFramePreferenceKey.self,
-                            value: ["composer-model-chip-box": proxy.frame(in: .global)]
-                        )
-                    }
-                )
+            Group {
+                if let cleanProvider = chipState.provider, chipState.badgeKind != .none {
+                    ProviderAccountIcon(
+                        providerId: cleanProvider,
+                        displayName: chipState.providerName ?? cleanProvider,
+                        size: AgentFlowComponentSize.iconLg,
+                        showTile: false,
+                        badgeKind: chipState.badgeKind,
+                        ringColor: ringColor
+                    )
+                } else {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
+                        .foregroundStyle(palette.fg2)
+                }
+            }
+            .opacity(isDisabled ? 0.55 : 1)
+            .frame(
+                width: AgentFlowComponentSize.composerCompactButton,
+                height: AgentFlowComponentSize.composerCompactButton
+            )
+            .contentShape(Rectangle())
+            .accessibilityLabel(chipState.summaryText(modelTitle: title))
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: ["composer-model-chip-box": proxy.frame(in: .global)]
+                    )
+                }
+            )
         } else {
-            ComposerModelChipLabel(title: title, provider: provider, isDisabled: isDisabled)
-                .contentShape(Rectangle())
+            ComposerModelChipLabel(
+                title: title,
+                provider: provider,
+                accountId: accountId,
+                isDisabled: isDisabled,
+                accountDirectoryOverride: resolvedDirectory
+            )
+            .contentShape(Rectangle())
         }
     }
 }
@@ -626,7 +1010,9 @@ struct ComposerModelPicker: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
+    @Environment(\.providerDirectory) private var providers
     @Environment(\.providerDirectoryScope) private var connectionScope
+    @Environment(\.composerAccountDirectory) private var accountDirectory
     @State private var presented = false
     @State private var loadState = ComposerModelLoadState()
     @State private var preferenceCache = ComposerModelPreferenceCache()
@@ -675,14 +1061,29 @@ struct ComposerModelPicker: View {
     }
 
     var body: some View {
+        let effectiveDirectory = accountDirectory.mergingHostDefaults(
+            from: loadState.models ?? [],
+            providers: providers
+        )
         let chipTitle = ComposerModelFormatters.chipTitle(
             selection: selection,
             current: currentModel,
-            currentServiceTier: currentServiceTier
+            currentServiceTier: currentServiceTier,
+            accountDirectory: effectiveDirectory,
+            providers: providers
         )
         let chipProvider = [selection?.provider, currentProvider]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
+        let chipAccountId = selection.flatMap { $0.isDefaultReset ? nil : $0.accountId } ?? currentAccountId
+        let chipState = ComposerAccountChipState.resolve(
+            selection: selection,
+            currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
+            directory: effectiveDirectory,
+            providers: providers
+        )
+        let accessibilitySummary = chipState.summaryText(modelTitle: chipTitle)
         Button {
             loadState.reset()
             presented = true
@@ -690,14 +1091,16 @@ struct ComposerModelPicker: View {
             ComposerModelControlLabel(
                 title: chipTitle,
                 provider: chipProvider,
+                accountId: chipAccountId,
                 compact: compact,
-                isDisabled: !isEnabled
+                isDisabled: !isEnabled,
+                accountDirectoryOverride: effectiveDirectory
             )
         }
         .buttonStyle(TactilePillButtonStyle())
-        .accessibilityLabel("대화 모델")
-        .accessibilityValue(chipTitle)
-        .accessibilityHint(selection?.efforts.isEmpty == false ? "모델과 생각하는 정도를 고릅니다" : "모델을 고릅니다")
+        .accessibilityLabel(chipState.badgeKind == .none ? "대화 모델" : "모델과 계정 선택")
+        .accessibilityValue(accessibilitySummary)
+        .accessibilityHint(selection?.efforts.isEmpty == false ? "모델과 생각하는 정도를 고릅니다" : "모델과 계정을 고릅니다")
         .accessibilityIdentifier("composer-model-chip")
         .sheet(isPresented: $presented) {
             ComposerModelSheet(
@@ -710,6 +1113,7 @@ struct ComposerModelPicker: View {
                 selection: $selection,
                 models: loadState.models,
                 error: loadState.error,
+                accountDirectory: effectiveDirectory,
                 onClose: { presented = false }
             )
             .presentationDetents([.height(560), .large])
@@ -772,6 +1176,7 @@ enum ComposerModelFavorites {
 enum ComposerModelRailTab: Hashable {
     case favorites
     case provider(String)
+    case account(provider: String, accountId: String)
 
     static func initial(selected: String?, current: String?, available: [String], providers: ProviderDirectory) -> ComposerModelRailTab? {
         let preferred = [selected, current].compactMap { $0 }.map { providers.key(for: $0) }
@@ -779,6 +1184,41 @@ enum ComposerModelRailTab: Hashable {
             available.first { providers.key(for: $0) == key }
         }.first
         return (match ?? available.first).map { .provider($0) }
+    }
+
+    static func initialAccountTab(
+        selectedProvider: String?,
+        selectedAccountId: String?,
+        currentProvider: String?,
+        currentAccountId: String?,
+        isCurrentUnknown: Bool,
+        groups: [ComposerAccountModelGroup],
+        providers: ProviderDirectory
+    ) -> ComposerModelRailTab? {
+        if let selectedProvider, let selectedAccountId,
+           let matched = groups.first(where: {
+               providers.key(for: $0.provider) == providers.key(for: selectedProvider)
+                   && $0.accountId == selectedAccountId
+           }) {
+            return .account(provider: matched.provider, accountId: matched.accountId)
+        }
+        if isCurrentUnknown {
+            return nil
+        }
+        if let currentProvider, let currentAccountId, !currentAccountId.isEmpty,
+           let matched = groups.first(where: {
+               providers.key(for: $0.provider) == providers.key(for: currentProvider)
+                   && $0.accountId == currentAccountId
+           }) {
+            return .account(provider: matched.provider, accountId: matched.accountId)
+        }
+        if let currentProvider {
+            let matching = groups.filter { providers.key(for: $0.provider) == providers.key(for: currentProvider) }
+            if matching.count == 1, let only = matching.first {
+                return .account(provider: only.provider, accountId: only.accountId)
+            }
+        }
+        return groups.first.map { .account(provider: $0.provider, accountId: $0.accountId) }
     }
 }
 
@@ -822,6 +1262,7 @@ struct ComposerModelSheet: View {
     @State private var query = ""
     @State private var showsPermissionDetail = false
     @State private var showsSpeedOptions = false
+    @State private var draftSelection: ComposerModel?
     let target: ComposerModelTarget
     let currentProvider: String?
     var currentAccountId: String? = nil
@@ -831,27 +1272,118 @@ struct ComposerModelSheet: View {
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
     let error: String?
+    var accountDirectory: ComposerAccountDirectory = .unloaded
     let onClose: () -> Void
+
+    init(
+        target: ComposerModelTarget,
+        currentProvider: String?,
+        currentAccountId: String? = nil,
+        currentModel: String?,
+        currentServiceTier: String? = nil,
+        autonomy: SessionAutonomy?,
+        selection: Binding<ComposerModel?>,
+        models: [ComposerModel]?,
+        error: String?,
+        accountDirectory: ComposerAccountDirectory = .unloaded,
+        onClose: @escaping () -> Void
+    ) {
+        self.target = target
+        self.currentProvider = currentProvider
+        self.currentAccountId = currentAccountId
+        self.currentModel = currentModel
+        self.currentServiceTier = currentServiceTier
+        self.autonomy = autonomy
+        self._selection = selection
+        self.models = models
+        self.error = error
+        self.accountDirectory = accountDirectory
+        self.onClose = onClose
+        self._draftSelection = State(initialValue: selection.wrappedValue)
+    }
 
     private var searchText: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var isDirty: Bool {
+        draftSelection != selection
+    }
+
+    private func isValidDraft(_ directory: ComposerAccountDirectory) -> Bool {
+        guard let draftSelection, !draftSelection.isDefaultReset else {
+            let cleanAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return cleanAccountId.isEmpty || !resolvedDraftState(directory).isUnknown
+        }
+        if let models, !models.contains(where: { ComposerModelFormatters.matchesModel(draftSelection, $0) }) {
+            return false
+        }
+        return directory.resolve(provider: draftSelection.provider, accountId: draftSelection.accountId) != .unknown
+    }
+
+    private func resolvedActiveState(_ directory: ComposerAccountDirectory) -> ComposerAccountChipState {
+        ComposerAccountChipState.resolve(
+            selection: selection,
+            currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
+            directory: directory,
+            providers: providers
+        )
+    }
+
+    private func resolvedDraftState(_ directory: ComposerAccountDirectory) -> ComposerAccountChipState {
+        ComposerAccountChipState.resolve(
+            selection: draftSelection,
+            currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
+            directory: directory,
+            providers: providers
+        )
+    }
+
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let groups = ComposerModelFormatters.groupedByProvider(models ?? [], providers: providers)
-        let homeTab = ComposerModelRailTab.initial(
-            selected: selection?.provider, current: currentProvider,
-            available: groups.map(\.provider), providers: providers
+        let activeDirectory = accountDirectory.mergingHostDefaults(from: models ?? [], providers: providers)
+        let groups = ComposerModelFormatters.groupedByAccount(models ?? [], directory: activeDirectory, providers: providers)
+        let activeState = resolvedActiveState(activeDirectory)
+        let draftState = resolvedDraftState(activeDirectory)
+        let homeTab = ComposerModelRailTab.initialAccountTab(
+            selectedProvider: draftSelection?.provider,
+            selectedAccountId: draftSelection?.accountId,
+            currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
+            isCurrentUnknown: activeState.isUnknown,
+            groups: groups,
+            providers: providers
         )
         let tab: ComposerModelRailTab? = {
             guard let pickedTab else { return homeTab }
-            if case .provider(let provider) = pickedTab,
-               !groups.contains(where: { $0.provider == provider }) {
-                return homeTab
+            switch pickedTab {
+            case .favorites:
+                return .favorites
+            case .provider(let provider):
+                return groups.contains(where: { $0.provider == provider }) ? pickedTab : homeTab
+            case .account(let provider, let accountId):
+                return groups.contains(where: { $0.provider == provider && $0.accountId == accountId }) ? pickedTab : homeTab
             }
-            return pickedTab
         }()
+        let hasMultiAccount = groups.contains(where: \.isMultiAccount) || activeDirectory.hasAnyMultiAccount
+        let canApply = isDirty && isValidDraft(activeDirectory)
+        let activeTitle = ComposerModelFormatters.chipTitle(
+            selection: selection,
+            current: currentModel,
+            currentServiceTier: currentServiceTier,
+            accountDirectory: activeDirectory,
+            providers: providers
+        )
+        let draftTitle = ComposerModelFormatters.chipTitle(
+            selection: draftSelection,
+            current: currentModel,
+            currentServiceTier: currentServiceTier,
+            accountDirectory: activeDirectory,
+            providers: providers
+        )
+        let showUnknownNotice = activeState.isUnknown && draftState.isUnknown
 
         GeometryReader { proxy in
             let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize
@@ -862,15 +1394,23 @@ struct ComposerModelSheet: View {
                     .padding(.top, AgentFlowSpace.u2)
                     .accessibilityHidden(true)
                 searchBar(palette)
+                currentSummaryStrip(
+                    activeState: activeState,
+                    activeTitle: activeTitle,
+                    palette: palette
+                )
                 HStack(alignment: .top, spacing: 0) {
-                    rail(groups: groups, tab: tab, palette: palette)
+                    rail(groups: groups, tab: tab, hasMultiAccount: hasMultiAccount, palette: palette)
                     Rectangle()
                         .fill(palette.line)
                         .frame(width: AgentFlowBorder.hairline)
                         .accessibilityHidden(true)
                     ScrollView {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                            modelList(groups: groups, tab: tab, palette: palette)
+                            if showUnknownNotice {
+                                unknownNoticeBanner(palette)
+                            }
+                            modelList(groups: groups, tab: tab, directory: activeDirectory, palette: palette)
                             if !pinsOptions { optionsCard(palette) }
                         }
                         .padding(.horizontal, AgentFlowSpace.u2)
@@ -882,10 +1422,88 @@ struct ComposerModelSheet: View {
                     optionsCard(palette)
                         .padding(.horizontal, AgentFlowSpace.u2)
                 }
+                if canApply {
+                    Text("적용할 선택 · \(draftState.summaryText(modelTitle: draftTitle))")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("composer-model-pending")
+                }
+                footer(canApply: canApply)
             }
             .padding(.bottom, AgentFlowSpace.u3)
         }
         .background(palette.sheetBg.ignoresSafeArea())
+        .onChange(of: selection) { oldValue, newValue in
+            if draftSelection == oldValue {
+                draftSelection = newValue
+            }
+        }
+    }
+
+    private func currentSummaryStrip(
+        activeState: ComposerAccountChipState,
+        activeTitle: String,
+        palette: AgentFlowPalette
+    ) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Text("사용 중")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+                .fixedSize()
+            if let provider = activeState.provider {
+                ProviderAccountIcon(
+                    providerId: provider,
+                    displayName: activeState.providerName ?? provider,
+                    size: AgentFlowComponentSize.iconMd,
+                    showTile: false,
+                    badgeKind: activeState.badgeKind,
+                    ringColor: palette.sheetBg
+                )
+            }
+            Text(activeState.summaryText(modelTitle: activeTitle))
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(activeState.isUnknown ? palette.amb : palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("composer-model-current-summary")
+    }
+
+    private func unknownNoticeBanner(_ palette: AgentFlowPalette) -> some View {
+        Text("계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.")
+            .font(AgentFlowFont.xxs)
+            .foregroundStyle(palette.amb)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(AgentFlowSpace.u2_5)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.ambs))
+            .accessibilityIdentifier("composer-account-unknown-notice")
+    }
+
+    private func footer(canApply: Bool) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button("취소", action: onClose)
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("composer-model-cancel")
+            Button("적용") {
+                selection = draftSelection
+                onClose()
+            }
+            .buttonStyle(AchromaticPrimaryButtonStyle())
+            .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+            .disabled(!canApply)
+            .accessibilityIdentifier("composer-model-apply")
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.top, AgentFlowSpace.u1)
     }
 
     private func searchBar(_ palette: AgentFlowPalette) -> some View {
@@ -919,40 +1537,58 @@ struct ComposerModelSheet: View {
     }
 
     private func rail(
-        groups: [(provider: String, models: [ComposerModel])],
+        groups: [ComposerAccountModelGroup],
         tab: ComposerModelRailTab?,
+        hasMultiAccount: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        ScrollView(showsIndicators: false) {
+        let railWidth: CGFloat = hasMultiAccount ? (dynamicTypeSize.isAccessibilitySize ? 104 : 84) : 60
+        return ScrollView(showsIndicators: false) {
             VStack(spacing: AgentFlowSpace.u1) {
-                railButton(.favorites, isSelected: tab == .favorites, label: "즐겨찾기", palette: palette) {
+                railButton(
+                    .favorites,
+                    isSelected: tab == .favorites,
+                    label: "즐겨찾기",
+                    caption: nil,
+                    palette: palette
+                ) {
                     Image(systemName: tab == .favorites ? "star.fill" : "star")
                         .font(.system(size: AgentFlowComponentSize.iconLg))
                 }
                 .accessibilityIdentifier("composer-model-favorites")
-                ForEach(groups, id: \.provider) { group in
-                    let name = providerName(group)
-                    railButton(.provider(group.provider), isSelected: tab == .provider(group.provider), label: name, palette: palette) {
-                        ProviderBrandBadge(
+                ForEach(groups) { group in
+                    let tabKey = ComposerModelRailTab.account(provider: group.provider, accountId: group.accountId)
+                    let isSelected = tab == tabKey || tab == .provider(group.provider)
+                    railButton(
+                        tabKey,
+                        isSelected: isSelected,
+                        label: group.railAccessibilityLabel,
+                        caption: group.isMultiAccount ? group.accountDisplayName : nil,
+                        palette: palette
+                    ) {
+                        ProviderAccountIcon(
                             providerId: group.provider,
-                            displayName: name,
+                            displayName: group.providerName,
                             size: AgentFlowComponentSize.iconLg,
-                            showTile: false
+                            showTile: false,
+                            badgeKind: group.badgeKind,
+                            ringColor: palette.sheetBg
                         )
                     }
-                    .accessibilityIdentifier("composer-model-rail-\(group.provider)")
+                    .accessibilityIdentifier(group.railIdentifier)
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.horizontal, AgentFlowSpace.u1_5)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(width: 60)
+        .frame(width: railWidth)
     }
 
     private func railButton<Icon: View>(
         _ tab: ComposerModelRailTab,
         isSelected: Bool,
         label: String,
+        caption: String?,
         palette: AgentFlowPalette,
         @ViewBuilder icon: () -> Icon
     ) -> some View {
@@ -961,39 +1597,47 @@ struct ComposerModelSheet: View {
             query = ""
             pickedTab = tab
         } label: {
-            icon()
-                .foregroundStyle(highlighted ? palette.fg : palette.fg3)
-                .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(highlighted ? palette.sel : Color.clear)
-                )
-                .contentShape(Rectangle())
+            VStack(spacing: AgentFlowSpace.u1) {
+                icon()
+                    .foregroundStyle(highlighted ? palette.fg : palette.fg3)
+                if let caption, !caption.isEmpty {
+                    Text(caption)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(highlighted ? palette.fg : palette.fg2)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(3)
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u1)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+            .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(highlighted ? palette.sel : Color.clear)
+            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityAddTraits(highlighted ? .isSelected : [])
     }
 
-    private func providerName(_ group: (provider: String, models: [ComposerModel])) -> String {
-        ComposerModelFormatters.providerDisplayName(
-            group.provider,
-            providerLabel: group.models.first?.providerLabel,
-            providers: providers
-        )
-    }
-
     @ViewBuilder
     private func modelList(
-        groups: [(provider: String, models: [ComposerModel])],
+        groups: [ComposerAccountModelGroup],
         tab: ComposerModelRailTab?,
+        directory: ComposerAccountDirectory,
         palette: AgentFlowPalette
     ) -> some View {
-        let shown = ComposerModelFormatters.visibleGroups(
-            groups, tab: tab, query: searchText,
+        let shown = ComposerModelFormatters.visibleAccountGroups(
+            groups,
+            tab: tab,
+            query: searchText,
             favorites: ComposerModelFavorites.keys(in: storedFavorites),
-            name: providerName
+            directory: directory
         )
+        let showAccountBadgeOnRow = tab == .favorites || !searchText.isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
             if let error {
                 RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
@@ -1005,7 +1649,9 @@ struct ComposerModelSheet: View {
                         .padding(.vertical, AgentFlowSpace.u5)
                 }
             } else if shown.isEmpty {
-                if searchText.isEmpty, tab != .favorites {
+                if tab == nil {
+                    EmptyView()
+                } else if searchText.isEmpty, tab != .favorites {
                     defaultRow(palette)
                 } else {
                     Text(emptyMessage(tab: tab))
@@ -1015,24 +1661,26 @@ struct ComposerModelSheet: View {
                         .accessibilityIdentifier("composer-model-empty")
                 }
             }
-            ForEach(Array(shown.enumerated()), id: \.element.provider) { index, group in
-                let groupName = providerName(group)
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 let dedupedModels = group.models.filter { model in
                     guard searchText.isEmpty, tab != .favorites else {
                         return true
                     }
-                    return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: groupName)
+                    return !ComposerModelFormatters.isCatalogDefaultDuplicate(model, provider: group.provider, providerName: group.providerName)
                 }
                 HStack(spacing: AgentFlowSpace.u1_5) {
-                    ProviderBrandBadge(
+                    ProviderAccountIcon(
                         providerId: group.provider,
-                        displayName: groupName,
+                        displayName: group.providerName,
                         size: AgentFlowComponentSize.iconSm,
-                        showTile: false
+                        showTile: false,
+                        badgeKind: group.badgeKind,
+                        ringColor: palette.sheetBg
                     )
-                    Text(groupName)
+                    Text(group.headerTitle)
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                 }
                 .padding(.horizontal, AgentFlowSpace.u2)
@@ -1041,7 +1689,18 @@ struct ComposerModelSheet: View {
                 if index == 0, searchText.isEmpty, tab != .favorites {
                     defaultRow(palette)
                 }
-                ForEach(dedupedModels, id: \.self) { modelRow($0, groupProvider: group.provider, groupName: groupName, palette: palette) }
+                ForEach(dedupedModels, id: \.self) {
+                    modelRow($0, group: group, directory: directory, showAccountSubtitle: showAccountBadgeOnRow && group.isMultiAccount, palette: palette)
+                }
+                if searchText.isEmpty, tab != .favorites, let quota = group.account?.quotaSummary, !quota.isEmpty {
+                    Text(quota)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.top, AgentFlowSpace.u1)
+                        .accessibilityIdentifier("composer-model-account-quota")
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1054,7 +1713,7 @@ struct ComposerModelSheet: View {
     }
 
     private func defaultRow(_ palette: AgentFlowPalette) -> some View {
-        let isSelected = selection == nil || selection?.isDefaultReset == true
+        let isSelected = draftSelection == nil || draftSelection?.isDefaultReset == true
         return radioButton(
             title: "자동",
             subtitle: "일에 맞춰 골라요",
@@ -1062,22 +1721,41 @@ struct ComposerModelSheet: View {
             isSelected: isSelected,
             palette: palette
         ) {
-            selection = ComposerModelFormatters.defaultOptionSelection(target: target, currentProvider: currentProvider)
+            draftSelection = ComposerModelFormatters.defaultOptionSelection(target: target, currentProvider: currentProvider)
         }
         .accessibilityLabel(ComposerModelFormatters.defaultOptionSubtitle(currentModel: currentModel))
         .accessibilityIdentifier("composer-model-default")
         .background(rowShape.fill(isSelected ? palette.sel : Color.clear))
     }
 
-    private func modelRow(_ model: ComposerModel, groupProvider: String, groupName: String, palette: AgentFlowPalette) -> some View {
-        let isSelected = ComposerModelFormatters.matchesModel(selection, model)
+    private func modelRow(
+        _ model: ComposerModel,
+        group: ComposerAccountModelGroup,
+        directory: ComposerAccountDirectory,
+        showAccountSubtitle: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let isSelected = ComposerModelFormatters.matchesModel(draftSelection, model)
         let isFavorite = ComposerModelFavorites.keys(in: storedFavorites).contains(ComposerModelFavorites.key(for: model))
-        let displayLabel = ComposerModelFormatters.displayModelTitle(model, provider: groupProvider, providerName: groupName)
+        let displayLabel = ComposerModelFormatters.displayModelTitle(
+            model,
+            provider: group.provider,
+            providerName: group.providerName,
+            accountName: group.isMultiAccount ? group.accountDisplayName : nil,
+            rawAccountLabel: directory.rawLabel(provider: group.provider, accountId: group.accountId)
+        )
+        let rowSubtitle = showAccountSubtitle ? group.accountDisplayName : nil
+        let rowIdentifier = group.isMultiAccount
+            ? "composer-model-row-\(model.accountId)-\(model.model)"
+            : "composer-model-row-\(model.model)"
+        let starIdentifier = group.isMultiAccount
+            ? "composer-model-star-\(model.accountId)-\(model.model)"
+            : "composer-model-star-\(model.model)"
         return HStack(spacing: 0) {
-            radioButton(title: displayLabel, subtitle: nil, badge: nil, isSelected: isSelected, palette: palette) {
-                selection = ComposerModelFormatters.resolvedSelection(
+            radioButton(title: displayLabel, subtitle: rowSubtitle, badge: nil, isSelected: isSelected, palette: palette) {
+                draftSelection = ComposerModelFormatters.resolvedSelection(
                     option: model,
-                    current: selection,
+                    current: draftSelection,
                     currentProvider: currentProvider,
                     currentAccountId: currentAccountId,
                     currentModel: currentModel,
@@ -1085,7 +1763,7 @@ struct ComposerModelSheet: View {
                     models: models
                 )
             }
-            .accessibilityIdentifier("composer-model-row-\(model.model)")
+            .accessibilityIdentifier(rowIdentifier)
             Button {
                 storedFavorites = ComposerModelFavorites.toggling(model, in: storedFavorites)
             } label: {
@@ -1097,7 +1775,7 @@ struct ComposerModelSheet: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isFavorite ? "\(displayLabel) 즐겨찾기 해제" : "\(displayLabel) 즐겨찾기")
-            .accessibilityIdentifier("composer-model-star-\(model.model)")
+            .accessibilityIdentifier(starIdentifier)
         }
         .background(rowShape.fill(isSelected ? palette.sel : Color.clear))
     }
@@ -1139,7 +1817,7 @@ struct ComposerModelSheet: View {
                         Text(subtitle)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 0)
@@ -1154,16 +1832,16 @@ struct ComposerModelSheet: View {
     }
 
     private func optionsCard(_ palette: AgentFlowPalette) -> some View {
-        let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models)
+        let active = ComposerModelFormatters.activeModelWithEfforts(selection: draftSelection, models: models)
         let speedModel = ComposerModelFormatters.activeModelWithServiceTiers(
-            selection: selection,
+            selection: draftSelection,
             currentProvider: currentProvider,
             currentAccountId: currentAccountId,
             currentModel: currentModel,
             currentServiceTier: currentServiceTier,
             models: models
         )
-        let hasPickedModel = selection != nil && selection?.isDefaultReset != true
+        let hasPickedModel = draftSelection != nil && draftSelection?.isDefaultReset != true
         let effortDisabledReason: String? = {
             guard active == nil else { return nil }
             return hasPickedModel ? "이 모델은 추론 강도를 지원하지 않아요" : "모델을 고르면 바꿀 수 있어요"
@@ -1184,7 +1862,7 @@ struct ComposerModelSheet: View {
                     ForEach([nil] + (active?.efforts ?? []), id: \.self) { (choice: String?) in
                         let isSelected = active?.effort?.lowercased() == choice?.lowercased()
                         Button {
-                            if let active { selection = active.withEffort(choice) }
+                            if let active { draftSelection = active.withEffort(choice) }
                         } label: {
                             if isSelected {
                                 Label(ComposerModelFormatters.effortLabelKo(choice), systemImage: "checkmark")
@@ -1246,7 +1924,7 @@ struct ComposerModelSheet: View {
                                 isSelected: standardSelected,
                                 palette: palette
                             ) {
-                                selection = speedModel.withServiceTier(nil)
+                                draftSelection = speedModel.withServiceTier(nil)
                                 showsSpeedOptions = false
                             }
                             .accessibilityIdentifier("composer-speed-option-standard")
@@ -1259,7 +1937,7 @@ struct ComposerModelSheet: View {
                                     isSelected: isSelected,
                                     palette: palette
                                 ) {
-                                    selection = speedModel.withServiceTier(tier.id)
+                                    draftSelection = speedModel.withServiceTier(tier.id)
                                     showsSpeedOptions = false
                                 }
                                 .accessibilityIdentifier("composer-speed-option-\(tier.id)")

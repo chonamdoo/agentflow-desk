@@ -210,13 +210,18 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     }
 
     public var displayLabel: String {
-        if let alias = displayAlias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
-            return alias
+        if let alias = displayAlias, AccountNameRules.isSafeDisplayName(alias) {
+            return AccountNameRules.normalize(alias)
         }
         if let num = defaultDisplayNumber { return "계정 \(num)" }
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
-        return id
+        if AccountNameRules.isSafeDisplayName(label) {
+            return AccountNameRules.normalize(label)
+        }
+        return "계정"
+    }
+
+    public var accountNameCandidate: String {
+        AccountNameRules.safeDisplayAlias(displayAlias: displayAlias, label: label)
     }
 
     public var isSubscriptionCli: Bool { authMode == "subscription_cli" }

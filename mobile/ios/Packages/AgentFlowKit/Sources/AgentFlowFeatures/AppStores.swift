@@ -1944,6 +1944,9 @@ public final class AppStores {
         qa.send(.load(projectId: nil, afRun: nil))
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if !accountFailover.state.isLoading {
+            accountFailover.send(.load)
+        }
         if usage.state.errorMessage != nil {
             usage.send(.load)
         }
@@ -2013,6 +2016,7 @@ public final class AppStores {
             invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.providersRevision &+= 1
             projects.send(.load)
+            accountFailover.send(.load)
         case .estopUpdated:
             halt.send(.refresh)
             bots.send(.load)
@@ -2978,6 +2982,9 @@ extension AppStores {
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if !accountFailover.state.isLoading {
+            accountFailover.send(.load)
+        }
         if usage.state.errorMessage != nil {
             usage.send(.load)
         }

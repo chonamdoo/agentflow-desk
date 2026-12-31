@@ -6,14 +6,14 @@ import UIKit
 #endif
 
 enum AccountManagementRoute: Identifiable, Equatable {
-    case add(provider: ProviderId, providerName: String)
+    case add(provider: ProviderId, providerName: String, existingNames: [String] = [])
     case login(accountId: String, title: String)
     case logOut(accountId: String, title: String)
     case delete(accountId: String, title: String)
 
     var id: String {
         switch self {
-        case .add(let provider, _): return "add-\(provider.wire)"
+        case .add(let provider, _, _): return "add-\(provider.wire)"
         case .login(let accountId, _): return "login-\(accountId)"
         case .logOut(let accountId, _): return "logout-\(accountId)"
         case .delete(let accountId, _): return "delete-\(accountId)"
@@ -84,14 +84,24 @@ struct AccountManagementSheet: View {
 
     var body: some View {
         switch route {
-        case .add(let provider, let providerName):
-            if model.isStarting || model.attempt != nil || model.loginError != nil {
+        case .add(let provider, let providerName, let existingNames):
+            if model.attempt != nil || model.hasCreatedAccount {
                 AccountLoginSheet(model: model, title: providerName, onClose: onClose) {
-                    Task { await model.addAccountAndLogIn(provider: provider, alias: alias) }
+                    Task { await model.addAccountAndLogIn(provider: provider, alias: alias, existingNames: existingNames) }
                 }
             } else {
-                AccountAddSheet(providerName: providerName, alias: $alias, onClose: onClose) {
-                    Task { await model.addAccountAndLogIn(provider: provider, alias: alias) }
+                AccountAddSheet(
+                    providerName: providerName,
+                    existingNames: existingNames,
+                    alias: $alias,
+                    errorMessage: model.loginError,
+                    isSubmitting: model.isStarting,
+                    isAccessRevoked: model.isAccessRevoked,
+                    onEditAlias: { model.clearLoginError() },
+                    onClose: onClose
+                ) { submittedAlias in
+                    alias = submittedAlias
+                    Task { await model.addAccountAndLogIn(provider: provider, alias: submittedAlias, existingNames: existingNames) }
                 }
             }
         case .login(let accountId, let title):
@@ -107,34 +117,237 @@ struct AccountManagementSheet: View {
     }
 }
 
+#if os(iOS)
+private struct AccountNameTextField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isComposing: Bool
+    let commitRequest: Int
+    let placeholder: String
+    let textColor: Color
+    let placeholderColor: Color
+    let onCommittedSubmit: (String) -> Void
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: AccountNameTextField
+        var lastCommitRequest: Int
+
+        init(_ parent: AccountNameTextField) {
+            self.parent = parent
+            self.lastCommitRequest = parent.commitRequest
+        }
+
+        @objc func editingChanged(_ textField: UITextField) {
+            let composing = textField.markedTextRange != nil
+            parent.isComposing = composing
+            parent.text = textField.text ?? ""
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            parent.isComposing = false
+            parent.text = textField.text ?? ""
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            if textField.markedTextRange != nil {
+                textField.unmarkText()
+            }
+            let stillComposing = textField.markedTextRange != nil
+            let committed = textField.text ?? ""
+            parent.isComposing = stillComposing
+            parent.text = committed
+            if stillComposing {
+                return false
+            }
+            parent.onCommittedSubmit(committed)
+            return true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
+        field.font = UIFont.preferredFont(forTextStyle: .subheadline)
+        field.adjustsFontForContentSizeCategory = true
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.autocapitalizationType = .none
+        field.returnKeyType = .done
+        field.textColor = UIColor(textColor)
+        field.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: UIColor(placeholderColor)]
+        )
+        field.accessibilityLabel = "계정 이름 (필수)"
+        field.accessibilityIdentifier = "account-add-alias"
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        field.textColor = UIColor(textColor)
+        field.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: UIColor(placeholderColor)]
+        )
+        if field.markedTextRange == nil, field.text != text {
+            field.text = text
+        }
+        if context.coordinator.lastCommitRequest != commitRequest {
+            context.coordinator.lastCommitRequest = commitRequest
+            if field.markedTextRange != nil {
+                field.unmarkText()
+            }
+            let stillComposing = field.markedTextRange != nil
+            let committed = field.text ?? ""
+            DispatchQueue.main.async {
+                self.isComposing = stillComposing
+                self.text = committed
+                if !stillComposing {
+                    self.onCommittedSubmit(committed)
+                }
+            }
+        }
+    }
+}
+#endif
+
 struct AccountAddSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let providerName: String
+    var existingNames: [String] = []
     @Binding var alias: String
+    var errorMessage: String? = nil
+    var isSubmitting: Bool = false
+    var isAccessRevoked: Bool = false
+    var onEditAlias: (() -> Void)? = nil
     let onClose: () -> Void
-    let onSubmit: () -> Void
+    let onSubmit: (String) -> Void
+    @State private var isComposing = false
+    @State private var commitRequest = 0
+
+    private var validation: AccountNameValidation {
+        AccountNameRules.validate(alias, existingNames: existingNames)
+    }
+
+    private var canSubmit: Bool {
+        !isSubmitting && !isAccessRevoked && validation.isValid
+    }
+
+    private var hintText: String {
+        switch validation {
+        case .valid(let name):
+            let badge = AccountNameRules.previewBadge(for: name, existingAliases: existingNames)
+            return badge.isEmpty ? "첫 계정은 아이콘 배지 없이 표시해요." : "아이콘에 표시할 글자 · \(badge)"
+        case .invalid(_, let message):
+            return alias.isEmpty ? AccountNameRules.defaultHint : message
+        }
+    }
+
+    private var isInvalidVisible: Bool {
+        !isComposing && !alias.isEmpty && !validation.isValid
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NaraSheet(title: "계정 추가", onClose: onClose, footerTitle: "추가하고 로그인", onFooterAction: onSubmit) {
+        NaraSheet(
+            title: "계정 추가",
+            onClose: onClose,
+            footerTitle: "추가하고 로그인",
+            isFooterDisabled: !canSubmit,
+            onFooterAction: submitIfValid
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text(providerName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
-                    .fixedSize(horizontal: false, vertical: true)
-                TextField("별칭 (비워 두면 자동)", text: $alias)
-                    .font(AgentFlowFont.ui)
+                Text(providerName)
+                    .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
-                    .autocorrectionDisabled()
-                    .padding(AgentFlowSpace.u3)
-                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                    .accessibilityIdentifier("account-add-alias")
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    Text("계정 이름 (필수)")
+                        .font(AgentFlowFont.xxs.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    nameField(palette: palette)
+                        .padding(AgentFlowSpace.u3)
+                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .strokeBorder(isInvalidVisible ? palette.amb : palette.edge, lineWidth: AgentFlowBorder.hairline)
+                        )
+                    Text(hintText)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(isInvalidVisible ? palette.amb : palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("account-add-alias-hint")
+                }
+                if isSubmitting {
+                    ProgressView("계정을 추가하고 있습니다.").font(AgentFlowFont.xxs)
+                }
+                if let errorMessage, !errorMessage.isEmpty {
+                    NaraNote(message: errorMessage, tone: .failed)
+                        .accessibilityIdentifier("account-add-error")
+                }
                 Text(AccountLoginCopy.managementBody)
-                    .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, AgentFlowSpace.u3)
         }
+        .onChange(of: alias) { _, _ in
+            onEditAlias?()
+        }
         .accessibilityIdentifier("account-add-sheet")
+    }
+
+    @ViewBuilder
+    private func nameField(palette: AgentFlowPalette) -> some View {
+        #if os(iOS)
+        AccountNameTextField(
+            text: $alias,
+            isComposing: $isComposing,
+            commitRequest: commitRequest,
+            placeholder: "예) 업무용",
+            textColor: palette.fg,
+            placeholderColor: palette.fg3,
+            onCommittedSubmit: submitCommitted
+        )
+        #else
+        TextField("예) 업무용", text: $alias)
+            .font(AgentFlowFont.ui)
+            .foregroundStyle(palette.fg)
+            .autocorrectionDisabled()
+            .onSubmit(submitIfValid)
+            .accessibilityLabel("계정 이름 (필수)")
+            .accessibilityIdentifier("account-add-alias")
+        #endif
+    }
+
+    private func submitIfValid() {
+        guard !isSubmitting, !isAccessRevoked else { return }
+        #if os(iOS)
+        if isComposing {
+            commitRequest += 1
+            return
+        }
+        #endif
+        submitCommitted(alias)
+    }
+
+    private func submitCommitted(_ candidate: String) {
+        guard !isSubmitting, !isAccessRevoked,
+              AccountNameRules.validate(candidate, existingNames: existingNames).isValid else {
+            return
+        }
+        onSubmit(candidate)
     }
 }
 
@@ -158,7 +371,8 @@ struct AccountLoginSheet: View {
             title: "계정 로그인",
             onClose: onClose,
             footerTitle: footer.title,
-            isFooterDisabled: footer == .sendPasted && (model.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending),
+            isFooterDisabled: (footer == .retry && model.isAccessRevoked)
+                || (footer == .sendPasted && (model.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending)),
             onFooterAction: { perform(footer) }
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {

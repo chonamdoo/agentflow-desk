@@ -1966,6 +1966,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var sessionId: String?
     public var sessionStatus: String?
     public var currentProvider: String?
+    public var currentAccountId: String?
     public var currentModel: String?
     public var currentAutonomy: SessionAutonomy?
     public var selectedModel: ComposerModel?
@@ -2015,6 +2016,7 @@ public struct OrchestratorState: Sendable, Equatable {
         sessionId: String? = nil,
         sessionStatus: String? = nil,
         currentProvider: String? = nil,
+        currentAccountId: String? = nil,
         currentModel: String? = nil,
         currentAutonomy: SessionAutonomy? = nil,
         selectedModel: ComposerModel? = nil,
@@ -2054,6 +2056,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.sessionId = sessionId
         self.sessionStatus = sessionStatus
         self.currentProvider = currentProvider
+        self.currentAccountId = currentAccountId
         self.currentModel = currentModel
         self.currentAutonomy = currentAutonomy
         self.selectedModel = selectedModel
@@ -2225,6 +2228,7 @@ public struct OrchestratorReducer: MviReducer {
             next.sessionId = detail.session.id
             next.sessionStatus = detail.session.status
             next.currentProvider = detail.session.provider
+            next.currentAccountId = detail.session.accountId
             next.currentModel = detail.session.model
             next.currentAutonomy = detail.session.autonomy
             if next.selectedModel?.isDefaultReset == true {
