@@ -867,7 +867,9 @@ pub async fn handle(
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            use crate::agent_instructions::project_skill_trust::PatchValidationError;
+                            use crate::agent_instructions::project_skill_trust::{
+                                PatchValidationError, ProjectSkillExclusionKind,
+                            };
                             let message = match err {
                                 PatchValidationError::DirectoryLimitExceeded { source, limit } => {
                                     format!(
@@ -877,6 +879,20 @@ pub async fn handle(
                                 PatchValidationError::Collision => {
                                     "Project skill names collide or are reserved; resolve conflicts and refresh."
                                         .to_owned()
+                                }
+                                PatchValidationError::Excluded(
+                                    ProjectSkillExclusionKind::Security(reason),
+                                ) => {
+                                    format!(
+                                        "Project skill cannot be approved due to security policy ({reason}); fix or remove the flagged file and retry."
+                                    )
+                                }
+                                PatchValidationError::Excluded(
+                                    ProjectSkillExclusionKind::Capacity(reason),
+                                ) => {
+                                    format!(
+                                        "Project skill cannot be approved because a size or count limit was exceeded ({reason}); reduce files and retry."
+                                    )
                                 }
                                 _ => "Refresh the project skills and approve the current files."
                                     .to_owned(),
@@ -902,28 +918,14 @@ pub async fn handle(
             }
             let tracked_before =
                 crate::skill_evaluation::snapshot_tracked_settings(&data_dir_for_write, db);
-            let settings = if let Some(ref pins_map) = server_skill_pins {
-                let reply_style_available =
-                    personal_state.personal.reply_style_state(db, &personal_state)
-                        == crate::capability::State::Available;
-                personal_state.with_remote_access_lock(|| {
-                    db.patch_settings_json_for_server_with_project_skill_pins(
-                        &data_dir_for_write,
-                        &body,
-                        writer,
-                        reply_style_available,
-                        Some(pins_map),
-                    )
-                })?
-            } else {
-                crate::personal_access::change_owner_settings(
-                    db,
-                    &personal_state,
-                    &data_dir_for_write,
-                    &body,
-                    writer,
-                )?
-            };
+            let settings = crate::personal_access::change_owner_settings_with_project_skill_pins(
+                db,
+                &personal_state,
+                &data_dir_for_write,
+                &body,
+                writer,
+                server_skill_pins.as_ref(),
+            )?;
             if let Some(pg) = power_gate_for_write {
                 pg.sync_keep_awake_from_settings(&data_dir_for_write);
             }

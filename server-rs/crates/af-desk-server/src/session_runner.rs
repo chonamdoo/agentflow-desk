@@ -5159,6 +5159,23 @@ async fn prepare_session_turn_context_inner(
     .await
 }
 
+fn format_project_skill_catalog_unavailable_note(reason: &str) -> String {
+    let detail = match reason {
+        "project_unavailable" => "project is archived or could not be verified",
+        "project_skills_reapproval_required" => {
+            "approved project skill metadata is missing or invalid; owner re-approval is required"
+        }
+        "project_skills_root_unavailable" => "project directory could not be verified",
+        "project_skills_excluded" => {
+            "approved project skills were excluded by security or size checks"
+        }
+        _ => "approved project skills could not be verified",
+    };
+    format!(
+        "Project approved skills unavailable (reason={reason}): {detail}. Product skills remain available."
+    )
+}
+
 fn format_product_catalog_unavailable_note(reason: &str) -> String {
     let detail = match reason {
         "auto_skills_disabled" => "optional skill catalog is disabled by session policy",
@@ -5735,51 +5752,65 @@ async fn prepare_session_turn_context_with_options(
             .is_ok_and(|proj| proj.archived_at.is_none()),
         None => true,
     };
+    let (worker_skill_catalog, project_skill_unavailable_reason) = if !project_catalog_active {
+        (
+            worker_skill_catalog
+                .and_then(crate::agent_instructions::strip_project_skills_from_catalog),
+            Some("project_unavailable"),
+        )
+    } else {
+        let reason = worker_skill_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.project_catalog_unavailable_reason);
+        (worker_skill_catalog, reason)
+    };
+    let project_skill_unavailable_note =
+        project_skill_unavailable_reason.map(format_project_skill_catalog_unavailable_note);
     let project_path = project_meta.project_path;
     let Some(mut injection) = auto_injection else {
-        let (skill_mcp, worker_skill_catalog, skill_prefix) = if !project_catalog_active {
-            catalog_unavailable_reason = Some("project_unavailable");
-            (None, None, None)
-        } else if catalog_v2_ready && let Some(catalog_for_mcp) = worker_skill_catalog.clone() {
-            let data_dir_for_mcp = data_dir.to_path_buf();
-            let af_override = options.skill_mcp_af_bin_override.clone();
-            let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
-                Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+        let (skill_mcp, worker_skill_catalog, skill_prefix) =
+            if catalog_v2_ready && let Some(catalog_for_mcp) = worker_skill_catalog.clone() {
+                let data_dir_for_mcp = data_dir.to_path_buf();
+                let af_override = options.skill_mcp_af_bin_override.clone();
+                let db_for_mcp = Arc::clone(db);
+                let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
+                    Some(af_bin) => {
+                        crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+                            &data_dir_for_mcp,
+                            &af_bin,
+                            official,
+                            &catalog_for_mcp,
+                            policy_byte_budget as u64,
+                            &[],
+                            db_for_mcp,
+                        )
+                    }
+                    None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                         &data_dir_for_mcp,
-                        &af_bin,
                         official,
                         &catalog_for_mcp,
                         policy_byte_budget as u64,
                         &[],
-                        false,
-                    )
+                        db_for_mcp,
+                    ),
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(active) = prepared_mcp {
+                    let rule = truncate_utf8_prefix(&active.compact_index_section, policy_byte_budget)
+                        .to_string();
+                    (Some(Arc::new(active)), worker_skill_catalog, Some(rule))
+                } else {
+                    catalog_unavailable_reason = Some("skill_mcp_v2_prepare_failed");
+                    (None, None, None)
                 }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
-                    &data_dir_for_mcp,
-                    official,
-                    &catalog_for_mcp,
-                    policy_byte_budget as u64,
-                    &[],
-                ),
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(active) = prepared_mcp {
-                let rule = truncate_utf8_prefix(&active.compact_index_section, policy_byte_budget)
-                    .to_string();
-                (Some(Arc::new(active)), worker_skill_catalog, Some(rule))
             } else {
-                catalog_unavailable_reason = Some("skill_mcp_v2_prepare_failed");
                 (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+            };
         let catalog_unavailable_note =
             catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
-        let skill_prefix = match (skill_prefix, catalog_unavailable_note) {
+        let mut skill_prefix = match (skill_prefix, catalog_unavailable_note) {
             (Some(rule), Some(note)) => {
                 let mut combined = rule;
                 append_bounded_skill_notes(&mut combined, &note, policy_byte_budget);
@@ -5789,6 +5820,16 @@ async fn prepare_session_turn_context_with_options(
             (None, Some(note)) => Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string()),
             (None, None) => None,
         };
+        if let Some(note) = project_skill_unavailable_note {
+            match skill_prefix.as_mut() {
+                Some(combined) => {
+                    append_bounded_skill_notes(combined, &note, policy_byte_budget);
+                }
+                None => {
+                    skill_prefix = Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string());
+                }
+            }
+        }
         let combined_prefix = match (skill_prefix.as_deref(), slash_command_section.as_deref()) {
             (Some(rule), Some(cmd)) => Some(format!("{rule}\n\n{cmd}")),
             (Some(rule), None) => Some(rule.to_string()),
@@ -5826,10 +5867,7 @@ async fn prepare_session_turn_context_with_options(
     {
         let data_dir_for_mcp = data_dir.to_path_buf();
         let af_override = options.skill_mcp_af_bin_override.clone();
-        if !project_catalog_active {
-            catalog_unavailable_reason = Some("project_unavailable");
-        }
-        let catalog_for_mcp = (catalog_v2_ready && project_catalog_active)
+        let catalog_for_mcp = catalog_v2_ready
             .then(|| worker_skill_catalog.clone())
             .flatten();
         let mandatory_ids: Vec<String> = injection
@@ -5845,24 +5883,26 @@ async fn prepare_session_turn_context_with_options(
             .map(|skill| skill.id.clone())
             .collect();
         if let Some(catalog_snapshot) = catalog_for_mcp {
+            let db_for_mcp = Arc::clone(db);
             let catalog_active = tokio::task::spawn_blocking(move || match af_override {
                 Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
                         &data_dir_for_mcp,
                         &af_bin,
                         official,
                         &catalog_snapshot,
                         policy_byte_budget as u64,
                         &mandatory_ids,
-                        false,
+                        db_for_mcp,
                     )
                 }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
+                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                     &data_dir_for_mcp,
                     official,
                     &catalog_snapshot,
                     policy_byte_budget as u64,
                     &mandatory_ids,
+                    db_for_mcp,
                 ),
             })
             .await
@@ -5890,6 +5930,9 @@ async fn prepare_session_turn_context_with_options(
     let catalog_unavailable_note =
         catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
     if let Some(note) = catalog_unavailable_note.as_deref() {
+        append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
+    }
+    if let Some(note) = project_skill_unavailable_note.as_deref() {
         append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
     }
 

@@ -15,8 +15,10 @@ const MAX_APPROVALS: usize = 24;
 const MAX_BYTES: u64 = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
     + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
 const MAX_SKILL_TREE_DEPTH: usize = 8;
+const MAX_PERSISTED_PINS_BYTES: usize = 512 * 1024;
 const PROJECT_SKILL_TREE_DOMAIN: &[u8] = b"af-project-skill-tree-v1\0";
 const FORBIDDEN_TREE_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
+const OS_METADATA_FILES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +144,10 @@ pub struct ScanReport {
     pub collisions: Vec<CollisionEntry>,
     pub reserved_matches: Vec<CollisionEntry>,
     unavailable_sources: BTreeSet<SkillSource>,
+    root_identity: DirIdentity,
+    scope: String,
+    excluded_security: usize,
+    excluded_capacity: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,6 +157,7 @@ pub enum PatchValidationError {
     DirectoryLimitExceeded { source: &'static str, limit: usize },
     Collision,
     Mismatch,
+    Excluded(ProjectSkillExclusionKind),
 }
 
 fn scope_for_root(pid: &str, path_str: &str, ino: u64) -> String {
@@ -184,6 +191,12 @@ pub fn catalog_origin_for_source(source: &str) -> Option<&'static str> {
         ".claude/skills" => Some("project-claude"),
         _ => None,
     }
+}
+
+fn is_os_metadata_file(name: &str) -> bool {
+    OS_METADATA_FILES
+        .iter()
+        .any(|item| name.eq_ignore_ascii_case(item))
 }
 
 fn is_forbidden_tree_entry(name: &str) -> bool {
@@ -246,6 +259,9 @@ fn collect_skill_companions_no_follow(
         return Err(ProjectSkillExclusionKind::Capacity("file_limit_exceeded"));
     }
     for entry in entries {
+        if entry.kind == DirEntryKind::RegularFile && is_os_metadata_file(&entry.name) {
+            continue;
+        }
         if is_forbidden_tree_entry(&entry.name) {
             return Err(ProjectSkillExclusionKind::Security("path_escape"));
         }
@@ -294,6 +310,9 @@ fn collect_skill_companions_no_follow(
                 }
                 let bytes =
                     read_regular_file_bytes_no_follow(dir, &entry.name, MAX_TEXT_FILE_BYTES)?;
+                if std::str::from_utf8(&bytes).is_err() {
+                    return Err(ProjectSkillExclusionKind::Security("invalid_utf8"));
+                }
                 let len = bytes.len() as u64;
                 *total_bytes = total_bytes.saturating_add(len);
                 if *total_bytes > MAX_TOTAL_BYTES {
@@ -375,12 +394,8 @@ fn scan_skill_companions(
     Ok(files)
 }
 
-fn read_skill(dir: &PinnedDirHandle, slug: &str) -> Option<ResolvedAutoSkill> {
-    read_skill_raw(dir, slug).ok().map(|(skill, _, _)| skill)
-}
-
 fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanReport, ScanError> {
-    let (project, _, scope) = open_and_check_project_root(pid, root)?;
+    let (project, root_identity, scope) = open_and_check_project_root(pid, root)?;
     let bundled_reserved = reviewed_releases()
         .map_err(|_| ScanError::RootUnavailable)?
         .iter()
@@ -440,6 +455,8 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
     let mut candidates = Vec::new();
     let mut collisions = Vec::new();
     let mut reserved_matches = Vec::new();
+    let mut excluded_security = 0usize;
+    let mut excluded_capacity = 0usize;
     for (key, (dir, slug)) in sources {
         if shadowed_keys.contains(&key) {
             collisions.push(CollisionEntry {
@@ -465,8 +482,17 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         let Some(handle) = handles.get(dir) else {
             continue;
         };
-        let Some(skill) = read_skill(handle, &slug) else {
-            continue;
+        let (skill, skill_md_bytes, child) = match read_skill_raw(handle, &slug) {
+            Ok(tuple) => tuple,
+            Err(kind) => {
+                if requested.is_none() {
+                    match kind {
+                        ProjectSkillExclusionKind::Security(_) => excluded_security += 1,
+                        ProjectSkillExclusionKind::Capacity(_) => excluded_capacity += 1,
+                    }
+                }
+                continue;
+            }
         };
         let approval = Approval {
             slug,
@@ -474,9 +500,17 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
             sha256: skill.sha256.clone(),
             scope: scope.clone(),
         };
-        if requested.is_none_or(|list| list.contains(&approval)) {
-            candidates.push(Candidate { approval, skill });
+        if requested.is_some_and(|list| !list.contains(&approval)) {
+            continue;
         }
+        if let Err(kind) = scan_skill_companions(&child, skill_md_bytes.len() as u64) {
+            match kind {
+                ProjectSkillExclusionKind::Security(_) => excluded_security += 1,
+                ProjectSkillExclusionKind::Capacity(_) => excluded_capacity += 1,
+            }
+            continue;
+        }
+        candidates.push(Candidate { approval, skill });
     }
     for (key, dir) in standalone_symlinks {
         if !collisions.iter().any(|c| c.slug_key == key) {
@@ -491,6 +525,10 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         collisions,
         reserved_matches,
         unavailable_sources,
+        root_identity,
+        scope,
+        excluded_security,
+        excluded_capacity,
     })
 }
 
@@ -651,11 +689,17 @@ fn verify_persisted_pin_set(
     let raw_pins = entry
         .and_then(|p| p.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_PINS_KEY))
         .ok_or(ProjectSkillVerifyError::Revoked)?;
+    if !serde_json::to_vec(raw_pins)
+        .is_ok_and(|bytes| bytes.len() <= MAX_PERSISTED_PINS_BYTES)
+    {
+        return Err(ProjectSkillVerifyError::Excluded(
+            ProjectSkillExclusionKind::Capacity("pins_size_exceeded"),
+        ));
+    }
     let pin_set: PersistedProjectSkillPinSet =
         serde_json::from_value(raw_pins.clone()).map_err(|_| ProjectSkillVerifyError::Revoked)?;
     if pin_set.approval_version != approval_version
         || pin_set.scope != scope
-        || pin_set.root_dev != root_identity.dev
         || pin_set.root_ino != root_identity.ino
         || pin_set.pins.len() != saved.len()
     {
@@ -961,7 +1005,7 @@ pub fn verify_and_read_project_skill_file(
     if bytes.len() as u64 != expected_bytes || sha256_lower_hex(&bytes) != expected_sha256 {
         return Err(ProjectSkillVerifyError::IntegrityMismatch);
     }
-    if rel_path == "SKILL.md" && std::str::from_utf8(&bytes).is_err() {
+    if std::str::from_utf8(&bytes).is_err() {
         return Err(ProjectSkillVerifyError::Excluded(
             ProjectSkillExclusionKind::Security("invalid_utf8"),
         ));
@@ -1010,11 +1054,13 @@ pub fn capture_approval_pins(
     })?;
     let mut pins = Vec::with_capacity(list.len());
     for approval in list {
-        if approval.scope != scope
-            || catalog_origin_for_source(&approval.source).is_none()
-            || symlinked_sources.contains(approval.source.as_str())
-        {
+        if approval.scope != scope || catalog_origin_for_source(&approval.source).is_none() {
             return Err(PatchValidationError::Mismatch);
+        }
+        if symlinked_sources.contains(approval.source.as_str()) {
+            return Err(PatchValidationError::Excluded(
+                ProjectSkillExclusionKind::Security("symlink_rejected"),
+            ));
         }
         let slug_key = approval.slug.to_ascii_lowercase();
         if shadowed_keys.contains(&slug_key) || bundled_reserved.contains(&slug_key) {
@@ -1030,9 +1076,19 @@ pub fn capture_approval_pins(
             return Err(PatchValidationError::RootUnavailable);
         };
         let (skill, skill_md_bytes, child) =
-            read_skill_raw(handle, &approval.slug).map_err(|_| PatchValidationError::Mismatch)?;
+            read_skill_raw(handle, &approval.slug).map_err(|kind| match kind {
+                ProjectSkillExclusionKind::Security("root_unavailable") => {
+                    PatchValidationError::Mismatch
+                }
+                other => PatchValidationError::Excluded(other),
+            })?;
         let description = crate::skill_mcp::sanitize_mcp_description(&skill.description);
-        if description.is_empty() || skill.sha256 != approval.sha256 {
+        let description = if description.is_empty() {
+            skill.name.clone()
+        } else {
+            description
+        };
+        if skill.sha256 != approval.sha256 {
             return Err(PatchValidationError::Mismatch);
         }
         let skill_md_sha256 = sha256_lower_hex(&skill_md_bytes);
@@ -1040,7 +1096,7 @@ pub fn capture_approval_pins(
             return Err(PatchValidationError::Mismatch);
         }
         let files = scan_skill_companions(&child, skill_md_bytes.len() as u64)
-            .map_err(|_| PatchValidationError::Mismatch)?;
+            .map_err(PatchValidationError::Excluded)?;
         let tree_sha256 =
             compute_tree_sha256(&skill_md_sha256, skill_md_bytes.len() as u64, &files);
         let version = format!("v{next_version}-{}", &tree_sha256[..12]);
@@ -1075,7 +1131,13 @@ pub fn capture_approval_pins(
         root_ino: identity.ino,
         pins,
     };
-    serde_json::to_value(pin_set)
+    let pin_bytes = serde_json::to_vec(&pin_set).map_err(|_| PatchValidationError::InvalidFormat)?;
+    if pin_bytes.len() > MAX_PERSISTED_PINS_BYTES {
+        return Err(PatchValidationError::Excluded(
+            ProjectSkillExclusionKind::Capacity("pins_size_exceeded"),
+        ));
+    }
+    serde_json::from_slice(&pin_bytes)
         .map(Some)
         .map_err(|_| PatchValidationError::InvalidFormat)
 }
@@ -1165,7 +1227,26 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
                     report.reserved_matches.len()
                 );
             }
+            if report.excluded_security > 0 || report.excluded_capacity > 0 {
+                eprintln!(
+                    "project_skill_trust: excluded {} security-blocked and {} capacity-limited project skill entries",
+                    report.excluded_security, report.excluded_capacity
+                );
+            }
             let mut issue_set = BTreeSet::new();
+            if !saved.is_empty()
+                && verify_persisted_pin_set(
+                    settings,
+                    pid,
+                    version,
+                    &report.root_identity,
+                    &report.scope,
+                    &[],
+                )
+                .is_err()
+            {
+                issue_set.insert(CatalogIssue::Unavailable { source: None });
+            }
             for source in report.unavailable_sources {
                 issue_set.insert(CatalogIssue::Unavailable {
                     source: Some(source),

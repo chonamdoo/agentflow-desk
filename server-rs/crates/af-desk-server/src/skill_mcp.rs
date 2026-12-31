@@ -184,6 +184,22 @@ impl ProductSkillReadState {
     }
 }
 
+struct ProjectActiveChecker(Arc<af_desk_db::DeskDb>);
+
+impl std::fmt::Debug for ProjectActiveChecker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectActiveChecker(..)")
+    }
+}
+
+impl ProjectActiveChecker {
+    fn is_active(&self, project_id: &str) -> bool {
+        self.0
+            .get_project(project_id)
+            .is_ok_and(|proj| proj.archived_at.is_none())
+    }
+}
+
 #[derive(Debug)]
 struct ProductSkillCatalogState {
     scope_key: String,
@@ -196,6 +212,7 @@ struct ProductSkillCatalogState {
     items_by_id: BTreeMap<String, CatalogItemPlan>,
     project_binding: Option<ProjectSkillApprovalBinding>,
     project_pinned_approvals: Vec<ProjectSkillApproval>,
+    project_active_check: Option<Arc<ProjectActiveChecker>>,
     shutdown: Arc<AtomicBool>,
     socket_paths: Option<HostSocketPaths>,
     read_state: Mutex<ProductSkillReadState>,
@@ -1383,6 +1400,20 @@ impl ProductSkillCatalogState {
         self.shutdown.load(Ordering::Acquire)
     }
 
+    fn is_project_active(&self, project_id: &str) -> bool {
+        self.project_active_check
+            .as_ref()
+            .is_none_or(|checker| checker.is_active(project_id))
+    }
+
+    fn project_approval_is_valid(&self) -> bool {
+        let Some(binding) = self.project_binding.as_ref() else {
+            return true;
+        };
+        self.is_project_active(&binding.project_id)
+            && verify_project_approval_for_list(binding, &self.project_pinned_approvals).is_ok()
+    }
+
     #[cfg(unix)]
     pub(super) fn can_send_reply(&self) -> bool {
         if self.is_shutdown() {
@@ -1400,9 +1431,7 @@ impl ProductSkillCatalogState {
         {
             return false;
         }
-        if let Some(binding) = self.project_binding.as_ref()
-            && verify_project_approval_for_list(binding, &self.project_pinned_approvals).is_err()
-        {
+        if !self.project_approval_is_valid() {
             if let Ok(mut state) = self.read_state.lock() {
                 state.revoked = true;
                 state.pending_reads.clear();
@@ -1505,10 +1534,7 @@ impl ProductSkillCatalogState {
                     &self.manifest_sha256,
                 ) =>
             {
-                if let Some(binding) = self.project_binding.as_ref()
-                    && verify_project_approval_for_list(binding, &self.project_pinned_approvals)
-                        .is_err()
-                {
+                if !self.project_approval_is_valid() {
                     state.revoked = true;
                     state.pending_reads.clear();
                     return Err(ProductSkillCatalogError::Revoked);
@@ -1610,7 +1636,7 @@ impl ProductSkillCatalogState {
         id: &str,
         rel_path: &str,
     ) -> Result<ProductSkillReadResult, ProductSkillCatalogError> {
-        self.read_file_inner(scope_key, source, id, rel_path, None)
+        self.read_file_inner(scope_key, Some(source), id, rel_path, None)
             .map(|(res, _)| res)
     }
 
@@ -1630,11 +1656,7 @@ impl ProductSkillCatalogState {
             );
             return Err(ProductSkillCatalogError::Revoked);
         }
-        let Some(item) = self.items_by_id.get(id) else {
-            self.record_denied(ProductSkillCatalogOpKind::Read, None, None, "unknown_skill");
-            return Err(ProductSkillCatalogError::UnknownSkill);
-        };
-        match self.read_file_inner(&self.scope_key, &item.source, id, rel_path, Some(grant)) {
+        match self.read_file_inner(&self.scope_key, None, id, rel_path, Some(grant)) {
             Ok((_, Some(reservation_id))) => Ok(reservation_id),
             Ok((_, None)) => Err(ProductSkillCatalogError::Revoked),
             Err(err) => {
@@ -1656,12 +1678,15 @@ impl ProductSkillCatalogState {
     fn read_file_inner(
         &self,
         scope_key: &str,
-        source: &str,
+        source: Option<&str>,
         id: &str,
         rel_path: &str,
         host_grant: Option<&str>,
     ) -> Result<(ProductSkillReadResult, Option<u64>), ProductSkillCatalogError> {
-        if source != EMBEDDED_REVIEWED_CATALOG_SOURCE && source != PROJECT_APPROVED_CATALOG_SOURCE {
+        if let Some(src) = source
+            && src != EMBEDDED_REVIEWED_CATALOG_SOURCE
+            && src != PROJECT_APPROVED_CATALOG_SOURCE
+        {
             return Err(ProductSkillCatalogError::DisallowedSource);
         }
         if !is_valid_skill_mcp_name(id) {
@@ -1686,7 +1711,9 @@ impl ProductSkillCatalogState {
             .items_by_id
             .get(id)
             .ok_or(ProductSkillCatalogError::UnknownSkill)?;
-        if item.source != source {
+        if let Some(src) = source
+            && item.source != src
+        {
             return Err(ProductSkillCatalogError::DisallowedSource);
         }
         let (target_path, target_sha256, target_bytes) = if rel_path == "SKILL.md" {
@@ -1752,6 +1779,11 @@ impl ProductSkillCatalogState {
                 state.pending_reads.clear();
                 ProductSkillCatalogError::Revoked
             })?;
+            if !self.is_project_active(&binding.project_id) {
+                state.revoked = true;
+                state.pending_reads.clear();
+                return Err(ProductSkillCatalogError::Revoked);
+            }
             let pin = item
                 .project_pin
                 .as_ref()
@@ -2156,6 +2188,23 @@ impl ProductSkillCatalogState {
                 });
                 return Err(ProductSkillCatalogError::Revoked);
             };
+            if !self.is_project_active(&binding.project_id) {
+                state.revoked = true;
+                state.pending_reads.clear();
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            }
             let (expected_sha, expected_bytes) = if rel_path == "SKILL.md" {
                 (item.skill_md_sha256.as_str(), item.skill_md_bytes)
             } else {
@@ -2359,8 +2408,50 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
     mandatory_ids: &[String],
     class_b_off: bool,
 ) -> Option<ActiveSkillMcpSession> {
-    if class_b_off
-        || provider.skill_transport() == SkillTransport::Host
+    if class_b_off {
+        return None;
+    }
+    prepare_product_catalog_skill_mcp_inner(
+        data_dir,
+        af_bin,
+        provider,
+        snapshot,
+        read_budget_bytes,
+        mandatory_ids,
+        None,
+    )
+}
+
+pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+    data_dir: &Path,
+    af_bin: &Path,
+    provider: SupportedProvider,
+    snapshot: &WorkerSkillCatalogSnapshot,
+    read_budget_bytes: u64,
+    mandatory_ids: &[String],
+    project_db: Arc<af_desk_db::DeskDb>,
+) -> Option<ActiveSkillMcpSession> {
+    prepare_product_catalog_skill_mcp_inner(
+        data_dir,
+        af_bin,
+        provider,
+        snapshot,
+        read_budget_bytes,
+        mandatory_ids,
+        Some(project_db),
+    )
+}
+
+fn prepare_product_catalog_skill_mcp_inner(
+    data_dir: &Path,
+    af_bin: &Path,
+    provider: SupportedProvider,
+    snapshot: &WorkerSkillCatalogSnapshot,
+    read_budget_bytes: u64,
+    mandatory_ids: &[String],
+    project_db: Option<Arc<af_desk_db::DeskDb>>,
+) -> Option<ActiveSkillMcpSession> {
+    if provider.skill_transport() == SkillTransport::Host
         || snapshot.scope_key.is_empty()
         || snapshot.entries.is_empty()
         || snapshot.total_count != snapshot.entries.len()
@@ -2376,8 +2467,12 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
     if expected_snapshot_sha256 != snapshot.snapshot_sha256 {
         return None;
     }
+    let project_active_check = project_db.map(|db| Arc::new(ProjectActiveChecker(db)));
     if let Some(proj) = snapshot.project_catalog.as_ref()
-        && verify_project_approval_for_list(&proj.binding, &proj.pinned_approvals).is_err()
+        && (project_active_check
+            .as_ref()
+            .is_some_and(|checker| !checker.is_active(&proj.binding.project_id))
+            || verify_project_approval_for_list(&proj.binding, &proj.pinned_approvals).is_err())
     {
         return None;
     }
@@ -2636,6 +2731,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             items_by_id,
             project_binding,
             project_pinned_approvals,
+            project_active_check,
             shutdown: Arc::clone(&shutdown),
             socket_paths: Some(socket_paths.clone()),
             read_state: Mutex::new(ProductSkillReadState::default()),
@@ -2717,14 +2813,37 @@ pub fn maybe_prepare_product_catalog_skill_mcp(
         return None;
     }
     let af_bin = resolve_af_executable(data_dir, None).ok()?;
-    maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+    prepare_product_catalog_skill_mcp_inner(
         data_dir,
         &af_bin,
         provider,
         snapshot,
         read_budget_bytes,
         mandatory_ids,
-        false,
+        None,
+    )
+}
+
+pub fn maybe_prepare_product_catalog_skill_mcp_with_project_db(
+    data_dir: &Path,
+    provider: SupportedProvider,
+    snapshot: &WorkerSkillCatalogSnapshot,
+    read_budget_bytes: u64,
+    mandatory_ids: &[String],
+    project_db: Arc<af_desk_db::DeskDb>,
+) -> Option<ActiveSkillMcpSession> {
+    if is_skill_mcp_class_b_off() {
+        return None;
+    }
+    let af_bin = resolve_af_executable(data_dir, None).ok()?;
+    prepare_product_catalog_skill_mcp_inner(
+        data_dir,
+        &af_bin,
+        provider,
+        snapshot,
+        read_budget_bytes,
+        mandatory_ids,
+        Some(project_db),
     )
 }
 

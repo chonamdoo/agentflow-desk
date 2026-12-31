@@ -247,6 +247,7 @@ pub struct WorkerSkillCatalogSnapshot {
     pub total_count: usize,
     pub entries: Vec<SkillCatalogEntry>,
     pub project_catalog: Option<project_skill_trust::ProjectSkillCatalogSnapshot>,
+    pub project_catalog_unavailable_reason: Option<&'static str>,
 }
 
 fn encode_catalog_scope_segment(raw: Option<&str>) -> String {
@@ -302,7 +303,7 @@ pub fn resolve_worker_product_skill_catalog_for_project(
         return None;
     }
     let embedded = registered_embedded_skill_catalog().ok()?;
-    let (catalog, project_catalog) = match project_context {
+    let (catalog, project_catalog, project_catalog_unavailable_reason) = match project_context {
         Some(ctx) => match project_skill_trust::allowed_catalog_snapshot(
             &ctx.data_dir,
             &ctx.project_id,
@@ -344,21 +345,35 @@ pub fn resolve_worker_product_skill_catalog_for_project(
                 snapshot.pins = kept_pins;
                 snapshot.pinned_approvals = kept_approvals;
                 if project_entries.is_empty() {
-                    (embedded.clone(), Some(snapshot))
+                    (embedded.clone(), None, None)
                 } else if let Ok(project_catalog) =
                     RegisteredSkillCatalog::from_entries(project_entries)
                     && let Ok(merged) = embedded.merge(&project_catalog)
                 {
-                    (merged, Some(snapshot))
+                    (merged, Some(snapshot), None)
                 } else {
-                    snapshot.pins.clear();
-                    snapshot.pinned_approvals.clear();
-                    (embedded.clone(), Some(snapshot))
+                    (embedded.clone(), None, Some("project_skills_unavailable"))
                 }
             }
-            Err(_) => (embedded.clone(), None),
+            Err(err) => {
+                let reason = match err {
+                    project_skill_trust::ProjectSkillVerifyError::RootUnavailable => {
+                        "project_skills_root_unavailable"
+                    }
+                    project_skill_trust::ProjectSkillVerifyError::Excluded(_) => {
+                        "project_skills_excluded"
+                    }
+                    project_skill_trust::ProjectSkillVerifyError::Revoked
+                    | project_skill_trust::ProjectSkillVerifyError::VersionChanged
+                    | project_skill_trust::ProjectSkillVerifyError::IntegrityMismatch
+                    | project_skill_trust::ProjectSkillVerifyError::UnknownFile => {
+                        "project_skills_reapproval_required"
+                    }
+                };
+                (embedded.clone(), None, Some(reason))
+            }
         },
-        None => (embedded.clone(), None),
+        None => (embedded.clone(), None, None),
     };
     let page = catalog.list_all(scope_key).ok()?;
     Some(WorkerSkillCatalogSnapshot {
@@ -367,6 +382,35 @@ pub fn resolve_worker_product_skill_catalog_for_project(
         total_count: page.total_count,
         entries: page.entries,
         project_catalog,
+        project_catalog_unavailable_reason,
+    })
+}
+
+pub fn strip_project_skills_from_catalog(
+    snapshot: WorkerSkillCatalogSnapshot,
+) -> Option<WorkerSkillCatalogSnapshot> {
+    if snapshot.project_catalog.is_none()
+        && !snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.source == project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE)
+    {
+        return Some(snapshot);
+    }
+    let embedded_entries: Vec<SkillCatalogEntry> = snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| entry.source != project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE)
+        .collect();
+    let catalog = RegisteredSkillCatalog::from_entries(embedded_entries).ok()?;
+    let page = catalog.list_all(&snapshot.scope_key).ok()?;
+    Some(WorkerSkillCatalogSnapshot {
+        scope_key: page.scope_key,
+        snapshot_sha256: page.snapshot_sha256,
+        total_count: page.total_count,
+        entries: page.entries,
+        project_catalog: None,
+        project_catalog_unavailable_reason: Some("project_unavailable"),
     })
 }
 

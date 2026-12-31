@@ -1153,6 +1153,25 @@ impl DeskDb {
                 message: "Only the owner can approve project skills.".into(),
             });
         }
+        if is_owner
+            && project_skill_pins.is_none()
+            && patch
+                .get("projects")
+                .and_then(Value::as_object)
+                .is_some_and(|projects| {
+                    projects.values().any(|entry| {
+                        entry
+                            .get(crate::settings::PROJECT_APPROVED_SKILLS_KEY)
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| !items.is_empty())
+                    })
+                })
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "Refresh the project skills and approve the current files.".to_owned(),
+            });
+        }
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             if project_skill_pins.is_some() {
                 return Err(DbError::InvalidInput {
