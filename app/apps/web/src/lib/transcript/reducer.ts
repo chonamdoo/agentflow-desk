@@ -104,8 +104,10 @@ export function transcriptFromSnapshot(
   state.model = snap.session.model;
   state.earlierTurns = snap.earlierTurns;
   state.hasMoreTurns = snap.hasMoreTurns;
-  if (snap.session.limitResume !== undefined) state.limitResume = snap.session.limitResume;
-  if (snap.session.limitNotification !== undefined) {
+  if (snap.session.limitResume !== undefined) {
+    state.limitResume = snap.session.limitResume;
+    state.limitNotification = snap.session.limitNotification ?? null;
+  } else if (snap.session.limitNotification !== undefined) {
     state.limitNotification = snap.session.limitNotification;
   }
   for (const t of snap.threads) {

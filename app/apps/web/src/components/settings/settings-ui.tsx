@@ -13,14 +13,17 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
-import { captureArchiveConnectionGuard, isWorktreeSaveAborted } from "@/lib/api/http-orchestration";
+import {
+  captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
+  isWorktreeSaveAborted,
+} from "@/lib/api/http-orchestration";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
-import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
@@ -84,7 +87,7 @@ export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
   });
 }
 
-function formatSettingsSaveError(e: unknown): string {
+function formatSettingsSaveError(e: unknown, patch?: SettingsPatch): string {
   const compactionError = formatCompactionThresholdError(e);
   if (compactionError !== null) {
     return compactionError;
@@ -96,24 +99,17 @@ function formatSettingsSaveError(e: unknown): string {
   ) {
     return t("settings.utility.oneShotUnavailableError");
   }
-  if (e instanceof ApiRequestError && e.code === "owner_required") {
+  if (
+    e instanceof ApiRequestError &&
+    e.code === "owner_required" &&
+    patch?.sessions?.limitResumeMode !== undefined
+  ) {
     return t("settings.sessions.ownerRequiredError");
   }
   if (e instanceof ApiRequestError && e.code === "settings_unreadable") {
     return t("settings.sessions.unreadableError");
   }
   return e instanceof Error ? e.message : String(e);
-}
-
-function sameSettingsConnection(
-  captured: { hostInstanceId: string | null; connectionPeriod: number },
-  current: { hostInstanceId: string | null; connectionPeriod: number },
-): boolean {
-  if (current.connectionPeriod !== captured.connectionPeriod) return false;
-  if (captured.hostInstanceId !== null && current.hostInstanceId !== captured.hostInstanceId) {
-    return false;
-  }
-  return true;
 }
 
 /** Current settings plus a patch function (validated server-side by re-parsing). */
@@ -140,41 +136,27 @@ export function useSettings(): {
       useLocaleStore.getState().setLanguage(language);
     }
     const worktreeScope = patch.worktrees ? captureArchiveConnectionGuard() : null;
-    const conn = useConnectionStore.getState();
+    const serverGuard = worktreeScope ?? captureArchiveConnectionGuard();
     return {
       patch,
       seq,
       themeGeneration: getThemeRuntimeMeta().choiceGeneration,
       worktreeScope,
-      hostInstanceId: conn.hostInstanceId,
-      connectionPeriod: conn.connectionPeriod,
+      serverGuard,
     };
   }
   const m = useMutation({
-    mutationFn: async ({
-      patch,
-      themeGeneration,
-      seq,
-      hostInstanceId,
-      connectionPeriod,
-    }: ReturnType<typeof prepare>) => {
+    mutationFn: async ({ patch, themeGeneration, seq }: ReturnType<typeof prepare>) => {
       const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
-      return { next, hasThemePatch, themeGeneration, seq, hostInstanceId, connectionPeriod };
+      return { next, hasThemePatch, themeGeneration, seq };
     },
     onSuccess: async (
-      { next, hasThemePatch, themeGeneration, seq, hostInstanceId, connectionPeriod },
-      { patch, worktreeScope },
+      { next, hasThemePatch, themeGeneration, seq },
+      { patch, worktreeScope, serverGuard },
     ) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
-      if (
-        !sameSettingsConnection(
-          { hostInstanceId, connectionPeriod },
-          useConnectionStore.getState(),
-        )
-      ) {
-        return;
-      }
+      if (hasArchiveServerSwitched(serverGuard)) return;
       const change = languageMutationByClient.get(queryClient);
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
@@ -247,23 +229,16 @@ export function useSettings(): {
         invalidateLimitResumeSessions(queryClient);
       }
     },
-    onError: async (e, { patch, seq, worktreeScope, hostInstanceId, connectionPeriod }) => {
+    onError: async (e, { patch, seq, worktreeScope, serverGuard }) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
-      if (
-        !sameSettingsConnection(
-          { hostInstanceId, connectionPeriod },
-          useConnectionStore.getState(),
-        )
-      ) {
-        return;
-      }
+      if (hasArchiveServerSwitched(serverGuard)) return;
       if (patch.appearance?.language !== undefined) {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;
         change.failed = true;
         restoreLanguage(queryClient, change);
       }
-      toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
+      toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e, patch) });
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),

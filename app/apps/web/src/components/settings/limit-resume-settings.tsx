@@ -3,6 +3,10 @@ import { AlertTriangle, Check, ChevronRight, Info } from "lucide-react";
 import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { ApiRequestError } from "@/lib/api/http";
+import {
+  captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
+} from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
@@ -43,25 +47,14 @@ export function supportsLimitResumeSplit(
   );
 }
 
-function sameScope(
-  captured: { hostInstanceId: string | null; connectionPeriod: number },
-  current: { hostInstanceId: string | null; connectionPeriod: number },
-): boolean {
-  if (current.connectionPeriod !== captured.connectionPeriod) return false;
-  if (captured.hostInstanceId !== null && current.hostInstanceId !== captured.hostInstanceId) {
-    return false;
-  }
-  return true;
-}
-
 export function LimitResumeSettings() {
   const { settings, updateAsync, isPending } = useSettings();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const offline = useConnectionStore((s) => s.disconnected);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const accountScope = useConnectionStore((s) => s.accountScope);
   const { t } = useI18n();
-  const scopeKey = `${hostInstanceId ?? ""}\0${connectionPeriod}`;
+  const scopeKey = `${hostInstanceId ?? ""}\0${accountScope ?? ""}`;
   const [saveError, setSaveError] = useState<{ scopeKey: string; message: string } | null>(null);
   const activeError = saveError?.scopeKey === scopeKey ? saveError.message : null;
   const splitSupported = supportsLimitResumeSplit(capabilities, settings);
@@ -71,15 +64,14 @@ export function LimitResumeSettings() {
   const commit = async (patch: Parameters<typeof updateAsync>[0]) => {
     if (disabled) return;
     const captured = {
-      hostInstanceId: useConnectionStore.getState().hostInstanceId,
-      connectionPeriod: useConnectionStore.getState().connectionPeriod,
+      serverGuard: captureArchiveConnectionGuard(),
       scopeKey,
     };
     setSaveError(null);
     try {
       await updateAsync(patch);
     } catch (error) {
-      if (!sameScope(captured, useConnectionStore.getState())) return;
+      if (hasArchiveServerSwitched(captured.serverGuard)) return;
       const message =
         error instanceof ApiRequestError && error.code === "owner_required"
           ? t("settings.sessions.ownerRequiredError")
@@ -146,8 +138,7 @@ export function LimitResumeSettings() {
           </span>
         }
       >
-        <div
-          role="group"
+        <fieldset
           aria-label={t("settings.sessions.limitModeLabel")}
           className="grid gap-[var(--s2u)] sm:grid-cols-3"
         >
@@ -168,7 +159,7 @@ export function LimitResumeSettings() {
                 className={cn(
                   "nara-focus-inset flex min-h-11 flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border px-[var(--s3u)] py-[var(--s2_5u)] text-left transition-colors disabled:cursor-not-allowed disabled:opacity-[var(--op-muted)]",
                   selected
-                    ? "border-[var(--accent,var(--fg2))] bg-[var(--sel)] text-[var(--fg)]"
+                    ? "border-[var(--ring)] bg-[var(--sel)] text-[var(--fg)]"
                     : "border-[var(--line)] bg-[var(--s2)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
                 )}
               >
@@ -178,7 +169,7 @@ export function LimitResumeSettings() {
                     className={cn(
                       "inline-flex size-4 shrink-0 items-center justify-center rounded-full border",
                       selected
-                        ? "border-[var(--accent,var(--fg))] bg-[var(--accent,var(--fg))] text-[var(--bg)]"
+                        ? "border-[var(--action)] bg-[var(--action)] text-[var(--action-ink)]"
                         : "border-[var(--fg3)]",
                     )}
                   >
@@ -192,7 +183,7 @@ export function LimitResumeSettings() {
               </button>
             );
           })}
-        </div>
+        </fieldset>
         {limitResumeMode === "auto_resume" ? (
           <div
             role="note"
@@ -249,7 +240,11 @@ export function LimitResumeSettings() {
               checked={settings.sessions.autoRetry}
               disabled={disabled}
               onCheckedChange={(v) =>
-                void commit({ sessions: { autoRetry: v, limitResumeMode } })
+                void commit(
+                  v
+                    ? { sessions: { autoRetry: true } }
+                    : { sessions: { autoRetry: false, limitResumeMode } },
+                )
               }
             />
           </SettingRow>

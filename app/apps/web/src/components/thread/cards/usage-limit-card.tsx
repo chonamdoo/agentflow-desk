@@ -267,7 +267,11 @@ export function UsageLimitCard({
         : t("limit.title", { account });
 
   const isAccountChanged =
-    matchedResume?.state === "not_scheduled" && matchedResume.reason === "account_changed";
+    matchedResume?.state === "not_scheduled" &&
+    (matchedResume.reason === "account_changed" ||
+      (matchedResume.reason === "notify_only" &&
+        matchedNotification?.state === "not_scheduled" &&
+        matchedNotification.reason === "account_changed"));
   const resetsAt = isAccountChanged
     ? null
     : item.error.resetsAt !== undefined

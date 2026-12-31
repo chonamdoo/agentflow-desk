@@ -462,6 +462,16 @@ pub enum BackendMsg {
             desk_protocol::LimitResumeMutationErrorKind,
         >,
     },
+    LimitResumeChangeFinished {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        target_mode: desk_protocol::LimitResumeChangeMode,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+    },
     RecheckSessionLimitStatus {
         connection: u64,
         session_id: String,
@@ -2052,6 +2062,10 @@ impl BackendMsg {
                 ..
             }
             | Self::LimitResumeCancelFinished {
+                connection: generation,
+                ..
+            }
+            | Self::LimitResumeChangeFinished {
                 connection: generation,
                 ..
             }
@@ -5156,14 +5170,12 @@ impl BackendController {
         failed_turn_id: String,
     ) {
         let Some(client) = self.client_for_view(connection) else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::LimitResumeCancelFinished {
-                    connection,
-                    session_id,
-                    failed_turn_id,
-                    result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
-                });
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -5184,15 +5196,63 @@ impl BackendController {
                     .await;
                     Ok(receipt)
                 }
-                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(
-                    &err,
-                )),
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
             };
             let _ = tx
                 .send(BackendMsg::LimitResumeCancelFinished {
                     connection,
                     session_id,
                     failed_turn_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn change_session_limit_resume(
+        &self,
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        mode: desk_protocol::LimitResumeChangeMode,
+        expected_revision: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                target_mode: mode,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .change_session_limit_resume(&session_id, &failed_turn_id, mode, &expected_revision)
+                .await
+            {
+                Ok(receipt) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    Ok(receipt)
+                }
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::LimitResumeChangeFinished {
+                    connection,
+                    session_id,
+                    failed_turn_id,
+                    target_mode: mode,
                     result,
                 })
                 .await;

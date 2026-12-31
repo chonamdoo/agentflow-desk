@@ -1073,6 +1073,22 @@ where
     Ok(serde_json::from_value::<LimitNotification>(value).ok())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeChangeMode {
+    Notify,
+    AutoResume,
+}
+
+impl LimitResumeChangeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitResumeMutationResponse {

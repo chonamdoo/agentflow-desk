@@ -97,12 +97,8 @@ vi.mock("@/lib/capabilities", async (original) => ({
     schema: CAPABILITIES_SCHEMA,
     items: {
       "providers.multi_account_login": { state: live.multiAccount ? "available" : "disabled" },
-      ...(live.limitResumePolicy
-        ? { "sessions.limit_resume_policy": { state: "available" } }
-        : {}),
-      ...(live.limitResetNotify
-        ? { "sessions.limit_reset_notify": { state: "available" } }
-        : {}),
+      ...(live.limitResumePolicy ? { "sessions.limit_resume_policy": { state: "available" } } : {}),
+      ...(live.limitResetNotify ? { "sessions.limit_reset_notify": { state: "available" } } : {}),
     },
   }),
 }));
@@ -257,6 +253,8 @@ const outlook = () => screen.getByTestId("usage-limit-outlook").textContent ?? "
 
 beforeEach(() => {
   vi.clearAllMocks();
+  live.cancelLimitResume.mockReset();
+  live.changeLimitResume.mockReset();
   useLocaleStore.setState({ language: "ko" });
   useSessionLimitsStore.getState().clear();
   useTranscriptsStore.setState({ byId: {} });
@@ -1198,6 +1196,24 @@ describe("usage limit card", () => {
     await waitFor(() => expect(live.interrupt).toHaveBeenCalledExactlyOnceWith("s1"));
     cleanup();
 
+    live.cancelLimitResume.mockRejectedValueOnce(
+      new ApiRequestError(409, "limit_resume_already_notified", "already notified"),
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-already-notified")).toBeTruthy());
+    expect(toast.success).not.toHaveBeenCalled();
+    cleanup();
+
+    live.cancelLimitResume.mockRejectedValueOnce(
+      new ApiRequestError(409, "limit_resume_not_pending", "not pending"),
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(screen.getByTestId("usage-limit-not-pending")).toBeTruthy());
+    expect(toast.success).not.toHaveBeenCalled();
+    cleanup();
+
     live.cancelLimitResume.mockRejectedValueOnce(new Error("network lost"));
     show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
     fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
@@ -1232,6 +1248,7 @@ describe("usage limit card", () => {
     const view = show(true, { ...item, error: { ...item.error, resetsAt: resetAt } }, "s1");
 
     fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(1));
     act(() => {
       useConnectionStore.getState().setHostMode("normal", "host-b");
     });
@@ -1267,7 +1284,13 @@ describe("usage limit card", () => {
     );
     const convDeferred = Promise.withResolvers<unknown>();
     live.cancelLimitResume.mockReturnValueOnce(convDeferred.promise);
+    await waitFor(() =>
+      expect(screen.getByTestId("usage-limit-cancel-reservation").hasAttribute("disabled")).toBe(
+        false,
+      ),
+    );
     fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(2));
     view.rerender(
       <QueryClientProvider client={queries}>
         <ErrorCard
@@ -1324,6 +1347,92 @@ describe("usage limit card", () => {
       expect(screen.getByTestId("usage-limit-open-inbox").getAttribute("href")).toBe("/inbox");
     } finally {
       permSpy.mockRestore();
+    }
+  });
+
+  it("hides stale reset time when notify_only wraps notification reason account_changed", () => {
+    const resetAt = inHours(2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "notify";
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "notify_only",
+      },
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        notifyAt: null,
+        notifiedAt: null,
+        reason: "account_changed",
+      },
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(outlook()).not.toContain(limitResetLabel(resetAt, "ko"));
+    expect(screen.queryByTestId("usage-limit-reset-time")).toBeNull();
+  });
+
+  it("does not show already started on manual retry when no reservation exists", () => {
+    const resetAt = inHours(2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "manual";
+    live.sessionStatus = "running";
+    setTurns(
+      ["t1"],
+      "안내문을 써 주세요",
+      {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "setting_off",
+      },
+      null,
+    );
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(screen.queryByTestId("usage-limit-already-started")).toBeNull();
+  });
+
+  it("keeps cancel error feedback when websocket drops on the same server", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.getState().setHostMode("normal", "host-a");
+    useConnectionStore.setState({ socket: "open" });
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-ws",
+    });
+    const deferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(deferred.promise);
+    try {
+      show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+      fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+      await waitFor(() =>
+        expect(live.cancelLimitResume).toHaveBeenCalledExactlyOnceWith("s1", {
+          failedTurnId: "t1",
+        }),
+      );
+      act(() => {
+        useConnectionStore.getState().setSocket("closed");
+      });
+      await act(async () => {
+        deferred.reject(new Error("network lost"));
+      });
+      await waitFor(() => expect(screen.getByTestId("usage-limit-action-error")).toBeTruthy());
+      expect(toast.success).not.toHaveBeenCalled();
+    } finally {
+      useConnectionStore.setState({ socket: "connecting" });
     }
   });
 });

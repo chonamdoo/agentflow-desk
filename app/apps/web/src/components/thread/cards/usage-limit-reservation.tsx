@@ -12,6 +12,11 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
+} from "@/lib/api/http-orchestration";
 import { useI18n } from "@/lib/i18n";
 import { createOfflineApiError, isClientDisconnected } from "@/lib/offline-guard";
 import { platform } from "@/lib/platform";
@@ -36,20 +41,8 @@ interface ReservationFeedback {
 interface CapturedRequestScope {
   readonly sessionId: string;
   readonly failedTurnId: string;
-  readonly hostInstanceId: string | null;
-  readonly connectionPeriod: number;
+  readonly serverGuard: ArchiveConnectionGuard;
   readonly scopeKey: string;
-}
-
-function sameServerConnection(
-  captured: { hostInstanceId: string | null; connectionPeriod: number },
-  current: { hostInstanceId: string | null; connectionPeriod: number },
-): boolean {
-  if (current.connectionPeriod !== captured.connectionPeriod) return false;
-  if (captured.hostInstanceId !== null && current.hostInstanceId !== captured.hostInstanceId) {
-    return false;
-  }
-  return true;
 }
 
 function applyLimitReservationResponse(
@@ -64,7 +57,7 @@ function applyLimitReservationResponse(
   ) {
     return false;
   }
-  if (!sameServerConnection(captured, useConnectionStore.getState())) {
+  if (hasArchiveServerSwitched(captured.serverGuard)) {
     return false;
   }
   const nextNotification =
@@ -75,7 +68,7 @@ function applyLimitReservationResponse(
       captured.sessionId,
       response.limitResume,
       nextNotification,
-      captured.hostInstanceId,
+      captured.serverGuard.hostInstanceId,
     );
   queryClient.setQueriesData({ queryKey: ["session", captured.sessionId] }, (old: unknown) => {
     if (!old || typeof old !== "object" || !("session" in old)) return old;
@@ -139,12 +132,15 @@ export function UsageLimitReservation({
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
-  const scopeKey = `${hostInstanceId ?? ""}\0${connectionPeriod}\0${sessionId}\0${latestTurnId}`;
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const scopeKey = `${hostInstanceId ?? ""}\0${accountScope ?? ""}\0${sessionId}\0${latestTurnId}`;
   const currentScope = useRef<string | null>(null);
-  const bindScope = useCallback((node: HTMLDivElement | null) => {
-    currentScope.current = node ? scopeKey : null;
-  }, [scopeKey]);
+  const bindScope = useCallback(
+    (node: HTMLDivElement | null) => {
+      currentScope.current = node ? scopeKey : null;
+    },
+    [scopeKey],
+  );
 
   const [feedback, setFeedback] = useState<ReservationFeedback | null>(null);
   const activeFeedback = feedback?.scopeKey === scopeKey ? feedback : null;
@@ -176,12 +172,10 @@ export function UsageLimitReservation({
       (matchedResume === null && matchedNotification === null && resetsAt === null));
 
   const captureScope = (failedTurnId: string): CapturedRequestScope => {
-    const conn = useConnectionStore.getState();
     return {
       sessionId,
       failedTurnId,
-      hostInstanceId: conn.hostInstanceId,
-      connectionPeriod: conn.connectionPeriod,
+      serverGuard: captureArchiveConnectionGuard(),
       scopeKey,
     };
   };
@@ -192,11 +186,7 @@ export function UsageLimitReservation({
     mutationFn: async (input: { failedTurnId: string; captured: CapturedRequestScope }) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       if (!client.cancelLimitResume) {
-        throw new ApiRequestError(
-          501,
-          "capability_unavailable",
-          t("limit.reservation.legacyNote"),
-        );
+        throw new ApiRequestError(501, "capability_unavailable", t("limit.reservation.legacyNote"));
       }
       return client.cancelLimitResume(input.captured.sessionId, {
         failedTurnId: input.failedTurnId,
@@ -217,7 +207,7 @@ export function UsageLimitReservation({
       toast.success(t("limit.reservation.cancelledToast"));
     },
     onError: (error, { captured }) => {
-      if (!sameServerConnection(captured, useConnectionStore.getState())) return;
+      if (hasArchiveServerSwitched(captured.serverGuard)) return;
       const kind = classifyReservationError(error);
       if (kind === "already_started" || kind === "already_notified" || kind === "not_pending") {
         void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
@@ -243,11 +233,7 @@ export function UsageLimitReservation({
     }) => {
       if (isClientDisconnected()) throw createOfflineApiError(lang);
       if (!client.changeLimitResume) {
-        throw new ApiRequestError(
-          501,
-          "capability_unavailable",
-          t("limit.reservation.legacyNote"),
-        );
+        throw new ApiRequestError(501, "capability_unavailable", t("limit.reservation.legacyNote"));
       }
       return client.changeLimitResume(input.captured.sessionId, {
         failedTurnId: input.failedTurnId,
@@ -278,7 +264,7 @@ export function UsageLimitReservation({
       );
     },
     onError: (error, { captured }) => {
-      if (!sameServerConnection(captured, useConnectionStore.getState())) return;
+      if (hasArchiveServerSwitched(captured.serverGuard)) return;
       const kind = classifyReservationError(error);
       if (kind === "already_started" || kind === "already_notified" || kind === "not_pending") {
         void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
@@ -301,12 +287,12 @@ export function UsageLimitReservation({
       await client.interrupt(captured.sessionId);
     },
     onSuccess: (_data, captured) => {
-      if (!sameServerConnection(captured, useConnectionStore.getState())) return;
+      if (hasArchiveServerSwitched(captured.serverGuard)) return;
       void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
     },
     onError: (error, captured) => {
-      if (!sameServerConnection(captured, useConnectionStore.getState())) return;
+      if (hasArchiveServerSwitched(captured.serverGuard)) return;
       if (currentScope.current !== captured.scopeKey) return;
       toast.error(t("limit.reservation.stopTurnError"), {
         description: error instanceof Error ? error.message : String(error),
@@ -320,7 +306,9 @@ export function UsageLimitReservation({
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
   };
 
-  const showAlreadyStarted = isRunning || activeFeedback?.kind === "already_started";
+  const showAlreadyStarted =
+    activeFeedback?.kind === "already_started" ||
+    (isRunning && (Boolean(autoScheduled) || Boolean(notifyScheduled)));
   const showSchedule =
     Boolean(autoScheduled) ||
     Boolean(notifyScheduled) ||
@@ -440,7 +428,11 @@ export function UsageLimitReservation({
     offline || cancelMutation.isPending || changeMutation.isPending || stopMutation.isPending;
 
   return (
-    <div ref={bindScope} data-testid="usage-limit-reservation" className="my-[var(--s2u)] space-y-[var(--s2u)]">
+    <div
+      ref={bindScope}
+      data-testid="usage-limit-reservation"
+      className="my-[var(--s2u)] space-y-[var(--s2u)]"
+    >
       {notifDenied && (
         <div
           role="status"

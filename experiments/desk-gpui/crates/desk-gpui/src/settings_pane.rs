@@ -779,10 +779,13 @@ pub(crate) fn build_sessions_auto_retry_patch(
     next_auto_retry: bool,
     current_limit_mode: Option<LimitResumeMode>,
 ) -> Value {
-    if split_supported && let Some(mode) = current_limit_mode {
+    if split_supported
+        && !next_auto_retry
+        && let Some(mode) = current_limit_mode
+    {
         json!({
             "sessions": {
-                "autoRetry": next_auto_retry,
+                "autoRetry": false,
                 "limitResumeMode": mode.as_str(),
             }
         })
@@ -2749,6 +2752,7 @@ impl SettingsPane {
     ) -> bool {
         if !self.supports_limit_resume_split()
             || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
             || self.settings.sessions.limit_resume_mode == Some(mode)
         {
             return false;
@@ -2764,7 +2768,9 @@ impl SettingsPane {
     }
 
     pub fn toggle_sessions_auto_retry(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.pending_patch_kinds.has_transient_auto_retry() {
+        if self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+        {
             return false;
         }
         let next = !self.settings.sessions.auto_retry;
@@ -2788,9 +2794,13 @@ impl SettingsPane {
         let had_any = self.capabilities.is_some();
         let had_block = self.personal.is_capability_blocked();
         let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
+        let had_pending =
+            self.settings_sync.pending_patches > 0 || !self.pending_patch_kinds.items.is_empty();
         self.capabilities = None;
         self.settings.sessions.limit_resume_mode = None;
         self.settings_sync.confirmed.sessions.limit_resume_mode = None;
+        self.settings_sync.pending_patches = 0;
+        self.pending_patch_kinds.items.clear();
         self.updates = None;
         self.update_notes = None;
         self.pending_updates_recheck = false;
@@ -2803,7 +2813,7 @@ impl SettingsPane {
         self.reset_personal_style();
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
-        if had_any || had_block || had_limit_mode {
+        if had_any || had_block || had_limit_mode || had_pending {
             cx.notify();
         }
     }
@@ -4926,8 +4936,8 @@ this.spawn_computer_action(cx, async move {
         let auto_retry = self.settings.sessions.auto_retry;
         let split_limit_policy = self.supports_limit_resume_split();
         let limit_resume_mode = self.settings.sessions.limit_resume_mode;
-        let limit_mode_saving = self.pending_patch_kinds.has_limit_resume_mode();
-        let auto_retry_saving = self.pending_patch_kinds.has_transient_auto_retry();
+        let limit_retry_saving = self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry();
         let advanced_retry_open = self.limit_retry_advanced_open;
         let mut behavior = Self::render_section_card(
             palette,
@@ -5136,7 +5146,7 @@ this.spawn_computer_action(cx, async move {
                                 .text_color(rgb(palette.fg3))
                                 .child(desc),
                         );
-                    let interactive_card = if limit_mode_saving {
+                    let interactive_card = if limit_retry_saving {
                         card.opacity(opacity::MUTED)
                     } else {
                         card.hover(|s| s.bg(rgb(palette.s3)))
@@ -5281,7 +5291,7 @@ this.spawn_computer_action(cx, async move {
                                         "settings-sessions-auto-retry",
                                         auto_retry,
                                         (on_lbl, off_lbl),
-                                        auto_retry_saving,
+                                        limit_retry_saving,
                                         palette,
                                         |this, _, cx| {
                                             let _ = this.toggle_sessions_auto_retry(cx);
@@ -5401,7 +5411,7 @@ this.spawn_computer_action(cx, async move {
                             "settings-sessions-auto-retry",
                             auto_retry,
                             (on_lbl, off_lbl),
-                            auto_retry_saving,
+                            limit_retry_saving,
                             palette,
                             |this, _, cx| {
                                 let _ = this.toggle_sessions_auto_retry(cx);
@@ -11743,6 +11753,10 @@ mod tests {
         assert_eq!(
             build_sessions_auto_retry_patch(true, false, Some(LimitResumeMode::AutoResume)),
             json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, true, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": true } })
         );
     }
 
