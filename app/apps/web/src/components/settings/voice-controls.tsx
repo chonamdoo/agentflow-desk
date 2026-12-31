@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useI18n } from "@/lib/i18n";
 import { formatCombo, isMacPlatform, leavesTypingAlone, shortcutKey } from "@/lib/shortcuts";
 import { SettingRow, useSettings } from "./settings-ui";
 
@@ -87,14 +88,15 @@ export function ShortcutRecorder({
 
 export function QuietHoursRow() {
   const { settings, update } = useSettings();
+  const { t } = useI18n();
   const quiet = settings.voice.readAloud.quietHours;
   const set = (patch: { start?: string; end?: string }) =>
     quiet && update({ voice: { readAloud: { quietHours: { ...quiet, ...patch } } } });
   return (
-    <SettingRow label="Quiet hours" help="Nothing is spoken in this window.">
+    <SettingRow label={t("settings.voice.quietHours")} help={t("settings.voice.quietHoursHelp")}>
       <div className="flex items-center gap-2">
         <Switch
-          aria-label="Quiet hours"
+          aria-label={t("settings.voice.quietHours")}
           checked={quiet !== null}
           onCheckedChange={(on) =>
             update({
@@ -104,16 +106,16 @@ export function QuietHoursRow() {
         />
         <Input
           type="time"
-          aria-label="Quiet hours start"
+          aria-label={t("settings.voice.quietHoursStartAria")}
           disabled={!quiet}
           value={quiet?.start ?? "22:00"}
           onChange={(e) => set({ start: e.target.value })}
           className="h-8 w-24 text-xs"
         />
-        <span className="text-2xs text-muted-foreground">to</span>
+        <span className="text-2xs text-muted-foreground">{t("settings.voice.quietHoursTo")}</span>
         <Input
           type="time"
-          aria-label="Quiet hours end"
+          aria-label={t("settings.voice.quietHoursEndAria")}
           disabled={!quiet}
           value={quiet?.end ?? "07:00"}
           onChange={(e) => set({ end: e.target.value })}

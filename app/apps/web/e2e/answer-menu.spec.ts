@@ -402,3 +402,364 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await server.stop();
   }
 });
+
+const LONG_READ_ALOUD_REPLY = [
+  "# 주간 정리 결과",
+  "",
+  "이번 주 요청한 안내 문구 세 건을 모두 고쳤습니다. 각 화면의 여백과 글자 크기도 승인 기준에 맞게 다시 확인했습니다. 특히 좁은 화면과 넓은 화면 모두에서 잘림이나 가로 넘침이 없음을 직접 점검했고 메뉴와 버튼 간격도 기준에 맞췄습니다.",
+  "",
+  "```ts",
+  "const secretReadAloudToken = 1;",
+  "```",
+  "",
+  "남은 확인 한 건은 배포 전 문구와 설정의 켜짐과 꺼짐 안내가 실제 동작과 일치하는지 마지막으로 점검하는 일입니다. 확인이 끝나면 바로 다음 단계로 안전하게 넘길 수 있으며 기존 초안과 받아쓰기 기록도 그대로 유지됩니다.",
+].join("\n");
+
+const LONG_ASSISTANT_LINE = JSON.stringify({
+  type: "assistant",
+  message: {
+    id: "m-long",
+    role: "assistant",
+    content: [{ type: "text", text: LONG_READ_ALOUD_REPLY }],
+  },
+});
+
+const LONG_RESULT_LINE = JSON.stringify({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: LONG_READ_ALOUD_REPLY,
+});
+
+const SCRIPTED_LONG_REPLY_CLI = `#!/bin/sh
+case "$1" in
+  --version) echo '2.1.353 (Claude Code)'; exit 0 ;;
+  auth) echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"owner@example.invalid","orgId":"org-e2e"}'; exit 0 ;;
+esac
+case " $* " in
+  *" -p "*)
+    while IFS= read -r _line || [ -n "$_line" ]; do :; done
+    printf '%s\\n' '${LONG_ASSISTANT_LINE.replaceAll("'", "'\\''")}'
+    printf '%s\\n' '${LONG_RESULT_LINE.replaceAll("'", "'\\''")}'
+    ;;
+esac
+`;
+
+type FakeReadAloudHarness = {
+  spoken(): string[];
+  cancelCount(): number;
+  finishLast(): void;
+  emitLateEnd(index: number): void;
+  emitLateError(index: number, error: string): void;
+  setSupported(enabled: boolean): void;
+};
+
+declare global {
+  interface Window {
+    __fakeReadAloud4746?: FakeReadAloudHarness;
+  }
+}
+
+function installFakeBrowserSpeech() {
+  const spoken: string[] = [];
+  const utterances: Array<{
+    onend: (() => void) | null;
+    onerror: ((e: { error: string }) => void) | null;
+  }> = [];
+  let cancelCount = 0;
+
+  class FakeUtterance {
+    text: string;
+    voice: unknown = null;
+    rate = 1;
+    onend: (() => void) | null = null;
+    onerror: ((e: { error: string }) => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  const fakeSynth = {
+    speak(u: FakeUtterance) {
+      spoken.push(u.text);
+      utterances.push(u);
+    },
+    cancel() {
+      cancelCount += 1;
+    },
+    getVoices() {
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  Object.defineProperty(window, "SpeechSynthesisUtterance", {
+    configurable: true,
+    value: FakeUtterance,
+  });
+  Object.defineProperty(window, "speechSynthesis", {
+    configurable: true,
+    value: fakeSynth,
+  });
+
+  window.__fakeReadAloud4746 = {
+    spoken: () => [...spoken],
+    cancelCount: () => cancelCount,
+    finishLast: () => {
+      utterances.at(-1)?.onend?.();
+    },
+    emitLateEnd: (index: number) => {
+      utterances[index]?.onend?.();
+    },
+    emitLateError: (index: number, error: string) => {
+      utterances[index]?.onerror?.({ error });
+    },
+    setSupported: (enabled: boolean) => {
+      Object.defineProperty(window, "speechSynthesis", {
+        configurable: true,
+        value: enabled ? fakeSynth : undefined,
+      });
+    },
+  };
+}
+
+test("manual read-aloud plays once, stops, blocks late callbacks, keeps auto-read off, and preserves draft", async ({
+  page,
+}, info) => {
+  test.setTimeout(90_000);
+  page.setDefaultTimeout(15_000);
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      const bin = join(base, "scripted-cli");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "claude"), SCRIPTED_LONG_REPLY_CLI, { mode: 0o755 });
+      writeFileSync(join(base, "af-state", "cost.json"), JSON.stringify({ usd: 0 }));
+      return {
+        ...env,
+        AFDESK_ISOLATED_BIN_DIR: bin,
+        AF_STUB_HOST_ID: "0190a1b2-c3d4-7e5f-8a9b-0000000000bb",
+      };
+    },
+  });
+  try {
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    const initialSnap = await api("GET", "/snapshot");
+    expect(initialSnap.settings.voice?.readAloud?.enabled ?? false).toBe(false);
+    await api("PATCH", "/settings", {
+      appearance: { language: "ko" },
+      voice: {
+        readAloud: {
+          enabled: false,
+          engine: "browser",
+          content: "summary",
+          announceSpeaker: false,
+          onlyWhenUnfocused: true,
+          quietHours: { start: "00:00", end: "23:59" },
+        },
+      },
+    });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { session: sessionA } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "읽기 확인 A",
+      workKey: "task:read-aloud-a",
+    });
+    const { session: sessionB } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      purpose: "읽기 확인 B",
+      workKey: "task:read-aloud-b",
+    });
+
+    await page.addInitScript(installFakeBrowserSpeech);
+
+    const summaryPayloads: string[] = [];
+    const ttsPayloads: string[] = [];
+    let settingsPatches = 0;
+    page.on("request", (req) => {
+      if (req.method() !== "POST" && req.method() !== "PATCH") return;
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === "/api/utility/speech-summary") {
+        const body = req.postDataJSON() as { text?: string } | null;
+        summaryPayloads.push(body?.text ?? "");
+      }
+      if (pathname === "/api/tts") {
+        const body = req.postDataJSON() as { text?: string } | null;
+        ttsPayloads.push(body?.text ?? "");
+      }
+      if (pathname === "/api/settings" && req.method() === "PATCH") settingsPatches += 1;
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sessionA.id}`);
+    const main = page.getByRole("main");
+    const box = main.getByRole("combobox", { name: "메시지" });
+
+    await box.fill("주간 정리 결과를 알려 줘");
+    await main.getByRole("button", { name: "전송", exact: true }).click();
+    const reply = main.locator('[data-part="msg"][data-sender="assistant"]').first();
+    await expect(reply).toBeVisible();
+    await expect(reply).toContainText("이번 주 요청한 안내 문구 세 건을 모두 고쳤습니다.");
+
+    expect(await page.evaluate(() => window.__fakeReadAloud4746?.spoken() ?? [])).toEqual([]);
+    expect(summaryPayloads).toHaveLength(0);
+    expect(ttsPayloads).toHaveLength(0);
+
+    await box.fill("작성 중인 초안 유지");
+    const menuTrigger = main.getByRole("button", { name: "답변 더 보기" });
+    await menuTrigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("menuitem", { name: /읽기 정지/ })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    const playItem = page.getByRole("menuitem", { name: /지금 한 번 읽기/ });
+    await expect(playItem).toContainText("브라우저 음성 · 요약 서버");
+    await page.screenshot({ path: info.outputPath("read-aloud-menu.png") });
+    await playItem.click();
+
+    await expect
+      .poll(async () => page.evaluate(() => window.__fakeReadAloud4746?.spoken().length ?? 0))
+      .toBe(1);
+    const firstSpoken = await page.evaluate(() => window.__fakeReadAloud4746?.spoken()[0] ?? "");
+    expect(summaryPayloads).toHaveLength(1);
+    expect(summaryPayloads[0]).toContain("secretReadAloudToken");
+    expect(firstSpoken.length).toBeGreaterThan(0);
+    expect(firstSpoken.length).toBeLessThanOrEqual(220);
+    expect(firstSpoken).not.toContain("secretReadAloudToken");
+    expect(ttsPayloads).toHaveLength(0);
+    expect(settingsPatches).toBe(0);
+    const afterManualSnap = await api("GET", "/snapshot");
+    expect(afterManualSnap.settings.voice.readAloud.enabled).toBe(false);
+    expect(afterManualSnap.settings.voice.readAloud.onlyWhenUnfocused).toBe(true);
+    expect(afterManualSnap.settings.voice.readAloud.quietHours).toEqual({
+      start: "00:00",
+      end: "23:59",
+    });
+
+    const inlineStop = main.getByTestId("answer-read-aloud-stop");
+    await expect(inlineStop).toBeVisible();
+    await expect(main.getByRole("status").filter({ hasText: "이 답변 읽는 중" })).toBeVisible();
+    await expectComposerValue(box, "작성 중인 초안 유지");
+
+    const cancelBeforeStop = await page.evaluate(
+      () => window.__fakeReadAloud4746?.cancelCount() ?? 0,
+    );
+    await menuTrigger.focus();
+    await page.keyboard.press("Enter");
+    const menuStop = page.getByRole("menuitem", { name: /읽기 정지/ });
+    await expect(menuStop).not.toHaveAttribute("aria-disabled", "true");
+    await menuStop.click();
+    await expect(inlineStop).toHaveCount(0);
+    expect(
+      await page.evaluate(() => window.__fakeReadAloud4746?.cancelCount() ?? 0),
+    ).toBeGreaterThan(cancelBeforeStop);
+    await page.evaluate(() => {
+      window.__fakeReadAloud4746?.emitLateEnd(0);
+      window.__fakeReadAloud4746?.emitLateError(0, "synthesis-failed");
+    });
+    await expect(main.getByTestId("answer-read-aloud-error")).toHaveCount(0);
+    await expectComposerValue(box, "작성 중인 초안 유지");
+
+    await menuTrigger.focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("menuitem", { name: /지금 한 번 읽기/ }).click();
+    await expect(inlineStop).toBeVisible();
+    const cancelBeforeSwitch = await page.evaluate(
+      () => window.__fakeReadAloud4746?.cancelCount() ?? 0,
+    );
+    const siblingLink = page.locator(`a[href="/sessions/${sessionB.id}"]`).first();
+    if (await siblingLink.isVisible()) {
+      await siblingLink.click();
+      await expect(page).toHaveURL(`${server.url}/sessions/${sessionB.id}`);
+    } else {
+      await page.locator(`a[href="/projects/${project.id}"]`).first().click();
+      await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
+    }
+    await expect
+      .poll(async () => page.evaluate(() => window.__fakeReadAloud4746?.cancelCount() ?? 0))
+      .toBeGreaterThan(cancelBeforeSwitch);
+    await page.evaluate(() => {
+      window.__fakeReadAloud4746?.emitLateEnd(1);
+      window.__fakeReadAloud4746?.emitLateError(1, "synthesis-failed");
+    });
+    await expect(page.getByTestId("answer-read-aloud-error")).toHaveCount(0);
+    expect(ttsPayloads).toHaveLength(0);
+
+    await page.goBack();
+    await expect(page).toHaveURL(`${server.url}/sessions/${sessionA.id}`);
+    await expect(reply).toBeVisible();
+    const boxBack = page.getByRole("main").getByRole("combobox", { name: "메시지" });
+    await expectComposerValue(boxBack, "작성 중인 초안 유지");
+    await page.evaluate(() => window.__fakeReadAloud4746?.setSupported(false));
+    const summaryBeforeUnsupported = summaryPayloads.length;
+    await page.getByRole("main").getByRole("button", { name: "답변 더 보기" }).focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("menuitem", { name: /지금 한 번 읽기/ }).click();
+    const errorAlert = page.getByTestId("answer-read-aloud-error");
+    await expect(errorAlert).toBeVisible();
+    await expect(errorAlert).toHaveAttribute("role", "alert");
+    await expect(errorAlert).toContainText("외부");
+    expect(ttsPayloads).toHaveLength(0);
+    expect(summaryPayloads).toHaveLength(summaryBeforeUnsupported);
+    await expectComposerValue(boxBack, "작성 중인 초안 유지");
+
+    await page.evaluate(() => window.__fakeReadAloud4746?.setSupported(true));
+    await api("PATCH", "/settings", {
+      voice: { readAloud: { enabled: false, engine: "elevenlabs", content: "summary" } },
+    });
+    await page.reload();
+    await expect(reply).toBeVisible();
+    const boxExternal = page.getByRole("main").getByRole("combobox", { name: "메시지" });
+    await expectComposerValue(boxExternal, "작성 중인 초안 유지");
+    const spokenBeforeExternal = await page.evaluate(
+      () => window.__fakeReadAloud4746?.spoken().length ?? 0,
+    );
+    await page.getByRole("main").getByRole("button", { name: "답변 더 보기" }).focus();
+    await page.keyboard.press("Enter");
+    const externalPlayItem = page.getByRole("menuitem", { name: /지금 한 번 읽기/ });
+    await expect(externalPlayItem).toContainText("외부 전송");
+    await externalPlayItem.click();
+    await expect(page.getByTestId("answer-read-aloud-error")).toBeVisible();
+    await expect.poll(() => ttsPayloads.length).toBe(1);
+    expect(ttsPayloads[0]?.length).toBeGreaterThan(0);
+    expect(ttsPayloads[0]?.length).toBeLessThanOrEqual(220);
+    expect(ttsPayloads[0]).not.toContain("secretReadAloudToken");
+    expect(await page.evaluate(() => window.__fakeReadAloud4746?.spoken().length ?? 0)).toBe(
+      spokenBeforeExternal,
+    );
+    await expectComposerValue(boxExternal, "작성 중인 초안 유지");
+
+    await api("PATCH", "/settings", {
+      voice: { readAloud: { enabled: false, engine: "browser", content: "summary" } },
+    });
+    await page.goto(`${server.url}/settings/voice`);
+    const scopeNote = page.getByTestId("read-aloud-scope-note");
+    await expect(scopeNote).toBeVisible();
+    await expect(scopeNote).toContainText("0건");
+    await expect(scopeNote).toContainText("외부");
+    await expect(page.getByRole("switch", { name: "답변 완료 시 자동 읽기" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    await page.screenshot({ path: info.outputPath("read-aloud-settings.png") });
+  } finally {
+    await server.stop();
+  }
+});

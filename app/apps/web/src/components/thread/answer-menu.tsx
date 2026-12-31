@@ -21,6 +21,7 @@ import { useTellPm } from "@/lib/tell-pm";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { AnswerReadAloudMenuSection } from "./answer-read-aloud-menu";
 
 const QUOTE_LIMIT = 2_000;
 
@@ -34,11 +35,13 @@ export function quoteAnswer(answer: string, draft: string): string {
 export function AnswerMenu({
   sessionId,
   turnId,
+  messageId,
   text,
   shown,
 }: {
   sessionId: string;
   turnId?: string;
+  messageId?: string;
   text: string;
   shown: string;
 }) {
@@ -69,6 +72,7 @@ export function AnswerMenu({
         <AnswerMenuItems
           session={session}
           turnId={turnId}
+          messageId={messageId}
           text={text}
           shown={shown}
           onQuote={() => {
@@ -83,12 +87,14 @@ export function AnswerMenu({
 function AnswerMenuItems({
   session,
   turnId,
+  messageId,
   text,
   shown,
   onQuote,
 }: {
   session: Session;
   turnId?: string;
+  messageId?: string;
   text: string;
   shown: string;
   onQuote: () => void;
@@ -157,6 +163,11 @@ function AnswerMenuItems({
           <DropdownMenuSeparator />
         </>
       )}
+      <AnswerReadAloudMenuSection
+        session={session}
+        messageId={messageId ?? turnId ?? "answer"}
+        text={text}
+      />
       <DropdownMenuLabel>{t("answer.copy")}</DropdownMenuLabel>
       <DropdownMenuItem onSelect={() => void copyWithFeedback(text, t("answer.copied"))}>
         {t("answer.copyThis")}

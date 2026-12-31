@@ -788,8 +788,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const grant = await post("/remote-image", { url }, (v) => RemoteImageGrant.parse(v));
       return `${origin}${remoteImagePath(grant.id)}`;
     },
-    speechSummary: (text) =>
-      post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
+    speechSummary: (text, signal) =>
+      post(
+        "/utility/speech-summary",
+        { text },
+        (v) => SpeechSummaryResponse.parse(v),
+        signal ? { signal } : {},
+      ),
     afOp: async (op, body) => {
       const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
       const reportsPartial = [

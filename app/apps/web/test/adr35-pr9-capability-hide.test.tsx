@@ -7,6 +7,7 @@ import {
   type CapabilityId,
   type CapabilityState,
   type ProviderInfo,
+  type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -1153,6 +1154,160 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     await waitLoaded();
     await screen.findByTestId("settings-pr-feedback-row");
     expect(screen.queryByTestId("settings-followups-auto-help")).toBeNull();
+  });
+
+  it("describes all follow-up state combinations accurately across auto, supported, and unsupported providers", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const { client, waitLoaded } = makeClientWithPr9Capabilities(true, {
+      providers: (base) => [
+        {
+          id: "future-a",
+          displayName: "Future A",
+          capabilities: { ...base, oneShot: true },
+          models: [{ id: "a-1", label: "Model A1", efforts: [] }],
+        },
+        {
+          id: "future-b",
+          displayName: "Future B",
+          capabilities: { ...base, oneShot: false },
+          models: [{ id: "b-1", label: "Model B1", efforts: [] }],
+        },
+      ],
+    });
+    const { queryClient } = renderWithClient(
+      <>
+        <GeneralSettings />
+        <UtilitySettings />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    await waitLoaded();
+    await screen.findByTestId("settings-utility-model-section");
+
+    const cases: Array<{
+      provider: string;
+      show: boolean;
+      job: boolean;
+      expected: string;
+      testId: "settings-followups-auto-help" | "settings-followups-state-help";
+    }> = [
+      {
+        provider: "auto",
+        show: false,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-auto-help",
+      },
+      {
+        provider: "auto",
+        show: false,
+        job: true,
+        expected: "꺼짐:",
+        testId: "settings-followups-auto-help",
+      },
+      {
+        provider: "auto",
+        show: true,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-auto-help",
+      },
+      {
+        provider: "auto",
+        show: true,
+        job: true,
+        expected: "준비 필요:",
+        testId: "settings-followups-auto-help",
+      },
+      {
+        provider: "future-a",
+        show: false,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-a",
+        show: false,
+        job: true,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-a",
+        show: true,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-a",
+        show: true,
+        job: true,
+        expected: "사용 가능:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-b",
+        show: false,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-b",
+        show: false,
+        job: true,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-b",
+        show: true,
+        job: false,
+        expected: "꺼짐:",
+        testId: "settings-followups-state-help",
+      },
+      {
+        provider: "future-b",
+        show: true,
+        job: true,
+        expected: "준비 필요:",
+        testId: "settings-followups-state-help",
+      },
+    ];
+
+    for (const c of cases) {
+      act(() => {
+        queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
+          prev
+            ? {
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  followups: { ...prev.settings.followups, enabled: c.show },
+                  utilityModel: {
+                    ...prev.settings.utilityModel,
+                    provider: c.provider,
+                    jobs: { ...prev.settings.utilityModel.jobs, followups: c.job },
+                  },
+                },
+              }
+            : prev,
+        );
+      });
+      await waitFor(() => {
+        const generalHelp = screen.getByTestId(c.testId);
+        const utilityStatus = screen.getByTestId("settings-utility-followups-status");
+        expect(generalHelp.textContent).toContain(c.expected);
+        expect(utilityStatus.textContent).toContain(c.expected);
+        if (!c.show || !c.job) {
+          expect(generalHelp.textContent).toContain("0건");
+          expect(generalHelp.textContent).not.toContain("한 번 더 불러요");
+        }
+      });
+    }
   });
 
   it("shows legacy combined retry explanation when split capabilities or limitResumeMode are absent and opens split policy only when both exist (#4730/#4740)", async () => {

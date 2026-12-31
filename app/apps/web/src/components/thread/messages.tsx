@@ -18,6 +18,7 @@ import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-
 import { foldDigest } from "@/lib/orchestration";
 import { useConnectionStore } from "@/stores/connection";
 import { AnswerMenu } from "./answer-menu";
+import { AnswerReadAloudInlineControl } from "./answer-read-aloud-menu";
 import { DigestDisclosure, WakeLine } from "./digest-fold";
 import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
@@ -433,9 +434,22 @@ export function AssistantMessage({
             </button>
           )}
           {item.text && sessionId && menuTurnId && (
-            <AnswerMenu sessionId={sessionId} turnId={menuTurnId} text={item.text} shown={shown} />
+            <AnswerMenu
+              sessionId={sessionId}
+              turnId={menuTurnId}
+              messageId={item.id}
+              text={item.text}
+              shown={shown}
+            />
           )}
         </div>
+      )}
+      {!streaming && item.text && sessionId && menuTurnId && (
+        <AnswerReadAloudInlineControl
+          sessionId={sessionId}
+          messageId={item.id}
+          className="mt-6 pointer-coarse:mt-[var(--s1u)]"
+        />
       )}
     </div>
   );

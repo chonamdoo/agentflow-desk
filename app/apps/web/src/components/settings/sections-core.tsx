@@ -178,14 +178,37 @@ function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
   return [draft ?? saved, (days: number) => store.save(days, update)] as const;
 }
 
+function followupHelpKey(
+  showFollowups: boolean,
+  jobEnabled: boolean,
+  utilityProvider: string,
+  providers: readonly { id: string; capabilities: { oneShot?: boolean } }[],
+) {
+  if (!showFollowups && !jobEnabled) return "settings.general.followupsOffBothHelp" as const;
+  if (!showFollowups) return "settings.general.followupsOffShowHelp" as const;
+  if (!jobEnabled) return "settings.general.followupsOffJobHelp" as const;
+  if (utilityProvider === "auto") return "settings.general.followupsAutoHelp" as const;
+  const selected = providers.find((p) => p.id === utilityProvider);
+  return selected?.capabilities.oneShot === true
+    ? ("settings.general.followupsReadyHelp" as const)
+    : ("settings.general.followupsUnsupportedHelp" as const);
+}
+
 export function GeneralSettings() {
   const { settings, update, updateAsync } = useSettings();
   const [days, changeDays] = useWorktreeDays(settings.worktrees.afterDays, updateAsync);
   const afState = useSnapshotData((s) => s.af, undefined);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const providers = useEnabledProviders();
   const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
   const showUtilityModel = isCapabilityAvailable(capabilities, "settings.utility_model");
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const followupStatusKey = followupHelpKey(
+    settings.followups.enabled,
+    settings.utilityModel.jobs.followups,
+    settings.utilityModel.provider,
+    providers,
+  );
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
   const { lang, t } = useI18n();
@@ -228,25 +251,25 @@ export function GeneralSettings() {
         <SettingRow
           label={t("settings.general.followupsShow")}
           help={
-            utilityAuto ? (
-              <span
-                data-testid="settings-followups-auto-help"
-                className="flex flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)]"
-              >
-                <span>{t("settings.general.followupsAutoHelp")}</span>
-                {showUtilityModel && (
-                  <Link
-                    to="/settings/$section"
-                    params={{ section: "utility" }}
-                    replace
-                    data-testid="settings-followups-utility-link"
-                    className="inline-flex items-center font-medium text-foreground underline underline-offset-2 hover:text-fg2 pointer-coarse:min-h-[var(--sz-control-lg)]"
-                  >
-                    {t("settings.general.followupsAutoLink")}
-                  </Link>
-                )}
-              </span>
-            ) : undefined
+            <span
+              data-testid={
+                utilityAuto ? "settings-followups-auto-help" : "settings-followups-state-help"
+              }
+              className="flex flex-wrap items-center gap-x-[var(--s2u)] gap-y-[var(--s1u)]"
+            >
+              <span>{t(followupStatusKey)}</span>
+              {showUtilityModel && (
+                <Link
+                  to="/settings/$section"
+                  params={{ section: "utility" }}
+                  replace
+                  data-testid="settings-followups-utility-link"
+                  className="inline-flex items-center font-medium text-foreground underline underline-offset-2 hover:text-fg2 pointer-coarse:min-h-[var(--sz-control-lg)]"
+                >
+                  {t("settings.general.followupsAutoLink")}
+                </Link>
+              )}
+            </span>
           }
         >
           <Switch
@@ -599,6 +622,12 @@ export function UtilitySettings() {
     ],
   ] as const;
   const utilityAuto = settings.utilityModel.provider === "auto";
+  const followupStatusKey = followupHelpKey(
+    settings.followups.enabled,
+    settings.utilityModel.jobs.followups,
+    settings.utilityModel.provider,
+    providers,
+  );
   const capable = providers.filter((p) => p.capabilities.oneShot === true);
   const hasConnectedNonOneShot = providers.length > 0 && capable.length === 0;
   const incapable = providers.find(
@@ -667,7 +696,22 @@ export function UtilitySettings() {
           </div>
         </SettingRow>
         {jobs.map(([key, label, help]) => (
-          <SettingRow key={key} label={label} help={help}>
+          <SettingRow
+            key={key}
+            label={label}
+            help={
+              key === "followups" ? (
+                <span className="flex flex-col gap-[var(--s1u)]">
+                  <span>{help}</span>
+                  <span data-testid="settings-utility-followups-status">
+                    {t(followupStatusKey)}
+                  </span>
+                </span>
+              ) : (
+                help
+              )
+            }
+          >
             <Switch
               aria-label={label}
               checked={settings.utilityModel.jobs[key]}

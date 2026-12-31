@@ -594,7 +594,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    */
   remoteImageUrl(url: string): Promise<string>;
   /** Compress a final message for read-aloud with the utility model (§11.3). */
-  speechSummary(text: string): Promise<SpeechSummaryResponse>;
+  speechSummary(text: string, signal?: AbortSignal): Promise<SpeechSummaryResponse>;
 
   // Agent configuration (§12.4), image generation (§12.5), cloud voice (§11.3).
   readonly agentConfig: AgentConfigApi;

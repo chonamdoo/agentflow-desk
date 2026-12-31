@@ -209,7 +209,17 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsDesc": "턴이 완료되면 추천 후속 프롬프트가 칩으로 표시됩니다.",
   "settings.general.followupsShow": "후속 칩 표시",
   "settings.general.followupsAutoHelp":
-    "보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요.",
+    "준비 필요: 보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요. 자동은 외부 보조 호출이 0건이고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
+  "settings.general.followupsOffBothHelp":
+    "꺼짐: 후속 칩 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffShowHelp":
+    "꺼짐: 후속 칩 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffJobHelp":
+    "꺼짐: 유틸리티 모델의 후속 제안이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsReadyHelp":
+    "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 제안 수로 요청 수나 요금은 알 수 없어요.",
+  "settings.general.followupsUnsupportedHelp":
+    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않거나 쓸 수 없어요. 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsAutoLink": "유틸리티 모델 설정",
   "settings.general.followupsSend": "클릭 시 바로 전송",
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",
@@ -649,19 +659,19 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.openaiKeyHelp": "OpenAI 이미지 생성과 공유됩니다.",
   "settings.voice.readAloudTitle": "소리 내어 읽기",
   "settings.voice.readAloudDesc":
-    "세션 턴이 끝나면 코드와 마크다운을 제거한 에이전트의 최종 메시지를 읽어줍니다.",
-  "settings.voice.readAloudEnable": "최종 메시지 소리 내어 읽기",
+    "자동 읽기는 기본으로 꺼져 있어요. 끄더라도 각 답변 메뉴에서 선택한 메시지 1건을 수동으로 읽고 멈출 수 있어요.",
+  "settings.voice.readAloudEnable": "답변 완료 시 자동 읽기",
   "settings.voice.readAloudEnableHelp":
-    "메시지가 순서대로 재생되며 끄면 현재 재생이 중지됩니다. 개별 세션은 세부 정보 탭에서 음소거할 수 있습니다.",
+    "기본 꺼짐입니다. 수동으로 '지금 한 번 읽기'를 눌러도 이 설정은 바뀌지 않아요. 끄면 현재 재생을 멈춥니다.",
   "settings.voice.whatToRead": "읽을 내용",
   "settings.voice.summaryHelp":
-    "유틸리티 모델이 생성한 1~2문장 요약: 완료된 내용과 확인이 필요한지 여부.",
+    "긴 글(220자 초과)은 연결 서버가 마크다운·코드를 빼고 앞 2문장(220자 이내)을 추립니다. AI 모델 호출은 0건이며 짧은 글은 요약 요청을 보내지 않아요.",
   "settings.voice.fullHelp": "최종 메시지 전체, 최대 {max}자(약 5분 분량).",
-  "settings.voice.tldr": "요약 (TL;DR)",
+  "settings.voice.tldr": "요약 (220자)",
   "settings.voice.fullMessage": "전체 메시지",
   "settings.voice.announceSpeaker": "발화자 안내",
   "settings.voice.announceSpeakerHelp":
-    "프로젝트 매니저나 세션 제목처럼 누구의 메시지인지 먼저 알려줍니다.",
+    "브라우저 재생에서만 프로젝트 매니저나 세션 제목처럼 누구의 메시지인지 먼저 알려줍니다. 외부 음성 합성(ElevenLabs)에는 보내지 않습니다.",
   "settings.voice.browserFree": "브라우저 (무료)",
   "settings.voice.voice": "음성",
   "settings.voice.addElevenKey": "음성 목록을 불러오려면 아래에 ElevenLabs 키를 추가하세요.",
@@ -671,6 +681,23 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.test": "테스트",
   "settings.voice.playError": "음성을 재생할 수 없습니다",
   "settings.voice.onlyUnfocused": "탭이 비활성 상태일 때만 재생",
+  "settings.voice.onlyUnfocusedHelp":
+    "자동 읽기는 다른 탭이나 창을 보고 있을 때만 재생해요. 직접 누른 '지금 한 번 읽기'는 보고 있는 창에서도 1건 재생해요.",
+  "settings.voice.quietHours": "조용한 시간",
+  "settings.voice.quietHoursHelp":
+    "이 시간에는 자동 읽기를 재생하지 않아요. 직접 누른 '지금 한 번 읽기'만 예외로 1건 재생해요.",
+  "settings.voice.quietHoursStartAria": "조용한 시간 시작",
+  "settings.voice.quietHoursEndAria": "조용한 시간 종료",
+  "settings.voice.quietHoursTo": "~",
+  "settings.voice.scopeNoteTitle": "요약 전송과 음성 합성 전송은 따로 동작합니다",
+  "settings.voice.scopeSummaryBrowser":
+    "긴 글 요약은 연결 서버가 문장을 추립니다(AI 모델 호출 0건). 브라우저 재생은 Nara의 외부 음성 합성(ElevenLabs)으로 보내지 않으며, 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullBrowser":
+    "전체 읽기에서는 서버 요약 요청이 없고, Nara의 외부 음성 합성(ElevenLabs)으로도 보내지 않습니다. 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeSummaryExternal":
+    "긴 글 요약은 연결 서버가 앞 2문장을 추립니다(AI 모델 호출 0건). 외부 음성 합성(ElevenLabs)에는 추려진 텍스트만 보내며 프로젝트명·세션 제목은 제외합니다. 요약이나 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullExternal":
+    "전체 읽기에서는 서버 요약 요청이 없고, 정리한 전체 텍스트만 외부 음성 합성(ElevenLabs)으로 보냅니다(프로젝트명·세션 제목 제외). 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.elevenKey": "ElevenLabs API 키",
   "settings.voice.elevenKeyHelp": "ElevenLabs 음성 및 음성 입력용 선택 항목입니다.",
   "settings.network.title": "네트워크 접근",
