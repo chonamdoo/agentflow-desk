@@ -38,10 +38,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -215,6 +217,15 @@ internal fun ComposerTools(
                     Modifier.testTag("composer-voice-mic"),
                     enabled = enabled && !sending,
                 ) { dismiss(); voice() }
+                Text(
+                    text = stringResource(R.string.voice_processing_location_android),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AgentFlowTokens.colors.fg3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u)
+                        .testTag("composer-voice-processing-location"),
+                )
             }
             HorizontalDivider(color = AgentFlowTokens.colors.line)
             if (source != null && reading != null) {

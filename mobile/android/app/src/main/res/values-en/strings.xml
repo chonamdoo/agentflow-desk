@@ -3,4 +3,7 @@
     <string name="update_check_off">Not checked</string>
     <string name="update_check_unconfigured">This server does not check for updates.</string>
     <string name="tool_output_hidden">Output hidden because it may contain secrets.</string>
+    <string name="voice_processing_location_android">Processing location: Android device or connected speech service (off-device transfer is not guaranteed to be prevented).</string>
+    <string name="privacy_permission_not_granted_or_prompt">Not granted or not yet requested</string>
+    <string name="privacy_permission_not_granted_or_prompt_detail">Checked read-only on this device. This status cannot distinguish between not yet requested and denied.</string>
 </resources>

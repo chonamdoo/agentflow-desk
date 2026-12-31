@@ -27,7 +27,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import com.agentflow.mobile.R
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -50,7 +52,7 @@ import kotlinx.serialization.json.putJsonObject
 
 internal enum class AndroidPrivacyPermissionState(val wireValue: String, val labelKo: String) {
     GRANTED("granted", "허용됨"),
-    DENIED("denied", "허용 안 됨"),
+    DENIED("not_granted_or_prompt", "허용되지 않음 또는 요청 전"),
     UNVERIFIABLE("unverifiable", "확인할 수 없음"),
 }
 
@@ -73,34 +75,35 @@ internal object PrivacySettingsModel {
         calendarGranted: Boolean,
     ): List<AndroidPrivacyPermissionRow> {
         val deviceDetail = "이 기기에서 읽기 전용으로 확인한 상태입니다."
+        val unverifiedDenialDetail = "이 기기에서 읽기 전용으로 확인한 상태입니다. 요청 전과 거부 상태는 구분할 수 없습니다."
         val hostUnknown = "연결된 컴퓨터의 권한 상태는 이 기기에서 직접 확인할 수 없습니다."
         val unknown = "이 기기에서 직접 조회할 수 없습니다. 시스템 설정에서 확인하세요."
         return listOf(
             AndroidPrivacyPermissionRow(
                 id = "notifications",
                 label = "알림",
-                detail = deviceDetail,
+                detail = if (notificationsGranted) deviceDetail else unverifiedDenialDetail,
                 state = if (notificationsGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "microphone",
                 label = "마이크",
-                detail = deviceDetail,
+                detail = if (microphoneGranted) deviceDetail else unverifiedDenialDetail,
                 state = if (microphoneGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "camera",
                 label = "카메라",
-                detail = deviceDetail,
+                detail = if (cameraGranted) deviceDetail else unverifiedDenialDetail,
                 state = if (cameraGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "calendar",
                 label = "캘린더",
-                detail = deviceDetail,
+                detail = if (calendarGranted) deviceDetail else unverifiedDenialDetail,
                 state = if (calendarGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
@@ -312,12 +315,14 @@ private fun PrivacySettingsContent(
                 modifier = Modifier.testTag("privacy-permissions-toggle"),
             )
             if (permissionsExpanded) {
+                val notGrantedOrPromptLabel = stringResource(R.string.privacy_permission_not_granted_or_prompt)
+                val notGrantedOrPromptDetail = stringResource(R.string.privacy_permission_not_granted_or_prompt_detail)
                 rows.forEach { row ->
                     HorizontalDivider(color = tokens.line)
                     NaraRow(
                         title = row.label,
-                        subtitle = row.detail,
-                        trailing = row.state.labelKo,
+                        subtitle = if (row.state == AndroidPrivacyPermissionState.DENIED) notGrantedOrPromptDetail else row.detail,
+                        trailing = if (row.state == AndroidPrivacyPermissionState.DENIED) notGrantedOrPromptLabel else row.state.labelKo,
                         onClick = if (row.canOpenAppSettings) {
                             { openAndroidAppDetailsSettings(context) }
                         } else {

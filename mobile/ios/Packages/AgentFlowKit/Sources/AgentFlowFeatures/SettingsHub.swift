@@ -637,6 +637,7 @@ struct SettingsHub: View {
 }
 
 struct PreferenceControls: View {
+    @Environment(\.locale) private var locale
     let page: DeskPreference
     let connection: ConnectionStore
     let failover: AccountFailoverStore?
@@ -715,6 +716,11 @@ struct PreferenceControls: View {
         case .notifications:
             Button("알림 내역") { router.push(.notifications) }
             Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
+            Text(VoiceProcessingLocationNotice.text(for: locale))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings-voice-processing-location")
         case .privacy:
             SettingsPrivacyView(connection: connection, router: router)
         case .shortcuts:

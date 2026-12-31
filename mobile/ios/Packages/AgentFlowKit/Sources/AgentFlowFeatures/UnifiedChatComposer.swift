@@ -269,6 +269,7 @@ struct UnifiedChatComposer: View {
     @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
     private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.naraLayoutTier) private var layoutTier
     @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
@@ -1072,6 +1073,13 @@ struct UnifiedChatComposer: View {
                     icon: voiceController.state.isActive ? "mic.slash" : "mic"
                 ) { selectTool(.voice) }
                 .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : "composer-voice-menu-item")
+                Text(VoiceProcessingLocationNotice.text(for: locale))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.bottom, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("composer-voice-processing-location")
             }
             if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !extraActions.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
                 toolDivider(palette)
