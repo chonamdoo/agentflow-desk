@@ -16,6 +16,8 @@ import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { providerName } from "./agent-config-labels";
 import { CLI_GUIDES_KEY, CliGuides } from "./cli-guides";
 import { type ConfigFileEdit, ConfigFileEditor } from "./config-file-editor";
@@ -39,13 +41,31 @@ export interface RowAddon {
   end?: ReactNode;
 }
 
+export function useAgentConfigAuthScope() {
+  const epoch = useComposerDraftAuthEpoch();
+  const auth = useConnectionStore((s) => s.auth);
+  const host = useConnectionStore((s) => s.hostInstanceId);
+  const accountScope = useConnectionStore((s) => s.accountScope ?? s.draftScope?.accountScope);
+  return {
+    unauthorized: auth === "unauthorized",
+    authScope: JSON.stringify([epoch, host, accountScope]),
+  };
+}
+
+export function agentConfigFilesQueryKey(projectId: string | null, authScope: string) {
+  return ["agent-config-files", projectId, authScope] as const;
+}
+
 /** The agent-config file list for a project (or the user's home only), shared by the tabs. */
 export function useAgentConfigFiles(projectId: string | null) {
   const client = useClient();
-  return useQuery({
-    queryKey: ["agent-config-files", projectId],
+  const { unauthorized, authScope } = useAgentConfigAuthScope();
+  const files = useQuery({
+    queryKey: agentConfigFilesQueryKey(projectId, authScope),
     queryFn: () => client.agentConfig.list({ projectId: projectId ?? undefined }),
+    enabled: !unauthorized,
   });
+  return { files, authScope };
 }
 
 /**
@@ -55,18 +75,12 @@ export function useAgentConfigFiles(projectId: string | null) {
  * created or deleted here. On phones (§13) the list and the open file take turns at full
  * width: picking a file opens it, and Back returns to the list.
  */
-export function ConfigFilesView({
-  projectId,
-  kinds,
-  create,
-  placeholder,
-  emptyText,
-  selectOnClickOnly = false,
-  selectPrompt,
-  addonsPending = false,
-  rowAddon,
-  onFilesChanged,
-}: {
+export function ConfigFilesView(props: ConfigFilesProps) {
+  const query = useAgentConfigFiles(props.projectId);
+  return <ConfigFilesPanel key={query.authScope} {...props} {...query} />;
+}
+
+interface ConfigFilesProps {
   projectId: string | null;
   kinds: AgentConfigKind[];
   create?: NewConfigKind;
@@ -77,8 +91,24 @@ export function ConfigFilesView({
   addonsPending?: boolean;
   rowAddon?: (file: AgentConfigFile) => RowAddon | undefined;
   onFilesChanged?: () => void;
-}) {
-  const files = useAgentConfigFiles(projectId);
+  hideQueryError?: boolean;
+}
+
+export function ConfigFilesPanel({
+  files,
+  authScope,
+  projectId,
+  kinds,
+  create,
+  placeholder,
+  emptyText,
+  selectOnClickOnly = false,
+  selectPrompt,
+  addonsPending = false,
+  rowAddon,
+  onFilesChanged,
+  hideQueryError = false,
+}: ConfigFilesProps & ReturnType<typeof useAgentConfigFiles>) {
   const queryClient = useQueryClient();
   const { t } = useI18n();
   const refresh = () => {
@@ -111,8 +141,10 @@ export function ConfigFilesView({
   };
   const deleted = (deletedFile: AgentConfigFile) => {
     const targetKey = fileKey(deletedFile);
-    queryClient.setQueryData<AgentConfigListResponse>(["agent-config-files", projectId], (prev) =>
-      prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
+    queryClient.setQueryData<AgentConfigListResponse>(
+      agentConfigFilesQueryKey(projectId, authScope),
+      (prev) =>
+        prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
     );
     void queryClient.invalidateQueries({ queryKey: CLI_GUIDES_KEY });
     setSelectedKey(null);
@@ -178,7 +210,7 @@ export function ConfigFilesView({
               ))}
             </div>
           )}
-          {files.error && (
+          {!hideQueryError && files.error && (
             <p
               role="alert"
               data-testid="config-files-error"
@@ -227,7 +259,7 @@ export function ConfigFilesView({
               </div>
             );
           })}
-          {!files.error && files.data && list.length === 0 && (
+          {!files.error && files.data && list.length === 0 && Boolean(emptyText) && (
             <p data-testid="config-files-empty" className="p-(--s3u) text-xs text-fg3">
               {emptyText}
             </p>
@@ -243,6 +275,7 @@ export function ConfigFilesView({
       {current ? (
         <ConfigFileEditor
           key={fileKey(current)}
+          authScope={authScope}
           file={current}
           edit={edits[fileKey(current)] ?? null}
           onEdit={(next) => edit(fileKey(current), next)}
@@ -252,7 +285,7 @@ export function ConfigFilesView({
           hidden={!showFile}
           onBack={phone ? closeFile : undefined}
         />
-      ) : files.error ? (
+      ) : files.error && hideQueryError ? null : files.error ? (
         <div
           hidden={!showFile}
           data-testid="config-files-detail-error"
