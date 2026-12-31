@@ -70,6 +70,17 @@ pub const ENTRIES: &[GalleryEntry] = &[
     },
     GalleryEntry {
         screen: ScreenId::SettingsGeneral,
+        state: "permission-scope",
+        class: StateClass::Typical,
+        build: |fx| build_settings_view(fx, SettingsTab::Environment, super::all_available_caps()),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_permission_scope.rs"],
+        expect: Some(|| super::sv(&["선택한 권한과 실제 허용 범위"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
         state: "models-capability-hidden",
         class: StateClass::Typical,
         build: capability_hidden_models,

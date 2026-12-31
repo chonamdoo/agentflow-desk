@@ -43,7 +43,7 @@ pub const ENTRIES: &[GalleryEntry] = setup_entries!(
     "empty", Empty, SOURCES, empty, || sv(&["확인하지 못함", "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요."]);
     "loading", Busy, SOURCES, loading, || sv(&["확인 중…", "설치와 로그인 상태를 확인하고 있어요."]);
     "error", Blocked, SOURCES, error, || sv(&["도구 상태를 확인하지 못했어요", "CLI 상태 점검에 실패했습니다.", "다시 확인"]);
-    "long-text", LongText, SOURCES, long_text, || sv(&["매우긴커스텀도구이름-사내인증게이트웨이CLI-01", "platform-oncall@internal.example.com"]);
+    "long-text", LongText, SOURCES, long_text, || sv(&["매우긴커스텀도구이름-사내인증게이트웨이CLI-01", "준비됨 · platform-oncall@internal.example.com · 2.4.0-enterprise"]);
     "broken-install", Blocked, SOURCES, broken_install, || sv(&["깨진 설치", "다시 설치", "터미널에서 열기", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]);
     "first-project", Empty, SOURCES, first_project, || sv(&["첫 프로젝트를 추가하세요", "아직 프로젝트가 없어요", "이전", "건너뛰기", "프로젝트 추가"]);
     "save-failed", Blocked, SOURCES, save_failed, || sv(&["우리 동네 지도", "설정을 저장하지 못했어요", "서버 저장 실패 (500)", "다시 시도", "시작하기"]);
