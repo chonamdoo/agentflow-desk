@@ -923,7 +923,7 @@ fn header_icon_button(
         ))
 }
 
-fn footer_prev_button(id: ElementId, palette: &ThemePalette) -> Stateful<Div> {
+fn footer_nav_button(id: ElementId, label: &'static str, palette: &ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -940,7 +940,11 @@ fn footer_prev_button(id: ElementId, palette: &ThemePalette) -> Stateful<Div> {
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg2))
         .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
-        .child("‹ 이전")
+        .child(label)
+}
+
+fn footer_prev_button(id: ElementId, palette: &ThemePalette) -> Stateful<Div> {
+    footer_nav_button(id, "‹ 이전", palette)
 }
 
 pub fn render_question_closed_notice(palette: &ThemePalette) -> Stateful<Div> {
@@ -1101,11 +1105,28 @@ pub fn render_question_dock_with_outcome(
                 palette.fg3
             }))
             .when(can_check, |el| {
-                let on_check = on_check_first.expect("checked");
-                el.cursor_pointer()
+                let on_check_click = on_check_first.expect("checked");
+                let on_check_key = on_check_click.clone();
+                el.tab_stop(true)
+                    .tab_index(0)
+                    .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
-                        on_check();
+                        on_check_click();
+                    })
+                    .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                        let ks = &event.keystroke;
+                        if ks.modifiers.control
+                            || ks.modifiers.alt
+                            || ks.modifiers.platform
+                            || ks.modifiers.shift
+                        {
+                            return;
+                        }
+                        if matches!(ks.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            on_check_key();
+                        }
                     })
             })
             .child(if is_checking {
@@ -1205,8 +1226,11 @@ pub fn render_question_dock_with_outcome(
         } else {
             let max_body_h = question_dock_max_body_height_px(props.window_height);
             let on_prev = props.callbacks.on_step.clone();
+            let on_next = props.callbacks.on_step.clone();
+            let card_focus_for_next = card_focus_for_prev.clone();
             let on_collapse = props.callbacks.on_toggle_collapse.clone();
             let show_prev = current_index > 0;
+            let show_readonly_next = unknown_outcome && !is_last_step;
             let other_hint = question_dock_other_hint(q, draft.free_text(&q.id));
 
             let header = div()
@@ -1539,6 +1563,24 @@ pub fn render_question_dock_with_outcome(
                     )
                 })
                 .when(other_hint.is_none(), |row| row.child(div().flex_1()))
+                .when(show_readonly_next, |row| {
+                    let fh = card_focus_for_next.clone();
+                    row.child(
+                        footer_nav_button(
+                            ElementId::Name(format!("qdock-next-{slug}").into()),
+                            "다음 ›",
+                            palette,
+                        )
+                        .when(card_scroll, |el| el.min_h(px(component_size::CONTROL_SM)))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(fh) = &fh {
+                                fh.focus(window);
+                            }
+                            on_next(1);
+                        }),
+                    )
+                })
                 .children(stop_btn)
                 .child(action_btn);
 

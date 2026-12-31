@@ -2918,7 +2918,7 @@ pub struct ThreadPane {
     on_add_side_chat_to_parent: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     workflow_btw_priority: bool,
     on_side_chat: Option<SideChatHandler>,
-    on_check_question_outcome: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_check_question_outcome: Option<Arc<dyn Fn(String) -> bool + Send + Sync>>,
     pub(crate) pending_side_chat_child: Option<(String, String)>,
     pub(crate) side_chat_submitting: bool,
     on_compact_session: Option<CompactSessionHandler>,
@@ -2943,6 +2943,7 @@ pub struct ThreadPane {
     a2ui_label_session_order: std::collections::VecDeque<String>,
     last_a2ui_submit: Option<PendingA2uiSubmit>,
     uncertain_inline_a2ui: HashMap<(String, String), PendingA2uiSubmit>,
+    in_flight_a2ui_inline: HashMap<u64, PendingA2uiSubmit>,
     pub a2ui_toggle_overrides_by_session: HashMap<String, HashMap<String, HashMap<String, bool>>>,
     a2ui_toggle_session_order: std::collections::VecDeque<String>,
     a2ui_action_tx: async_channel::Sender<A2UiThreadAction>,
@@ -3340,6 +3341,7 @@ impl ThreadPane {
             a2ui_label_session_order: std::collections::VecDeque::new(),
             last_a2ui_submit: None,
             uncertain_inline_a2ui: HashMap::new(),
+            in_flight_a2ui_inline: HashMap::new(),
             a2ui_toggle_overrides_by_session: HashMap::new(),
             a2ui_toggle_session_order: std::collections::VecDeque::new(),
             a2ui_action_tx,
@@ -6376,7 +6378,10 @@ impl ThreadPane {
         self.on_side_chat = Some(handler);
     }
 
-    pub fn set_on_check_question_outcome(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+    pub fn set_on_check_question_outcome(
+        &mut self,
+        handler: Arc<dyn Fn(String) -> bool + Send + Sync>,
+    ) {
         self.on_check_question_outcome = Some(handler);
     }
 
@@ -9278,9 +9283,22 @@ impl ThreadPane {
                     &message_id,
                     &block_id,
                     text.clone(),
-                    payload,
+                    payload.clone(),
                 );
-                if !self.submit_a2ui_reply(text.clone(), Some(client_message_id), cx) {
+                if let Some(send_id) =
+                    self.submit_a2ui_reply(text.clone(), Some(client_message_id), cx)
+                {
+                    self.question_dock.in_flight_a2ui_dock.insert(
+                        send_id,
+                        crate::question_dock_state::PendingA2UiDockSubmit {
+                            session_id: sid,
+                            message_id,
+                            block_id,
+                            sent_text: text,
+                            payload,
+                        },
+                    );
+                } else {
                     let _ = self.question_dock.finish_a2ui_submit(
                         &text,
                         true,
@@ -9336,13 +9354,11 @@ impl ThreadPane {
         text: String,
         client_message_id: Option<String>,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         if self.is_turn_active() || !self.can_send() || text.trim().is_empty() {
-            return false;
+            return None;
         }
-        let before = self.outbox.entries.len();
-        self.submit_content_with_client_id(text, Vec::new(), client_message_id, cx);
-        self.outbox.entries.len() > before
+        self.submit_content_with_client_id(text, Vec::new(), client_message_id, cx)
     }
 
     fn has_uncertain_a2ui_for_scope(&self, scope: &str) -> bool {
@@ -9354,6 +9370,11 @@ impl ThreadPane {
                         k,
                         crate::ui_components::nara::QuestionDockKey::A2UiExpress { .. }
                     )
+                    && self
+                        .question_dock
+                        .active_payload
+                        .as_ref()
+                        .is_some_and(|p| &p.key == k)
             })
     }
 
@@ -9384,14 +9405,19 @@ impl ThreadPane {
                 let client_message_id = self
                     .question_dock
                     .a2ui_client_message_id(&scope, "", &block_id, &label);
-                self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                let pending = PendingA2uiSubmit {
                     scope,
                     block_id,
                     sent_text: label.clone(),
                     done_label: format!("선택 완료 · {}", label.replace('\n', " · ")),
-                });
+                };
+                self.last_a2ui_submit = Some(pending.clone());
                 cx.notify();
-                if !self.submit_a2ui_reply(label, Some(client_message_id), cx) {
+                if let Some(send_id) =
+                    self.submit_a2ui_reply(label, Some(client_message_id), cx)
+                {
+                    self.in_flight_a2ui_inline.insert(send_id, pending);
+                } else {
                     self.last_a2ui_submit = None;
                 }
             }
@@ -9426,14 +9452,19 @@ impl ThreadPane {
                             &block_id,
                             &reply_text,
                         );
-                        self.last_a2ui_submit = Some(PendingA2uiSubmit {
+                        let pending = PendingA2uiSubmit {
                             scope,
                             block_id,
                             sent_text: reply_text.clone(),
                             done_label: format!("제출 완료 · {summary}"),
-                        });
+                        };
+                        self.last_a2ui_submit = Some(pending.clone());
                         cx.notify();
-                        if !self.submit_a2ui_reply(reply_text, Some(client_message_id), cx) {
+                        if let Some(send_id) =
+                            self.submit_a2ui_reply(reply_text, Some(client_message_id), cx)
+                        {
+                            self.in_flight_a2ui_inline.insert(send_id, pending);
+                        } else {
                             self.last_a2ui_submit = None;
                         }
                     }
@@ -9528,11 +9559,27 @@ impl ThreadPane {
             cx.notify();
             return;
         };
-        handler(sid);
+        if !handler(sid) {
+            let _ = self.question_dock.finish_outcome_check_error(
+                &payload.key,
+                generation,
+                crate::ui_components::nara::QUESTION_CHECK_FAILED_NOTICE_KO.to_string(),
+            );
+        }
         cx.notify();
     }
 
-    pub(crate) fn apply_question_outcome_check_failed(&mut self, session_id: &str, err: &str) {
+    pub(crate) fn bind_question_outcome_check_gen(&mut self, session_id: &str, thread_gen: u64) {
+        self.question_dock
+            .bind_outcome_check_gen(session_id, thread_gen);
+    }
+
+    pub(crate) fn apply_question_outcome_check_failed(
+        &mut self,
+        session_id: &str,
+        thread_gen: Option<u64>,
+        err: &str,
+    ) {
         let targets: Vec<(crate::ui_components::nara::QuestionDockKey, u64)> = self
             .question_dock
             .outcome_states
@@ -9540,6 +9587,7 @@ impl ThreadPane {
             .filter(|(k, o)| {
                 k.session_id() == session_id
                     && o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking
+                    && thread_gen.is_none_or(|g| o.min_thread_gen.is_none_or(|min_g| g >= min_g))
             })
             .map(|(k, o)| (k.clone(), o.generation))
             .collect();
@@ -9559,9 +9607,34 @@ impl ThreadPane {
         }
     }
 
+    fn remove_unknown_outbox_entries(
+        &mut self,
+        session_id: &str,
+        sent_text: Option<&str>,
+        payload: Option<&crate::ui_components::nara::QuestionDockPayload>,
+    ) {
+        self.outbox.entries.retain(|_, entry| {
+            let same_session = matches!(
+                &entry.intent.origin.chat,
+                Chat::Existing(s) if s.as_ref() == session_id
+            );
+            let is_unknown = matches!(entry.failure, Some(SendFailure::Unknown));
+            let text_match = sent_text
+                .is_some_and(|t| entry.intent.content.text.as_ref() == t)
+                || payload.is_some_and(|p| {
+                    crate::ui_components::nara::matches_a2ui_express_reply(
+                        p,
+                        entry.intent.content.text.as_ref(),
+                    )
+                });
+            !(same_session && is_unknown && text_match)
+        });
+    }
+
     pub(crate) fn apply_question_outcome_check_loaded(
         &mut self,
         session_id: &str,
+        thread_gen: u64,
         items: &[ThreadItemView],
         user_questions: &[desk_protocol::UserQuestionItemFields],
     ) -> bool {
@@ -9569,20 +9642,40 @@ impl ThreadPane {
             crate::ui_components::nara::QuestionDockKey,
             u64,
             Option<String>,
+            bool,
         )> = self
             .question_dock
             .outcome_states
             .iter()
             .filter(|(k, o)| {
-                k.session_id() == session_id
-                    && o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking
+                if k.session_id() != session_id {
+                    return false;
+                }
+                if o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking {
+                    return o.min_thread_gen.is_some_and(|min_g| thread_gen >= min_g);
+                }
+                o.unknown_outcome
+                    && matches!(
+                        k,
+                        crate::ui_components::nara::QuestionDockKey::A2UiExpress { .. }
+                    )
             })
-            .map(|(k, o)| (k.clone(), o.generation, o.sent_text.clone()))
+            .map(|(k, o)| {
+                (
+                    k.clone(),
+                    o.generation,
+                    o.sent_text.clone(),
+                    o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking,
+                )
+            })
             .collect();
         let mut respond_settled = false;
-        for (key, generation, sent_text) in targets {
+        for (key, generation, sent_text, was_checking) in targets {
             match &key {
                 crate::ui_components::nara::QuestionDockKey::Respond { request_id, .. } => {
+                    if !was_checking {
+                        continue;
+                    }
                     let expected_item_id = self
                         .question_dock
                         .active_payload
@@ -9652,12 +9745,14 @@ impl ThreadPane {
                         .filter(|p| &p.key == &key)
                         .cloned();
                     let Some(card_ix) = items.iter().position(|it| &it.id == message_id) else {
-                        let _ = self.question_dock.finish_outcome_check_error(
-                            &key,
-                            generation,
-                            crate::ui_components::nara::QUESTION_MISSING_CARD_NOTICE_KO
-                                .to_string(),
-                        );
+                        if was_checking {
+                            let _ = self.question_dock.finish_outcome_check_error(
+                                &key,
+                                generation,
+                                crate::ui_components::nara::QUESTION_MISSING_CARD_NOTICE_KO
+                                    .to_string(),
+                            );
+                        }
                         continue;
                     };
                     let reply_found = items[card_ix + 1..].iter().any(|it| {
@@ -9681,23 +9776,11 @@ impl ThreadPane {
                                 .insert((message_id.clone(), block_id.clone()));
                             self.question_dock
                                 .clear_a2ui_retry_id(session_id, message_id, block_id);
-                            self.outbox.entries.retain(|_, entry| {
-                                let same_session = matches!(
-                                    &entry.intent.origin.chat,
-                                    Chat::Existing(s) if s.as_ref() == session_id
-                                );
-                                let is_unknown = matches!(entry.failure, Some(SendFailure::Unknown));
-                                let text_match = sent_text
-                                    .as_deref()
-                                    .is_some_and(|t| entry.intent.content.text.as_ref() == t)
-                                    || payload.as_ref().is_some_and(|p| {
-                                        crate::ui_components::nara::matches_a2ui_express_reply(
-                                            p,
-                                            entry.intent.content.text.as_ref(),
-                                        )
-                                    });
-                                !(same_session && is_unknown && text_match)
-                            });
+                            self.remove_unknown_outbox_entries(
+                                session_id,
+                                sent_text.as_deref(),
+                                payload.as_ref(),
+                            );
                             if self
                                 .question_dock
                                 .active_payload
@@ -9711,10 +9794,16 @@ impl ThreadPane {
                                 self.question_dock_input_focused = false;
                             }
                         }
-                    } else {
-                        let _ = self
+                    } else if was_checking
+                        && self
                             .question_dock
-                            .finish_outcome_check_open(&key, generation);
+                            .finish_outcome_check_open(&key, generation)
+                    {
+                        self.remove_unknown_outbox_entries(
+                            session_id,
+                            sent_text.as_deref(),
+                            payload.as_ref(),
+                        );
                     }
                 }
             }
@@ -9722,12 +9811,20 @@ impl ThreadPane {
         let settled_inline: Vec<(String, String)> = self
             .uncertain_inline_a2ui
             .iter()
-            .filter(|((scope, _), pending)| {
-                scope == session_id
-                    && items.iter().any(|it| {
-                        it.role_kind == ThreadRoleKind::User
-                            && it.body.trim() == pending.sent_text.trim()
-                    })
+            .filter(|((_, block_id), pending)| {
+                if pending.scope != session_id {
+                    return false;
+                }
+                let Some((card_item_id, _)) = block_id.split_once(":a2ui:") else {
+                    return false;
+                };
+                let Some(card_ix) = items.iter().position(|it| it.id == card_item_id) else {
+                    return false;
+                };
+                items[card_ix + 1..].iter().any(|it| {
+                    it.role_kind == ThreadRoleKind::User
+                        && it.body.trim() == pending.sent_text.trim()
+                })
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -9741,15 +9838,7 @@ impl ThreadPane {
                 .insert(done.block_id.clone(), done.done_label);
                 self.question_dock
                     .clear_a2ui_retry_id(&done.scope, "", &done.block_id);
-                self.outbox.entries.retain(|_, entry| {
-                    let same_session = matches!(
-                        &entry.intent.origin.chat,
-                        Chat::Existing(s) if s.as_ref() == session_id
-                    );
-                    let is_unknown = matches!(entry.failure, Some(SendFailure::Unknown));
-                    let text_match = entry.intent.content.text.as_ref() == done.sent_text;
-                    !(same_session && is_unknown && text_match)
-                });
+                self.remove_unknown_outbox_entries(session_id, Some(&done.sent_text), None);
             }
         }
         respond_settled
@@ -10320,6 +10409,111 @@ impl ThreadPane {
         self.prune_deferred_temp_attachments();
     }
 
+    fn resolve_a2ui_send_by_id(&mut self, id: u64, failed: bool, uncertain: bool) -> bool {
+        let mut handled = false;
+        if let Some(pending) = self.question_dock.in_flight_a2ui_dock.remove(&id) {
+            handled = true;
+            self.question_dock
+                .clear_submitting_for_key(&pending.payload.key);
+            if self
+                .question_dock
+                .pending_a2ui_submit
+                .as_ref()
+                .is_some_and(|p| p.payload.key == pending.payload.key && p.sent_text == pending.sent_text)
+            {
+                self.question_dock.pending_a2ui_submit = None;
+            }
+            let key = pending.payload.key.clone();
+            let matches_active = self
+                .question_dock
+                .active_payload
+                .as_ref()
+                .is_some_and(|p| p.key == key);
+            if failed {
+                self.question_dock
+                    .submitted_a2ui_keys
+                    .remove(&(pending.message_id, pending.block_id));
+                if uncertain {
+                    self.question_dock.draft_mut(&key).inline_error = None;
+                    self.question_dock
+                        .mark_outcome_uncertain(key, Some(pending.sent_text));
+                    if self.session_id.as_deref() == Some(pending.session_id.as_str()) {
+                        self.question_dock.active_payload = Some(pending.payload);
+                    }
+                } else {
+                    if self
+                        .question_dock
+                        .outcome_states
+                        .get(&key)
+                        .is_some_and(|o| !o.unknown_outcome)
+                    {
+                        self.question_dock.clear_outcome(&key);
+                    }
+                    self.question_dock.draft_mut(&key).inline_error =
+                        Some("답을 보내지 못했어요. 다시 시도해 주세요.".to_string());
+                    if self.session_id.as_deref() == Some(pending.session_id.as_str()) {
+                        self.question_dock.active_payload = Some(pending.payload);
+                    }
+                }
+            } else {
+                self.question_dock.clear_a2ui_retry_id(
+                    &pending.session_id,
+                    &pending.message_id,
+                    &pending.block_id,
+                );
+                self.question_dock.clear_outcome(&key);
+                self.question_dock
+                    .submitted_a2ui_keys
+                    .insert((pending.message_id.clone(), pending.block_id.clone()));
+                if matches_active {
+                    self.question_dock.active_payload = None;
+                    let _ = self
+                        .question_dock
+                        .saved_composer_drafts
+                        .remove(&pending.session_id);
+                    self.question_dock_composer.clear();
+                    self.question_dock_scroll_y = px(0.0);
+                    self.question_dock_input_focused = false;
+                }
+            }
+        }
+        if let Some(done) = self.in_flight_a2ui_inline.remove(&id) {
+            handled = true;
+            if self
+                .last_a2ui_submit
+                .as_ref()
+                .is_some_and(|p| p.scope == done.scope && p.block_id == done.block_id && p.sent_text == done.sent_text)
+            {
+                self.last_a2ui_submit = None;
+            }
+            if failed {
+                if uncertain {
+                    self.uncertain_inline_a2ui
+                        .insert((done.scope.clone(), done.block_id.clone()), done.clone());
+                    if self.session_id.as_deref() == Some(done.scope.as_str()) {
+                        self.error_message = Some(
+                            crate::ui_components::nara::QUESTION_UNKNOWN_OUTCOME_NOTICE_KO
+                                .to_string(),
+                        );
+                    }
+                }
+            } else {
+                touch_bounded_session_map(
+                    &mut self.submitted_a2ui_labels_by_session,
+                    &mut self.a2ui_label_session_order,
+                    &done.scope,
+                )
+                .insert(done.block_id.clone(), done.done_label);
+                self.uncertain_inline_a2ui
+                    .remove(&(done.scope.clone(), done.block_id.clone()));
+                self.question_dock
+                    .clear_a2ui_retry_id(&done.scope, "", &done.block_id);
+                clear_form_draft_values(&done.scope, &done.block_id);
+            }
+        }
+        handled
+    }
+
     pub fn finish_send(
         &mut self,
         id: u64,
@@ -10327,6 +10521,7 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> Option<Arc<SendIntent>> {
         let failed = result.is_err();
+        let failure_is_unknown = matches!(&result, Err(SendFailure::Unknown));
         let offscreen_draft = (!failed)
             .then(|| self.outbox.entries.get(&id))
             .flatten()
@@ -10352,6 +10547,7 @@ impl ThreadPane {
             self.moved_chats.forget(&entry.intent.origin);
         }
         let active = self.outbox.finish(id, result.err());
+        let handled_a2ui = self.resolve_a2ui_send_by_id(id, failed, failure_is_unknown);
         if failed {
             self.pending_approvals_check_after_send.set(None);
         }
@@ -10425,11 +10621,13 @@ impl ThreadPane {
                         self.error_message = Some(err_reason);
                     }
                     self.prune_deferred_temp_attachments();
-                    self.apply_a2ui_send_outcome(
-                        true,
-                        failure_is_unknown,
-                        intent.content.text.as_ref(),
-                    );
+                    if !handled_a2ui {
+                        self.apply_a2ui_send_outcome(
+                            true,
+                            failure_is_unknown,
+                            intent.content.text.as_ref(),
+                        );
+                    }
                 } else {
                     self.prune_deferred_temp_attachments();
                     detach_restored_files(
@@ -10437,15 +10635,19 @@ impl ThreadPane {
                         &intent.content.files,
                     );
                     self.reset_working_tracking();
-                    self.apply_a2ui_send_outcome(
-                        true,
-                        failure_is_unknown,
-                        intent.content.text.as_ref(),
-                    );
+                    if !handled_a2ui {
+                        self.apply_a2ui_send_outcome(
+                            true,
+                            failure_is_unknown,
+                            intent.content.text.as_ref(),
+                        );
+                    }
                 }
             } else {
                 self.prune_deferred_temp_attachments();
-                self.apply_a2ui_send_outcome(false, false, intent.content.text.as_ref());
+                if !handled_a2ui {
+                    self.apply_a2ui_send_outcome(false, false, intent.content.text.as_ref());
+                }
                 if was_queued_send {
                     self.pending_queued_snapshots.push(PendingQueuedSnapshot {
                         send_id: id,
@@ -11978,7 +12180,7 @@ impl ThreadPane {
         files: Vec<ComposerAttachment>,
         cx: &mut Context<Self>,
     ) {
-        self.submit_content_with_client_id(text, files, None, cx);
+        let _ = self.submit_content_with_client_id(text, files, None, cx);
     }
 
     fn submit_content_with_client_id(
@@ -11987,9 +12189,9 @@ impl ThreadPane {
         files: Vec<ComposerAttachment>,
         client_message_id: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<u64> {
         if !self.can_send() {
-            return;
+            return None;
         }
         let text = text.into();
         let start = self.new_task_draft.then(|| self.capture_start_request());
@@ -12006,6 +12208,7 @@ impl ThreadPane {
             .outbox
             .capture_with_client_id(content, client_message_id.map(Arc::from))
         {
+            let send_id = intent.id;
             if let Some(sid) = self.session_id.as_deref()
                 && self
                     .compact_status_sessions
@@ -12017,6 +12220,9 @@ impl ThreadPane {
             self.followup_state.clear();
             self.pending_scroll_into_send_check();
             self.dispatch_send(intent, cx);
+            Some(send_id)
+        } else {
+            None
         }
     }
 
@@ -12114,6 +12320,24 @@ impl ThreadPane {
                 if let Some(sid) = entry_session.as_deref() {
                     self.uncertain_inline_a2ui
                         .retain(|(s, _), p| !(s == sid && p.sent_text == retry_text.as_ref()));
+                    let cleared_dock_keys: Vec<crate::ui_components::nara::QuestionDockKey> = self
+                        .question_dock
+                        .outcome_states
+                        .iter()
+                        .filter(|(k, o)| {
+                            o.unknown_outcome
+                                && k.session_id() == sid
+                                && matches!(
+                                    k,
+                                    crate::ui_components::nara::QuestionDockKey::A2UiExpress { .. }
+                                )
+                                && o.sent_text.as_deref() == Some(retry_text.as_ref())
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in cleared_dock_keys {
+                        self.question_dock.clear_outcome(&key);
+                    }
                     if !self.has_uncertain_a2ui_for_scope(sid)
                         && self.error_message.as_deref()
                             == Some(crate::ui_components::nara::QUESTION_UNKNOWN_OUTCOME_NOTICE_KO)
@@ -12451,6 +12675,13 @@ impl ThreadPane {
                                 .sync_free_text(self.question_dock_composer.text(), lock);
                             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         }
+                    } else if self
+                        .question_dock
+                        .active_payload
+                        .as_ref()
+                        .is_some_and(|p| self.question_dock.is_outcome_uncertain(&p.key))
+                    {
+                        self.check_question_dock_outcome(cx);
                     } else {
                         self.submit_question_dock(cx);
                     }
@@ -12960,7 +13191,16 @@ impl ThreadPane {
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else if dock_card_only_focused {
                     if !self.is_question_dock_collapsed() {
-                        self.submit_question_dock(cx);
+                        if self
+                            .question_dock
+                            .active_payload
+                            .as_ref()
+                            .is_some_and(|p| self.question_dock.is_outcome_uncertain(&p.key))
+                        {
+                            self.check_question_dock_outcome(cx);
+                        } else {
+                            self.submit_question_dock(cx);
+                        }
                     }
                 } else {
                     self.trigger_send(cx);

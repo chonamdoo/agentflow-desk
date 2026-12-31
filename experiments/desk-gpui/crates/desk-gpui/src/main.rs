@@ -5286,7 +5286,9 @@ impl DeskApp {
                 },
             ));
             pane.set_on_check_question_outcome(Arc::new(move |sid| {
-                let _ = check_question_tx.try_send(BackendMsg::CheckQuestionOutcome(sid));
+                check_question_tx
+                    .try_send(BackendMsg::CheckQuestionOutcome(sid))
+                    .is_ok()
             }));
             pane.set_on_add_side_chat_to_parent(Arc::new(move |parent_session_id, answer| {
                 let _ = side_chat_add_tx.try_send(BackendMsg::AddSideChatToParent {
@@ -8673,6 +8675,16 @@ impl DeskApp {
                     pane.question_dock
                         .record_respond_settled(session_id, request_id);
                 });
+            } else if result.as_ref().is_err_and(|err| err.is_uncertain) {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.question_dock.mark_outcome_uncertain(
+                        ui_components::nara::QuestionDockKey::Respond {
+                            session_id: session_id.to_string(),
+                            request_id: request_id.to_string(),
+                        },
+                        None,
+                    );
+                });
             }
             let refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
                 self.thread_pending_questions.iter().collect();
@@ -11173,6 +11185,17 @@ impl DeskApp {
         self.thread_in_flight = Some((sid.clone(), t_gen));
         self.backend.request_thread(sid, t_gen);
         t_gen
+    }
+
+    fn request_thread_tracked_checked(&mut self, sid: String) -> Option<u64> {
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let prev = self.thread_in_flight.replace((sid.clone(), t_gen));
+        if self.backend.request_thread_checked(sid, t_gen) {
+            Some(t_gen)
+        } else {
+            self.thread_in_flight = prev;
+            None
+        }
     }
 
     fn request_active_thread_refresh(&mut self) {
@@ -16718,6 +16741,7 @@ impl DeskApp {
                                 let outcome_respond_settled = pane
                                     .apply_question_outcome_check_loaded(
                                         &session_id,
+                                        generation,
                                         &payload.items,
                                         &user_questions,
                                     );
@@ -16797,7 +16821,11 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
-                            pane.apply_question_outcome_check_failed(&session_id, &err);
+                            pane.apply_question_outcome_check_failed(
+                                &session_id,
+                                Some(generation),
+                                &err,
+                            );
                             cx.notify();
                         });
                         self.active_session_usage_sync.clear();
@@ -17089,16 +17117,31 @@ impl DeskApp {
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.apply_question_outcome_check_failed(
                             &sid,
+                            None,
                             "오프라인이라 처리 결과를 확인할 수 없어요.",
                         );
                         cx.notify();
                     });
                 } else if self.active_session_id.as_deref() == Some(sid.as_str()) {
-                    self.request_thread_tracked(sid);
+                    if let Some(t_gen) = self.request_thread_tracked_checked(sid.clone()) {
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.bind_question_outcome_check_gen(&sid, t_gen);
+                        });
+                    } else {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.apply_question_outcome_check_failed(
+                                &sid,
+                                None,
+                                "서버 연결을 확인하지 못했어요.",
+                            );
+                            cx.notify();
+                        });
+                    }
                 } else {
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.apply_question_outcome_check_failed(
                             &sid,
+                            None,
                             "현재 열린 대화 세션이 바뀌어 결과를 확인하지 못했어요.",
                         );
                         cx.notify();

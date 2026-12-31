@@ -124,6 +124,7 @@ pub(crate) struct QuestionOutcomeState {
     pub notice: Option<String>,
     pub generation: u64,
     pub sent_text: Option<String>,
+    pub min_thread_gen: Option<u64>,
 }
 
 pub(crate) struct QuestionDockController {
@@ -138,6 +139,7 @@ pub(crate) struct QuestionDockController {
     pub submitted_a2ui_keys: HashSet<(String, String)>,
     pub settled_respond_keys: HashSet<(String, String)>,
     pub pending_a2ui_submit: Option<PendingA2UiDockSubmit>,
+    pub in_flight_a2ui_dock: HashMap<u64, PendingA2UiDockSubmit>,
     pub a2ui_retry_ids: HashMap<(String, String, String), (String, String)>,
     pub outcome_states: HashMap<QuestionDockKey, QuestionOutcomeState>,
     pub outcome_check_generations: HashMap<QuestionDockKey, u64>,
@@ -160,6 +162,7 @@ impl Default for QuestionDockController {
             submitted_a2ui_keys: HashSet::new(),
             settled_respond_keys: HashSet::new(),
             pending_a2ui_submit: None,
+            in_flight_a2ui_dock: HashMap::new(),
             a2ui_retry_ids: HashMap::new(),
             outcome_states: HashMap::new(),
             outcome_check_generations: HashMap::new(),
@@ -242,6 +245,7 @@ impl QuestionDockController {
                 notice: None,
                 generation,
                 sent_text,
+                min_thread_gen: None,
             },
         );
         generation
@@ -262,9 +266,21 @@ impl QuestionDockController {
                 notice: None,
                 generation,
                 sent_text,
+                min_thread_gen: None,
             },
         );
         Some(generation)
+    }
+
+    pub(crate) fn bind_outcome_check_gen(&mut self, session_id: &str, thread_gen: u64) {
+        for (key, state) in &mut self.outcome_states {
+            if key.session_id() == session_id
+                && state.check_state == QuestionCheckFirstState::Checking
+                && state.min_thread_gen.is_none()
+            {
+                state.min_thread_gen = Some(thread_gen);
+            }
+        }
     }
 
     pub(crate) fn finish_outcome_check_error(
@@ -282,6 +298,7 @@ impl QuestionDockController {
         state.unknown_outcome = true;
         state.check_state = QuestionCheckFirstState::Error;
         state.notice = Some(message);
+        state.min_thread_gen = None;
         true
     }
 
@@ -299,6 +316,7 @@ impl QuestionDockController {
         state.unknown_outcome = false;
         state.check_state = QuestionCheckFirstState::Idle;
         state.notice = Some(QUESTION_STILL_OPEN_NOTICE_KO.to_string());
+        state.min_thread_gen = None;
         true
     }
 
@@ -366,9 +384,13 @@ impl QuestionDockController {
     }
 
     pub(crate) fn is_submitting(&self) -> bool {
-        self.active_payload
-            .as_ref()
-            .is_some_and(|p| self.submitting_dock_key.as_ref() == Some(&p.key))
+        self.active_payload.as_ref().is_some_and(|p| {
+            self.submitting_dock_key.as_ref() == Some(&p.key)
+                || self
+                    .in_flight_a2ui_dock
+                    .values()
+                    .any(|pending| pending.payload.key == p.key)
+        })
     }
 
     pub(crate) fn set_submitting_for_active(&mut self, submitting: bool) {
@@ -530,14 +552,14 @@ impl QuestionDockController {
             return None;
         }
         self.clear_submitting_for_key(&req_key);
-        if matches_active {
-            if uncertain {
+        if uncertain {
+            if matches_active {
                 self.draft_mut(&req_key).inline_error = None;
-                self.mark_outcome_uncertain(req_key, None);
-            } else if let Some(msg) = error_message {
-                self.clear_open_outcome_notice(&req_key);
-                self.draft_mut(&req_key).inline_error = Some(msg);
             }
+            self.mark_outcome_uncertain(req_key, None);
+        } else if matches_active && let Some(msg) = error_message {
+            self.clear_open_outcome_notice(&req_key);
+            self.draft_mut(&req_key).inline_error = Some(msg);
         }
         None
     }
@@ -677,6 +699,7 @@ impl QuestionDockController {
             if let Some(state) = self.outcome_states.get_mut(&key) {
                 state.check_state = QuestionCheckFirstState::Idle;
                 state.generation = generation;
+                state.min_thread_gen = None;
             }
         }
     }
@@ -839,7 +862,7 @@ impl QuestionDockController {
             return false;
         };
         let collapsed = draft.collapsed;
-        handle_numeric_shortcut(
+        let handled = handle_numeric_shortcut(
             key,
             NumericShortcutContext {
                 text_input_focused,
@@ -851,7 +874,11 @@ impl QuestionDockController {
             },
             prompt,
             draft,
-        )
+        );
+        if handled {
+            self.clear_open_outcome_notice(&payload.key);
+        }
+        handled
     }
 }
 

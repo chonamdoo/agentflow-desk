@@ -4845,8 +4845,12 @@ impl BackendController {
     }
 
     pub fn request_thread(&self, session_id: String, generation: u64) {
+        let _ = self.request_thread_checked(session_id, generation);
+    }
+
+    pub fn request_thread_checked(&self, session_id: String, generation: u64) -> bool {
         let (Some(client), tx) = self.scoped_client() else {
-            return;
+            return false;
         };
         self.runtime.spawn(async move {
             let res = client
@@ -4980,6 +4984,7 @@ impl BackendController {
                 })
                 .await;
         });
+        true
     }
 
     pub fn advance_work_items_req_seq(&self) -> u64 {
