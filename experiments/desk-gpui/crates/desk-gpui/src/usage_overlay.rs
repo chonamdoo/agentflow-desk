@@ -1620,8 +1620,6 @@ impl DeskApp {
             .flex_shrink_0()
             .px(px(space::S2U))
             .py(px(space::S2_5U))
-            .border_t_1()
-            .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
