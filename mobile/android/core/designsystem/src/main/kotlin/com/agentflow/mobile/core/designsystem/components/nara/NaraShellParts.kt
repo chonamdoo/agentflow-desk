@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -151,6 +152,7 @@ private fun NaraHeadIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (enabled) tokens.fg2 else tokens.fg4,
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
     }
 }
