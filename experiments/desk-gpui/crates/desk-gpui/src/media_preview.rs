@@ -998,6 +998,16 @@ pub fn available_workspace_width(viewport_width: f32, sidebar_width: f32) -> f32
     (viewport_width - sidebar_width).max(0.0)
 }
 
+pub fn can_show_live_surface_with_side_thread(viewport_width: f32, viewport_height: f32) -> bool {
+    viewport_width.is_finite()
+        && viewport_height.is_finite()
+        && viewport_height >= crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+        && viewport_width
+            >= MIN_CHAT_COLUMN_WIDTH_PX
+                + LIVE_SURFACE_MIN_WIDTH_PX
+                + crate::theme::nara_layout::thread_dock_width_px(viewport_width)
+}
+
 pub fn should_auto_collapse_sidebar_for_live_surface(
     viewport_width: f32,
     sidebar_width: f32,
