@@ -347,6 +347,7 @@ struct SkillEventAccumulator {
     body_non_reply_loss_error: bool,
     body_non_reply_loss_unobservable: bool,
     body_pending_reply_loss_recovery: Option<CatalogPendingKey>,
+    matched_body_key: Option<CatalogPendingKey>,
     ref_read_allowed: u64,
     ref_read_denied: u64,
     ref_delivered_allowed: u64,
@@ -629,6 +630,13 @@ pub fn summarize_product_catalog_events(
                                 acc.matched_body_bytes = out_bytes;
                                 acc.matched_body_sha256 = out_sha256.clone();
                                 acc.matched_body_approval_version = out_approval_version;
+                                if let Some(ref key) = pending_key {
+                                    match &acc.matched_body_key {
+                                        None => acc.matched_body_key = Some(key.clone()),
+                                        Some(prev) if prev == key => {}
+                                        Some(_) => acc.body_non_reply_loss_error = true,
+                                    }
+                                }
                                 if acc.body_pending_reply_loss_recovery.as_ref()
                                     == pending_key.as_ref()
                                 {
@@ -689,6 +697,7 @@ pub fn summarize_product_catalog_events(
                 }
             }
             (ProductSkillCatalogOpKind::Delivered, ProductSkillCatalogOutcome::Denied) => {
+                let mut consumed_pending = false;
                 if matches!(
                     event.reason,
                     Some(
@@ -706,6 +715,7 @@ pub fn summarize_product_catalog_events(
                     if *count == 0 {
                         pending.remove(key);
                     }
+                    consumed_pending = true;
                 }
                 match event.file_kind {
                     Some(ProductSkillCatalogFileKind::Body) => {
@@ -714,7 +724,13 @@ pub fn summarize_product_catalog_events(
                             let acc = by_skill.entry(sid.clone()).or_default();
                             acc.body_delivered_denied = acc.body_delivered_denied.saturating_add(1);
                             if event.reason == Some("reply_send_failed") {
-                                if let Some(key) = pending_key {
+                                if consumed_pending
+                                    && let Some(key) = pending_key
+                                    && acc
+                                        .matched_body_key
+                                        .as_ref()
+                                        .is_none_or(|prev| prev == &key)
+                                {
                                     match &acc.body_pending_reply_loss_recovery {
                                         None => acc.body_pending_reply_loss_recovery = Some(key),
                                         Some(prev) if prev == &key => {}
@@ -3369,6 +3385,11 @@ impl ProductSkillCatalogState {
         } else {
             None
         };
+        if let Some(snapshot) = exposed_project
+            && !state.exposed_project_approvals.contains(&snapshot)
+        {
+            state.exposed_project_approvals.push(snapshot);
+        }
         Ok(catalog_host::PreparedDelivery {
             name: item.id.clone(),
             rel: rel_path.to_owned(),
@@ -3378,7 +3399,6 @@ impl ProductSkillCatalogState {
             bytes,
             sha256,
             approval_version,
-            exposed_project,
         })
     }
 
@@ -3487,11 +3507,6 @@ impl ProductSkillCatalogState {
         state.delivered_bytes = state.delivered_bytes.saturating_add(prepared.bytes);
         if prepared.rel == "SKILL.md" {
             state.delivered_bodies.insert(prepared.name.clone());
-        }
-        if let Some(snapshot) = prepared.exposed_project.as_ref()
-            && !state.exposed_project_approvals.contains(snapshot)
-        {
-            state.exposed_project_approvals.push(snapshot.clone());
         }
         state.push_event(ProductSkillCatalogEvent {
             op: ProductSkillCatalogOpKind::Delivered,

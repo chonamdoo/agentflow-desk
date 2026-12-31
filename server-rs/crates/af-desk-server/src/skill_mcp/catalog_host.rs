@@ -94,8 +94,6 @@ pub(super) struct PreparedDelivery {
     pub(super) bytes: u64,
     pub(super) sha256: String,
     pub(super) approval_version: Option<u64>,
-    pub(super) exposed_project:
-        Option<crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,9 +290,8 @@ pub(super) fn prune_expired_pending_reads(
 ) -> Vec<ExpiredPendingRead> {
     let mut expired = Vec::new();
     pending_reads.retain(|(skill_id, rel_path), entry| {
-        while let Some(front) = entry.reservations.front() {
-            if now.saturating_duration_since(front.created_at) >= ttl {
-                entry.reservations.pop_front();
+        entry.reservations.retain(|res| {
+            if !res.confirming && now.saturating_duration_since(res.created_at) >= ttl {
                 expired.push(ExpiredPendingRead {
                     skill_id: skill_id.clone(),
                     file_kind: classify_file_kind(rel_path),
@@ -304,10 +301,11 @@ pub(super) fn prune_expired_pending_reads(
                     sha256: entry.sha256.clone(),
                     approval_version: entry.approval_version,
                 });
+                false
             } else {
-                break;
+                true
             }
-        }
+        });
         !entry.reservations.is_empty()
     });
     expired
