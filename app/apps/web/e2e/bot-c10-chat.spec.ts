@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return, UI readonly 403, and failure-resume owner separation", async ({
@@ -414,6 +415,15 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     const deviceContext = await browser.newContext({
       extraHTTPHeaders: { authorization: `Bearer ${sessionToken}` },
     });
+    const proxy = await startLoopbackProxy({
+      target: `http://${boundHost}`,
+      onRequest: async ({ method, pathname }) => {
+        if (method === "POST" && pathname === `/api/bots/${botId}/messages`) {
+          await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
+        }
+        return undefined;
+      },
+    });
     try {
       const devicePage = await deviceContext.newPage();
       const devicePageErrors: string[] = [];
@@ -428,7 +438,7 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
           devicePosts.push(req.postData() ?? "");
         }
       });
-      await devicePage.goto(`http://${boundHost}/bots/${botId}`);
+      await devicePage.goto(`${proxy.origin}/bots/${botId}`);
       await expect(devicePage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
       const deviceInput = devicePage.getByTestId("bot-run-prompt-input");
       const deviceSubmit = devicePage.getByTestId("bot-run-submit-btn");
@@ -439,10 +449,6 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       const promptCountBeforeRevoke = promptLines().length;
       const idsBeforeRevoke = await storedIds();
       expect(idsBeforeRevoke.length).toBeGreaterThan(0);
-      await devicePage.route(`**/api/bots/${botId}/messages`, async (route) => {
-        await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
-        await route.continue();
-      }, { times: 1 });
 
       const denied = devicePage.waitForResponse(
         (res) =>
@@ -465,6 +471,7 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       expect(promptLines().filter((line) => line.includes("REVOKED_C10"))).toEqual([]);
     } finally {
       await deviceContext.close();
+      await proxy.close();
     }
 
     expect(await storedWith("OFFLINE_C10")).toBe(1);

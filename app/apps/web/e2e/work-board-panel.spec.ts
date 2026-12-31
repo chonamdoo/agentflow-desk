@@ -116,7 +116,7 @@ test("work board retries a failed load, pages without duplicates and fits both t
   await page.goto(`${server.url}/bots`);
   await expect(page.getByTestId("work-board-toggle")).toContainText("진행 중");
   await page.locator('a[href="/inbox"]').first().click();
-  await expect(page).toHaveURL(`${server.url}/inbox`);
+  await expect(page.getByTestId("inbox-scroll")).toBeVisible();
   await page.context().setOffline(true);
   await page.goBack();
   await page.getByTestId("work-board-toggle").click();

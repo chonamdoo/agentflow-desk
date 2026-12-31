@@ -24,7 +24,7 @@ for (const { width, height } of [
       await post("/setup/complete", {});
       const path = join(server.userHome, "busy-shop");
       mkdirSync(path);
-      const { project } = await post("/projects", { source: { type: "local", path } });
+      const { project } = await post("/projects", { source: { type: "local", path }, projectMode: "coding" });
 
       const write = (run: (db: DatabaseSync) => void) => {
         const db = new DatabaseSync(join(server.home, "agentflow.db"));
@@ -74,7 +74,7 @@ for (const { width, height } of [
       await expect(known.getByText("busy-shop")).toBeVisible();
       await expect(future.getByText(FUTURE_TITLE)).toBeVisible();
       await expect(future.getByText("Details of future-1")).toBeVisible();
-      await expect(page.getByText(/^(기타 알림|Other notices) · 1$/)).toBeVisible();
+      await expect(page.getByText(/^(지금 정할 것|Decide now) 2$/)).toBeVisible();
       await expect(page.getByText("future_kind")).toHaveCount(0);
       await page.screenshot({ path: info.outputPath(`inbox-${width}.png`), fullPage: true });
 
@@ -83,18 +83,17 @@ for (const { width, height } of [
       await post("/inbox/restore", { ids: ["future-2"] });
       const live = page.locator("#inbox-item-future-2");
       await expect(live.getByText(arrived)).toBeVisible();
-      await expect(page.getByText(/^(기타 알림|Other notices) · 2$/)).toBeVisible();
+      await expect(page.getByText(/^(지금 정할 것|Decide now) 3$/)).toBeVisible();
       await expect(known).toBeVisible();
 
       await future.getByRole("button", { name: "Dismiss", exact: true }).click();
-      await expect(page.getByText(/^(기타 알림|Other notices) · 1$/)).toBeVisible();
+      await expect(page.getByText(/^(지금 정할 것|Decide now) 2$/)).toBeVisible();
       const listed = await page.request.get(`${server.url}/api/inbox/future-1`, { headers });
       expect(await listed.json()).toMatchObject({ id: "future-1", status: "dismissed" });
 
-      await page.goto(`${server.url}/projects/${project.id}`);
+      await page.goto(`${server.url}/projects/${project.id}?tab=work`);
       await expect(page.getByRole("heading", { name: "busy-shop" }).first()).toBeVisible();
-      if (width < 768) await page.getByRole("button", { name: /^(메뉴 열기|Open menu)$/ }).click();
-      await expect(page.getByRole("link", { name: "Fix the cart" })).toBeVisible();
+      await expect(page.getByTestId("project-section-conversations").getByRole("link", { name: "Fix the cart" })).toBeVisible();
     } finally {
       await server.stop();
     }

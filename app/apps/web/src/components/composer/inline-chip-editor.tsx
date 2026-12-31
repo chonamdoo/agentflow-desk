@@ -43,7 +43,7 @@ export interface InlineChipEditorProps {
   onKeyDown?: (event: KeyboardEvent<HTMLElement>) => void;
   onSelectionChange?: (selection: ComposerSelection) => void;
   onFocus?: () => void;
-  onBlur?: () => void;
+  onBlur?: (relatedTarget: EventTarget | null) => void;
   onPointerDown?: () => void;
   onClick?: () => void;
   onCompositionChange?: (
@@ -1019,9 +1019,9 @@ export function ComposerInlineEditor({
           }
           onFocus?.();
         }}
-        onBlur={() => {
+        onBlur={(event) => {
           setDropCaret(null);
-          onBlur?.();
+          onBlur?.(event.relatedTarget);
         }}
         onCompositionStart={() => {
           if (disabled || readOnly) return;

@@ -7105,10 +7105,14 @@ export function BotWorkspace({
                           }
                           useBotDraftStore.getState().writeFocus(activeHandle, true);
                         }}
-                        onBlur={() => {
+                        onBlur={(next) => {
                           if (blurRafRef.current !== null) {
                             cancelAnimationFrame(blurRafRef.current);
                             blurRafRef.current = null;
+                          }
+                          if (next instanceof Element && next.closest("[data-keep-focus]")) {
+                            useBotDraftStore.getState().writeFocus(activeHandle, false);
+                            return;
                           }
                           const blurredHandle = activeHandle;
                           const el = runPromptRef.current;

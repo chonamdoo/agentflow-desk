@@ -215,7 +215,9 @@ export function BotsUnifiedHeader({
         ? t("ambient.connecting")
         : runnerStatus.label;
   const botStatusDotColor =
-    socket === "closed" || runnerStatus.tone === "failed" ? "var(--failed)" : "var(--needs)";
+    socket === "closed" || (socket === "open" && runnerStatus.tone === "failed")
+      ? "var(--failed)"
+      : "var(--needs)";
 
   const botOfflineButton = showBotConnectionStatus ? (
     <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
@@ -226,15 +228,15 @@ export function BotsUnifiedHeader({
             socket === "closed" ? "bot-header-offline-btn" : "bot-header-connection-status"
           }
           aria-label={`${botStatusLabel}, ${t("ambient.connectionMenu")}`}
-          title={runnerStatus.detail}
-          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-[375px]:px-1 max-[375px]:text-[length:var(--t-3xs)]"
+          title={socket === "open" ? runnerStatus.detail : botStatusLabel}
+          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-[375px]:w-7 max-[375px]:justify-center max-[375px]:px-1"
         >
           <span
             aria-hidden="true"
             className="size-1.5 shrink-0 rounded-full"
             style={{ background: botStatusDotColor }}
           />
-          <span>{botStatusLabel}</span>
+          <span className="max-[375px]:sr-only">{botStatusLabel}</span>
         </button>
       </PopoverTrigger>
       {connectionPopoverContent}

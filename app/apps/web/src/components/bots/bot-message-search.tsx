@@ -189,6 +189,7 @@ export function BotMessageSearch({
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key !== "Enter" && event.key !== "Escape") return;
+    if (event.key === "Escape" && document.querySelector(".voice-toolbar")) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.key === "Escape") close();
@@ -200,7 +201,7 @@ export function BotMessageSearch({
     if (event.altKey || event.ctrlKey || event.metaKey || event.key !== "Escape") return;
     if (
       document.querySelector(
-        '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="popover-content"]',
+        '.voice-toolbar, [role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="popover-content"]',
       )
     ) {
       return;
