@@ -104,7 +104,7 @@ export const enSettings = {
   "models.refreshFailed": "Couldn't refresh {name}'s models",
   "models.customTitle": "Custom models",
   "models.customDesc":
-    "We send the model ID as entered. An invalid ID causes an error. The owner must allow the model for the account before chats or bots can use it. Enabling a provider again may add saved models to its allowlist.",
+    "An invalid model ID causes an error. Only accounts the owner allows can use the model. Adding an account or enabling a provider again may add saved models to its allowlist. Chats suggest the default model’s reasoning levels. Bots don’t offer these levels for custom models.",
   "models.customCount": "{count} custom",
   "models.customNone": "None yet",
   "models.customId": "Model id",

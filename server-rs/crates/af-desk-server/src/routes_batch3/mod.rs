@@ -1115,10 +1115,7 @@ fn allowed_custom_models(
     only_model: Option<&str>,
 ) -> Vec<crate::model_discovery::SubscriptionModel> {
     if discovered.is_empty()
-        || only_model.is_some_and(|m| {
-            !af_desk_db::settings::is_valid_fallback_model_id(m)
-                || m.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN)
-        })
+        || only_model.is_some_and(|m| !af_desk_db::settings::is_valid_fallback_model_id(m))
     {
         return Vec::new();
     }
@@ -1196,7 +1193,6 @@ fn allowed_custom_models(
             };
             if only_model.is_some_and(|wanted| wanted != model_id)
                 || !af_desk_db::settings::is_valid_fallback_model_id(model_id)
-                || model_id.eq_ignore_ascii_case(af_desk_db::CLI_DEFAULT_MODEL_TOKEN)
                 || !seen_models.insert(model_id)
                 || discovered.iter().any(|opt| {
                     opt.provider == first.provider
@@ -1206,7 +1202,11 @@ fn allowed_custom_models(
             {
                 continue;
             }
-            input.requested_model = Some(model_id.to_owned());
+            let Some(requested) = crate::policy_shadow::normalize_requested_model(Some(model_id))
+            else {
+                continue;
+            };
+            input.requested_model = Some(requested);
             if af_protocol::policy::resolve_model(&input).is_err() {
                 continue;
             }
