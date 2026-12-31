@@ -1684,22 +1684,49 @@ fn computer_permission_gate_message(
     }
 }
 
+enum ClientSlotSnapshot {
+    Unconfigured,
+    Disconnected,
+    Remote,
+    Local(Option<DeskClient>),
+}
+
+enum ComputerPermissionActionTarget {
+    Backend(DeskClient, Arc<Runtime>),
+    Callback,
+}
+
 impl SettingsPane {
-    fn computer_permission_action_gate(&self) -> ComputerPermissionActionGate {
+    fn snapshot_client_slot(&self, capture_client: bool) -> ClientSlotSnapshot {
+        let Some(slot) = self.client_slot.as_ref() else {
+            return ClientSlotSnapshot::Unconfigured;
+        };
+        match slot.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(client) if client.config().is_remote_attach() => ClientSlotSnapshot::Remote,
+                Some(client) => ClientSlotSnapshot::Local(capture_client.then(|| client.clone())),
+                None => ClientSlotSnapshot::Disconnected,
+            },
+            Err(_) => ClientSlotSnapshot::Disconnected,
+        }
+    }
+
+    fn evaluate_computer_permission_gate(
+        &self,
+        slot_snapshot: &ClientSlotSnapshot,
+    ) -> ComputerPermissionActionGate {
         if !self.is_capability_available(CapabilityId::BotsComputerControl) {
             return ComputerPermissionActionGate::CapabilityUnavailable;
         }
-        if let Some(slot) = self.client_slot.as_ref() {
-            match slot.lock() {
-                Ok(guard) => match guard.as_ref() {
-                    Some(client) if client.config().is_remote_attach() => {
-                        return ComputerPermissionActionGate::RemoteReadOnly;
-                    }
-                    Some(_) => {}
-                    None => return ComputerPermissionActionGate::ConnectionUnverified,
-                },
-                Err(_) => return ComputerPermissionActionGate::ConnectionUnverified,
+        match slot_snapshot {
+            ClientSlotSnapshot::Remote => return ComputerPermissionActionGate::RemoteReadOnly,
+            ClientSlotSnapshot::Disconnected => {
+                return ComputerPermissionActionGate::ConnectionUnverified;
             }
+            ClientSlotSnapshot::Local(_) if !self.server_connected => {
+                return ComputerPermissionActionGate::ConnectionUnverified;
+            }
+            ClientSlotSnapshot::Local(_) | ClientSlotSnapshot::Unconfigured => {}
         }
         if self.server_switched_unverified {
             return ComputerPermissionActionGate::ConnectionUnverified;
@@ -1716,20 +1743,77 @@ impl SettingsPane {
         }
     }
 
-    fn guard_computer_permission_action(&mut self, cx: &mut Context<Self>) -> bool {
-        let gate = self.computer_permission_action_gate();
-        if gate == ComputerPermissionActionGate::Allowed {
-            return true;
+    fn computer_permission_action_gate(&self) -> ComputerPermissionActionGate {
+        let slot_snapshot = self.snapshot_client_slot(false);
+        self.evaluate_computer_permission_gate(&slot_snapshot)
+    }
+
+    fn computer_permission_gate_and_remote(&self) -> (ComputerPermissionActionGate, bool) {
+        let slot_snapshot = self.snapshot_client_slot(false);
+        let is_remote = matches!(slot_snapshot, ClientSlotSnapshot::Remote);
+        let gate = self.evaluate_computer_permission_gate(&slot_snapshot);
+        (gate, is_remote)
+    }
+
+    fn computer_permission_gate_pill_label(&self, gate: ComputerPermissionActionGate) -> String {
+        let lang = self.display_lang;
+        match gate {
+            ComputerPermissionActionGate::CapabilityUnavailable => {
+                let reason = self.capability_unavailable_text(CapabilityId::BotsComputerControl);
+                lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}")
+            }
+            _ => computer_permission_gate_pill(gate, lang).to_string(),
         }
-        if gate != ComputerPermissionActionGate::CapabilityUnavailable {
-            self.apply_computer_action_result(
-                Err(computer_permission_gate_message(gate, self.display_lang).to_string()),
-                cx,
-            );
-        } else {
+    }
+
+    fn guard_computer_permission_action(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<ComputerPermissionActionTarget> {
+        let slot_snapshot = self.snapshot_client_slot(true);
+        let gate = self.evaluate_computer_permission_gate(&slot_snapshot);
+        if gate != ComputerPermissionActionGate::Allowed {
+            if gate != ComputerPermissionActionGate::CapabilityUnavailable {
+                self.computer_feedback = Some((
+                    computer_permission_gate_message(gate, self.display_lang).to_string(),
+                    true,
+                ));
+            }
             cx.notify();
+            return None;
         }
-        false
+        match slot_snapshot {
+            ClientSlotSnapshot::Local(Some(client)) => match self.runtime.clone() {
+                Some(runtime) => Some(ComputerPermissionActionTarget::Backend(client, runtime)),
+                None => {
+                    self.computer_feedback = Some((
+                        computer_permission_gate_message(
+                            ComputerPermissionActionGate::ConnectionUnverified,
+                            self.display_lang,
+                        )
+                        .to_string(),
+                        true,
+                    ));
+                    cx.notify();
+                    None
+                }
+            },
+            ClientSlotSnapshot::Unconfigured => Some(ComputerPermissionActionTarget::Callback),
+            ClientSlotSnapshot::Local(None)
+            | ClientSlotSnapshot::Remote
+            | ClientSlotSnapshot::Disconnected => {
+                self.computer_feedback = Some((
+                    computer_permission_gate_message(
+                        ComputerPermissionActionGate::ConnectionUnverified,
+                        self.display_lang,
+                    )
+                    .to_string(),
+                    true,
+                ));
+                cx.notify();
+                None
+            }
+        }
     }
 
     pub(crate) fn new(
@@ -1854,15 +1938,12 @@ impl SettingsPane {
         Some((client, runtime))
     }
 
-    fn spawn_computer_action<F>(&self, cx: &mut Context<Self>, work: F)
+    fn spawn_computer_action<F>(&self, runtime: Arc<Runtime>, cx: &mut Context<Self>, work: F)
     where
         F: std::future::Future<Output = (Option<ComputerStatusDto>, Result<String, String>)>
             + Send
             + 'static,
     {
-        let Some(runtime) = self.runtime.clone() else {
-            return;
-        };
         let (tx, rx) = async_channel::bounded(1);
         runtime.spawn(async move {
             let outcome = work.await;
@@ -1874,7 +1955,11 @@ impl SettingsPane {
                     if let Some(status) = status_opt {
                         view.apply_computer_status(Ok(status), cx);
                     }
-                    view.apply_computer_action_result(res, cx);
+                    view.computer_feedback = Some(match res {
+                        Ok(msg) => (msg, false),
+                        Err(msg) => (msg, true),
+                    });
+                    cx.notify();
                 });
             }
         })
@@ -4712,34 +4797,32 @@ impl SettingsPane {
                     .text_color(reset_fg)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.guard_computer_permission_action(cx) {
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
                             return;
-                        }
+                        };
                         this.computer_feedback = Some((
                             this.display_lang.text("컴퓨터 제어 권한을 초기화하고 있습니다...", "Resetting computer control permissions…").to_string(),
                             false,
                         ));
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-                            this.spawn_computer_action(cx, async move {
-                                match client.reset_computer_permissions("all").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.", "Reset the computer control permissions. Allow them again.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.", "Couldn't reset the permissions. Try again in a moment.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_reset_computer_permissions)();
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.reset_computer_permissions("all").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.", "Reset the computer control permissions. Allow them again.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.", "Couldn't reset the permissions. Try again in a moment.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_reset_computer_permissions)();
+                            }
                         }
                         cx.notify();
                     }))
@@ -4750,32 +4833,30 @@ impl SettingsPane {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.guard_computer_permission_action(cx) {
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
                             return;
-                        }
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-                            this.spawn_computer_action(cx, async move {
-                                match client.open_computer_permissions("accessibility").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("손쉬운 사용 설정 화면을 열었습니다.", "Opened the Accessibility settings.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_open_computer_permissions)(
-                                "accessibility".to_string(),
-                            );
+                        };
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.open_computer_permissions("accessibility").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("손쉬운 사용 설정 화면을 열었습니다.", "Opened the Accessibility settings.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_open_computer_permissions)(
+                                    "accessibility".to_string(),
+                                );
+                            }
                         }
                     },
                     cx,
@@ -4786,32 +4867,30 @@ impl SettingsPane {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.guard_computer_permission_action(cx) {
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
                             return;
-                        }
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-                            this.spawn_computer_action(cx, async move {
-                                match client.open_computer_permissions("screen_recording").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("화면 기록 설정 화면을 열었습니다.", "Opened the Screen Recording settings.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_open_computer_permissions)(
-                                "screen_recording".to_string(),
-                            );
+                        };
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.open_computer_permissions("screen_recording").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("화면 기록 설정 화면을 열었습니다.", "Opened the Screen Recording settings.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_open_computer_permissions)(
+                                    "screen_recording".to_string(),
+                                );
+                            }
                         }
                     },
                     cx,
@@ -4819,15 +4898,12 @@ impl SettingsPane {
                 .child(reset_btn)
             })
             .when(!can_modify_permissions, |row| {
-                let label = match permission_gate {
-                    ComputerPermissionActionGate::CapabilityUnavailable => {
-                        let reason =
-                            self.capability_unavailable_text(CapabilityId::BotsComputerControl);
-                        lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}")
-                    }
-                    _ => computer_permission_gate_pill(permission_gate, lang).to_string(),
-                };
-                row.child(status_pill(palette, "○", label, StatusTone::Idle))
+                row.child(status_pill(
+                    palette,
+                    "○",
+                    self.computer_permission_gate_pill_label(permission_gate),
+                    StatusTone::Idle,
+                ))
             });
 
         card = card.child(self.probe_children("computer-control-actions", actions));
