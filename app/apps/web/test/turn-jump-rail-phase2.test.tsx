@@ -1,6 +1,10 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BotWorkspace, type BotRosterItem, type BotRoomSummary } from "@/components/bots/bot-workspace";
+import {
+  type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
+} from "@/components/bots/bot-workspace";
 import type { BotRoomMessageRow } from "@/components/bots/bots-api";
 import { TurnJumpRail as DesignSystemTurnJumpRail } from "@/components/ui/design-system";
 import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
@@ -607,7 +611,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 
-  it("transitions between mobile, overlay, and hidden on window resize + rAF without remounting", () => {
+  it("transitions between hidden and overlay on window resize + rAF without remounting", () => {
     const items = makeRoomItems();
     const box = makeMockBox(700, 600);
     const rafCallbacks: FrameRequestCallback[] = [];
@@ -630,13 +634,13 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
       />,
     );
 
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
 
     setViewportMode({ width: 1024, coarse: false });
     Object.defineProperty(box.scroller, "clientWidth", { configurable: true, value: 820 });
     box.scroller.getBoundingClientRect = () => new DOMRect(0, 0, 820, 600);
     box.content.getBoundingClientRect = () => new DOMRect(70, 0, 680, 1200);
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
     fireEvent(window, new Event("resize"));
     act(() => {
       while (rafCallbacks.length > 0) {
@@ -658,8 +662,8 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
   });
 });
 
-describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
-  it("opens accessible drawer, shows speakers, toggles bookmarks, filters bookmarked-only, jumps, and restores focus on Escape", () => {
+describe("TurnJumpRail touch and narrow panes", () => {
+  it("keeps the rail hidden on a touch screen", () => {
     setViewportMode({ width: 390, coarse: true });
     const items = makeRoomItems();
     const box = makeMockBox(390, 844);
@@ -678,68 +682,11 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     );
 
     const rail = screen.getByTestId("turn-jump-rail");
-    expect(rail.getAttribute("data-mode")).toBe("mobile");
+    expect(rail.getAttribute("data-mode")).toBe("hidden");
     expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
 
-    const trigger = screen.getByTestId("turn-rail-mobile-trigger");
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(trigger.getAttribute("aria-label")).toBe("Jump (2 / 3)");
-
-    fireEvent.click(trigger);
-    expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    const drawer = screen.getByRole("dialog", { name: "Conversation turn jump rail" });
-    expect(drawer.getAttribute("aria-modal")).toBe("true");
-    expect(trigger.getAttribute("aria-controls")).toBe(drawer.id);
-    expect(drawer.parentElement).toBe(document.body);
-    expect(screen.getByTestId("turn-rail-mobile-backdrop").parentElement).toBe(document.body);
-
-    const closeBtn = within(drawer).getByTestId("turn-rail-mobile-close");
-    expect(document.activeElement).toBe(closeBtn);
-
-    const filterBtn = screen.getByTestId("turn-rail-filter-bookmarked");
-    const lastFocusable = within(drawer).getByTestId("turn-rail-mobile-item-2");
-    lastFocusable.focus();
-    fireEvent.keyDown(window, { key: "Tab" });
-    expect(document.activeElement).toBe(filterBtn);
-    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(lastFocusable);
-
-    drawer.focus();
-    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(lastFocusable);
-
-    expect(filterBtn.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(filterBtn);
-    expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("turn-rail-filter-empty")).toBeTruthy();
-
-    fireEvent.click(filterBtn);
-    const firstRow = within(drawer).getByTestId("turn-rail-mobile-item-0");
-    expect(firstRow.textContent).toContain("알파");
-    expect(firstRow.textContent).toContain("베타");
-    const secondRow = within(drawer).getByTestId("turn-rail-mobile-item-1");
-    expect(secondRow.getAttribute("aria-current")).toBe("true");
-
-    const bmBtn0 = within(drawer).getByTestId("turn-rail-mobile-bookmark-0");
-    fireEvent.click(bmBtn0);
-    expect(bmBtn0.getAttribute("aria-pressed")).toBe("true");
-    expect(useTurnBookmarksStore.getState().has(items[0]?.bookmarkRef)).toBe(true);
-    expect(screen.getByRole("dialog", { name: "Conversation turn jump rail" })).toBeTruthy();
-
-    fireEvent.click(filterBtn);
-    expect(within(drawer).queryByTestId("turn-rail-mobile-item-1")).toBeNull();
-    expect(within(drawer).getByTestId("turn-rail-mobile-item-0")).toBeTruthy();
-
-    fireEvent.click(within(drawer).getByTestId("turn-rail-mobile-item-0"));
-    expect(onJump).toHaveBeenCalledWith(items[0]);
+    expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
     expect(screen.queryByRole("dialog", { name: "Conversation turn jump rail" })).toBeNull();
-    expect(document.activeElement).toBe(trigger);
-
-    fireEvent.click(trigger);
-    expect(screen.getByRole("dialog", { name: "Conversation turn jump rail" })).toBeTruthy();
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Conversation turn jump rail" })).toBeNull();
-    expect(document.activeElement).toBe(trigger);
   });
 
   it("hides mobile trigger when visible height falls below 122px to avoid overlap", () => {
@@ -763,7 +710,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
   });
 
-  it("stays visible without flicker when parent height is 150px and scroller shrinks by 44px", () => {
+  it("stays hidden when the parent and scroller heights change", () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
       rafCallbacks.push(cb);
@@ -775,9 +722,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     const parent = document.createElement("div");
     Object.defineProperty(parent, "clientWidth", { configurable: true, value: 390 });
     Object.defineProperty(parent, "clientHeight", { configurable: true, value: 150 });
-    vi.spyOn(parent, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(0, 0, 390, 150),
-    );
+    vi.spyOn(parent, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 150));
     document.body.appendChild(parent);
     parent.appendChild(box.scroller);
 
@@ -795,10 +740,9 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
         { container: parent },
       );
 
-      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
-      const trigger = screen.getByTestId("turn-rail-mobile-trigger");
-      fireEvent.click(trigger);
-      expect(screen.getByTestId("turn-rail-mobile-drawer")).toBeTruthy();
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+      expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
+      expect(screen.queryByTestId("turn-rail-mobile-drawer")).toBeNull();
 
       fireEvent(window, new Event("resize"));
       act(() => {
@@ -807,14 +751,14 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
         }
       });
 
-      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
-      expect(screen.getByTestId("turn-rail-mobile-drawer")).toBeTruthy();
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+      expect(screen.queryByTestId("turn-rail-mobile-drawer")).toBeNull();
     } finally {
       parent.remove();
     }
   });
 
-  it("uses mobile trigger fallback on desktop when side panels narrow the center pane without flicker and hides when a fixed bar clips below 122px", () => {
+  it("stays hidden when a side panel narrows the center pane and a fixed bar clips its height", () => {
     const rafCallbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
       rafCallbacks.push(cb);
@@ -844,9 +788,9 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
         { container: parent },
       );
 
-      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
       expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
-      expect(screen.getByTestId("turn-rail-mobile-trigger")).toBeTruthy();
+      expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
 
       fireEvent(window, new Event("resize"));
       act(() => {
@@ -854,7 +798,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
           rafCallbacks.shift()?.(16);
         }
       });
-      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
 
       const topBar = document.createElement("div");
       topBar.style.position = "fixed";
@@ -873,7 +817,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     }
   });
 
-  it("keeps auxiliary panels hidden on desktop when disableDesktopFallback is set even with wide full-width content", () => {
+  it("keeps auxiliary panels hidden on desktop with wide full-width content", () => {
     setViewportMode({ width: 1100, coarse: false });
     const items = makeRoomItems();
     const box = makeMockBox(1100, 700);
@@ -888,7 +832,6 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
         jumpId={null}
         scrollElement={box.scroller}
         contentElement={box.content}
-        disableDesktopFallback
         onJump={onJump}
       />,
     );
@@ -951,7 +894,7 @@ describe("BotWorkspace group room TurnJumpRail integration", () => {
     };
 
     const bots = [makeBotRoster("bot-alpha", "알파"), makeBotRoster("bot-beta", "베타")];
-    setViewportMode({ width: 390, coarse: true });
+    setViewportMode({ width: 1280, coarse: false });
     const rafCallbacks: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
       rafCallbacks.push(cb);
@@ -980,7 +923,7 @@ describe("BotWorkspace group room TurnJumpRail integration", () => {
     );
 
     const scrollEl = screen.getByTestId("room-scroll-mock");
-    Object.defineProperty(scrollEl, "clientWidth", { configurable: true, value: 390 });
+    Object.defineProperty(scrollEl, "clientWidth", { configurable: true, value: 1280 });
     Object.defineProperty(scrollEl, "clientHeight", { configurable: true, value: 844 });
     fireEvent(window, new Event("resize"));
     act(() => {
@@ -989,9 +932,9 @@ describe("BotWorkspace group room TurnJumpRail integration", () => {
       }
     });
 
-    const trigger = screen.getByTestId("turn-rail-mobile-trigger");
-    fireEvent.click(trigger);
-    fireEvent.click(screen.getByTestId("turn-rail-mobile-item-0"));
+    const slider = screen.getByTestId("turn-rail-slider");
+    fireEvent.keyDown(slider, { key: "Home" });
+    fireEvent.keyDown(slider, { key: "Enter" });
 
     expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
     const targetMsg = screen.getByTestId("room-message-ru1");

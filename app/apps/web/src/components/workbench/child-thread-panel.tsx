@@ -117,7 +117,6 @@ export function ChildThreadPanel({
         threadId={threadId}
         sessionId={sessionId}
         focusItemId={focusItemId}
-        disableDesktopFallback
         contentClassName="max-w-none px-4 pt-4"
         footer={brief}
       />

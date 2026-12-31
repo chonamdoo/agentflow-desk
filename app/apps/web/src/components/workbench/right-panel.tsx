@@ -27,8 +27,8 @@ import {
   NaraRightStack,
   useNaraPipStore,
 } from "@/components/nara";
-import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
+import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
@@ -654,7 +654,9 @@ export function RightPanel({
       ? pmWorkTasksQuery.data.tasks.length
       : 0;
   const hasPmWorkTasksTab = Boolean(
-    pmWorkParentId && (pmWorkTaskCount > 0 || pmWorkTasksQuery.isError),
+    pmWorkParentId &&
+      (pmWorkTaskCount > 0 ||
+        (pmWorkTasksQuery.isError && (hasWorkbench || !showSideChat || tab !== "side-chat"))),
   );
   const selectTab = (nextTab: RightTab) => {
     openTab(nextTab, sessionId);
