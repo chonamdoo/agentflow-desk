@@ -8,6 +8,11 @@ import { readTerminalTheme, watchTerminalTheme } from "./terminal-theme";
 
 /** Terminals opened per slot (`<session>:<slot>`), re-attached when the view remounts. */
 const attached = new Map<string, string>();
+const TERMINAL_FONT_FAMILY = '"Geist Mono Variable", ui-monospace, monospace';
+const TERMINAL_FALLBACK_FONT_FAMILY = "ui-monospace, monospace";
+const TERMINAL_FONT_SIZE = 12;
+const TERMINAL_FONT_SPEC = `${TERMINAL_FONT_SIZE}px "Geist Mono Variable"`;
+const TERMINAL_FONT_SAMPLE = "M─│┌┐";
 
 /**
  * xterm.js wired to a `TerminalChannel` from the client (§12.1). Session terminals live in the
@@ -20,6 +25,7 @@ export function TerminalView({
   className,
   slot = "panel",
   ephemeral = false,
+  focusInDialog = false,
 }: {
   sessionId: string | null;
   command?: string;
@@ -27,15 +33,17 @@ export function TerminalView({
   /** Distinguishes several terminals of one session (panel, drawer). */
   slot?: string;
   ephemeral?: boolean;
+  focusInDialog?: boolean;
 }) {
   const client = useClient();
   const host = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!host.current) return;
+    const container = host.current;
+    if (!container) return;
     const term = new Terminal({
-      fontFamily: '"Geist Mono Variable", ui-monospace, monospace',
-      fontSize: 12,
+      fontFamily: TERMINAL_FONT_FAMILY,
+      fontSize: TERMINAL_FONT_SIZE,
       lineHeight: 1.35,
       cursorBlink: true,
       minimumContrastRatio: 4.5,
@@ -45,7 +53,18 @@ export function TerminalView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    term.open(host.current);
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    const fontReadyAtOpen =
+      !fonts ||
+      typeof fonts.load !== "function" ||
+      (typeof fonts.check === "function" && fonts.check(TERMINAL_FONT_SPEC, TERMINAL_FONT_SAMPLE));
+    term.open(container);
+    if (
+      focusInDialog &&
+      container.closest('[role="dialog"]') === container.ownerDocument.activeElement
+    ) {
+      term.focus();
+    }
     const stopWatchingPalette = watchTerminalTheme((next) => {
       term.options.theme = next;
     });
@@ -65,16 +84,43 @@ export function TerminalView({
       }
     });
     const offInput = term.onData((d) => channel.write(d));
+    let disposed = false;
+    let needsRemeasure = false;
+    let lastCols = 0;
+    let lastRows = 0;
+    const remeasureFont = () => {
+      term.options.fontFamily = TERMINAL_FALLBACK_FONT_FAMILY;
+      term.options.fontFamily = TERMINAL_FONT_FAMILY;
+      if (term.rows > 0) term.refresh(0, term.rows - 1);
+    };
     const resize = () => {
-      const container = host.current;
-      if (!container || container.clientWidth === 0 || container.clientHeight === 0) return;
+      if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
+      if (needsRemeasure) {
+        needsRemeasure = false;
+        remeasureFont();
+      }
       fit.fit();
+      if (term.cols === lastCols && term.rows === lastRows) return;
+      lastCols = term.cols;
+      lastRows = term.rows;
       channel.resize(term.cols, term.rows);
     };
     const observer = new ResizeObserver(resize);
-    observer.observe(host.current);
+    observer.observe(container);
     resize();
+    if (!fontReadyAtOpen && fonts) {
+      void fonts.load(TERMINAL_FONT_SPEC, TERMINAL_FONT_SAMPLE).then(
+        (faces) => {
+          if (disposed) return;
+          if (!faces.some((face) => face.status === "loaded")) return;
+          needsRemeasure = true;
+          resize();
+        },
+        () => {},
+      );
+    }
     return () => {
+      disposed = true;
       stopWatchingPalette();
       observer.disconnect();
       offData();
@@ -84,7 +130,7 @@ export function TerminalView({
       else channel.close();
       term.dispose();
     };
-  }, [client, sessionId, command, slot, ephemeral]);
+  }, [client, sessionId, command, slot, ephemeral, focusInDialog]);
 
   return (
     <div

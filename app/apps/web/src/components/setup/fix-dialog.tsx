@@ -1,4 +1,5 @@
 import type { SetupCheck } from "@codeden/contracts";
+import { useRef } from "react";
 import { toast } from "sonner";
 import { TerminalView } from "@/components/on-demand";
 import { Button } from "@/components/ui/design-system";
@@ -9,6 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useRecheckSetup } from "@/lib/queries";
@@ -21,6 +23,12 @@ export const fixLabelKey: Record<NonNullable<SetupCheck["fix"]>["kind"], Message
   configure: "setup.fix.configure",
 };
 
+function findTerminalFocusTarget(container: HTMLElement | null): HTMLElement | null {
+  if (!container) return null;
+  const target = container.querySelector<HTMLElement>(".xterm-helper-textarea");
+  return isSafelyFocusable(target) ? target : null;
+}
+
 export function SetupFixDialog({
   check,
   onClose,
@@ -29,9 +37,45 @@ export function SetupFixDialog({
   onClose: () => void;
 }) {
   const { t } = useI18n();
+  const open = check !== null;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const terminalContainerRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+
   return (
-    <Dialog open={check !== null} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl">
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent
+        ref={dialogRef}
+        className="sm:max-w-2xl"
+        onOpenAutoFocus={(event) => {
+          const dialog =
+            event.currentTarget instanceof HTMLElement ? event.currentTarget : dialogRef.current;
+          const active = typeof document !== "undefined" ? document.activeElement : null;
+          openerRef.current =
+            active instanceof HTMLElement &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            !dialog?.contains(active)
+              ? active
+              : null;
+          event.preventDefault();
+          const terminalTarget = findTerminalFocusTarget(terminalContainerRef.current);
+          if (terminalTarget) {
+            terminalTarget.focus();
+            return;
+          }
+          dialog?.focus();
+        }}
+        onCloseAutoFocus={(event) => {
+          const opener = openerRef.current;
+          openerRef.current = null;
+          if (!opener) return;
+          event.preventDefault();
+          if (isSafelyFocusable(opener)) {
+            opener.focus({ preventScroll: true });
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>
             {check?.fix ? t(fixLabelKey[check.fix.kind]) : ""} · {check?.label}
@@ -40,8 +84,13 @@ export function SetupFixDialog({
             {check?.fix?.kind === "login" ? t("setup.fixLoginDesc") : t("setup.fixCommandDesc")}
           </DialogDescription>
         </DialogHeader>
-        <div className="h-64 overflow-hidden rounded-lg border border-border">
-          {check && <TerminalView sessionId={null} command={check.fix?.command} ephemeral />}
+        <div
+          ref={terminalContainerRef}
+          className="h-64 overflow-hidden rounded-lg border border-border"
+        >
+          {check && (
+            <TerminalView sessionId={null} command={check.fix?.command} ephemeral focusInDialog />
+          )}
         </div>
         <div className="flex items-center justify-between">
           {check?.fix?.url ? (
