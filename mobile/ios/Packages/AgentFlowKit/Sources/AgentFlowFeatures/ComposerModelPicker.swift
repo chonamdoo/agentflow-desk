@@ -281,8 +281,15 @@ enum ComposerModelFormatters {
         models: [ComposerModel]? = nil,
         currentHostLoginInUse: Bool = false
     ) -> Bool {
-        if currentHostLoginInUse && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false) {
-            return false
+        let cleanAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCleanAccountId = cleanAccountId?.isEmpty == false
+        let optionProvider = option.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isExplicitHostLoginSession = currentHostLoginInUse && !hasCleanAccountId
+        if isExplicitHostLoginSession {
+            guard !optionProvider.isEmpty,
+                  ComposerAccountDirectory.isHostDefaultAccountId(option.accountId, provider: optionProvider) else {
+                return false
+            }
         }
         guard let modelName = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !modelName.isEmpty,
@@ -295,7 +302,9 @@ enum ComposerModelFormatters {
            option.provider.caseInsensitiveCompare(providerName) != .orderedSame {
             return false
         }
-        let cleanAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isExplicitHostLoginSession {
+            return true
+        }
         if let cleanAccountId, !cleanAccountId.isEmpty {
             return option.accountId == cleanAccountId
         }
@@ -692,6 +701,22 @@ struct ComposerAccountChipState: Equatable {
     let isUnknown: Bool
     var isHostDefault: Bool = false
 
+    static func isExplicitSessionHostDefault(
+        currentProvider: String?,
+        currentAccountId: String?,
+        directory: ComposerAccountDirectory,
+        providers: ProviderDirectory,
+        currentHostLoginInUse: Bool
+    ) -> Bool {
+        let normalizedCurrentProvider = currentProvider.map { providers.key(for: $0) } ?? ""
+        guard !normalizedCurrentProvider.isEmpty else { return false }
+        let cleanCurrentAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (cleanCurrentAccountId.isEmpty && currentHostLoginInUse)
+            || (!cleanCurrentAccountId.isEmpty
+                && !directory.isRegisteredAccount(provider: normalizedCurrentProvider, accountId: cleanCurrentAccountId)
+                && ComposerAccountDirectory.isExplicitLegacyDefaultAccountId(cleanCurrentAccountId, provider: normalizedCurrentProvider))
+    }
+
     static func resolve(
         selection: ComposerModel?,
         currentProvider: String?,
@@ -703,16 +728,30 @@ struct ComposerAccountChipState: Equatable {
         let usesSelection = selection.map { !$0.isDefaultReset } ?? false
         let activeProvider: String? = usesSelection ? selection?.provider : currentProvider
         let activeAccountId: String? = usesSelection ? selection?.accountId : currentAccountId
-        let activeHostLoginInUse = !usesSelection
-            && currentHostLoginInUse
-            && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+        let cleanCurrentAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedCurrentProvider = currentProvider.map { providers.key(for: $0) } ?? ""
+        let normalizedSelectedProvider = selection.map { providers.key(for: $0.provider) } ?? ""
+        let activeHostLoginInUse: Bool
+        if usesSelection {
+            activeHostLoginInUse = normalizedSelectedProvider == normalizedCurrentProvider
+                && isExplicitSessionHostDefault(
+                    currentProvider: currentProvider,
+                    currentAccountId: currentAccountId,
+                    directory: directory,
+                    providers: providers,
+                    currentHostLoginInUse: currentHostLoginInUse
+                )
+        } else {
+            activeHostLoginInUse = currentHostLoginInUse && cleanCurrentAccountId.isEmpty
+        }
         return resolve(
             provider: activeProvider,
             accountId: activeAccountId,
             directory: directory,
             providers: providers,
             providerLabel: selection?.providerLabel,
-            hostLoginInUse: activeHostLoginInUse
+            hostLoginInUse: activeHostLoginInUse,
+            allowHostDiscoveryAccount: usesSelection
         )
     }
 
@@ -722,7 +761,8 @@ struct ComposerAccountChipState: Equatable {
         directory: ComposerAccountDirectory,
         providers: ProviderDirectory,
         providerLabel: String? = nil,
-        hostLoginInUse: Bool = false
+        hostLoginInUse: Bool = false,
+        allowHostDiscoveryAccount: Bool = false
     ) -> ComposerAccountChipState {
         let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
@@ -744,6 +784,39 @@ struct ComposerAccountChipState: Equatable {
         let cleanAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let isRegisteredSameId = !cleanAccountId.isEmpty
             && directory.isRegisteredAccount(provider: normalizedProvider, accountId: cleanAccountId)
+        if allowHostDiscoveryAccount,
+           !cleanAccountId.isEmpty,
+           !isRegisteredSameId,
+           ComposerAccountDirectory.isHostDefaultAccountId(cleanAccountId, provider: normalizedProvider) {
+            if !directory.hasLoaded || !directory.hasRegisteredAccount(for: normalizedProvider) {
+                return ComposerAccountChipState(
+                    provider: cleanProvider,
+                    providerName: providerName,
+                    badgeKind: .none,
+                    accountSuffix: nil,
+                    isUnknown: false,
+                    isHostDefault: false
+                )
+            }
+            if hostLoginInUse {
+                return ComposerAccountChipState(
+                    provider: cleanProvider,
+                    providerName: providerName,
+                    badgeKind: .multi(ComposerAccountDirectory.hostDefaultBadge),
+                    accountSuffix: "서버 기본 로그인",
+                    isUnknown: false,
+                    isHostDefault: true
+                )
+            }
+            return ComposerAccountChipState(
+                provider: cleanProvider,
+                providerName: providerName,
+                badgeKind: .unknown,
+                accountSuffix: "계정 미확인",
+                isUnknown: true,
+                isHostDefault: false
+            )
+        }
         let isExplicitHostDefault = directory.hasLoaded && (
             (cleanAccountId.isEmpty && hostLoginInUse)
                 || (!cleanAccountId.isEmpty
@@ -758,7 +831,7 @@ struct ComposerAccountChipState: Equatable {
                 badgeKind: .none,
                 accountSuffix: nil,
                 isUnknown: false,
-                isHostDefault: isExplicitHostDefault
+                isHostDefault: false
             )
         case .multi(let info):
             return ComposerAccountChipState(
@@ -812,6 +885,7 @@ struct ComposerModelChipLabel: View {
     var provider: String? = nil
     var accountId: String? = nil
     var currentHostLoginInUse: Bool = false
+    var isModelSelection: Bool = false
     let isDisabled: Bool
     var accountDirectoryOverride: ComposerAccountDirectory? = nil
 
@@ -828,7 +902,8 @@ struct ComposerModelChipLabel: View {
             accountId: accountId,
             directory: resolvedDirectory,
             providers: providers,
-            hostLoginInUse: currentHostLoginInUse
+            hostLoginInUse: currentHostLoginInUse,
+            allowHostDiscoveryAccount: isModelSelection
         )
         let strippedAccountTitle = chipState.accountSuffix.map {
             ComposerModelFormatters.strippingSegmentPrefix(shortTitle, matching: $0)
@@ -872,6 +947,7 @@ struct ComposerModelControlLabel: View {
     var provider: String? = nil
     var accountId: String? = nil
     var currentHostLoginInUse: Bool = false
+    var isModelSelection: Bool = false
     let compact: Bool
     let isDisabled: Bool
     var accountDirectoryOverride: ComposerAccountDirectory? = nil
@@ -888,7 +964,8 @@ struct ComposerModelControlLabel: View {
             accountId: accountId,
             directory: resolvedDirectory,
             providers: providers,
-            hostLoginInUse: currentHostLoginInUse
+            hostLoginInUse: currentHostLoginInUse,
+            allowHostDiscoveryAccount: isModelSelection
         )
         if compact {
             Group {
@@ -928,6 +1005,7 @@ struct ComposerModelControlLabel: View {
                 provider: provider,
                 accountId: accountId,
                 currentHostLoginInUse: currentHostLoginInUse,
+                isModelSelection: isModelSelection,
                 isDisabled: isDisabled,
                 accountDirectoryOverride: resolvedDirectory
             )
@@ -1116,9 +1194,22 @@ struct ComposerModelPicker: View {
             .first { !$0.isEmpty }
         let usesSelection = selection.map { !$0.isDefaultReset } ?? false
         let chipAccountId = selection.flatMap { $0.isDefaultReset ? nil : $0.accountId } ?? currentAccountId
-        let chipHostLoginInUse = !usesSelection
-            && currentHostLoginInUse
-            && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+        let chipHostLoginInUse: Bool = {
+            if usesSelection {
+                let selectedProvider = selection.map { providers.key(for: $0.provider) } ?? ""
+                let sessionProvider = currentProvider.map { providers.key(for: $0) } ?? ""
+                return selectedProvider == sessionProvider
+                    && ComposerAccountChipState.isExplicitSessionHostDefault(
+                        currentProvider: currentProvider,
+                        currentAccountId: currentAccountId,
+                        directory: effectiveDirectory,
+                        providers: providers,
+                        currentHostLoginInUse: currentHostLoginInUse
+                    )
+            }
+            return currentHostLoginInUse
+                && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+        }()
         let chipState = ComposerAccountChipState.resolve(
             selection: selection,
             currentProvider: currentProvider,
@@ -1137,6 +1228,7 @@ struct ComposerModelPicker: View {
                 provider: chipProvider,
                 accountId: chipAccountId,
                 currentHostLoginInUse: chipHostLoginInUse,
+                isModelSelection: usesSelection,
                 compact: compact,
                 isDisabled: !isEnabled,
                 accountDirectoryOverride: effectiveDirectory
@@ -1369,9 +1461,20 @@ struct ComposerModelSheet: View {
             return false
         }
         let normalizedProvider = providers.key(for: draftSelection.provider)
-        if ComposerAccountDirectory.isHostDefaultAccountId(draftSelection.accountId, provider: normalizedProvider),
-           !directory.hasRegisteredAccount(for: normalizedProvider) {
-            return true
+        if !directory.isRegisteredAccount(provider: normalizedProvider, accountId: draftSelection.accountId),
+           ComposerAccountDirectory.isHostDefaultAccountId(draftSelection.accountId, provider: normalizedProvider) {
+            if !directory.hasLoaded || !directory.hasRegisteredAccount(for: normalizedProvider) {
+                return true
+            }
+            let normalizedCurrentProvider = currentProvider.map { providers.key(for: $0) } ?? ""
+            return normalizedProvider == normalizedCurrentProvider
+                && ComposerAccountChipState.isExplicitSessionHostDefault(
+                    currentProvider: currentProvider,
+                    currentAccountId: currentAccountId,
+                    directory: directory,
+                    providers: providers,
+                    currentHostLoginInUse: currentHostLoginInUse
+                )
         }
         return directory.resolve(provider: normalizedProvider, accountId: draftSelection.accountId) != .unknown
     }
@@ -1403,13 +1506,13 @@ struct ComposerModelSheet: View {
         let activeDirectory = accountDirectory.mergingHostDefaults(from: models ?? [], providers: providers)
         let activeState = resolvedActiveState(activeDirectory)
         let draftState = resolvedDraftState(activeDirectory)
-        let cleanCurrentAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let normalizedCurrentProvider = currentProvider.map { providers.key(for: $0) } ?? ""
-        let isCurrentExplicitHostDefault = !normalizedCurrentProvider.isEmpty && (
-            (cleanCurrentAccountId.isEmpty && currentHostLoginInUse)
-                || (!cleanCurrentAccountId.isEmpty
-                    && !activeDirectory.isRegisteredAccount(provider: normalizedCurrentProvider, accountId: cleanCurrentAccountId)
-                    && ComposerAccountDirectory.isExplicitLegacyDefaultAccountId(cleanCurrentAccountId, provider: normalizedCurrentProvider))
+        let isCurrentExplicitHostDefault = ComposerAccountChipState.isExplicitSessionHostDefault(
+            currentProvider: currentProvider,
+            currentAccountId: currentAccountId,
+            directory: activeDirectory,
+            providers: providers,
+            currentHostLoginInUse: currentHostLoginInUse
         )
         let hostDefaultRegisteredProviders: Set<String> = (activeDirectory.hasLoaded && isCurrentExplicitHostDefault && activeDirectory.hasRegisteredAccount(for: normalizedCurrentProvider))
             ? [normalizedCurrentProvider]
@@ -1459,7 +1562,7 @@ struct ComposerModelSheet: View {
             providers: providers
         )
         let showUnknownNotice = activeState.isUnknown && draftState.isUnknown
-        let showHostDefaultNotice = activeState.isHostDefault && draftState.isHostDefault
+        let showHostDefaultNotice = activeState.isHostDefault && activeState.badgeKind != .none && draftState.isHostDefault
 
         GeometryReader { proxy in
             let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize

@@ -873,8 +873,8 @@ function ConnectedModelPicker({
       (rawShownAccountId === null || rawShownAccountId === undefined) &&
       (defaultAccountId === null || defaultAccountId === undefined),
   );
-  const accountsLoaded =
-    accounts !== undefined || (accountsQuery.data !== undefined && !accountsQuery.isError);
+  const accountsUnavailable = accounts === undefined && accountsQuery.isError;
+  const accountsLoaded = effectiveAccounts !== undefined && !accountsUnavailable;
   const triggerHasRegisteredAccounts = triggerSameProviderAccounts.length > 0;
   const triggerMulti = triggerActiveAccounts.length > 1;
   const triggerHostLoginPending = Boolean(
@@ -913,6 +913,7 @@ function ConnectedModelPicker({
   );
   const triggerAccountUnknown =
     accountLabelOverride === undefined &&
+    (accountsLoaded || accountsUnavailable) &&
     (triggerAccountMissing || triggerAccountAmbiguous || triggerHostLoginPending);
   const triggerBadges = computeAccountBadges(triggerActiveAccounts);
   const triggerAccountBadge: AccountBadgeState | null =

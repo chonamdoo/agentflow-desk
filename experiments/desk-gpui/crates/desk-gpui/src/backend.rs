@@ -3166,6 +3166,7 @@ pub struct BackendController {
     read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
     mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
+    last_accepted_http_snapshot: Arc<Mutex<Option<(u64, u64, u64)>>>,
     room_outbox_dir: OnceLock<std::path::PathBuf>,
 }
 
@@ -3548,6 +3549,7 @@ impl BackendController {
             read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
             mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
+            last_accepted_http_snapshot: Arc::new(Mutex::new(None)),
             room_outbox_dir: OnceLock::new(),
         }
     }
@@ -9110,15 +9112,27 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         let tx = self.ui_tx.clone();
         let active_connection = self.realtime_gen.clone();
+        let accepted_snapshot = self.last_accepted_http_snapshot.clone();
         self.runtime.spawn(async move {
-            refresh_connection_snapshot(
+            fetch_and_emit_snapshot_with_accepted(
                 &client,
                 &rt_slot,
                 &tx,
                 Some((&active_connection, connection)),
+                false,
+                Some(&accepted_snapshot),
             )
             .await;
         });
+    }
+
+    pub(crate) fn last_accepted_http_snapshot_stamp(&self, connection: u64) -> Option<(u64, u64)> {
+        self.last_accepted_http_snapshot
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .filter(|(conn, _, _)| *conn == connection)
+            .map(|(_, resync_count, seq)| (resync_count, seq))
     }
 
     pub fn refresh_resolved_inbox(&self) {
@@ -16623,6 +16637,17 @@ async fn fetch_and_emit_snapshot(
     scope: Option<(&AtomicU64, u64)>,
     capture_projects: bool,
 ) -> Option<Vec<desk_protocol::Project>> {
+    fetch_and_emit_snapshot_with_accepted(client, rt_slot, tx, scope, capture_projects, None).await
+}
+
+async fn fetch_and_emit_snapshot_with_accepted(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    capture_projects: bool,
+    accepted_snapshot: Option<&Arc<Mutex<Option<(u64, u64, u64)>>>>,
+) -> Option<Vec<desk_protocol::Project>> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -16631,6 +16656,7 @@ async fn fetch_and_emit_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let snap = client.get_snapshot().await.ok()?;
+    let snap_seq = snap.seq;
     let captured_projects = if capture_projects {
         snap.projects.clone()
     } else {
@@ -16663,6 +16689,22 @@ async fn fetch_and_emit_snapshot(
             }
         }
     };
+    let next_resync = next_state.resync_count;
+    if next_state.last_seq == snap_seq
+        && let Some((_, generation)) = scope
+        && let Some(slot) = accepted_snapshot
+        && let Ok(mut guard) = slot.lock()
+    {
+        let should_store = match *guard {
+            Some((prev_gen, prev_resync, prev_seq)) => {
+                (generation, next_resync, snap_seq) >= (prev_gen, prev_resync, prev_seq)
+            }
+            None => true,
+        };
+        if should_store {
+            *guard = Some((generation, next_resync, snap_seq));
+        }
+    }
     let state = Box::new(next_state);
     let message = match scope {
         Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),

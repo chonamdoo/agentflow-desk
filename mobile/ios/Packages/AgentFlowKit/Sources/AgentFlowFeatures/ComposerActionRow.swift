@@ -84,9 +84,22 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                     let fallbackAccountId = model.selection.wrappedValue.flatMap {
                         $0.isDefaultReset ? nil : $0.accountId
                     } ?? model.currentAccountId
-                    let fallbackHostLoginInUse = !fallbackUsesSelection
-                        && model.currentHostLoginInUse
-                        && (model.currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                    let fallbackHostLoginInUse: Bool = {
+                        if fallbackUsesSelection {
+                            let selectedProvider = model.selection.wrappedValue.map { providers.key(for: $0.provider) } ?? ""
+                            let sessionProvider = model.currentProvider.map { providers.key(for: $0) } ?? ""
+                            return selectedProvider == sessionProvider
+                                && ComposerAccountChipState.isExplicitSessionHostDefault(
+                                    currentProvider: model.currentProvider,
+                                    currentAccountId: model.currentAccountId,
+                                    directory: accountDirectory,
+                                    providers: providers,
+                                    currentHostLoginInUse: model.currentHostLoginInUse
+                                )
+                        }
+                        return model.currentHostLoginInUse
+                            && (model.currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                    }()
                     let fallbackState = ComposerAccountChipState.resolve(
                         selection: model.selection.wrappedValue,
                         currentProvider: model.currentProvider,
@@ -100,6 +113,7 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                         provider: fallbackProvider,
                         accountId: fallbackAccountId,
                         currentHostLoginInUse: fallbackHostLoginInUse,
+                        isModelSelection: fallbackUsesSelection,
                         compact: compact,
                         isDisabled: true,
                         accountDirectoryOverride: accountDirectory

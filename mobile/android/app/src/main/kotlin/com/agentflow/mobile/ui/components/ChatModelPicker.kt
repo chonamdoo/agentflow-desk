@@ -63,9 +63,30 @@ import kotlinx.coroutines.ensureActive
 private const val SERVER_DEFAULT_LOGIN_LABEL = "서버 기본 로그인"
 private const val SERVER_DEFAULT_LOGIN_BADGE = "@"
 
+internal fun isHostDiscoveryAccountId(providerKey: String, accountId: String): Boolean {
+    val cleanId = accountId.trim().lowercase()
+    return providerKey.isNotEmpty() && cleanId == "host:$providerKey"
+}
+
 internal fun isExplicitLegacyDefaultAccountId(providerKey: String, accountId: String): Boolean {
     val cleanId = accountId.trim()
     return providerKey.isNotEmpty() && cleanId == "default:$providerKey"
+}
+
+internal fun isExplicitSessionHostDefault(
+    provider: String?,
+    accountId: String?,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    hostLoginInUse: Boolean,
+): Boolean {
+    val providerKey = providers.keyOf(provider)
+    if (providerKey.isEmpty()) return false
+    val cleanAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
+    return (cleanAccountId == null && hostLoginInUse) ||
+        (cleanAccountId != null &&
+            isExplicitLegacyDefaultAccountId(providerKey, cleanAccountId) &&
+            accountDirectory.accountsFor(providerKey, providers).none { it.id == cleanAccountId })
 }
 
 internal data class ResolvedActiveAccount(
@@ -165,6 +186,7 @@ internal fun resolveActiveAccountInfo(
     accountDirectory: ProviderAccountDirectory,
     choices: List<ChatModelOption> = emptyList(),
     hostLoginInUse: Boolean = false,
+    allowHostDiscoveryAccount: Boolean = false,
 ): ResolvedActiveAccount {
     val cleanProvider = activeProvider?.trim()?.takeIf { it.isNotEmpty() }
     val cleanAccountId = activeAccountId?.trim()?.takeIf { it.isNotEmpty() }
@@ -185,14 +207,8 @@ internal fun resolveActiveAccountInfo(
     val providerAccounts = accountDirectory.accountsFor(providerKey, providers)
     if (cleanAccountId == null) {
         if (hostLoginInUse) {
-            if (!accountDirectory.isLoaded) {
+            if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
                 return ResolvedActiveAccount(providerKey = providerKey)
-            }
-            if (providerAccounts.isEmpty()) {
-                return ResolvedActiveAccount(
-                    providerKey = providerKey,
-                    isHostDefault = true,
-                )
             }
             return ResolvedActiveAccount(
                 providerKey = providerKey,
@@ -240,18 +256,30 @@ internal fun resolveActiveAccountInfo(
             entries = entries,
         )
     }
-    if (!hasRegisteredSameId && isExplicitLegacyDefault) {
-        if (!accountDirectory.isLoaded) {
+    if (!hasRegisteredSameId && allowHostDiscoveryAccount && isHostDiscoveryAccountId(providerKey, cleanAccountId)) {
+        if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
             return ResolvedActiveAccount(
                 providerKey = providerKey,
                 accountId = cleanAccountId,
             )
         }
-        if (providerAccounts.isEmpty()) {
+        if (hostLoginInUse) {
             return ResolvedActiveAccount(
                 providerKey = providerKey,
                 accountId = cleanAccountId,
+                badge = SERVER_DEFAULT_LOGIN_BADGE,
+                displayName = SERVER_DEFAULT_LOGIN_LABEL,
+                isMultiAccount = true,
+                isUnknown = false,
                 isHostDefault = true,
+            )
+        }
+    }
+    if (!hasRegisteredSameId && isExplicitLegacyDefault) {
+        if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = cleanAccountId,
             )
         }
         return ResolvedActiveAccount(
@@ -671,8 +699,29 @@ internal fun ChatModelPickerChips(
     val accountDirectory = LocalProviderAccounts.current
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeHostLoginInUse = selected == null && currentHostLoginInUse && currentAccountId.isNullOrBlank()
-    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, activeHostLoginInUse, providers, accountDirectory, choices) {
+    val allowHostDiscoveryAccount = selected != null
+    val isSessionExplicitHostDefault = isExplicitSessionHostDefault(
+        provider = currentProvider,
+        accountId = currentAccountId,
+        providers = providers,
+        accountDirectory = accountDirectory,
+        hostLoginInUse = currentHostLoginInUse,
+    )
+    val activeHostLoginInUse = if (selected == null) {
+        currentHostLoginInUse && currentAccountId.isNullOrBlank()
+    } else {
+        isSessionExplicitHostDefault && providers.keyOf(selected.provider) == providers.keyOf(currentProvider)
+    }
+    val activeAccount = remember(
+        showAccountContext,
+        activeProviderRaw,
+        activeAccountIdRaw,
+        activeHostLoginInUse,
+        allowHostDiscoveryAccount,
+        providers,
+        accountDirectory,
+        choices,
+    ) {
         if (!showAccountContext) {
             ResolvedActiveAccount()
         } else {
@@ -683,6 +732,7 @@ internal fun ChatModelPickerChips(
                 accountDirectory = accountDirectory,
                 choices = choices,
                 hostLoginInUse = activeHostLoginInUse,
+                allowHostDiscoveryAccount = allowHostDiscoveryAccount,
             )
         }
     }
