@@ -26,7 +26,7 @@
 | [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
 | [remote-login.js](remote-login.js) | 실행 컴퓨터를 고르고 추가하기, 그 컴퓨터에 내 구독으로 로그인하기 |
 | [model.js](model.js) | 모델, 생각하는 정도, 실행 권한을 함께 고르는 창 |
-| [account-name.js](account-name.js), [account-badge.js](account-badge.js), [account-badge.css](account-badge.css) | #4849 공통 이름 검사, 계정 추가와 모델 선택. `screen=accountBadge`에서 `acctOpen=add`로 빈 필수 입력란, `acctOpen=1`로 선택기를 연다. `acctCase=single`, `multi`, `collision`, `unknown`으로 상태를 바꾼다. 기존 계정 로그인은 유지한다. 시안은 실제 계정과 연결되지 않는다. |
+| [account-name.js](account-name.js), [account-badge.js](account-badge.js), [account-badge.css](account-badge.css) | #4849 공통 이름 검사, 계정 추가와 모델 선택. `screen=accountBadge`에서 `acctOpen=add`로 빈 필수 입력란, `acctOpen=1`로 선택기를 연다. `acctCase=single`, `multi`, `collision`, `unknown`, `host`, `hostLegacy`, `hostSingle`로 상태를 바꾼다. `서버 기본 로그인`(`@`)은 표시에 한정하고 `계정 미확인`(`?`)과 구분한다. 기존 계정 로그인은 유지한다. 시안은 실제 계정과 연결되지 않는다. |
 | [usage.js](usage.js) | 사용량 창. 한도, 비용, 토큰과 컴퓨터·AI 거르기 |
 | [host.js](host.js) | 컴퓨터 자원 부족 알림과 실행 중인 서버. 예시 값은 계약 필드 그대로 |
 | [ux.js](ux.js) | 대기 말, 휴대폰 검색, 카드 덱, 턴 요약과 파일 묶음 |

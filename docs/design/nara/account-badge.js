@@ -12,7 +12,16 @@
   ];
   const provider = id => providers.find(p => p.id === id);
   const address = (p, id) => p + "/" + id;
-  const cases = { multi:"여러 계정", single:"한 계정", collision:"이름 겹침", unknown:"미확인" };
+  const HOST_LABEL = "서버 기본 로그인";
+  const cases = {
+    multi:"여러 계정",
+    single:"한 계정",
+    collision:"이름 겹침",
+    unknown:"미확인",
+    host:"서버 기본 로그인",
+    hostLegacy:"서버 기본(이전 버전)",
+    hostSingle:"서버 기본만"
+  };
   const initial = Object.hasOwn(cases, params.get("acctCase")) ? params.get("acctCase") : "multi";
   const sample = (p, idx, alias, balance) => ({ id:p.slice(0, 2) + "-" + idx, alias, balance });
   const byId = key => document.querySelector('[data-testid="nara-acct-' + key + '"]');
@@ -28,26 +37,50 @@
       claude: [sample("claude",1,"기본","5시간 86% 남음"), sample("claude",2,"Eddie","주간 32% 남음")],
       agy: [sample("agy",1,"연구","오늘 61% 남음")]
     };
-    if (key === "single") for (const p of providers) accounts[p.id].length = 1;
+    if (key === "single" || key === "host" || key === "hostLegacy") {
+      for (const p of providers) accounts[p.id].length = 1;
+    } else if (key === "hostSingle") {
+      for (const p of providers) accounts[p.id].length = 0;
+    }
     const p = provider(params.get("acctProvider")) || providers[0];
     const a = accounts[p.id];
-    active = { p:p.id, model:p.models[0], id:key === "unknown" ? null : a[key === "multi" && a.length > 1 ? 1 : 0].id };
+    const isHostCase = key === "host" || key === "hostLegacy" || key === "hostSingle";
+    active = {
+      p:p.id,
+      model:p.models[0],
+      id:key === "unknown" ? null : key === "hostLegacy" ? "default:" + p.id : isHostCase ? null : a[key === "multi" && a.length > 1 ? 1 : 0].id,
+      hostLoginInUse:isHostCase && key !== "hostLegacy"
+    };
   }
   const choices = p => names.badges(accounts[p]);
   const selected = s => choices(s.p).find(a => a.id === s.id);
-  const isCurrent = (p, id) => active.p === p && active.id === id;
+  const sessionKind = s => {
+    if (selected(s)) return "registered";
+    if (s.id === "default:" + s.p || (s.id == null && s.hostLoginInUse === true)) return "host";
+    return "unknown";
+  };
+  const showName = p => accounts[p].length > 1 || (p === active.p && sessionKind(active) === "host");
+  const hasProviderRegistered = p => accounts[p].length > 0;
+  const singleLayout = () => {
+    if (sessionKind(active) === "host") return !hasProviderRegistered(active.p);
+    return providers.every(item => accounts[item.id].length <= 1) && !!selected(active);
+  };
+  const isCurrent = (p, id) => sessionKind(active) === "registered" && active.p === p && active.id === id;
   const label = s => {
+    const kind = sessionKind(s);
+    if (kind === "host") return s.model + " · " + HOST_LABEL;
     const a = selected(s);
-    return s.model + (!a ? " · 계정 미확인" : accounts[s.p].length > 1 ? " · " + a.alias : "");
+    return s.model + (!a ? " · 계정 미확인" : showName(s.p) ? " · " + a.alias : "");
   };
   const summary = s => provider(s.p).name + " · " + label(s);
-  const badgeIcon = (p, a, key) => {
+  const badgeIcon = (p, a, key, kind) => {
     const index = providers.findIndex(option => option.id === p);
     const src = typeof FD !== "undefined" ? FD[index] : null;
-    const badge = a ? a.badge : "?";
+    const badgeKind = kind || (a ? "multi" : "unknown");
+    const badge = badgeKind === "host" ? "@" : badgeKind === "unknown" ? "?" : badgeKind === "single" ? "" : (a?.badge || "");
     return `<span class="naraAcctIconWrap" aria-hidden="true">
       ${src ? `<img class="naraAcctProviderImg" src="${html(src)}" alt="">` : html(provider(p).name[0])}
-      ${badge ? `<span class="naraAcctCornerBadge" data-testid="nara-acct-${key}" data-badge-kind="${a ? "multi":"unknown"}">${html(badge)}</span>` : ""}
+      ${badge ? `<span class="naraAcctCornerBadge" data-testid="nara-acct-${key}" data-badge-kind="${badgeKind}">${html(badge)}</span>` : ""}
     </span>`;
   };
 
@@ -58,7 +91,9 @@
     const line = handheld ? box : box.querySelector(".line");
     if (!line) return;
     const original = line.querySelector("button.model:not(.naraAcctTrigger)");
-    const single = providers.every(item => accounts[item.id].length === 1) && !!selected(active);
+    const single = singleLayout();
+    const activeKind = sessionKind(active);
+    const triggerBadgeKind = activeKind === "host" ? "host" : activeKind === "unknown" ? "unknown" : "multi";
     if (original) {
       original.hidden = !single;
       if (single) {
@@ -67,6 +102,7 @@
         original.setAttribute("aria-haspopup", "dialog");
         original.setAttribute("aria-expanded", String(!!root && !newAccount));
         original.title = "모델 선택 · " + summary(active);
+        original.setAttribute("aria-label", original.title);
       }
       original.toggleAttribute("data-nara-acct-orig", !single);
       if (!original.dataset.naraBound) {
@@ -94,7 +130,7 @@
     button.setAttribute("aria-expanded", String(!!root && !newAccount));
     button.title = "모델과 계정 선택 · " + summary(active);
     button.setAttribute("aria-label", button.title);
-    button.innerHTML = badgeIcon(active.p, selected(active), "corner-badge") +
+    button.innerHTML = badgeIcon(active.p, selected(active), "corner-badge", triggerBadgeKind) +
       `<span class="naraAcctTriggerLabel" data-testid="nara-acct-trigger-label">${html(label(active))}</span>` +
       (handheld ? "" : icon("d", 14));
     let controls = byId("demo-bar");
@@ -206,23 +242,33 @@
   function picker(p, current, chosen, dirty) {
     const rail = providers.flatMap(item => choices(item.id).map(a => {
       const on = item.id === p.id && a.id === draft.id;
-      const title = item.name + (a.badge ? " · " + a.alias : "");
+      const title = item.name + (showName(item.id) ? " · " + a.alias : "");
       return `<button type="button" class="naraAcctRailBtn" data-key="${address(item.id,a.id)}"
         data-testid="nara-acct-rail-${item.id}-${a.id}" title="${html(title)}" aria-label="${html(title)}" aria-pressed="${on}">
-        ${badgeIcon(item.id, a, "row-badge-" + a.id)}<span class="naraAcctRailText">${html(a.badge ? a.alias : item.name)}</span>
+        ${badgeIcon(item.id, a, "row-badge-" + a.id)}<span class="naraAcctRailText">${html(showName(item.id) ? a.alias : item.name)}</span>
       </button>`;
     })).join("");
-    const heading = !chosen ? "계정 미확인" : chosen.badge ? chosen.alias : "";
+    const activeKind = sessionKind(active);
+    const draftKind = sessionKind(draft);
+    const activeBadgeKind = activeKind === "host"
+      ? (hasProviderRegistered(active.p) ? "host" : "single")
+      : activeKind === "unknown" ? "unknown" : "multi";
+    const heading = draftKind === "host" ? HOST_LABEL : !chosen ? "계정 미확인" : showName(p.id) ? chosen.alias : "";
+    const notice = draftKind === "host"
+      ? '<div class="naraAcctNotice" data-testid="nara-acct-host-notice" role="status">서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.</div>'
+      : !chosen
+        ? '<div class="naraAcctNotice" data-testid="nara-acct-unknown-notice" data-tone="warn" role="status">계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.</div>'
+        : "";
     return `<div class="naraAcctSummaryStrip">
         <div class="naraAcctSummaryRow" data-testid="nara-acct-current-summary">
-          <strong>사용 중</strong>${badgeIcon(active.p,current,"active")}
+          <strong>사용 중</strong>${badgeIcon(active.p,current,"active",activeBadgeKind)}
           <span class="naraAcctSummaryText">${html(summary(active))}</span></div>
       </div>
       <div class="naraAcctBody">
-        <div class="naraAcctRail" role="group" aria-label="제공자와 계정">${rail}</div>
+        <div class="naraAcctRail" role="group" aria-label="제공자와 계정">${rail || '<div class="naraAcctNotice" data-testid="nara-acct-empty-rail">등록된 계정이 없어요.</div>'}</div>
         <div class="naraAcctCol">
           <div class="naraAcctColHead" aria-live="polite">${html(p.name)}${heading ? " · " + html(heading) : ""}</div>
-          ${!chosen ? '<div class="naraAcctNotice" data-testid="nara-acct-unknown-notice" data-tone="warn" role="status">계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.</div>' : ""}
+          ${notice}
           <label class="naraAcctSearchWrap">${icon("search",15)}<input type="search" data-testid="nara-acct-search" placeholder="모델 검색" aria-label="모델 검색" autocomplete="off" value="${html(draft.query)}"></label>
           <div class="naraAcctList" role="group" aria-label="모델 목록"></div>
           ${chosen ? `<div class="naraAcctBalance">${html(chosen.balance)}</div>` : ""}
@@ -240,6 +286,7 @@
       const on = model === draft.model;
       const button = document.createElement("button");
       button.className = "naraAcctRow";
+      button.disabled = sessionKind(draft) === "host";
       button.type = "button";
       button.dataset.testid = "nara-acct-model-" + p.id + "-" + index;
       button.setAttribute("aria-pressed",String(on));
