@@ -1578,6 +1578,7 @@ fun ProjectSessionScreen(
                 onAttachmentReady = onAddAttachment,
                 onError = onAttachmentError,
             )
+            val questionSendBusy = state.sideChat.isSendingFollowUp || (canShowQuestionDock && state.sideChat.isSending)
             val composerBusy = state.isSending ||
                 state.starter.isRevalidatingForSend ||
                 state.recall.isVerifyingForSend
@@ -1682,7 +1683,7 @@ fun ProjectSessionScreen(
                 },
                 canSend = lockReason == null &&
                     !composerBusy &&
-                    !state.sideChat.isSendingFollowUp &&
+                    !questionSendBusy &&
                     (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = { next ->
@@ -1690,7 +1691,7 @@ fun ProjectSessionScreen(
                     onEditInput(next)
                 },
                 onSend = {
-                    if (state.sideChat.isSendingFollowUp) return@UnifiedChatComposer
+                    if (questionSendBusy) return@UnifiedChatComposer
                     if (canShowQuestionDock && activeDockState != null) {
                         val rawFollowUp = state.inputText
                         val trimmedFollowUp = rawFollowUp.trim()
@@ -1841,7 +1842,7 @@ fun ProjectSessionScreen(
                 activeChildSessionId = state.sideChat.activeChildSessionId,
                 messages = state.sideChat.messages,
                 history = state.sideChat.history,
-                isSending = state.sideChat.isSending,
+                isSending = state.sideChat.isSending || state.sideChat.isSendingFollowUp,
                 errorMessage = state.sideChat.errorMessage,
                 onEditDraft = onEditSideChatDraft,
                 onSelectHistory = onSelectSideChat,

@@ -444,6 +444,7 @@ class ProjectSessionViewModel internal constructor(
     private var selectedModelBaseProvider: String? = null
     private var selectedModelBaseModel: String? = null
     private val pendingRecallSends = mutableMapOf<String, PendingRecallSend>()
+    private val seenCancelledChoices = mutableMapOf<Pair<String, String>, MutableSet<String>>()
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
     private val unconfirmedExpressReplies = mutableMapOf<String, Pair<String, String>>()
     private var choiceOutcomeScopeGeneration: Long = 0L
@@ -961,6 +962,7 @@ class ProjectSessionViewModel internal constructor(
         starterRevalidationJob = null
         cancelRecallJobs()
         pendingRecallSends.clear()
+        seenCancelledChoices.clear()
         choiceClientMessageIds.clear()
         unconfirmedExpressReplies.clear()
         cancelSubagentStopJobs()
@@ -4207,7 +4209,8 @@ class ProjectSessionViewModel internal constructor(
                 applyExpressOutcomeCheckError(scopeGen, sid, originatingHost, messageId, err)
                 return@launch
             }
-            var evaluation = evaluateExpressReplyInMessages(firstDetail.messages, messageId, source, expectedText)
+            val cancelledIds = mutableSetOf<String>()
+            var evaluation = evaluateExpressReplyInMessages(firstDetail.messages, messageId, source, expectedText, cancelledIds)
             if (evaluation == ExpressReplyCheckStatus.MISSING) {
                 val targetedResult = repository.loadSessionAround(sid, messageId)
                 val targetedDetail = targetedResult.getOrNull()
@@ -4226,16 +4229,9 @@ class ProjectSessionViewModel internal constructor(
                     applyExpressOutcomeCheckError(scopeGen, sid, originatingHost, messageId, err)
                     return@launch
                 }
-                evaluation = evaluateExpressReplyInMessages(targetedDetail.messages, messageId, source, expectedText)
-                if (evaluation == ExpressReplyCheckStatus.OPEN || evaluation == ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED) {
-                    if (hasExpressReplyInMessages(firstDetail.messages, source, expectedText)) {
-                        evaluation = ExpressReplyCheckStatus.SETTLED
-                    } else if (
-                        evaluation == ExpressReplyCheckStatus.OPEN &&
-                        hasCancelledExpressReplyInMessages(firstDetail.messages, source, expectedText)
-                    ) {
-                        evaluation = ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED
-                    }
+                evaluation = evaluateExpressReplyInMessages(targetedDetail.messages, messageId, source, expectedText, cancelledIds)
+                if (evaluation == ExpressReplyCheckStatus.OPEN) {
+                    evaluation = evaluateExpressReplies(firstDetail.messages, source, expectedText, cancelledIds)
                 }
             }
             if (choiceOutcomeScopeGeneration != scopeGen ||
@@ -4247,6 +4243,7 @@ class ProjectSessionViewModel internal constructor(
             val latest = mutableState.value
             when (evaluation) {
                 ExpressReplyCheckStatus.SETTLED -> {
+                    seenCancelledChoices.remove(sid to messageId)
                     unconfirmedExpressReplies.remove(messageId)
                     choiceClientMessageIds.keys.removeAll { it.first == sid && it.second == messageId }
                     mutableState.value = latest.copy(
@@ -4259,19 +4256,13 @@ class ProjectSessionViewModel internal constructor(
                     onSettled?.invoke()
                     refresh()
                 }
-                ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED -> {
-                    unconfirmedExpressReplies.remove(messageId)
-                    choiceClientMessageIds.keys.removeAll { it.first == sid && it.second == messageId }
-                    mutableState.value = latest.copy(
-                        choiceOutcomeStates = (latest.choiceOutcomeStates - messageId).toImmutableMap(),
-                        choiceOutcomeNotices = (latest.choiceOutcomeNotices + (
-                            messageId to NaraQuestionDockCopy.STILL_OPEN_NOTICE
-                            )).toImmutableMap(),
-                        errorMessage = null,
-                        isConnectionLost = false,
-                    )
-                }
                 ExpressReplyCheckStatus.OPEN -> {
+                    if (cancelledIds.isNotEmpty() &&
+                        seenCancelledChoices.getOrPut(sid to messageId) { mutableSetOf() }.addAll(cancelledIds)
+                    ) {
+                        unconfirmedExpressReplies.remove(messageId)
+                        choiceClientMessageIds.keys.removeAll { it.first == sid && it.second == messageId }
+                    }
                     mutableState.value = latest.copy(
                         choiceOutcomeStates = (latest.choiceOutcomeStates - messageId).toImmutableMap(),
                         choiceOutcomeNotices = (latest.choiceOutcomeNotices + (
@@ -4323,7 +4314,6 @@ class ProjectSessionViewModel internal constructor(
     private enum class ExpressReplyCheckStatus {
         SETTLED,
         OPEN,
-        OPEN_AFTER_CANCELLED,
         MISSING,
     }
 
@@ -4331,10 +4321,8 @@ class ProjectSessionViewModel internal constructor(
         message: ProjectSessionMessage,
         source: NaraQuestionSource?,
         expectedText: String?,
-        allowCancelled: Boolean = false,
     ): Boolean {
         if (message.role != BotChatRole.USER) return false
-        if (!allowCancelled && message.turnState == SessionMessageTurnState.CANCELLED) return false
         val candidates = listOfNotNull(message.rawUserText, message.content)
         val normalizedExpected = expectedText?.replace("\r\n", "\n")?.trim()?.takeIf { it.isNotEmpty() }
         return candidates.any { raw ->
@@ -4344,40 +4332,30 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
-    private fun hasExpressReplyInMessages(
-        messages: List<ProjectSessionMessage>,
-        source: NaraQuestionSource?,
-        expectedText: String?,
-    ): Boolean = messages.any { matchesExpressUserMessage(it, source, expectedText) }
-
-    private fun hasCancelledExpressReplyInMessages(
-        messages: List<ProjectSessionMessage>,
-        source: NaraQuestionSource?,
-        expectedText: String?,
-    ): Boolean = messages.any {
-        it.turnState == SessionMessageTurnState.CANCELLED &&
-            matchesExpressUserMessage(it, source, expectedText, allowCancelled = true)
-    }
-
     private fun evaluateExpressReplyInMessages(
         messages: List<ProjectSessionMessage>,
         messageId: String,
         source: NaraQuestionSource?,
         expectedText: String?,
+        cancelledIds: MutableSet<String>,
     ): ExpressReplyCheckStatus {
         val cardIndex = messages.indexOfFirst { it.messageId == messageId }
         if (cardIndex < 0) return ExpressReplyCheckStatus.MISSING
-        var sawCancelledMatch = false
-        for (i in (cardIndex + 1) until messages.size) {
-            val msg = messages[i]
-            if (matchesExpressUserMessage(msg, source, expectedText, allowCancelled = true)) {
-                if (msg.turnState != SessionMessageTurnState.CANCELLED) {
-                    return ExpressReplyCheckStatus.SETTLED
-                }
-                sawCancelledMatch = true
-            }
+        return evaluateExpressReplies(messages.subList(cardIndex + 1, messages.size), source, expectedText, cancelledIds)
+    }
+
+    private fun evaluateExpressReplies(
+        messages: List<ProjectSessionMessage>,
+        source: NaraQuestionSource?,
+        expectedText: String?,
+        cancelledIds: MutableSet<String>,
+    ): ExpressReplyCheckStatus {
+        for (msg in messages) {
+            if (!matchesExpressUserMessage(msg, source, expectedText)) continue
+            if (msg.turnState != SessionMessageTurnState.CANCELLED) return ExpressReplyCheckStatus.SETTLED
+            cancelledIds.add(msg.messageId)
         }
-        return if (sawCancelledMatch) ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED else ExpressReplyCheckStatus.OPEN
+        return ExpressReplyCheckStatus.OPEN
     }
 
     private fun isUncertainSendError(error: Throwable): Boolean = when {
