@@ -166,7 +166,26 @@ export function ConfigFilesPanel({
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));
   const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
-  if (checking) return <Skeleton className="min-h-0 flex-1" />;
+  const newFileDialog = create && (
+    <NewConfigFileDialog
+      kind={create}
+      projectId={projectId}
+      open={creating && !checking}
+      onOpenChange={setCreating}
+      onCreated={(created) => {
+        open(fileKey(created));
+        changed();
+      }}
+    />
+  );
+  if (checking) {
+    return (
+      <div className="card flex min-h-0 flex-1 items-center justify-center">
+        {newFileDialog}
+        <span role="status">{t("hostReconnect.checking")}</span>
+      </div>
+    );
+  }
   const providerIds = [
     ...new Set([
       ...(providers.length > 0 ? providers.map((p) => p.id) : Object.keys(agentConfigFeatures)),
@@ -186,6 +205,7 @@ export function ConfigFilesPanel({
 
   return (
     <div className="card flex min-h-0 flex-1 overflow-hidden">
+      {newFileDialog}
       <aside
         hidden={!showList}
         className={cn(
@@ -310,18 +330,6 @@ export function ConfigFilesPanel({
             {list.length > 0 && selectPrompt ? selectPrompt : emptyText}
           </EmptyState>
         </div>
-      )}
-      {create && (
-        <NewConfigFileDialog
-          kind={create}
-          projectId={projectId}
-          open={creating}
-          onOpenChange={setCreating}
-          onCreated={(created) => {
-            open(fileKey(created));
-            changed();
-          }}
-        />
       )}
     </div>
   );

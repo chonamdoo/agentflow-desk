@@ -34,9 +34,12 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
   const { files } = query;
   const { t } = useI18n();
   const unauthorized =
-    switches.unauthorized || isUnauthorizedError(files.error ?? files.failureReason);
+    switches.unauthorized ||
+    isUnauthorizedError(files.failureReason) ||
+    isUnauthorizedError(files.error);
   const forbidden =
-    !unauthorized && (switches.forbidden || isForbiddenError(files.error ?? files.failureReason));
+    !unauthorized &&
+    (switches.forbidden || isForbiddenError(files.failureReason) || isForbiddenError(files.error));
   if (unauthorized) {
     return <UnauthorizedScreen />;
   }

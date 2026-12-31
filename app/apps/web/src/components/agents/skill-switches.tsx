@@ -26,8 +26,10 @@ export function useSkillSwitches(projectId: string | null) {
     enabled: !authUnauthorized && !checking,
   });
 
-  const unauthorized = authUnauthorized || isUnauthorizedError(list.error ?? list.failureReason);
-  const forbidden = !unauthorized && isForbiddenError(list.error ?? list.failureReason);
+  const unauthorized =
+    authUnauthorized || isUnauthorizedError(list.failureReason) || isUnauthorizedError(list.error);
+  const forbidden =
+    !unauthorized && (isForbiddenError(list.failureReason) || isForbiddenError(list.error));
   const blocked = unauthorized || forbidden;
   const byFile = new Map(
     (blocked ? [] : (list.data?.skills ?? [])).map((s) => [fileKey(s.file), s]),
