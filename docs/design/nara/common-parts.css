@@ -577,7 +577,11 @@ div:not([class])[style]:is([role="dialog"], [role="alertdialog"]):not([aria-labe
   color: var(--ink);
 }
 
-.unit[role="dialog"] > .bar > button:is(.cancel, .primary):hover:not(:disabled) {
+.unit[role="dialog"] > .bar > button.cancel:hover:not(:disabled) {
+  background: var(--hov);
+}
+
+.unit[role="dialog"] > .bar > button.primary:hover:not(:disabled) {
   filter: brightness(0.9);
 }
 

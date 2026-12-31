@@ -1061,6 +1061,13 @@ dialog.previewLarge.naraPreviewDialog[open] {
   flex-direction: column;
 }
 
+dialog.previewLarge > .htmlResult {
+  background: transparent;
+  box-shadow: none;
+}
+
+dialog.previewLarge > .htmlResult > header,
+dialog.naraPreviewDialog .naraPreviewNotice,
 dialog.naraPreviewDialog .naraPreviewViewer.htmlResult > header.naraPreviewHead {
   background: transparent;
   border-bottom: 0;
