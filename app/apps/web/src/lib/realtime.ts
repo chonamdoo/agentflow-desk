@@ -611,26 +611,30 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const hostInstanceCleared = prev.hostInstanceId !== null && next.hostInstanceId === null;
     const authRevoked = next.auth === "unauthorized" && prev.auth !== "unauthorized";
     let draftScopeHostChanged = false;
-    let draftScopeAccountChanged = false;
+    let draftIdentityChanged = false;
     const prevDraftHostInstanceId = lastVerifiedDraftHostInstanceId;
     if (next.auth === "unauthorized") {
       lastVerifiedDraftScope = null;
       lastVerifiedDraftHostInstanceId = null;
-    } else if (next.draftScope !== null) {
+    } else if (
+      next.draftScope !== null &&
+      (next.draftScope !== prev.draftScope || lastVerifiedDraftHostInstanceId === null)
+    ) {
       if (lastVerifiedDraftScope !== null) {
         draftScopeHostChanged =
           lastVerifiedDraftScope.origin !== next.draftScope.origin ||
           lastVerifiedDraftScope.hostEnvironmentId !== next.draftScope.hostEnvironmentId;
-        draftScopeAccountChanged =
-          !draftScopeHostChanged &&
-          (lastVerifiedDraftScope.accountScope !== next.draftScope.accountScope ||
-            lastVerifiedDraftScope.deviceId !== next.draftScope.deviceId);
+        draftIdentityChanged =
+          lastVerifiedDraftScope.accountScope !== next.draftScope.accountScope ||
+          lastVerifiedDraftScope.deviceId !== next.draftScope.deviceId;
       }
       lastVerifiedDraftScope = next.draftScope;
       lastVerifiedDraftHostInstanceId = next.hostInstanceId;
     }
     const draftScopeAlreadyHostSwitched =
       draftScopeHostChanged &&
+      !draftIdentityChanged &&
+      next.accountScope === prev.accountScope &&
       !hostInstanceChanged &&
       prev.draftScope === null &&
       prevDraftHostInstanceId !== null &&
@@ -639,7 +643,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       getSnapshotHost(queryClient) === next.hostInstanceId;
     const draftScopePendingHostClear = draftScopeHostChanged && !draftScopeAlreadyHostSwitched;
     const hostChanged = hostInstanceChanged || draftScopePendingHostClear;
-    const accountChanged = prev.accountScope !== next.accountScope || draftScopeAccountChanged;
+    const accountChanged = prev.accountScope !== next.accountScope || draftIdentityChanged;
     const sameHostAccountChanged = accountChanged && !draftScopeHostChanged;
     if (authRevoked || accountChanged || prevAccount !== nextAccount || draftScopeHostChanged) {
       clearSuggestionQueries();
@@ -669,7 +673,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     ) {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
     }
-    if (authRevoked || sameHostAccountChanged || draftScopePendingHostClear) {
+    if (authRevoked || accountChanged || draftScopePendingHostClear) {
       useTranscriptsStore.getState().clearAll();
     }
     if (authRevoked || sameHostAccountChanged) {
@@ -678,7 +682,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (!authRevoked && nextReadScope !== null && nextReadScope !== prevReadScope) {
       useSessionReadStore.getState().setHostScope(nextReadScope);
     }
-    if (hostChanged || accountChanged || (prev.auth === "unauthorized" && next.auth === "ok")) {
+    if (
+      hostInstanceChanged ||
+      draftScopeHostChanged ||
+      accountChanged ||
+      (prev.auth === "unauthorized" && next.auth === "ok")
+    ) {
       for (const queryKey of serverStateViews()) void queryClient.invalidateQueries({ queryKey });
     }
     if (prev.auth === "unauthorized" && next.auth === "ok") {
