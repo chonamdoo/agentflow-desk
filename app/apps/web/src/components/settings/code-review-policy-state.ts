@@ -10,6 +10,7 @@ import type {
   RateLimitWindow,
   UpdateAfReviewPolicyRequest,
 } from "@codeden/contracts";
+import { limitResetLabel } from "@/lib/usage-limit";
 
 export interface CodeReviewPolicyDraft {
   readonly revision: string | null;
@@ -552,6 +553,7 @@ export function formatSubscriptionTier(usableAccountCount: number): {
 function classifyWindowLimit(window: RateLimitWindow): ReviewLifecycleBadge | null {
   if (
     window.stale ||
+    window.quotaOrigin === "stale" ||
     (window.status !== "warning" && window.status !== "limited" && window.status !== "restricted")
   ) {
     return null;
@@ -561,9 +563,25 @@ function classifyWindowLimit(window: RateLimitWindow): ReviewLifecycleBadge | nu
   const isWeekly = id.includes("week") || id.includes("7d");
   if (!isFiveHour && !isWeekly) return null;
   const exhausted = window.status === "limited" || window.status === "restricted";
-  const resetNote = window.resetsAt ? `다음 조회 기준 ${window.resetsAt}` : "초기화 시각 미확인";
-  const pct =
-    window.usedPercent !== null ? `사용 ${Math.round(window.usedPercent)}%` : "한도 상태 보고됨";
+  const formattedReset = window.resetsAt ? limitResetLabel(window.resetsAt, "ko") : "";
+  const resetNote = window.resetsAt
+    ? `초기화 ${formattedReset || window.resetsAt}`
+    : "초기화 시각 미확인";
+  const pct = (() => {
+    if (window.usedPercent === null || !Number.isFinite(window.usedPercent)) {
+      return "한도 상태 보고됨";
+    }
+    const clamped = Math.max(0, Math.min(100, window.usedPercent));
+    if (clamped > 99 && clamped < 100 && window.remainingIsZero === false) {
+      return "1% 미만 남음 (99% 초과 사용)";
+    }
+    if (window.remainingIsZero === true || clamped >= 100) {
+      return "0% 남음 (100% 사용)";
+    }
+    const remaining = Math.max(0, Math.min(100, 100 - Math.round(clamped)));
+    const used = 100 - remaining;
+    return `${remaining}% 남음 (${used}% 사용)`;
+  })();
   return {
     kind: isFiveHour ? "quota_5h" : "quota_weekly",
     label: isFiveHour

@@ -571,6 +571,15 @@ describe("NaraUsageOverlay rendering contract", () => {
               stale: true,
               status: "stale",
             }),
+            makeWindow({
+              accountId: "a3",
+              accountLabel: "임박 계정",
+              windowId: "5h",
+              label: "5시간 세션",
+              usedPercent: 91,
+              stale: false,
+              status: "warning",
+            }),
           ],
           warnPercent: 80,
           billing: { claude: "subscription" },
@@ -596,15 +605,25 @@ describe("NaraUsageOverlay rendering contract", () => {
       />,
     );
 
-    const toggle = screen.getByTestId("usage-account-accordion-toggle");
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.textContent).toContain("예비 계정");
-    expect(toggle.textContent).toContain("곧 차요");
-    expect(toggle.textContent).toContain("9% 남음");
+    const toggles = screen.getAllByTestId("usage-account-accordion-toggle");
+    const staleToggle = toggles[0];
+    const lowToggle = toggles[1];
+    expect(staleToggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(staleToggle?.textContent).toContain("예비 계정");
+    expect(staleToggle?.textContent).not.toContain("곧 차요");
+    expect(staleToggle?.textContent).toContain("새 정보 대기 중");
 
-    fireEvent.click(toggle);
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getAllByTestId("usage-limit-card")).toHaveLength(2);
+    expect(lowToggle?.textContent).toContain("임박 계정");
+    expect(lowToggle?.textContent).toContain("곧 차요");
+    expect(lowToggle?.textContent).toContain("9% 남음");
+
+    if (staleToggle) fireEvent.click(staleToggle);
+    expect(staleToggle?.getAttribute("aria-expanded")).toBe("true");
+    const cards = screen.getAllByTestId("usage-limit-card");
+    expect(cards).toHaveLength(2);
+    expect(cards[1]?.textContent).toContain("오래된 값");
+    expect(cards[1]?.textContent).toContain("이전 측정 9% 남음 · 91% 사용");
+    expect(cards[1]?.querySelector('[data-testid="usage-limit-bar"]')).toBeNull();
 
     const staleBanner = screen.getByTestId("usage-stale-banner");
     expect(staleBanner.textContent).toContain("집 Mac");
@@ -1650,5 +1669,159 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(notice.getAttribute("data-state")).toBe("reauth-required");
     expect(notice.textContent).toContain("만료");
     expect(screen.queryByTestId("usage-connection-retry")).toBeNull();
+  });
+
+  it("aligns 20% used with 80% left, accessibility label, bar direction, and separates 0%, exhausted, sub-1%, unknown, and stale", () => {
+    const inputs: MultiHostLimitsInput[] = [
+      {
+        hostId: "mac-a",
+        hostName: "집 Mac",
+        data: {
+          hostId: "mac-a",
+          warnPercent: 80,
+          billing: { claude: "subscription" },
+          windows: [
+            makeWindow({
+              windowId: "5h",
+              label: "5시간 세션",
+              usedPercent: 20,
+              resetsAt: "2026-12-28T15:00:00.000Z",
+              windowMinutes: 300,
+              quotaOrigin: "measured",
+              remainingIsZero: false,
+            }),
+            makeWindow({
+              windowId: "weekly-zero-used",
+              label: "이번 주 실측 0%",
+              usedPercent: 0,
+              resetsAt: "2027-01-04T15:00:00.000Z",
+              windowMinutes: 10_080,
+              quotaOrigin: "measured",
+              remainingIsZero: false,
+            }),
+            makeWindow({
+              windowId: "exhausted",
+              label: "소진 창",
+              usedPercent: 100,
+              resetsAt: "2026-12-28T14:00:00.000Z",
+              windowMinutes: 300,
+              status: "limited",
+              quotaOrigin: "zero",
+              remainingIsZero: true,
+            }),
+            makeWindow({
+              windowId: "sub-one",
+              label: "1% 미만 창",
+              usedPercent: 99.6,
+              resetsAt: "2026-12-28T14:00:00.000Z",
+              windowMinutes: 300,
+              quotaOrigin: "measured",
+              remainingIsZero: false,
+            }),
+            makeWindow({
+              windowId: "unknown",
+              label: "미확인 창",
+              usedPercent: null,
+              usedPercentAt: null,
+              resetsAt: null,
+              windowMinutes: null,
+              quotaOrigin: "unknown",
+              remainingIsZero: null,
+            }),
+            makeWindow({
+              windowId: "stale",
+              label: "오래된 창",
+              usedPercent: 62,
+              stale: true,
+              status: "stale",
+              quotaOrigin: "stale",
+            }),
+          ],
+        },
+      },
+    ];
+
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={inputs}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        report={makeReport({ timezone: "America/New_York" })}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const cards = screen.getAllByTestId("usage-limit-card");
+    expect(cards).toHaveLength(6);
+
+    const measured = cards[0];
+    expect(measured?.textContent).toContain("80% 남음");
+    expect(measured?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "20% 사용",
+    );
+    const measuredBar = measured?.querySelector('[data-testid="usage-limit-bar"]');
+    expect(measuredBar?.getAttribute("aria-label")).toContain("80% 남음(20% 사용)");
+    expect(measuredBar?.getAttribute("aria-label")).toContain("막대 방향 남음");
+    expect(measuredBar?.getAttribute("aria-label")).toContain(
+      "초기화까지 남은 시간 60%(호출량 아님)",
+    );
+    expect(measured?.querySelector('[data-testid="usage-time-ratio"]')?.textContent).toContain(
+      "호출량 아님",
+    );
+    expect(measured?.querySelector('[data-testid="usage-reset-instant"]')?.textContent).toContain(
+      "UTC",
+    );
+    expect(measured?.querySelector('[data-testid="usage-reset-server-tz"]')?.textContent).toContain(
+      "UTC-5",
+    );
+
+    const realZeroUsed = cards[1];
+    expect(realZeroUsed?.textContent).toContain("100% 남음");
+    expect(realZeroUsed?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "0% 사용",
+    );
+    expect(
+      realZeroUsed?.querySelector('[data-testid="usage-quota-origin-badge"]')?.textContent,
+    ).toBe("실측 한도");
+
+    const exhausted = cards[2];
+    expect(exhausted?.textContent).toContain("0% 남음");
+    expect(exhausted?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "100% 사용",
+    );
+    expect(
+      exhausted?.querySelector('[data-testid="usage-limit-bar"]')?.getAttribute("aria-label"),
+    ).toContain("소진됨");
+
+    const subOne = cards[3];
+    expect(subOne?.textContent).toContain("1% 미만 남음");
+    expect(subOne?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "99% 초과 사용",
+    );
+    const subOneFill = subOne?.querySelector('[data-testid="usage-limit-bar"] > div > div');
+    expect(subOneFill?.getAttribute("style")).toContain("width: 1%");
+
+    const unknown = cards[4];
+    expect(unknown?.textContent).toContain("확인 안 됨");
+    expect(unknown?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "측정 기록 없음 (0% 아님)",
+    );
+    expect(unknown?.querySelector('[data-testid="usage-limit-bar"]')).toBeNull();
+
+    const stale = cards[5];
+    expect(stale?.textContent).toContain("오래된 값");
+    expect(stale?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "이전 측정 38% 남음 · 62% 사용",
+    );
+    expect(stale?.querySelector('[data-testid="usage-limit-bar"]')).toBeNull();
   });
 });

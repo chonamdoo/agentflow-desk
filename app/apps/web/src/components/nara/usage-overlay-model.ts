@@ -23,6 +23,7 @@ import {
 } from "@/components/usage/format";
 import { accountStatusKey } from "@/components/usage/summary-services";
 import type { MessageKey } from "@/lib/i18n";
+import { formatMeasuredClock } from "@/lib/usage-limit";
 
 export type UsageOverlayTab = "limits" | "cost" | "tokens";
 export type UsageOverlayRange = "day" | "week" | "month";
@@ -54,6 +55,9 @@ export interface UsageLimitRowView {
   readonly label: string;
   readonly remainingPercent: number | null;
   readonly usedPercent: number | null;
+  readonly usedPercentDisplay: number | null;
+  readonly lastRemainingPercent: number | null;
+  readonly lastUsedPercent: number | null;
   readonly resetsAt: string | null;
   readonly windowMinutes: number | null;
   readonly remainingTimePercent: number | null;
@@ -351,7 +355,7 @@ function toLimitRowView(
   nowMs: number,
   lang: UiLanguage,
 ): UsageLimitRowView {
-  const remainingPercent = windowRemainingPercent(window);
+  const rawRemainingPercent = windowRemainingPercent(window);
   const resetsAt = window.resetsAt ?? null;
   const windowMinutes =
     typeof window.windowMinutes === "number" &&
@@ -359,9 +363,6 @@ function toLimitRowView(
     window.windowMinutes > 0
       ? window.windowMinutes
       : null;
-  const remainingTimePercent =
-    remainingPercent !== null ? computeRemainingTimePercent(resetsAt, windowMinutes, nowMs) : null;
-  const paceKind = computePaceKind(remainingPercent, remainingTimePercent);
   const resetsAtMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
   const isExpired = Boolean(
     window.status === "expired" || (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs),
@@ -372,33 +373,56 @@ function toLimitRowView(
       window.status === "expired" ||
       window.quotaOrigin === "stale",
   );
-  const isLimited = window.status === "limited" || window.status === "restricted";
+  const hideLiveReading = isStale || isExpired;
+  const remainingPercent = hideLiveReading ? null : rawRemainingPercent;
+  const remainingTimePercent =
+    remainingPercent !== null ? computeRemainingTimePercent(resetsAt, windowMinutes, nowMs) : null;
+  const paceKind = computePaceKind(remainingPercent, remainingTimePercent);
+  const isLimited =
+    !hideLiveReading && (window.status === "limited" || window.status === "restricted");
   const remainingIsZero = window.remainingIsZero ?? null;
-  const isSubOnePercent = remainingPercent === 0 && remainingIsZero === false;
+  const isSubOnePercent = !hideLiveReading && remainingPercent === 0 && remainingIsZero === false;
   const isExhausted =
-    isLimited ||
-    remainingIsZero === true ||
-    window.quotaOrigin === "zero" ||
-    (remainingPercent === 0 && remainingIsZero !== false);
+    !hideLiveReading &&
+    (isLimited ||
+      remainingIsZero === true ||
+      window.quotaOrigin === "zero" ||
+      (remainingPercent === 0 && remainingIsZero !== false));
+  const usedPercentDisplay =
+    remainingPercent !== null && !isSubOnePercent ? Math.max(0, 100 - remainingPercent) : null;
+  const lastRemainingPercent = hideLiveReading ? rawRemainingPercent : null;
+  const lastUsedPercent =
+    lastRemainingPercent !== null ? Math.max(0, 100 - lastRemainingPercent) : null;
   const quotaOrigin: QuotaOrigin =
     window.quotaOrigin ??
     (isStale ? "stale" : isExhausted ? "zero" : remainingPercent !== null ? "measured" : "unknown");
   const quotaScope: QuotaScope = window.quotaScope ?? "unknown";
-  const statusLabel = isLimited
-    ? window.status === "restricted"
+  const statusLabel = isExpired
+    ? lang === "ko"
+      ? "초기화 후 미확인"
+      : "Unknown after reset"
+    : isStale
       ? lang === "ko"
-        ? "사용 제한 중"
-        : "Restricted"
-      : lang === "ko"
-        ? "한도 도달"
-        : "Limit reached"
-    : null;
+        ? "오래된 값"
+        : "Stale"
+      : isLimited
+        ? window.status === "restricted"
+          ? lang === "ko"
+            ? "사용 제한 중"
+            : "Restricted"
+          : lang === "ko"
+            ? "한도 도달"
+            : "Limit reached"
+        : null;
   return {
     key: `${window.provider}:${window.accountId ?? ""}:${window.windowId}`,
     windowId: window.windowId,
     label: quotaHeading(window, lang),
     remainingPercent,
     usedPercent: window.usedPercent ?? null,
+    usedPercentDisplay,
+    lastRemainingPercent,
+    lastUsedPercent,
     resetsAt,
     windowMinutes,
     remainingTimePercent,
@@ -409,7 +433,7 @@ function toLimitRowView(
     sharedPoolId: window.sharedPoolId ?? null,
     remainingIsZero,
     isSubOnePercent,
-    isLow: isLowRemaining(remainingPercent, warnPercent) || isSubOnePercent,
+    isLow: !hideLiveReading && (isLowRemaining(remainingPercent, warnPercent) || isSubOnePercent),
     isLimited,
     isExhausted,
     isStale,
@@ -420,8 +444,7 @@ function toLimitRowView(
 }
 
 function pickLowestRemaining(rows: readonly UsageLimitRowView[]): number | null {
-  const freshRows = rows.filter((row) => !row.isStale && !row.isExpired);
-  const candidates = freshRows.length > 0 ? freshRows : rows.filter((row) => !row.isExpired);
+  const candidates = rows.filter((row) => !row.isStale && !row.isExpired);
   let lowest: number | null = null;
   for (const row of candidates) {
     if (row.remainingPercent === null) continue;
@@ -1239,14 +1262,11 @@ export function computeEarliestCooldownSeconds(
   return hasAny ? minSeconds : null;
 }
 
-export function formatShortClock(iso: string | null | undefined, lang: UiLanguage = "ko"): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  const text = new Date(ms).toLocaleTimeString(lang === "ko" ? "ko-KR" : "en-US", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-  return lang === "ko" ? `${text}에 잼` : `measured ${text}`;
+export function formatShortClock(
+  iso: string | null | undefined,
+  lang: UiLanguage = "ko",
+  nowMs?: number,
+  timeZone?: string,
+): string {
+  return formatMeasuredClock(iso, lang, nowMs, timeZone);
 }

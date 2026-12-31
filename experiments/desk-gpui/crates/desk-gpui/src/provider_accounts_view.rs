@@ -5106,19 +5106,19 @@ mod tests {
             |t: &str, m: i32| quota_reset_label(t, chrono::FixedOffset::east_opt(m * 60));
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T04:00:00Z", 540).as_deref(),
-            Some("12/1 13:00")
+            Some("12/1 13:00 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-03T06:52:00.123Z", 540).as_deref(),
-            Some("12/3 15:52")
+            Some("12/3 15:52 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-11-30T04:30:00Z", 540).as_deref(),
-            Some("11/30 13:30")
+            Some("11/30 13:30 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-02T15:00:00Z", 540).as_deref(),
-            Some("12/3 00:00")
+            Some("12/3 00:00 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-03", 540).as_deref(),
@@ -5126,15 +5126,15 @@ mod tests {
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-11-30T23:30:00Z", 540).as_deref(),
-            Some("12/1 08:30")
+            Some("12/1 08:30 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T01:30:00Z", -300).as_deref(),
-            Some("11/30 20:30")
+            Some("11/30 20:30 UTC-5")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-31T20:00:00Z", 540).as_deref(),
-            Some("1/1 05:00")
+            Some("1/1 05:00 UTC+9")
         );
         assert_eq!(format_resets_at_short_with_offset("", 540), None);
         assert_eq!(
