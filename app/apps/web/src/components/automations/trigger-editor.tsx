@@ -111,6 +111,7 @@ export function TriggerEditor({
   projectTimezone,
   allowCron = true,
   showTimezoneRule = false,
+  previewTargetKey,
 }: {
   trigger: AutomationTrigger;
   onChange: (t: AutomationTrigger) => void;
@@ -119,6 +120,7 @@ export function TriggerEditor({
   /** Triage runs on issue events only. */
   allowCron?: boolean;
   showTimezoneRule?: boolean;
+  previewTargetKey?: string;
 }) {
   const { t } = useI18n();
   const switchTo = (type: AutomationTrigger["type"]) => {
@@ -164,6 +166,7 @@ export function TriggerEditor({
           disabled={disabled}
           projectTimezone={projectTimezone}
           showTimezoneRule={showTimezoneRule}
+          previewTargetKey={previewTargetKey}
         />
       )}
       {trigger.type === "event" && (

@@ -5,6 +5,7 @@ import { AutomationForm } from "@/components/automations/automation-form";
 import {
   type AutomationDraft,
   blankDraft,
+  draftFromTemplate,
   draftProblems,
   toCreateRequest,
   toUpdateRequest,
@@ -60,21 +61,77 @@ describe("the automation editor", () => {
 
   it("says what is missing and builds create and update requests", () => {
     const draft = blankDraft("read_only");
+    expect(draft.trigger).toEqual({
+      type: "cron",
+      expression: "0 9 * * 1-5",
+      timezoneRule: "local",
+    });
     expect(draftProblems(draft, "UTC")).toEqual(["Give it a name.", "Write the prompt."]);
     const ready: AutomationDraft = {
       ...draft,
       name: "  Nightly  ",
       action: { type: "start_session", prompt: "Check", autonomy: "read_only" },
-      trigger: { type: "cron", expression: " 0 2 * * * " },
+      trigger: { type: "cron", expression: " 0 2 * * * ", timezoneRule: "local" },
     };
+    const makeTemplate = (
+      id: string,
+      name: string,
+      workKey: string,
+      trigger: AutomationDraft["trigger"],
+    ) => ({
+      id,
+      name,
+      description: null,
+      source: "builtin" as const,
+      path: null,
+      trigger,
+      action: { type: "start_session" as const, prompt: "Run check" },
+      guards: draft.guards,
+      workKey,
+      starter: false,
+      requiresGithub: false,
+    });
     expect(draftProblems(ready, "UTC")).toEqual([]);
+    for (const badTrigger of [
+      { type: "cron", expression: "nope" },
+      { type: "cron", expression: "0 9 * * *", timezone: "UTC+05:30", timezoneRule: "local" },
+      { type: "cron", expression: "0 0 9 * * *", timezone: "Asia/Seoul", timezoneRule: "local" },
+    ] as const) {
+      expect(draftProblems({ ...ready, trigger: badTrigger }, "UTC")).toEqual([
+        "Fix the schedule.",
+      ]);
+    }
     expect(
-      draftProblems({ ...ready, trigger: { type: "cron", expression: "nope" } }, "UTC"),
-    ).toEqual(["Fix the schedule."]);
+      draftFromTemplate(
+        makeTemplate("tpl-1", "Daily check", "automation:daily-check", {
+          type: "cron",
+          expression: "0 9 * * *",
+        }),
+        "auto",
+      ).trigger,
+    ).toEqual({
+      type: "cron",
+      expression: "0 9 * * *",
+      timezoneRule: "local",
+    });
+    expect(
+      draftFromTemplate(
+        makeTemplate("tpl-legacy", "Legacy check", "automation:legacy-check", {
+          type: "cron",
+          expression: "0 9 * * *",
+          timezoneRule: "legacy",
+        }),
+        "auto",
+      ).trigger,
+    ).toEqual({
+      type: "cron",
+      expression: "0 9 * * *",
+      timezoneRule: "legacy",
+    });
     expect(toCreateRequest(ready, "p1", false)).toMatchObject({
       projectId: "p1",
       name: "Nightly",
-      trigger: { expression: "0 2 * * *" },
+      trigger: { expression: "0 2 * * *", timezoneRule: "local" },
       enabled: false,
     });
     expect(toUpdateRequest({ ...ready, target: "all_projects" }, "p1")).toMatchObject({

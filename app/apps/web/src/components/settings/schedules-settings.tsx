@@ -491,6 +491,7 @@ export function SchedulesSettings({
             <RoutineDraftForm
               key={`settings-create:${createSeq}`}
               mode="create"
+              previewTargetKey={`settings-create:${effectiveSelectedBotId}:${createSeq}`}
               submitLabel={isKo ? "일시정지로 등록" : "Register paused"}
               busy={busyAction === "create"}
               externalError={createError}
@@ -614,6 +615,7 @@ export function SchedulesSettings({
               <RoutineDraftForm
                 key={`settings-edit:${selectedRef.botId}:${freshRoutine.routineId}`}
                 mode="edit"
+                previewTargetKey={`settings-edit:${selectedRef.botId}:${freshRoutine.routineId}`}
                 initialRoutine={freshRoutine}
                 submitLabel={isKo ? "저장" : "Save"}
                 busy={busyAction === "save"}

@@ -8413,48 +8413,7 @@ async fn handle_bot_subroute(
                 )? {
                     return Err(agy_ro_conflict(&err));
                 }
-                let body_rule = match body.get("timezoneRule") {
-                    None | Some(Value::Null) => {
-                        af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
-                    }
-                    Some(Value::String(raw)) => {
-                        af_desk_db::workflow_routine_webhook::parse_timezone_rule(raw).ok_or_else(
-                            || af_desk_db::DbError::InvalidInput {
-                                code: "invalid_timezone_rule",
-                                message: "timezoneRule must be 'legacy' or 'local'".to_string(),
-                            },
-                        )?
-                    }
-                    Some(_) => {
-                        return Err(af_desk_db::DbError::InvalidInput {
-                            code: "invalid_timezone_rule",
-                            message: "timezoneRule must be 'legacy' or 'local'".to_string(),
-                        });
-                    }
-                };
-                if body_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL {
-                    match body.get("timezone") {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(s)) => {
-                            let tz_raw = s.trim();
-                            if !tz_raw.is_empty()
-                                && crate::timezone::CronTimezone::resolve_local(Some(tz_raw))
-                                    .is_none()
-                            {
-                                return Err(af_desk_db::DbError::InvalidInput {
-                                    code: "invalid_timezone",
-                                    message: crate::timezone::INVALID_TIMEZONE_MESSAGE.to_string(),
-                                });
-                            }
-                        }
-                        Some(_) => {
-                            return Err(af_desk_db::DbError::InvalidInput {
-                                code: "invalid_timezone",
-                                message: crate::timezone::INVALID_TIMEZONE_MESSAGE.to_string(),
-                            });
-                        }
-                    }
-                }
+                crate::timezone::validate_routine_timezone_input(&body)?;
                 db.create_bot_routine(&bid, &body)
             })
             .await;
@@ -8580,21 +8539,11 @@ async fn handle_bot_subroute(
                 let rid_for_resp = rid.clone();
                 let res = run_db(ctx.db, move |db| {
                     let touches_tz = body.get("timezone").is_some_and(|v| !v.is_null());
-                    let patch_rule = match body.get("timezoneRule") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(raw)) => Some(
-                            af_desk_db::workflow_routine_webhook::parse_timezone_rule(raw)
-                                .ok_or_else(|| af_desk_db::DbError::InvalidInput {
-                                    code: "invalid_timezone_rule",
-                                    message: "timezoneRule must be 'legacy' or 'local'".to_string(),
-                                })?,
-                        ),
-                        Some(_) => {
-                            return Err(af_desk_db::DbError::InvalidInput {
-                                code: "invalid_timezone_rule",
-                                message: "timezoneRule must be 'legacy' or 'local'".to_string(),
-                            });
-                        }
+                    let patch_rule = match body.as_object() {
+                        Some(obj) => crate::timezone::parse_timezone_rule_field(obj).map_err(
+                            |(code, message)| af_desk_db::DbError::InvalidInput { code, message },
+                        )?,
+                        None => None,
                     };
                     let switches_to_local = patch_rule
                         == Some(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL);
@@ -8622,31 +8571,12 @@ async fn handle_bot_subroute(
                                 == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
                             {
                                 let tz_val = body.get("timezone").or_else(|| meta.get("timezone"));
-                                match tz_val {
-                                    None | Some(Value::Null) => {}
-                                    Some(Value::String(s)) => {
-                                        let tz_raw = s.trim();
-                                        if !tz_raw.is_empty()
-                                            && crate::timezone::CronTimezone::resolve_local(Some(
-                                                tz_raw,
-                                            ))
-                                            .is_none()
-                                        {
-                                            return Err(af_desk_db::DbError::InvalidInput {
-                                                code: "invalid_timezone",
-                                                message: crate::timezone::INVALID_TIMEZONE_MESSAGE
-                                                    .to_string(),
-                                            });
-                                        }
-                                    }
-                                    Some(_) => {
-                                        return Err(af_desk_db::DbError::InvalidInput {
-                                            code: "invalid_timezone",
-                                            message: crate::timezone::INVALID_TIMEZONE_MESSAGE
-                                                .to_string(),
-                                        });
-                                    }
-                                }
+                                crate::timezone::validate_local_timezone_value(tz_val).map_err(
+                                    |(code, message)| af_desk_db::DbError::InvalidInput {
+                                        code,
+                                        message,
+                                    },
+                                )?;
                             }
                         }
                     }

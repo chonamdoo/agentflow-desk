@@ -2299,6 +2299,129 @@ fn derive_title_and_prompt(original: &str, cleaned: &str) -> (String, String) {
     (title, prompt_md)
 }
 
+fn valid_preview_schedule(meta: &Value) -> bool {
+    let Some(fields) = meta.as_object() else {
+        return false;
+    };
+    if meta["timezoneRule"] != "local" {
+        return false;
+    }
+    let valid_time = || {
+        meta["timeOfDay"].as_str().is_some_and(|time| {
+            time.len() == 5
+                && time.as_bytes()[2] == b':'
+                && time
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 2 || b.is_ascii_digit())
+                && parse_time_of_day(Some(time)).is_some()
+        })
+    };
+    match meta["scheduleMode"].as_str() {
+        Some("daily" | "weekdays") => fields.len() == 4 && valid_time(),
+        Some("weekly") => {
+            fields.len() == 5
+                && valid_time()
+                && meta["daysOfWeek"].as_array().is_some_and(|days| {
+                    (1..=7).contains(&days.len())
+                        && days.iter().all(|day| {
+                            matches!(
+                                day.as_str(),
+                                Some(
+                                    "mon"
+                                        | "tue"
+                                        | "wed"
+                                        | "thu"
+                                        | "fri"
+                                        | "sat"
+                                        | "sun"
+                                        | "0"
+                                        | "1"
+                                        | "2"
+                                        | "3"
+                                        | "4"
+                                        | "5"
+                                        | "6"
+                                )
+                            )
+                        })
+                })
+        }
+        Some("monthly") => {
+            fields.len() == 5 && valid_time() && matches!(meta["dayOfMonth"].as_u64(), Some(1..=31))
+        }
+        Some("interval") => {
+            fields.len() == 4
+                && (matches!(meta["intervalMinutes"].as_u64(), Some(1..=1440))
+                    || matches!(meta["intervalHours"].as_u64(), Some(1..=24)))
+        }
+        Some("custom") => {
+            fields.len() == 4
+                && meta["cron"]
+                    .as_str()
+                    .is_some_and(|cron| cron.len() <= 120 && ParsedCron::parse(cron).is_ok())
+        }
+        _ => false,
+    }
+}
+
+fn preview_schedule_occurrences(
+    meta: &Value,
+    now_ms: i64,
+) -> Result<Vec<i64>, (&'static str, &'static str)> {
+    let timezone = meta["timezone"]
+        .as_str()
+        .filter(|tz| !tz.is_empty() && tz.len() <= 64 && tz.trim() == *tz);
+    if !matches!(
+        timezone.and_then(|tz| CronTimezone::resolve_local(Some(tz))),
+        Some(CronTimezone::Iana(_))
+    ) {
+        return Err((
+            "invalid_timezone",
+            crate::timezone::INVALID_TIMEZONE_MESSAGE,
+        ));
+    }
+    if !valid_preview_schedule(meta) {
+        return Err(("invalid_schedule", "예약 방식과 시간을 확인해 주세요."));
+    }
+    const THREE_LEAP_DAYS_WINDOW_MS: i64 = 16 * 366 * 86_400_000;
+    Ok(expand_routine_occurrences(
+        meta,
+        now_ms.saturating_add(1),
+        now_ms.saturating_add(THREE_LEAP_DAYS_WINDOW_MS),
+        0,
+        3,
+    ))
+}
+
+pub fn handle_preview_schedule_route(
+    method: &Method,
+    ctx: &RouteRequest<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if *method != Method::POST {
+        return None;
+    }
+    let meta = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(r) => return Some(*r),
+    };
+    Some(match preview_schedule_occurrences(&meta, now_millis()) {
+        Ok(runs) => json_response_opts(
+            StatusCode::OK,
+            &json!({"timezone":meta["timezone"],"timezoneRule":"local","nextRunsMs":runs}),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err((code, message)) => json_error_opts(
+            StatusCode::BAD_REQUEST,
+            code,
+            message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    })
+}
+
 /// Handles `POST /api/schedules/parse` to convert a natural-language schedule sentence into routine fields.
 pub async fn handle_parse_schedule_route(
     method: &Method,
@@ -8694,6 +8817,48 @@ mod tests {
             10,
         );
         assert_eq!(gap_hits, vec![ts_ms("2026-03-08T07:00:00Z")]);
+
+        let preview = |meta: serde_json::Value, after: &str| {
+            super::preview_schedule_occurrences(&meta, ts_ms(after)).expect("valid preview")
+        };
+        for (zone, expected) in [("Asia/Seoul", seoul), ("Asia/Kolkata", india)] {
+            assert_eq!(
+                preview(
+                    json!({"scheduleMode":"daily","timezoneRule":"local","timezone":zone,"timeOfDay":"09:00"}),
+                    "2026-07-14T23:59:00Z"
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            preview(
+                json!({"scheduleMode":"custom","timezoneRule":"local","timezone":ny,"cron":"*/15 2 * * *"}),
+                "2026-03-08T06:00:00Z"
+            ),
+            [
+                ts_ms("2026-03-08T07:00:00Z"),
+                ts_ms("2026-03-09T06:00:00Z"),
+                ts_ms("2026-03-09T06:15:00Z")
+            ]
+        );
+        assert_eq!(
+            preview(
+                json!({"scheduleMode":"daily","timezoneRule":"local","timezone":ny,"timeOfDay":"01:30"}),
+                "2026-11-01T05:30:00Z"
+            ),
+            slots(["11-02", "11-03", "11-04"], "06:30")
+        );
+        assert_eq!(
+            preview(
+                json!({"scheduleMode":"custom","timezoneRule":"local","timezone":"UTC","cron":"0 0 29 2 *"}),
+                "2096-02-29T00:00:00Z"
+            ),
+            [
+                ts_ms("2104-02-29T00:00:00Z"),
+                ts_ms("2108-02-29T00:00:00Z"),
+                ts_ms("2112-02-29T00:00:00Z")
+            ]
+        );
 
         let spring_cron = ParsedCron::parse("30 2 * * *").expect("spring cron");
         assert_eq!(

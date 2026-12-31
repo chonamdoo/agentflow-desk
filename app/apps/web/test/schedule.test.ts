@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SchedulePicker } from "@/components/automations/schedule-picker";
@@ -15,14 +15,20 @@ import {
 import { t } from "@/lib/i18n";
 import { fromCron, type ScheduleChoice, schedulePreview, toCron } from "@/lib/schedule";
 import { fetchScheduleCalendar } from "@/lib/schedule-calendar";
+import { buildLocalPreviewRequest } from "@/lib/schedule-preview";
 import { SchedulesPage } from "@/routes/schedules";
 import { useConnectionStore } from "@/stores/connection";
-import { renderWithClient } from "./utils";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  useConnectionStore.setState({ auth: "unknown" });
+  useConnectionStore.setState({
+    auth: "unknown",
+    viewOnly: false,
+    disconnected: false,
+    draftScope: null,
+  });
 });
 
 describe("human schedule choices", () => {
@@ -70,8 +76,9 @@ describe("human schedule choices", () => {
     ]);
     expect(formatAt(new Date("2026-07-15T03:30:00.000Z"), "ko", "UTC+05:30")).toContain("09:00");
 
-    const client = createMockClient();
-    renderWithClient(
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const { rerender } = render(
       createElement(SchedulePicker, {
         trigger: {
           type: "cron",
@@ -83,11 +90,178 @@ describe("human schedule choices", () => {
         projectTimezone: "Asia/Seoul",
         showTimezoneRule: true,
       }),
-      client,
+      { wrapper: ClientWrapper },
     );
     const preview = screen.getByTestId("cron-preview");
-    expect(preview.textContent).not.toMatch(/Invalid time zone/i);
-    expect(preview.textContent).toContain("UTC+05:30");
+    expect(preview.getAttribute("role")).toBe("alert");
+    expect(preview.textContent).toContain("Invalid timezone");
+    expect(preview.textContent).not.toContain("Next:");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    rerender(
+      createElement(SchedulePicker, {
+        trigger: {
+          type: "cron",
+          expression: "0 9 * * *",
+          timezone: "UTC+05:30",
+        },
+        onChange: () => {},
+        projectTimezone: "Asia/Seoul",
+        showTimezoneRule: true,
+      }),
+    );
+    const legacyPreview = screen.getByTestId("cron-preview");
+    expect(legacyPreview.textContent).not.toMatch(/Invalid time zone/i);
+    expect(legacyPreview.textContent).toContain("UTC+05:30");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("uses stateless preview API for local automation schedules, blocks unconfirmed previews, and ignores stale responses", async () => {
+    const sentBodies: unknown[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/schedules/preview")) {
+        sentBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const previewJson = (timezone: string, nextRunsMs: number[]) =>
+      new Response(JSON.stringify({ timezoneRule: "local", timezone, nextRunsMs }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const localTrigger = (expression: string, timezone: string) => ({
+      type: "cron" as const,
+      expression,
+      timezone,
+      timezoneRule: "local" as const,
+    });
+    const previewText = () => screen.getByTestId("cron-preview").textContent;
+    const tooLongCron = buildLocalPreviewRequest(
+      { scheduleMode: "custom", timezone: "Asia/Seoul", cron: `${"1,".repeat(65)}1 * * * *` },
+      "ko",
+    );
+    expect(tooLongCron).toEqual({ ok: false, message: "Cron 표현식(5필드)을 확인해 주세요." });
+
+    const springRuns = [
+      Date.parse("2026-03-08T07:00:00.000Z"),
+      Date.parse("2026-03-09T06:00:00.000Z"),
+      Date.parse("2026-03-09T06:15:00.000Z"),
+    ];
+    const props = {
+      trigger: localTrigger("*/15 2 * * *", "America/New_York"),
+      onChange: () => {},
+      projectTimezone: "Asia/Seoul",
+      showTimezoneRule: true,
+      previewTargetKey: "auto-1",
+    };
+    const { rerender } = render(createElement(SchedulePicker, props), { wrapper: ClientWrapper });
+    expect(previewText()).toContain("Calculating next runs");
+    expect(previewText()).not.toContain("Next:");
+    await waitFor(() => expect(sentBodies).toHaveLength(1));
+    expect(sentBodies).toEqual([
+      {
+        timezoneRule: "local",
+        timezone: "America/New_York",
+        scheduleMode: "custom",
+        cron: "*/15 2 * * *",
+      },
+    ]);
+
+    rerender(createElement(SchedulePicker, { ...props }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvers[0]?.(previewJson("America/New_York", springRuns));
+    });
+    const expectedFirst = formatAt(new Date(springRuns[0] ?? 0), "en", "America/New_York");
+    await waitFor(() => expect(previewText()).toContain(expectedFirst));
+
+    rerender(
+      createElement(SchedulePicker, {
+        ...props,
+        trigger: localTrigger("0 9 * * *", "Asia/Seoul"),
+      }),
+    );
+    expect(previewText()).not.toContain(expectedFirst);
+    await waitFor(() => expect(sentBodies).toHaveLength(2));
+    expect(sentBodies[1]).toEqual({
+      timezoneRule: "local",
+      timezone: "Asia/Seoul",
+      scheduleMode: "custom",
+      cron: "0 9 * * *",
+    });
+
+    rerender(
+      createElement(SchedulePicker, {
+        ...props,
+        trigger: localTrigger("0 9 * * *", "Asia/Kolkata"),
+      }),
+    );
+    const kolkataRun = Date.parse("2026-07-15T03:30:00.000Z");
+    const seoulStale = Date.parse("2026-07-16T00:00:00.000Z");
+    await waitFor(() => expect(resolvers).toHaveLength(3));
+    await act(async () => {
+      resolvers[2]?.(previewJson("Asia/Kolkata", [kolkataRun]));
+    });
+    await act(async () => {
+      resolvers[1]?.(previewJson("Asia/Seoul", [seoulStale]));
+    });
+    const expectedKolkata = formatAt(new Date(kolkataRun), "en", "Asia/Kolkata");
+    const unexpectedSeoul = formatAt(new Date(seoulStale), "en", "Asia/Seoul");
+    await waitFor(() => expect(previewText()).toContain(expectedKolkata));
+    expect(previewText()).not.toContain(unexpectedSeoul);
+
+    const scope = { origin: "https://test.local", hostEnvironmentId: "mac", accountScope: null };
+    act(() => useConnectionStore.setState({ draftScope: { ...scope, deviceId: "a" } }));
+    expect(previewText()).not.toContain(expectedKolkata);
+    await waitFor(() => expect(resolvers).toHaveLength(4));
+    act(() => useConnectionStore.setState({ draftScope: { ...scope, deviceId: "b" } }));
+    await waitFor(() => expect(resolvers).toHaveLength(5));
+    await act(async () => {
+      resolvers[3]?.(previewJson("Asia/Kolkata", [kolkataRun]));
+    });
+    expect(previewText()).not.toContain(expectedKolkata);
+    expect(previewText()).toContain("Calculating next runs");
+    act(() => useConnectionStore.setState({ disconnected: true }));
+    expect(previewText()).not.toContain(expectedKolkata);
+    expect(previewText()).toContain("offline");
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    await waitFor(() => expect(resolvers).toHaveLength(6));
+    await act(async () => {
+      resolvers[5]?.(new Response("{}", { status: 404 }));
+    });
+    await waitFor(() => expect(previewText()).toContain("Server preview is unavailable"));
+    expect(previewText()).not.toContain("Next:");
+
+    const callsAfter404 = fetchMock.mock.calls.length;
+    rerender(
+      createElement(SchedulePicker, {
+        ...props,
+        trigger: localTrigger("30 9 * * *", "Asia/Kolkata"),
+      }),
+    );
+    expect(fetchMock.mock.calls.length).toBe(callsAfter404);
+
+    rerender(
+      createElement(SchedulePicker, {
+        ...props,
+        previewTargetKey: "auto-2",
+        trigger: localTrigger("30 9 * * *", "Asia/Kolkata"),
+      }),
+    );
+    await waitFor(() => expect(resolvers).toHaveLength(7));
+    await act(async () => {
+      resolvers[6]?.(previewJson("Asia/Seoul", [kolkataRun]));
+    });
+    await waitFor(() => expect(previewText()).toContain("Could not load server preview"));
+    expect(previewText()).not.toContain("Next:");
   });
 
   it("aligns fall-back repeated occurrences and detects DST across the full year", () => {

@@ -4,6 +4,8 @@ import {
   BotTemplateListingV1Schema,
   FromALinkPreviewResultSchema,
   RoutineSafeDryRunResultSchema,
+  SchedulePreviewRequestSchema,
+  SchedulePreviewResponseSchema,
   VerifiedScopeReceiptSchema,
   WorkBoardRowSchema,
   WorkBoardSnapshotSchema,
@@ -69,6 +71,7 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
         scheduleSummary: "매일 09:00",
         cron: "0 9 * * *",
         timezone: "Asia/Seoul",
+        timezoneRule: "local",
         nextRunAtMs: null,
         nextScheduledSlotMs: 1_796_601_600_000,
         nextRunLabel: "2026-12-07 09:00 Asia/Seoul",
@@ -87,6 +90,19 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(parsedDryRun.externalWritesAttempted).toBe(0);
     expect(parsedDryRun.dryRun.botRunCreated).toBe(false);
     expect(parsedDryRun.dryRun.providerInvoked).toBe(false);
+    expect(parsedDryRun.dryRun.timezoneRule).toBe("local");
+    expect(
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, timezoneRule: "legacy" },
+      }).dryRun.timezoneRule,
+    ).toBe("legacy");
+    expect(
+      RoutineSafeDryRunResultSchema.safeParse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, timezoneRule: "utc" },
+      }).success,
+    ).toBe(false);
     expect(
       RoutineSafeDryRunResultSchema.parse({
         ...dryRunSample,
@@ -94,6 +110,7 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
       }).dryRun.workflowId,
     ).toBe("wf-1");
     for (const field of [
+      "timezoneRule",
       "botPaused",
       "inQuietHoursNow",
       "firstChatPending",
@@ -352,5 +369,73 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(parsed.nextCursor).toBe(
       "1766361580000:2:5b82ab52bb5b17b409181375d05a7d0daa61334e73ec1acdf569872f1bf3bd76:bot:run-1",
     );
+  });
+
+  it("validates strict stateless schedule preview request and response contracts", () => {
+    const local = { timezoneRule: "local", timezone: "Asia/Seoul" };
+    const daily = { ...local, scheduleMode: "daily", timeOfDay: "09:00" };
+    const weekly = { ...daily, scheduleMode: "weekly" };
+    const interval = { ...local, scheduleMode: "interval" };
+    for (const input of [
+      daily,
+      { ...daily, scheduleMode: "weekdays", timezone: "Asia/Kolkata" },
+      { ...weekly, daysOfWeek: ["mon", "wed"] },
+      { ...weekly, daysOfWeek: ["1", "3"] },
+      { ...daily, scheduleMode: "monthly", dayOfMonth: 31 },
+      { ...interval, intervalMinutes: 1440 },
+      { ...interval, intervalHours: 24 },
+      { ...local, timezone: "America/New_York", scheduleMode: "custom", cron: "*/15 2 * * *" },
+    ]) {
+      expect(SchedulePreviewRequestSchema.parse(input)).toEqual(input);
+    }
+
+    for (const bad of [
+      { ...daily, afterMs: 1_700_000_000_000 },
+      { ...daily, nowMs: 1_700_000_000_000 },
+      { ...daily, count: 3 },
+      { ...daily, timezoneRule: "legacy" },
+      { ...daily, timezone: "UTC+05:30" },
+      { ...daily, timezone: "+05:30" },
+      { ...daily, timezone: "Invalid/Zone" },
+      { ...daily, timeOfDay: "9:00" },
+      { ...daily, cron: "0 9 * * *" },
+      { ...weekly, daysOfWeek: [] },
+      { ...weekly, daysOfWeek: ["7"] },
+      { ...daily, scheduleMode: "monthly", dayOfMonth: 32 },
+      { ...interval, intervalMinutes: 15, intervalHours: 1 },
+      { ...interval, intervalMinutes: 1441 },
+      { ...interval, intervalHours: 25 },
+      { ...local, scheduleMode: "custom", cron: "0 0 9 * * *" },
+      { ...daily, scheduleMode: "custom", cron: "0 9 * * *" },
+      { ...local, scheduleMode: "off" },
+    ]) {
+      expect(SchedulePreviewRequestSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
+
+    for (const response of [
+      { ...local, nextRunsMs: [] },
+      {
+        ...local,
+        timezone: "America/New_York",
+        nextRunsMs: [
+          Date.parse("2026-03-08T07:00:00.000Z"),
+          Date.parse("2026-03-09T06:00:00.000Z"),
+          Date.parse("2026-03-09T06:15:00.000Z"),
+        ],
+      },
+    ]) {
+      expect(SchedulePreviewResponseSchema.parse(response)).toEqual(response);
+    }
+    for (const bad of [
+      { ...local, timezoneRule: "legacy", nextRunsMs: [1000] },
+      { ...local, timezone: "UTC+05:30", nextRunsMs: [1000] },
+      { ...local, nextRunsMs: [1000, 2000, 3000, 4000] },
+      { ...local, nextRunsMs: [2000, 2000] },
+      { ...local, nextRunsMs: [3000, 2000] },
+      { ...local, nextRunsMs: [8_640_000_000_000_001] },
+      { ...local, nextRunsMs: [1000], extra: true },
+    ]) {
+      expect(SchedulePreviewResponseSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
   });
 });

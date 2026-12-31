@@ -134,6 +134,7 @@ export function AutomationForm({
           projectTimezone={projectTimezone}
           allowCron={action.type !== "triage"}
           showTimezoneRule={showTimezoneRule}
+          previewTargetKey={docKey}
         />
       </EditorSection>
 

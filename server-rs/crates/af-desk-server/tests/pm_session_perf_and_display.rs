@@ -1557,6 +1557,42 @@ async fn bot_routine_crud_exposes_canonical_fields_and_emits_realtime_events() {
 async fn schedules_parse_and_calendar_deep_drill_http_contract() {
     let harness = TestHarness::start("schedule-parse-dd", "#!/bin/sh\nexit 0\n").await;
 
+    let preview = json!({
+        "timezoneRule": "local", "timezone": "Asia/Seoul",
+        "scheduleMode": "daily", "timeOfDay": "09:00"
+    });
+    let (status, body) = harness
+        .req(
+            Method::POST,
+            "/api/schedules/preview",
+            Some(preview.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["timezone"], "Asia/Seoul");
+    assert_eq!(body["timezoneRule"], "local");
+    let runs = body["nextRunsMs"].as_array().expect("UTC runs");
+    assert_eq!(runs.len(), 3);
+    let first = runs[0].as_i64().expect("epoch ms");
+    assert_eq!(first.rem_euclid(86_400_000), 0);
+    assert_eq!(runs[1], first + 86_400_000);
+    assert_eq!(runs[2], first + 172_800_000);
+    for (field, value, code) in [
+        ("timezone", json!("UTC+05:30"), "invalid_timezone"),
+        ("timezoneRule", json!("legacy"), "invalid_schedule"),
+        ("timeOfDay", json!("24:00"), "invalid_schedule"),
+        ("nowMs", json!(0), "invalid_schedule"),
+        ("scheduleMode", json!("off"), "invalid_schedule"),
+    ] {
+        let mut invalid = preview.clone();
+        invalid[field] = value;
+        let (status, body) = harness
+            .req(Method::POST, "/api/schedules/preview", Some(invalid))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        assert_eq!(body["error"]["code"], code, "{field}: {body}");
+    }
+
     let (bad_status, bad_body) = harness
         .req(
             Method::POST,

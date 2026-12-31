@@ -362,8 +362,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");
@@ -394,8 +394,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       enabled.client,
     );
-    await enabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await enabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       const values = Array.from(select.options).map((o) => o.value);
@@ -425,8 +425,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-edit-btn-rt-missing-policy"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");

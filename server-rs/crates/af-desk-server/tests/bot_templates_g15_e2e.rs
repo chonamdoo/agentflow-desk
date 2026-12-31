@@ -2542,14 +2542,145 @@ async fn c09_pack_install_provisions_recipe_routines_paused_and_zero_on_preview(
         "soulTemplate": research_watch["instructionsMd"],
         "routines": research_watch["routines"],
     });
-    let files = json!([{
-        "relPath": "research_watch.recipe.json",
-        "contentUtf8": recipe.to_string(),
-    }]);
+    let files_for = |recipe: &Value| {
+        json!([{
+            "relPath": "research_watch.recipe.json",
+            "contentUtf8": recipe.to_string(),
+        }])
+    };
+    let files = files_for(&recipe);
+    for (endpoint, field, value, expected) in [
+        (
+            "packs",
+            "timezone",
+            json!("Mars/Olympus"),
+            "invalid_timezone",
+        ),
+        ("import/bundle", "timezone", json!(42), "invalid_timezone"),
+        (
+            "packs",
+            "timezoneRule",
+            json!("bogus"),
+            "invalid_timezone_rule",
+        ),
+    ] {
+        let mut invalid = recipe.clone();
+        invalid["routines"][0][field] = value;
+        let (status, response) = req_json(
+            p,
+            "POST",
+            &format!("/api/bots/{endpoint}/preview"),
+            Some(json!({ "format": "native_recipe_v2", "files": files_for(&invalid) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], expected, "{response}");
+    }
 
     let (st, bots_before) = req_json(p, "GET", "/api/bots", None).await;
     assert_eq!(st, StatusCode::OK);
     let count_before = bots_before["bots"].as_array().expect("bots").len();
+
+    let h_db = af_desk_db::DeskDb::open(
+        &h.root.join("data").join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
+    let routines_before = h_db.list_all_bot_routines().expect("list routines").len();
+    let mut legacy_invalid = recipe.clone();
+    legacy_invalid["routines"][0]["timezone"] = json!("Mars/Olympus");
+    let legacy_rel = "research_watch.recipe.json";
+    let legacy_content = legacy_invalid.to_string();
+    let mut legacy_buf = Vec::new();
+    legacy_buf.extend_from_slice(legacy_rel.as_bytes());
+    legacy_buf.push(0);
+    legacy_buf.extend_from_slice(&(legacy_content.len() as u64).to_be_bytes());
+    legacy_buf.push(0);
+    legacy_buf.extend_from_slice(legacy_content.as_bytes());
+    legacy_buf.push(b'\n');
+    let legacy_bundle_sha = sha256_lower_hex(&legacy_buf);
+    let legacy_pack_sha = sha256_lower_hex(format!("pack:{legacy_bundle_sha}").as_bytes());
+    let legacy_prev_sha = sha256_lower_hex(
+        format!("{legacy_bundle_sha}:{legacy_pack_sha}:native_recipe_v2:research-watch-bot")
+            .as_bytes(),
+    );
+    let legacy_pack = json!({
+        "packId": "pack-research-watch-bot",
+        "packVersion": 1,
+        "title": research_watch["title"],
+        "summary": research_watch["summary"],
+        "instructionsMd": research_watch["instructionsMd"],
+        "skills": [],
+        "routines": legacy_invalid["routines"],
+        "autonomyLevel": 0,
+        "providerBinding": Value::Null,
+        "enabledCapabilities": [],
+    });
+    let legacy_intent = h_db
+        .upsert_p45_install_intent(&af_desk_db::bot_templates::UpsertInstallIntentInput {
+            format: "native_recipe_v2".to_string(),
+            bundle_sha256: legacy_bundle_sha,
+            preview_sha256: legacy_prev_sha.clone(),
+            pack_sha256: Some(legacy_pack_sha),
+            pack_json: Some(legacy_pack.to_string()),
+            loss_report_json: "{}".to_string(),
+            findings_json: "[]".to_string(),
+            has_blockers: false,
+        })
+        .expect("seed legacy intent");
+    let legacy_epoch = h_db.current_policy_epoch().expect("policy epoch");
+    let (st, legacy_appr) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/install-approvals",
+        Some(json!({
+            "intentId": legacy_intent.intent_id,
+            "payloadSha256": legacy_prev_sha,
+            "policyEpoch": legacy_epoch,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{legacy_appr}");
+    let legacy_appr_id = legacy_appr["approval"]["approvalId"]
+        .as_str()
+        .expect("legacy approvalId");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        &format!("/api/bots/packs/install-approvals/{legacy_appr_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let legacy_commit = json!({
+        "intentId": legacy_intent.intent_id,
+        "previewSha256": legacy_prev_sha,
+        "approvalId": legacy_appr_id,
+        "policyEpoch": legacy_epoch,
+        "files": [{ "relPath": legacy_rel, "contentUtf8": legacy_content }],
+    });
+    for _ in 0..2 {
+        let (st, rejected) = req_json(
+            p,
+            "POST",
+            "/api/bots/packs/commit",
+            Some(legacy_commit.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "invalid_timezone", "{rejected}");
+    }
+    let (st, bots_after_reject) = req_json(p, "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bots_after_reject["bots"].as_array().map(Vec::len),
+        Some(count_before)
+    );
+    assert_eq!(
+        h_db.list_all_bot_routines().expect("list routines").len(),
+        routines_before
+    );
+    drop(h_db);
 
     let (st, prev) = req_json(
         p,

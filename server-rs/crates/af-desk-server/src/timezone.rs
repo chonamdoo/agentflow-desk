@@ -5,6 +5,58 @@ use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 pub const INVALID_TIMEZONE_MESSAGE: &str =
     "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.";
 
+pub fn parse_timezone_rule_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<&'static str>, (&'static str, String)> {
+    match obj.get("timezoneRule") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => {
+            af_desk_db::workflow_routine_webhook::parse_timezone_rule(raw)
+                .map(Some)
+                .ok_or_else(|| {
+                    (
+                        "invalid_timezone_rule",
+                        "timezoneRule must be 'legacy' or 'local'".to_string(),
+                    )
+                })
+        }
+        Some(_) => Err((
+            "invalid_timezone_rule",
+            "timezoneRule must be 'legacy' or 'local'".to_string(),
+        )),
+    }
+}
+
+pub fn validate_local_timezone_value(
+    tz_val: Option<&serde_json::Value>,
+) -> Result<(), (&'static str, String)> {
+    match tz_val {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(s)) => {
+            let tz_raw = s.trim();
+            if !tz_raw.is_empty() && CronTimezone::resolve_local(Some(tz_raw)).is_none() {
+                Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+        Some(_) => Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string())),
+    }
+}
+
+pub fn validate_routine_timezone_input(routine: &serde_json::Value) -> Result<(), DbError> {
+    let Some(obj) = routine.as_object() else {
+        return Ok(());
+    };
+    let invalid = |(code, message)| DbError::InvalidInput { code, message };
+    if parse_timezone_rule_field(obj).map_err(invalid)?
+        != Some(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY)
+    {
+        validate_local_timezone_value(obj.get("timezone")).map_err(invalid)?;
+    }
+    Ok(())
+}
+
 pub fn validate_local_cron_trigger_timezone(
     trigger: &serde_json::Value,
     existing_trigger: Option<&serde_json::Value>,
@@ -24,46 +76,19 @@ pub fn validate_local_cron_trigger_timezone(
         .and_then(|t| t.get("type"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
-    let effective_rule = match obj.get("timezoneRule") {
-        None | Some(serde_json::Value::Null) => {
-            if default_local || (existing_trigger.is_some() && !existing_is_cron) {
-                af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
-            } else {
-                existing_trigger
-                    .and_then(|t| t.get("timezoneRule"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
-                    .unwrap_or(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY)
-            }
+    let effective_rule = match parse_timezone_rule_field(obj)? {
+        Some(rule) => rule,
+        None if default_local || (existing_trigger.is_some() && !existing_is_cron) => {
+            af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
         }
-        Some(serde_json::Value::String(raw)) => {
-            af_desk_db::workflow_routine_webhook::parse_timezone_rule(raw).ok_or_else(|| {
-                (
-                    "invalid_timezone_rule",
-                    "timezoneRule must be 'legacy' or 'local'".to_string(),
-                )
-            })?
-        }
-        Some(_) => {
-            return Err((
-                "invalid_timezone_rule",
-                "timezoneRule must be 'legacy' or 'local'".to_string(),
-            ));
-        }
+        None => existing_trigger
+            .and_then(|t| t.get("timezoneRule"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+            .unwrap_or(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY),
     };
     if effective_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL {
-        match obj.get("timezone") {
-            None | Some(serde_json::Value::Null) => {}
-            Some(serde_json::Value::String(s)) => {
-                let tz_raw = s.trim();
-                if !tz_raw.is_empty() && CronTimezone::resolve_local(Some(tz_raw)).is_none() {
-                    return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
-                }
-            }
-            Some(_) => {
-                return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
-            }
-        }
+        validate_local_timezone_value(obj.get("timezone"))?;
     }
     Ok(())
 }

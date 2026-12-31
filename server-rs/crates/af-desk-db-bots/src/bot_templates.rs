@@ -609,6 +609,14 @@ impl BotsDb<'_> {
         &self,
         input: &CommitPackInstallInput,
     ) -> Result<(Value, Option<String>), DbError> {
+        self.commit_owner_install_pack_checked(input, |_| Ok(()))
+    }
+
+    pub fn commit_owner_install_pack_checked(
+        &self,
+        input: &CommitPackInstallInput,
+        validate_routine: impl Fn(&Value) -> Result<(), DbError>,
+    ) -> Result<(Value, Option<String>), DbError> {
         let tid = input.intent_id.trim();
         let aid = input.approval_id.trim();
         let prev_sha = input.preview_sha256.trim().to_ascii_lowercase();
@@ -903,6 +911,7 @@ impl BotsDb<'_> {
                         {
                             continue;
                         }
+                        validate_routine(routine)?;
                         let mut sanitized = obj.clone();
                         sanitized.retain(|k, _| !k.starts_with("precheck"));
                         sanitized.insert("paused".to_string(), json!(true));

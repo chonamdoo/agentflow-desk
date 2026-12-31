@@ -244,10 +244,24 @@ test("settings schedules real-server create paused, preserve existing fields on 
     await page.getByTestId("settings-schedules-create-btn").click();
     await page.getByTestId("settings-schedule-bot-select").selectOption("sched-beta");
     await page.getByTestId("routine-title-input").fill("새 일시정지 일정");
+    const preview = page.waitForResponse((response) =>
+      response.url().endsWith("/api/schedules/preview") &&
+      response.request().method() === "POST" &&
+      response.request().postDataJSON()?.timeOfDay === "09:30" &&
+      response.request().postDataJSON()?.timezone === "Asia/Seoul",
+    );
     await page.getByTestId("routine-time-input").fill("09:30");
     await page.getByTestId("routine-timezone-select").selectOption("Asia/Seoul");
     await page.getByTestId("routine-prompt-input").fill("실서버 점검 요약");
-    await expect(page.getByTestId("routine-next-runs-preview")).toContainText("다음 3회");
+    const response = await preview;
+    expect(response.ok()).toBe(true);
+    expect(response.request().postDataJSON()).toEqual({
+      timezoneRule: "local", timezone: "Asia/Seoul", scheduleMode: "daily", timeOfDay: "09:30",
+    });
+    const { nextRunsMs } = (await response.json()) as { nextRunsMs: number[] };
+    expect(nextRunsMs).toHaveLength(3);
+    expect(nextRunsMs.map((t) => t % 86_400_000)).toEqual([1_800_000, 1_800_000, 1_800_000]);
+    await expect(page.getByTestId("routine-next-runs-preview")).toContainText(/09:30.*09:30.*09:30/);
     await page.getByTestId("routine-save-btn").click();
 
     await expect(page.getByTestId("settings-schedules-list")).toContainText("새 일시정지 일정");
@@ -262,7 +276,7 @@ test("settings schedules real-server create paused, preserve existing fields on 
     ).routines;
     const created = betaRoutines.find((r) => r.title === "새 일시정지 일정");
     expect(created).toBeTruthy();
-    expect(created?.paused).toBe(true);
+    expect(created).toMatchObject({ paused: true, timezoneRule: "local", timezone: "Asia/Seoul" });
     expect(created?.promptMd).toBe("실서버 점검 요약");
 
     const createdId = created?.routineId ?? "";
@@ -452,6 +466,12 @@ test("settings schedules locks all write actions for mobile:readonly paired devi
     expect(exRes.ok(), await exRes.text()).toBe(true);
     const device = (await exRes.json()) as { sessionToken: string; boundHost: string };
 
+    const preview = await request.post(`http://${device.boundHost}/api/schedules/preview`, {
+      headers: { authorization: `Bearer ${device.sessionToken}` },
+      data: { timezoneRule: "local", timezone: "Asia/Seoul", scheduleMode: "daily", timeOfDay: "09:00" },
+    });
+    expect(preview.status()).toBe(403);
+    expect(await preview.json()).not.toHaveProperty("nextRunsMs");
     const traffic = await proxyPageTraffic(`http://${device.boundHost}`);
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
