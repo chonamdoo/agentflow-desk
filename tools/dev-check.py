@@ -213,22 +213,26 @@ def rust_target_scope(task, env=None, args=()):
     return target, "rust-target"
 
 
-def check_target_owner(task, scope):
+def check_target_owner(task, scope, *, claim=True):
     target = Path(scope[0])
     workspace = (ROOT / (TASKS[task][1] or "")).resolve()
-    marker = target / ".af-dev-check-workspace"
-    owner = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    marker = target / ".af-dev-check-worktree"
+    owner = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()
     if marker.is_symlink():
         raise ValueError(f"unsafe workspace marker: {marker}")
     if marker.exists():
         if not marker.is_file() or marker.stat().st_size != len(owner) or marker.read_bytes() != owner.encode():
-            raise ValueError(f"Cargo target belongs to another workspace: {target}; use a separate target directory")
+            raise ValueError(f"Cargo target belongs to another workspace or has an invalid marker: {marker}; choose an empty --target-dir")
         return
     if target != workspace / "target" and target.exists() and any(target.iterdir()):
         raise ValueError(f"unverified Cargo target: {target}; use the workspace target or an empty directory")
+    if not claim:
+        return
     target.mkdir(parents=True, exist_ok=True)
-    with marker.open("x", encoding="ascii") as stamp:
-        stamp.write(owner)
+    with tempfile.NamedTemporaryFile(dir=target) as stamp:
+        stamp.write(owner.encode("ascii"))
+        stamp.flush()
+        os.link(stamp.name, marker)
 
 
 def scope_lock_path(folder, lane, scope):
@@ -626,8 +630,9 @@ def linked_worktrees():
             if not any(field.split(b" ")[0] == b"locked" for field in fields)]
 
 
-def cache_lock_name(profile):
-    return ".cargo-build-lock" if profile.parent.name == ".af-dev-check" else ".cargo-lock"
+def cache_locks(profile):
+    return tuple(name for name in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+                 if (profile / name).is_file() and not (profile / name).is_symlink())
 
 
 def cache_profiles(root):
@@ -635,11 +640,12 @@ def cache_profiles(root):
     folders = [root / name / subdir / profile for name in RUST_TARGETS
                for subdir in ("", ".af-dev-check") for profile in ("debug", "release", "dist")]
     return [folder for folder in folders
-            if os.path.realpath(folder) == str(folder) and (folder / cache_lock_name(folder)).is_file()]
+            if os.path.realpath(folder) == str(folder) and cache_locks(folder)]
 
 
 def caches(profile):
-    return [profile / name for name in CACHE_FOLDERS if (profile / name).is_dir()]
+    names = (*CACHE_FOLDERS, "build") if profile.parent.name == ".af-dev-check" else CACHE_FOLDERS
+    return [profile / name for name in names if (profile / name).is_dir() and not (profile / name).is_symlink()]
 
 
 def last_use(profile):
@@ -667,14 +673,19 @@ def clean_profile(root, profile, idle):
     with ExitStack() as stack:
         folder = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
-        handle = stack.enter_context(lock_file(cache_lock_name(profile), create=False, folder=folder))
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        locks = cache_locks(profile)
+        if not locks:
             return False
+        for name in locks:
+            handle = stack.enter_context(lock_file(name, create=False, folder=folder))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
         if root not in linked_worktrees() or time.time() - last_use(profile) <= idle or in_use(root):
             return False
-        if profile not in cache_profiles(root) or not os.path.samestat(os.fstat(folder), profile.stat()):
+        if (profile not in cache_profiles(root) or cache_locks(profile) != locks
+                or not os.path.samestat(os.fstat(folder), profile.stat())):
             return False
         for cache in caches(profile):
             shutil.rmtree(cache.name, dir_fd=folder)
@@ -1799,7 +1810,7 @@ def fingerprint(task, args, tools=None, require_passed=False):
     material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
     if task in ("server", "gpui"):
-        material.append([os.path.realpath(ROOT), rust_target_scope(task, args=args)[0], "rust-isolated-build-v2"])
+        material.append([os.path.realpath(ROOT), rust_target_scope(task, args=args)[0], "rust-isolated-build-v3"])
     if observe is not None:
         material.append(observe)
     if require_passed:
@@ -2509,6 +2520,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 if record and force:
                     clear(record)
                 elif record and passed(record):
+                    if task in NIGHTLY_TASKS:
+                        check_target_owner(task, rust_target_scope(task, env, args), claim=False)
                     waited = round(time.monotonic() - start, 3)
                     if spent is not None:
                         spent.append(waited)
