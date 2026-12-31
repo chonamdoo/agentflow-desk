@@ -695,6 +695,8 @@ impl LiveSurfacePanel {
                 if let Ok(result) = outcome {
                     match result {
                         Ok(list) => {
+                            let prev_can_control = panel.state.can_control;
+                            let prev_blocked = panel.state.is_blocked_display();
                             let active_changed = panel.state.apply_surface_list_preserving(
                                 &session_id,
                                 req_conn_gen,
@@ -711,12 +713,20 @@ impl LiveSurfacePanel {
                                 if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                     panel.ensure_stream_connected(cx);
                                 }
-                            } else if panel.state.mode != LiveSurfacePanelMode::Hidden
-                                && panel.stream.is_none()
-                                && panel.stream_task.is_none()
-                                && panel.reconnect_task.is_none()
-                            {
-                                panel.ensure_stream_connected(cx);
+                            } else {
+                                if !prev_blocked && panel.state.is_blocked_display() {
+                                    panel.clear_frame(cx);
+                                    panel.clear_device_input_and_confirm(cx);
+                                } else if prev_can_control && !panel.state.can_control {
+                                    panel.clear_device_input_and_confirm(cx);
+                                }
+                                if panel.state.mode != LiveSurfacePanelMode::Hidden
+                                    && panel.stream.is_none()
+                                    && panel.stream_task.is_none()
+                                    && panel.reconnect_task.is_none()
+                                {
+                                    panel.ensure_stream_connected(cx);
+                                }
                             }
                         }
                         Err(err) => {

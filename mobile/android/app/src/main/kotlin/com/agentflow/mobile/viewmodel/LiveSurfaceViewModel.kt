@@ -463,7 +463,7 @@ class LiveSurfaceViewModel internal constructor(
 
     private fun applySurfaces(list: List<LiveSurfaceSummary>) {
         _state.update { current ->
-            val merged = if (current.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED) {
+            val mergedBase = if (current.connectionStatus == LiveSurfaceConnectionStatus.CONNECTED) {
                 list.map { incoming ->
                     val existing = current.surfaces.firstOrNull {
                         it.surfaceId == incoming.surfaceId && it.surfaceId == current.activeSurfaceId
@@ -485,6 +485,15 @@ class LiveSurfaceViewModel internal constructor(
                 }
             } else {
                 list
+            }
+            val inFlightRemovalId = current.activeSurfaceId?.takeIf {
+                it == shuttingDownSurfaceId || it == stoppingSurfaceId
+            }
+            val merged = if (inFlightRemovalId != null && mergedBase.none { it.surfaceId == inFlightRemovalId }) {
+                val preserved = current.surfaces.firstOrNull { it.surfaceId == inFlightRemovalId }
+                if (preserved != null) mergedBase + preserved else mergedBase
+            } else {
+                mergedBase
             }
             val nextActiveId = current.activeSurfaceId?.takeIf { id ->
                 merged.any { it.surfaceId == id }
@@ -1138,7 +1147,18 @@ class LiveSurfaceViewModel internal constructor(
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
                             val redacted = reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
                             val locked = reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
-                            if (redacted || state == LiveSurfaceState.PAUSED) clearFrame()
+                            val isTerminalState = state == LiveSurfaceState.ERROR || state == LiveSurfaceState.ENDED
+                            val clearTransientInput = redacted || locked || isTerminalState
+                            if (redacted || locked || state == LiveSurfaceState.PAUSED ||
+                                isTerminalState || state == LiveSurfaceState.RECONNECTING
+                            ) {
+                                clearFrame()
+                            }
+                            if (clearTransientInput) {
+                                pendingControlClaim = false
+                                pendingControlAction = null
+                                pendingTextInput = null
+                            }
                             updateSurface(surfaceId) { current ->
                                 current.copy(
                                     state = state,
@@ -1153,6 +1173,9 @@ class LiveSurfaceViewModel internal constructor(
                                     lastFrameAt = lastFrameAt ?: it.lastFrameAt,
                                     sensitiveRedacted = redacted,
                                     deviceLocked = locked,
+                                    holdsLocalControlLease = if (isTerminalState) false else it.holdsLocalControlLease,
+                                    textInputOpen = if (clearTransientInput) false else it.textInputOpen,
+                                    textInputDraft = if (clearTransientInput) "" else it.textInputDraft,
                                     errorMessage = if (state == LiveSurfaceState.ERROR) {
                                         liveSurfaceStateErrorText(reasonCode, message)
                                     } else {
@@ -1319,19 +1342,23 @@ class LiveSurfaceViewModel internal constructor(
                             }
                             if (redacted || locked) {
                                 clearFrame()
+                                pendingControlClaim = false
+                                pendingControlAction = null
+                                pendingTextInput = null
                                 resumeOnLive = true
                             }
                             if (lostLease) {
                                 pendingControlClaim = false
                                 pendingControlAction = null
                             }
+                            val clearTransientInput = redacted || locked || lostLease
                             _state.update {
                                 it.copy(
                                     sensitiveRedacted = if (locked) false else it.sensitiveRedacted || redacted,
                                     deviceLocked = if (redacted) false else it.deviceLocked || locked,
                                     holdsLocalControlLease = if (lostLease) false else it.holdsLocalControlLease,
-                                    textInputOpen = if (lostLease) false else it.textInputOpen,
-                                    textInputDraft = if (lostLease) "" else it.textInputDraft,
+                                    textInputOpen = if (clearTransientInput) false else it.textInputOpen,
+                                    textInputDraft = if (clearTransientInput) "" else it.textInputDraft,
                                     errorMessage = when (normalizedCode) {
                                         LiveSurfaceConstants.ERROR_STALE_CONTROL_EPOCH,
                                         LiveSurfaceConstants.ERROR_CONTROL_NOT_HELD,

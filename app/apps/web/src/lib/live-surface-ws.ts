@@ -544,6 +544,7 @@ export class LiveSurfaceConnection {
           holdsLocalControlLease: false,
           actions: ev.actions,
           geometry: ev.geometry ?? this.snapshot.geometry,
+          ...(ev.state === "paused" ? {} : { reasonCode: null, message: null }),
         });
         break;
       case "state": {

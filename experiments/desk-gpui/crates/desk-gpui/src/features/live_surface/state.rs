@@ -123,7 +123,9 @@ pub fn is_supported_kind(kind: LiveSurfaceKind) -> bool {
 impl LiveSurfaceViewState {
     pub fn reset_for_session(&mut self, next_session_id: Option<String>, conn_gen: u64) {
         let capabilities = self.capabilities.clone();
+        let display_lang = self.display_lang;
         *self = Self {
+            display_lang,
             session_id: next_session_id,
             connection_generation: conn_gen,
             capabilities,

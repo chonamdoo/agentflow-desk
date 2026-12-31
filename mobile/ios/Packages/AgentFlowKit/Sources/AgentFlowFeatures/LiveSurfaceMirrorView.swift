@@ -423,6 +423,7 @@ public final class LiveSurfaceMirrorViewModel {
         client: any LiveSurfaceClientProtocol
     ) {
         guard contextGeneration == expectedGeneration else { return }
+        loadGeneration &+= 1
         if pendingPowerOffSurface?.surfaceId == surfaceId {
             pendingPowerOffSurface = nil
         }
@@ -736,8 +737,17 @@ public final class LiveSurfaceMirrorViewModel {
     private func applyRefreshedList(_ incoming: [LiveSurfaceSummary]) {
         let previousActiveId = activeSurfaceId
         let streaming = hasLiveFeed ? activeSurface : nil
-        surfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
-        let keepsActive = incoming.contains { $0.surfaceId == previousActiveId }
+        var nextSurfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
+        let inFlightRemovalId = (poweringOffSurfaceId == previousActiveId || stoppingSurfaceId == previousActiveId)
+            ? previousActiveId
+            : nil
+        if let inFlightRemovalId,
+           !nextSurfaces.contains(where: { $0.surfaceId == inFlightRemovalId }),
+           let existing = surfaces.first(where: { $0.surfaceId == inFlightRemovalId }) {
+            nextSurfaces.append(existing)
+        }
+        surfaces = nextSurfaces
+        let keepsActive = nextSurfaces.contains { $0.surfaceId == previousActiveId }
         if let pendingId = pendingPowerOffSurface?.surfaceId,
            !incoming.contains(where: { $0.surfaceId == pendingId && !$0.state.isTerminal }) {
             pendingPowerOffSurface = nil
@@ -1509,7 +1519,7 @@ public final class LiveSurfaceMirrorViewModel {
             if let inputId, inputId == pendingTextInputId {
                 pendingTextInputId = nil
             }
-            if code == LiveSurfaceContract.errorStaleControlEpoch {
+            if code == LiveSurfaceContract.errorStaleControlEpoch || code == LiveSurfaceContract.errorControlNotHeld {
                 clearLocalControlLease()
                 statusToast = "다른 곳에서 제어권이 바뀌었어요. 다시 넘겨받아 주세요."
             } else if code == LiveSurfaceContract.errorSensitiveScreen {
