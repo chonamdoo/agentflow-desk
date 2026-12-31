@@ -89,10 +89,13 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGr
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionAnsweredCard
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionClosedNotice
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionCheckFirstState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionOutcomeState
 import com.agentflow.mobile.core.designsystem.components.nara.formatQuestionSideChatPrompt
+import com.agentflow.mobile.core.model.NaraQuestionSource
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
@@ -311,6 +314,9 @@ fun ProjectSessionScreen(
     sideChatAvailable: Boolean = false,
     providerSupportsReadOnly: Boolean = false,
     onOpenSideChat: (String) -> Unit = {},
+    onSendQuestionFollowUp: ((rawDraft: String, formattedPrompt: String) -> Unit)? = null,
+    onCheckQuestionOutcome: ((requestId: String, messageId: String?) -> Unit)? = null,
+    onCheckExpressQuestionOutcome: ((messageId: String, source: NaraQuestionSource?, onSettled: () -> Unit) -> Unit)? = null,
     onCloseSideChat: () -> Unit = {},
     onEditSideChatDraft: (String) -> Unit = {},
     onSelectSideChat: (String) -> Unit = {},
@@ -410,13 +416,15 @@ fun ProjectSessionScreen(
         },
     )
     val hasDraft = state.inputText.isNotBlank() || state.attachments.isNotEmpty()
-    val pendingRespondQuestion = state.messages.lastOrNull { message ->
+    val pendingRespondEntry = state.messages.lastOrNull { message ->
         val userQuestion = message.userQuestion
         userQuestion != null &&
             userQuestion.isPending &&
             userQuestion.requestId !in parityState.answeredRequestIds &&
             userQuestion.requestId !in parityState.settledRequestIds
-    }?.userQuestion
+    }
+    val pendingRespondQuestion = pendingRespondEntry?.userQuestion
+    val pendingRespondMessageId = pendingRespondEntry?.messageId
     var composerWasOpen by remember(state.sessionId) { mutableStateOf(false) }
     val waitsForConnection = sessionSynced && session?.isArchived != true && (
         lockReason == ProjectSessionComposerLockReason.OFFLINE || lockReason == ProjectSessionComposerLockReason.SYNCING
@@ -467,7 +475,11 @@ fun ProjectSessionScreen(
     val pendingExpressPair = if (
         pendingRespondQuestion == null &&
         !state.isDeleted &&
-        (state.canSubmitChoice || pendingExpressSubmit != null) &&
+        (
+            state.canSubmitChoice ||
+                pendingExpressSubmit != null ||
+                (lastSentMsg != null && lastSentMsg.messageId in state.choiceOutcomeStates)
+            ) &&
         lastSentMsg != null
     ) {
         lastSentMsg.genuiBlocks.firstNotNullOfOrNull { block ->
@@ -1025,6 +1037,15 @@ fun ProjectSessionScreen(
                             message = messageItem,
                             onChoiceSubmit = if (canSendRole && index == state.lastSentMessageIndex && state.canSubmitChoice) onChoiceSelected else null,
                             hiddenChoiceBlockIds = hiddenBlockIds,
+                            choiceOutcomeState = if (index == state.lastSentMessageIndex) state.choiceOutcomeStates[messageItem.messageId] else null,
+                            choiceOutcomeNotice = if (index == state.lastSentMessageIndex) state.choiceOutcomeNotices[messageItem.messageId] else null,
+                            onCheckChoiceOutcome = if (index == state.lastSentMessageIndex && onCheckExpressQuestionOutcome != null) {
+                                {
+                                    onCheckExpressQuestionOutcome(messageItem.messageId, null) {}
+                                }
+                            } else {
+                                null
+                            },
                             sessionId = state.sessionId,
                             isSideChat = session?.isSideChat == true,
                             projectId = session?.projectId,
@@ -1375,6 +1396,44 @@ fun ProjectSessionScreen(
                     ?.takeIf { it.first == dockSource.expressKey }
                     ?.second
             }
+            val dockOutcomeState = when (dockSource.via) {
+                NaraQuestionVia.RESPOND -> dockSource.requestId?.let { parityState.questionOutcomeStates[it] }
+                NaraQuestionVia.MESSAGES -> lastSentMsg?.messageId?.let { state.choiceOutcomeStates[it] }
+            }
+            val dockOutcomeNotice = when (dockSource.via) {
+                NaraQuestionVia.RESPOND -> dockSource.requestId?.let { parityState.questionOutcomeNotices[it] }
+                NaraQuestionVia.MESSAGES -> lastSentMsg?.messageId?.let { state.choiceOutcomeNotices[it] }
+            }
+            val dockOnCheckOutcome: (() -> Unit)? = when (dockSource.via) {
+                NaraQuestionVia.RESPOND -> {
+                    val reqId = dockSource.requestId
+                    if (reqId != null && onCheckQuestionOutcome != null) {
+                        { onCheckQuestionOutcome(reqId, pendingRespondMessageId) }
+                    } else {
+                        null
+                    }
+                }
+                NaraQuestionVia.MESSAGES -> {
+                    val msgId = lastSentMsg?.messageId
+                    if (msgId != null && onCheckExpressQuestionOutcome != null) {
+                        {
+                            onCheckExpressQuestionOutcome(msgId, dockSource) {
+                                val expressKey = dockSource.expressKey
+                                if (expressKey != null) {
+                                    expressSubmitError = null
+                                    if (onExpressQuestionSubmitted != null) {
+                                        onExpressQuestionSubmitted(expressKey)
+                                    } else {
+                                        localSubmittedExpressKeys = localSubmittedExpressKeys + expressKey
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            }
             val dockIsSending = when (dockSource.via) {
                 NaraQuestionVia.RESPOND -> dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
                 NaraQuestionVia.MESSAGES -> state.isSending && pendingExpressSubmit?.first == dockSource.expressKey
@@ -1433,6 +1492,9 @@ fun ProjectSessionScreen(
                 isSending = dockIsSending,
                 disabledReason = dockDisabledReason,
                 errorMessage = dockErrorMessage,
+                outcomeState = dockOutcomeState,
+                outcomeNoticeMessage = dockOutcomeNotice,
+                onCheckOutcome = dockOnCheckOutcome,
                 onStop = if (dockSource.via == NaraQuestionVia.RESPOND && canInterrupt) openInterruptAlert else null,
                 applyNavigationBarsPadding = !showsDualComposer,
             )
@@ -1523,12 +1585,13 @@ fun ProjectSessionScreen(
             val showRecallBanner = state.recall.attachedQuotes.isNotEmpty() ||
                 state.recall.sendBlockReason != null ||
                 state.recall.isVerifyingForSend
+            val activeFollowUpNotice = questionFollowUpNotice ?: state.sideChat.followUpErrorMessage
             val starterNoticeBanner: (@Composable () -> Unit)? = when {
-                questionFollowUpNotice != null -> {
+                activeFollowUpNotice != null -> {
                     {
                         NoticeBox(
                             title = "추가 질문을 보내지 못했어요",
-                            body = questionFollowUpNotice.orEmpty(),
+                            body = activeFollowUpNotice,
                             tone = NoticeTone.WARN,
                             modifier = Modifier.testTag("question-followup-blocked-notice"),
                         )
@@ -1613,7 +1676,10 @@ fun ProjectSessionScreen(
                 } else {
                     "이어서 시키기"
                 },
-                canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
+                canSend = lockReason == null &&
+                    !composerBusy &&
+                    !(canShowQuestionDock && state.sideChat.isSending) &&
+                    (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = { next ->
                     if (questionFollowUpNotice != null) questionFollowUpNotice = null
@@ -1621,10 +1687,13 @@ fun ProjectSessionScreen(
                 },
                 onSend = {
                     if (canShowQuestionDock && activeDockState != null) {
-                        val trimmedFollowUp = state.inputText.trim()
+                        if (state.sideChat.isSending) return@UnifiedChatComposer
+                        val rawFollowUp = state.inputText
+                        val trimmedFollowUp = rawFollowUp.trim()
                         val blockReason = when {
                             trimmedFollowUp.isEmpty() -> "추가 질문을 입력해 주세요."
                             state.attachments.isNotEmpty() -> "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
+                            state.recall.attachedQuotes.isNotEmpty() -> "추가 질문에는 인용을 붙일 수 없어요. 인용을 빼고 다시 보내 주세요."
                             effectiveOffline -> "오프라인이라 추가 질문을 보낼 수 없어요. 연결되면 다시 보내 주세요."
                             session?.isSideChat == true -> "이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요."
                             lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 추가 질문을 보낼 수 없어요."
@@ -1637,7 +1706,12 @@ fun ProjectSessionScreen(
                             questionFollowUpNotice = blockReason
                         } else {
                             questionFollowUpNotice = null
-                            onOpenSideChat(formatQuestionSideChatPrompt(activeDockState, trimmedFollowUp))
+                            val formattedPrompt = formatQuestionSideChatPrompt(activeDockState, trimmedFollowUp)
+                            if (onSendQuestionFollowUp != null) {
+                                onSendQuestionFollowUp(rawFollowUp, formattedPrompt)
+                            } else {
+                                onOpenSideChat(formattedPrompt)
+                            }
                         }
                     } else {
                         onSendMessage()
@@ -1987,6 +2061,9 @@ internal fun SessionMessageRow(
     message: ProjectSessionMessage,
     onChoiceSubmit: ((String) -> Unit)?,
     hiddenChoiceBlockIds: Set<String> = emptySet(),
+    choiceOutcomeState: NaraQuestionOutcomeState? = null,
+    choiceOutcomeNotice: String? = null,
+    onCheckChoiceOutcome: (() -> Unit)? = null,
     sessionId: String = "",
     isSideChat: Boolean = false,
     projectId: String? = null,
@@ -2295,6 +2372,18 @@ internal fun SessionMessageRow(
                             color = tokens.fg,
                         )
                     }
+                    val hasVisibleChoiceBlock = otherBlocks.any { block ->
+                        val allowed = block as? GenUiGateResult.Allowed ?: return@any false
+                        allowed.id !in hiddenChoiceBlockIds &&
+                            allowed.blockId !in hiddenChoiceBlockIds &&
+                            allowed.isOpen &&
+                            (
+                                allowed.payload.composed?.buttons?.isNotEmpty() == true ||
+                                    allowed.kind == GenUiAllowedKind.FORM ||
+                                    allowed.kind == GenUiAllowedKind.SELECT_LIST ||
+                                    allowed.kind == GenUiAllowedKind.TOGGLE_GROUP
+                                )
+                    }
                     otherBlocks.forEach { block ->
                         val allowed = block as? GenUiGateResult.Allowed
                         val isHidden = allowed != null && (
@@ -2303,6 +2392,40 @@ internal fun SessionMessageRow(
                             )
                         if (!isHidden) {
                             SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
+                        }
+                    }
+                    if (hasVisibleChoiceBlock) {
+                        if (choiceOutcomeState != null) {
+                            val isChecking = choiceOutcomeState.state == NaraQuestionCheckFirstState.CHECKING
+                            val isError = choiceOutcomeState.state == NaraQuestionCheckFirstState.ERROR
+                            val body = when (choiceOutcomeState.state) {
+                                NaraQuestionCheckFirstState.CHECKING -> NaraQuestionDockCopy.CHECKING_NOTICE
+                                NaraQuestionCheckFirstState.ERROR ->
+                                    choiceOutcomeState.message?.takeIf { it.isNotBlank() } ?: NaraQuestionDockCopy.CHECK_FAILED_NOTICE
+                                NaraQuestionCheckFirstState.IDLE ->
+                                    choiceOutcomeState.message?.takeIf { it.isNotBlank() } ?: NaraQuestionDockCopy.UNKNOWN_OUTCOME_NOTICE
+                            }
+                            NoticeBox(
+                                title = if (isChecking) NaraQuestionDockCopy.CHECKING_ACTION else "전송 결과 확인 필요",
+                                body = body,
+                                tone = if (isError) NoticeTone.DANGER else NoticeTone.WARN,
+                                modifier = Modifier.testTag("session-choice-outcome-notice-${message.messageId}"),
+                            )
+                            PrimaryActionButton(
+                                label = if (isChecking) NaraQuestionDockCopy.CHECKING_ACTION else NaraQuestionDockCopy.CHECK_FIRST_ACTION,
+                                onClick = { onCheckChoiceOutcome?.invoke() },
+                                enabled = onCheckChoiceOutcome != null && !isChecking,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("session-choice-check-first-${message.messageId}"),
+                            )
+                        } else if (!choiceOutcomeNotice.isNullOrBlank()) {
+                            NoticeBox(
+                                title = "확인 결과",
+                                body = choiceOutcomeNotice,
+                                tone = NoticeTone.INFO,
+                                modifier = Modifier.testTag("session-choice-outcome-notice-${message.messageId}"),
+                            )
                         }
                     }
                     if (htmlArtifacts.isNotEmpty()) {
