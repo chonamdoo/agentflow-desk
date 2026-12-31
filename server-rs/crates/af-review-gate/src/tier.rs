@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use af_arch_lint::glob::{glob_matches, normalize_posix_path};
+use af_diff_text::glob::{glob_matches, normalize_posix_path};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
@@ -9,7 +9,7 @@ use crate::manifest::{
 };
 use crate::policy::GatePolicy;
 
-const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 50] = [
+const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 51] = [
     "REVIEW.md",
     "AGENTS.md",
     "CLAUDE.md",
@@ -20,6 +20,7 @@ const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 50] = [
     "**/.gitattributes",
     "server-rs/crates/af-adr-lint/**",
     "server-rs/crates/af-arch-lint/**",
+    "server-rs/crates/af-diff-text/**",
     "server-rs/crates/af-review-gate/**",
     "tools/check-skills-ci.sh",
     "tools/test-skills-ci-smoke.sh",

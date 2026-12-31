@@ -25,6 +25,7 @@ mod provider_names;
 mod server_test_time;
 mod unrun_tests;
 
+pub use crate::secret_names::is_forbidden_secret_filename;
 pub(crate) use doc_refs::check_doc_refs_repo_with_tracked;
 pub use doc_refs::{
     DOC_REFS_LIST, DOC_REFS_RULE, DOC_REFS_RULE_SOURCE, DocRefFinding, DocReference,
@@ -217,81 +218,6 @@ fn check_secret_hygiene(file_diff: &FileDiff, violations: &mut Vec<Violation>) {
             message: format!("secret, certificate, or signing file is forbidden: {name}"),
         });
     }
-}
-
-pub fn is_forbidden_secret_filename(name: &str) -> bool {
-    let mut lower = name.to_ascii_lowercase();
-    loop {
-        if let Some(stripped) = lower.strip_suffix('~') {
-            lower = stripped.to_string();
-            continue;
-        }
-        let mut stripped_any = false;
-        for suffix in [".bak", ".old", ".orig", ".tmp", ".backup", ".swp"] {
-            if let Some(stripped) = lower.strip_suffix(suffix) {
-                lower = stripped.to_string();
-                stripped_any = true;
-                break;
-            }
-        }
-        if !stripped_any {
-            break;
-        }
-    }
-
-    for ext in [
-        ".pem",
-        ".p12",
-        ".pfx",
-        ".p8",
-        ".key",
-        ".keystore",
-        ".jks",
-        ".ppk",
-        ".crt",
-        ".cer",
-        ".der",
-        ".mobileprovision",
-        ".provisionprofile",
-    ] {
-        if lower.ends_with(ext) {
-            return true;
-        }
-    }
-
-    if matches!(
-        lower.as_str(),
-        "key.properties"
-            | "keystore.properties"
-            | ".env"
-            | ".envrc"
-            | ".git-credentials"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-            | "google-services.json"
-            | "googleservice-info.plist"
-    ) {
-        return true;
-    }
-
-    if lower.starts_with(".env.") {
-        let allowed_template = [".example", ".sample", ".template", ".dist"]
-            .iter()
-            .any(|ok| lower.ends_with(ok));
-        if !allowed_template {
-            return true;
-        }
-    }
-
-    lower.ends_with(".json")
-        && (lower.starts_with("client_secret_")
-            || lower.contains("auth")
-            || lower.contains("credentials"))
 }
 
 fn check_legacy_ts_freeze(

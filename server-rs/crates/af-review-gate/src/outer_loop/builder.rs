@@ -1,5 +1,5 @@
 use super::{Result, current, full, git, now, save};
-use af_adr_lint::diff::parse_unified_diff;
+use af_diff_text::diff::parse_unified_diff;
 use af_review_gate::eval::{
     EVAL_CASE_SCHEMA, EscapedLayer, EvalCase, EvalCaseKind, EvalCassette, EvalGuards, ExpectedSpot,
     compute_cases_seal, score_corpus, validate_iso_date,

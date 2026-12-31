@@ -15,12 +15,12 @@ path = "src/bin/desk-gpui.rs"
 unsafe_code = "forbid"
 
 [features]
-test-support = []
+test-support = ["desk-test-support-guard/enabled"]
 gallery = []
 gallery-observe = ["gallery"]
 
 [dev-dependencies]
-desk-gpui = { path = ".", features = ["test-support"] }
+desk-test-support-guard = { path = "../desk-test-support-guard" }
 
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 import warnings
 from unittest.mock import patch
@@ -71,8 +72,13 @@ class BuildChecks(unittest.TestCase):
                 patch.object(API["os"], "cpu_count", return_value=18), contextlib.redirect_stderr(io.StringIO()):
             with patch.dict(os.environ):
                 os.environ.pop("CARGO_BUILD_JOBS", None)
-                self.assertEqual(RUN("trial", ["4"], 0, True, self.folder), 0)
+                self.assertEqual(RUN("trial", ["12"], 0, True, self.folder), 0)
                 self.assertEqual(RUN("trial", ["6"], 0, False, self.folder), 0)
+                for others, expected in ((1, "9"), (2, "6"), (3, "4")):
+                    with self.subTest(others=others), contextlib.ExitStack() as held:
+                        for _ in range(others):
+                            API["claim_job_slot"](held, self.folder)
+                        self.assertEqual(RUN("trial", [expected], 0, True, self.folder), 0)
             with patch.dict(os.environ, CARGO_BUILD_JOBS="3"):
                 self.assertEqual(RUN("trial", ["3"], 0, True, self.folder), 0)
 
@@ -344,7 +350,7 @@ for fd in os.listdir("/dev/fd"):
         state_dir = self.folder / "state"
         tasks = {"server": ("rust", None, [sys.executable, "-c"])}
         with patch.dict(API, TASKS=tasks, record_metric=RECORD_METRIC, READS={},
-                        server_test_features=lambda task, args: []), \
+                        server_test_features=lambda task, args: [], unoptimized_lint_args=lambda task, args: []), \
                 patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(state_dir)), \
                 contextlib.redirect_stderr(output):
             with patch.dict(API, pressure=lambda: 1):
@@ -1603,6 +1609,47 @@ class SameContentRuns(unittest.TestCase):
         self.assertEqual(self.runs(), 7)
 
 
+class RustEditLoopSettings(unittest.TestCase):
+    REPO = Path(__file__).resolve().parents[1]
+
+    def manifest(self, path):
+        return tomllib.loads((self.REPO / path).read_text())
+
+    def test_desk_gpui_is_compiled_once_for_tests(self):
+        crate = self.manifest("experiments/desk-gpui/crates/desk-gpui/Cargo.toml")
+        self.assertNotIn("desk-gpui", crate["dev-dependencies"])
+        self.assertIn("desk-test-support-guard", crate["dev-dependencies"])
+        self.assertIn("desk-test-support-guard/enabled", crate["features"]["test-support"])
+
+    def test_edited_crates_build_incrementally(self):
+        for path, names in (
+            ("server-rs/Cargo.toml", (
+                "af-protocol", "af-desk-db", "af-desk-db-core", "af-desk-db-base", "af-desk-db-sessions",
+                "af-desk-db-bots", "af-desk-db-usage", "af-desk-db-access", "af-desk-db-delivery", "af-desk-core",
+                "af-desk-providers", "af-desk-sessions", "af-desk-factory", "af-desk-bots", "af-desk-routes",
+                "af-desk-server",
+            )),
+            ("experiments/desk-gpui/Cargo.toml", ("af-protocol", "desk-protocol", "desk-ui-kit", "desk-gpui")),
+        ):
+            packages = self.manifest(path)["profile"]["dev"]["package"]
+            for name in names:
+                with self.subTest(package=name):
+                    self.assertIs(packages[name]["incremental"], True)
+
+    def test_database_crates_do_not_wait_for_lint_crates(self):
+        gate = self.manifest("server-rs/crates/af-review-gate/Cargo.toml")["dependencies"]
+        self.assertIn("af-diff-text", gate)
+        self.assertFalse({"af-adr-lint", "af-arch-lint"} & set(gate))
+        self.assertNotIn("dependencies", self.manifest("server-rs/crates/af-diff-text/Cargo.toml"))
+
+    def test_changing_a_shared_file_checks_every_crate_that_compiles_it(self):
+        for path in ("af-adr-lint/src/diff.rs", "af-adr-lint/src/secret_names.rs", "af-arch-lint/src/glob.rs"):
+            with self.subTest(path=path), patch.dict(API, ROOT=self.REPO):
+                task, args = API["select_server_steps"]([f"server-rs/crates/{path}"])["steps"][0]
+                self.assertEqual(task, "server-check")
+                self.assertLessEqual({"af-diff-text", "af-review-gate", "af-factory-core", "af-desk-tools"}, set(args))
+
+
 class BuildFolders(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -1677,6 +1724,25 @@ class BuildFolders(unittest.TestCase):
         self.assertEqual([path.read_text() for path in others], ["mine"] * 5)
         self.assertEqual(sorted(path.name for path in (target / "debug").iterdir()),
                          [".cargo-lock", ".fingerprint", "af-desk-server", "build"])
+
+    def test_build_folder_of_the_split_cargo_layout_is_removed_and_counted(self):
+        root = self.worktree("split", 100)
+        debug = root / "server-rs/target/debug"
+        for name in ("deps", ".fingerprint"):
+            shutil.rmtree(debug / name)
+        (debug / ".cargo-build-lock").write_text("")
+        output = debug / "build/af-desk-server/0123456789abcdef/out/lib.rlib"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"x" * 2**20)
+        (debug / "af-desk-server").write_text("mine")
+        self.age(root, 11)
+        self.sweep()
+        self.assertTrue(output.exists())
+        self.assertGreaterEqual(self.last()["kept_bytes"], 2**20)
+        self.age(root, 100)
+        self.sweep()
+        self.assertFalse((debug / "build").exists())
+        self.assertEqual((debug / "af-desk-server").read_text(), "mine")
 
     def test_release_and_gallery_profiles_are_cleaned_on_their_own(self):
         root = self.worktree("mixed", 100, "server-rs/target/release")
@@ -1946,7 +2012,8 @@ class SccacheWrapper(unittest.TestCase):
             "keys = ('RUSTC_WRAPPER', 'CARGO_INCREMENTAL', 'CARGO_BUILD_INCREMENTAL', 'SCCACHE_ALLOW_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_INCREMENTAL', "
             "'CARGO_PROFILE_DEV_CODEGEN_UNITS', 'CARGO_PROFILE_TEST_CODEGEN_UNITS', "
-            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR'); "
+            "'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR', "
+            "'SCCACHE_BASEDIRS', 'SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS'); "
             "data = {k: os.environ[k] for k in keys if k in os.environ}; "
             "data['_argv'] = sys.argv[1:]; "
             "pathlib.Path(os.environ['AF_TEST_ENV_LOG']).write_text(json.dumps(data))"
@@ -2041,6 +2108,46 @@ class SccacheWrapper(unittest.TestCase):
             self.assertNotIn("CARGO_INCREMENTAL", env)
             self.assertNotIn("SCCACHE_ALLOW_INCREMENTAL", env)
             self.assertFalse(rec["sccache"])
+
+    def test_first_build_shares_external_crates_and_splits_only_workspace_crates(self):
+        source = Path(__file__).resolve().parent / "rustc-wrapper/sccache"
+        script = self.repo / API["RUSTC_WRAPPER_SCRIPT"]
+        script.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, script)
+        for name in ("sccache", "rustc"):
+            tool = self.bin_dir / name
+            tool.write_text(f'#!/bin/sh\nprintf "%s|" "{name}" "${{RUSTC_BOOTSTRAP:-stable}}" "$@"\n')
+            tool.chmod(0o755)
+        rustc = str(self.bin_dir / "rustc")
+        env = dict(os.environ, RUSTC_WRAPPER=str(self.sccache))
+        self.assertTrue(API["configure_rustc_threads"]("server", [], env))
+        inside, outside = os.path.realpath(self.repo) + "/server-rs/crates/a", "/registry/b"
+        for folder, out_dir, args, expected in (
+            (inside, "", ["--crate-name", "a b"], "rustc|1|--crate-name|a b|-Zthreads=8|"),
+            (inside, "", ["--crate-name", "___", "--print=cfg"], f"sccache|stable|{rustc}|--crate-name|___|--print=cfg|"),
+            (outside, "", ["--crate-name", "b"], f"sccache|stable|{rustc}|--crate-name|b|"),
+            (outside, "/o p", ["--crate-type", "proc-macro", "-C", "x"],
+             "rustc|stable|--crate-type|proc-macro|-C|x|--remap-path-prefix=/o p=/out|"),
+        ):
+            with self.subTest(folder=folder, args=args):
+                done = subprocess.run([env["RUSTC_WRAPPER"], rustc, *args], stdout=subprocess.PIPE, text=True,
+                                      env=dict(env, CARGO_MANIFEST_DIR=folder, OUT_DIR=out_dir))
+                self.assertEqual((done.returncode, done.stdout.strip()), (0, expected))
+        done = subprocess.run([str(script), rustc, "-vV"], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(done.stdout, "rustc|stable|-vV|")
+        data, _ = self.run_task("server-check", ["-p", "af-policy"])
+        self.assertEqual(data["RUSTC_WRAPPER"], str(script))
+        self.assertEqual(os.path.realpath(data["SCCACHE_BASEDIRS"]), os.path.realpath(self.repo / "server-rs/target"))
+        self.assertIn("CARGO_MANIFEST_DIR", data["SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"])
+        self.assertIn('profile.dev.package."af-adr-lint".opt-level=0', data["_argv"])
+        with patch.dict(os.environ, {"AF_RUSTC_THREADS_OFF": "1"}):
+            data, _ = self.run_task("server-check", ["-p", "af-policy"])
+            self.assertEqual((data["RUSTC_WRAPPER"], data["_argv"]), (str(self.sccache), ["-p", "af-policy"]))
+            self.assertNotIn("SCCACHE_BASEDIRS", data)
+        for release in (["--release"], ["--profile", "dist"]):
+            data, _ = self.run_task("server", release)
+            self.assertEqual(data["RUSTC_WRAPPER"], str(self.sccache))
+            self.assertNotIn("SCCACHE_BASEDIRS", data)
 
     def test_leaf_incremental_injects_quoted_config_for_explicit_packages(self):
         with patch.dict(os.environ, {"AF_LEAF_INCREMENTAL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_INCREMENTAL": "1"}):
@@ -2496,6 +2603,7 @@ class GpuiObserveGate(unittest.TestCase):
         self.assertFalse(self.cargo_log.exists())
 
     def test_non_selected_gpui_invocations_bypass_observer(self):
+        feature = ["--features", "desk-gpui/test-support"]
         for args in [
             ["-p", "desk-gpui", "--test", "mention_bubble_layout", "--no-run"],
             ["-p", "desk-gpui", "--test=mention_bubble_layout", "--no-run"],
@@ -2509,11 +2617,12 @@ class GpuiObserveGate(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.run_gpui(args), 0)
                 self.assertFalse(self.patch_log.exists())
-                self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
+                extra = [] if args in (["--workspace", "--exclude", "desk-gpui"], ["-p", "desk-protocol"]) else feature
+                self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *extra, *args])
         args = ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run"]
         self.assertEqual(self.run_gpui(args, platform="linux"), 0)
         self.assertFalse(self.patch_log.exists())
-        self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
+        self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *feature, *args])
 
 
 class MetricsTests(unittest.TestCase):

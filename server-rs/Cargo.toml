@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/af-adr-lint",
     "crates/af-arch-lint",
+    "crates/af-diff-text",
     "crates/af-review-gate",
     "crates/af-factory-core",
     "crates/af-factory-eval",
@@ -53,6 +54,54 @@ codegen-units = 256
 [profile.test]
 debug = 0
 codegen-units = 256
+
+[profile.dev.package.af-protocol]
+incremental = true
+
+[profile.dev.package.af-desk-db-core]
+incremental = true
+
+[profile.dev.package.af-desk-db-base]
+incremental = true
+
+[profile.dev.package.af-desk-db-sessions]
+incremental = true
+
+[profile.dev.package.af-desk-db-bots]
+incremental = true
+
+[profile.dev.package.af-desk-db-usage]
+incremental = true
+
+[profile.dev.package.af-desk-db-access]
+incremental = true
+
+[profile.dev.package.af-desk-db-delivery]
+incremental = true
+
+[profile.dev.package.af-desk-db]
+incremental = true
+
+[profile.dev.package.af-desk-core]
+incremental = true
+
+[profile.dev.package.af-desk-providers]
+incremental = true
+
+[profile.dev.package.af-desk-sessions]
+incremental = true
+
+[profile.dev.package.af-desk-factory]
+incremental = true
+
+[profile.dev.package.af-desk-bots]
+incremental = true
+
+[profile.dev.package.af-desk-routes]
+incremental = true
+
+[profile.dev.package.af-desk-server]
+incremental = true
 
 [profile.dev.package.sha2]
 opt-level = 3
@@ -213,6 +262,10 @@ opt-level = "z"
 strip = "symbols"
 
 [profile.dist.package.af-arch-lint]
+opt-level = "z"
+strip = "symbols"
+
+[profile.dist.package.af-diff-text]
 opt-level = "z"
 strip = "symbols"
 
