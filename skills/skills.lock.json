@@ -1215,6 +1215,36 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "2.1.0",
+          "source": {
+            "path": "skills/desk/coding-and-review-principles/2.1.0",
+            "baseCommit": "a22cd18b6abd6049e635dcbdbfb8314bcfd986ac"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "96e1cf8d0cf8439f1026629cf52c7388947daad4d727e77bbf2d05b891286e4a",
+              "bytes": 5732
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "73b72477c53c06213c348373c7672151ada0023fa729343e31a679c88da05adb"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "6e21d215ba0ef2af04efa0d86a4761a0b75a6d88f0bf525467af7cc05a51b5d0",
+            "bytes": 5408
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
@@ -1530,6 +1560,36 @@
             "algo": "desk-body-v1",
             "sha256": "d9c187a2feb332163c8476f50ef66ac54b0333e82be6df49d67eb37bd9e0158b",
             "bytes": 3882
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/dart-development-guide/1.0.1",
+            "baseCommit": "a22cd18b6abd6049e635dcbdbfb8314bcfd986ac"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "79231bdcb4a7b903bd94b36e7be444d712d7e89338ad3ef3cda5d12124b53225",
+              "bytes": 4688
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "1f9e97261033e0eda6ae2f159e34744b22e23312f101aae241910932dca4831c"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "09f36b446268891859c725ceadc91f27ecedebabf657c2db631be2e098711266",
+            "bytes": 4416
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -2652,6 +2712,36 @@
             "algo": "desk-body-v1",
             "sha256": "ed5f9ff6319748181aa2b29fd9906554c049d2455a2af60798f32afc1cbfb11f",
             "bytes": 1651
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/python-development-guide/1.0.1",
+            "baseCommit": "a22cd18b6abd6049e635dcbdbfb8314bcfd986ac"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "75f14696e8deac269ed5bcd3e066cc3d6a6b73f7c67c4e5e4f97f684e779f946",
+              "bytes": 2478
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "3060933253223447fa41b739d5c2c9141ccca644c0c1964671f8102cdbd28751"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "76f6a64aab38141c8bc771ac4dcbb3f9c5309f6d46dac1ef8c47ecb1fd4b885a",
+            "bytes": 2198
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -4156,6 +4246,36 @@
             "algo": "desk-body-v1",
             "sha256": "26908736c4f55fb8c9c54769415bc7b9d1e983e0af7ea1ea8411958c91e627f3",
             "bytes": 1749
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/typescript-development-guide/1.0.1",
+            "baseCommit": "a22cd18b6abd6049e635dcbdbfb8314bcfd986ac"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "917f17918058dea778fbbd691fa8f1839cead2c1af81dd86eebce35f1c60b06c",
+              "bytes": 2392
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d2a94f2e79e09b85513f1d50733b153fec2c6f257506e46247d21701aecf20e2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d53b4c64eafbd8362891381f55543c68eb1f99fab03363e384cb840e3fded8d8",
+            "bytes": 2113
           },
           "toolPolicy": [],
           "license": "MIT",
