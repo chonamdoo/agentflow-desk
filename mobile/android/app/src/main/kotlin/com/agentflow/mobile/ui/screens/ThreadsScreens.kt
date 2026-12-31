@@ -1040,7 +1040,7 @@ private fun BotThreadMessageList(
         routines.firstOrNull { it.botId == botId && it.routineId == routineId }
     }
     val deviceTimezone = remember {
-        SchedulePreview.deviceDefaultTimezone()
+        SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
     }
     LaunchedEffect(routines, selectedRoutineKey) {
         if (selectedRoutineKey != null && selectedRoutine == null) {
@@ -1584,20 +1584,25 @@ private fun BotThreadMessageList(
             onRequestPreview = onRequestSchedulePreview,
             onClearPreview = onClearSchedulePreview,
             onSwitchTimezoneRule = { nextRule ->
-                onUpdateRoutine(
-                    routine.routineId,
-                    RoutineWriteSpec(
-                        title = routine.title,
-                        promptMd = routine.promptMd.orEmpty(),
-                        timezoneRule = nextRule,
-                        includePaused = false,
-                        includeSchedule = false,
-                        includeTimezone = false,
-                        includeTimezoneRule = true,
-                        includeDeepDrill = false,
-                        includeMetadata = false,
-                    ),
-                ) {}
+                val switchingToLocal = nextRule == "local"
+                val canonicalTz = SchedulePreview.normalizeTimezone(routine.timezone)
+                if (!switchingToLocal || SchedulePreview.isValidIanaTimezone(canonicalTz)) {
+                    onUpdateRoutine(
+                        routine.routineId,
+                        RoutineWriteSpec(
+                            title = routine.title,
+                            promptMd = routine.promptMd.orEmpty(),
+                            timezone = if (switchingToLocal) canonicalTz else "",
+                            timezoneRule = nextRule,
+                            includePaused = false,
+                            includeSchedule = false,
+                            includeTimezone = switchingToLocal,
+                            includeTimezoneRule = true,
+                            includeDeepDrill = false,
+                            includeMetadata = false,
+                        ),
+                    ) {}
+                }
             },
             onOpenBot = { selectedRoutineKey = null },
             onToggle = {

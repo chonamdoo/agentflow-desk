@@ -382,12 +382,17 @@ export function RoutineDraftForm({
       mode === "edit"
         ? (initialRoutine?.missedPolicy ?? "skip")
         : initialRoutine?.missedPolicy || defaultMissedPolicy;
+    const rawTimezone = initialRoutine?.timezone?.trim() ?? "";
+    const baselineTimezone =
+      mode === "edit" && rawTimezone !== "" && !isValidTimezone(rawTimezone)
+        ? rawTimezone
+        : normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz);
     return {
       title: initialRoutine?.name ?? "",
       promptMd: initialRoutine?.promptMd ?? "",
       mode: resolvedMode,
-      timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
-      rawTimezone: initialRoutine?.timezone?.trim() ?? "",
+      timezone: baselineTimezone,
+      rawTimezone,
       timezoneRule: (initialRoutine?.timezoneRule ?? (mode === "create" ? "local" : "legacy")) as
         | "legacy"
         | "local",
@@ -484,15 +489,23 @@ export function RoutineDraftForm({
   const rawTimezonePreserved =
     mode === "edit" &&
     !timezoneChanged &&
-    timezoneRuleDraft === "legacy" &&
     baseline.rawTimezone !== "" &&
     !isValidTimezone(baseline.rawTimezone);
+  const omitTimezone =
+    mode === "edit" &&
+    !timezoneChanged &&
+    !timezoneRuleChanged &&
+    (timezoneRuleDraft === "local" || rawTimezonePreserved);
   const needsPreview = scheduleMode !== "off" && scheduleMode !== "first_chat";
   const isLocalPreview = needsPreview && timezoneRuleDraft === "local";
   const needsLocalValidation = isLocalPreview && (scheduleChanged || timezoneRuleChanged);
   const needsLocalTzValidation = isLocalPreview && (timezoneChanged || timezoneRuleChanged);
   const localTzValid = isValidLocalIanaTimezone(timezoneDraft);
-  const tzValid = needsLocalTzValidation ? localTzValid : intlTimeZone !== null;
+  const tzValid = needsLocalTzValidation
+    ? localTzValid
+    : rawTimezonePreserved
+      ? true
+      : intlTimeZone !== null;
   const intervalMinutesTotal =
     scheduleMode === "interval"
       ? intervalUnit === "minutes"
@@ -625,10 +638,11 @@ export function RoutineDraftForm({
         return { error: scheduleValidationMessage("dayOfMonth", "ko") };
       }
       if (scheduleMode === "custom") {
+        const cronCheckTz = rawTimezonePreserved ? "UTC" : intlTimeZone;
         if (
           !customCron.trim() ||
-          !intlTimeZone ||
-          cronError(customCron.trim(), intlTimeZone) !== null
+          !cronCheckTz ||
+          cronError(customCron.trim(), cronCheckTz) !== null
         ) {
           return { error: "Cron 표현식을 확인해 주세요." as const };
         }
@@ -647,7 +661,7 @@ export function RoutineDraftForm({
       ...(scheduleChanged
         ? {
             scheduleMode,
-            ...(rawTimezonePreserved ? {} : { timezone: timezoneDraft }),
+            ...(omitTimezone ? {} : { timezone: timezoneDraft }),
             ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
               ? { timeOfDay: timeDraft.trim() }
               : {}),

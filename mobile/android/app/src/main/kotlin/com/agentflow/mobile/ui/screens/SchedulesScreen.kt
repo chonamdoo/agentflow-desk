@@ -407,21 +407,26 @@ fun SchedulesScreen(
             onRequestPreview = onRequestPreview,
             onClearPreview = onClearPreview,
             onSwitchTimezoneRule = { nextRule ->
-                onUpdateRoutine(
-                    routine.botId,
-                    routine.routineId,
-                    RoutineWriteSpec(
-                        title = routine.title,
-                        promptMd = routine.promptMd.orEmpty(),
-                        timezoneRule = nextRule,
-                        includePaused = false,
-                        includeSchedule = false,
-                        includeTimezone = false,
-                        includeTimezoneRule = true,
-                        includeDeepDrill = false,
-                        includeMetadata = false,
-                    ),
-                ) {}
+                val switchingToLocal = nextRule == "local"
+                val canonicalTz = SchedulePreview.normalizeTimezone(routine.timezone)
+                if (!switchingToLocal || SchedulePreview.isValidIanaTimezone(canonicalTz)) {
+                    onUpdateRoutine(
+                        routine.botId,
+                        routine.routineId,
+                        RoutineWriteSpec(
+                            title = routine.title,
+                            promptMd = routine.promptMd.orEmpty(),
+                            timezone = if (switchingToLocal) canonicalTz else "",
+                            timezoneRule = nextRule,
+                            includePaused = false,
+                            includeSchedule = false,
+                            includeTimezone = switchingToLocal,
+                            includeTimezoneRule = true,
+                            includeDeepDrill = false,
+                            includeMetadata = false,
+                        ),
+                    ) {}
+                }
             },
             onOpenBot = {
                 selectedRoutineKey = null
@@ -631,6 +636,9 @@ internal fun RoutineDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val explicitTimezone = routine.timezone?.trim()?.takeIf { it.isNotEmpty() }
     val canonicalTimezone = explicitTimezone?.let(SchedulePreview::normalizeTimezone).orEmpty()
+    var localSwitchError by remember(routine.routineId, routine.timezone, routine.timezoneRule) {
+        mutableStateOf<String?>(null)
+    }
     val modeKey = routine.scheduleMode?.trim().orEmpty()
     val isNonTimed = modeKey == "off" || modeKey == "first_chat"
     val isLocalRule = routine.isLocalTimezoneRule
@@ -665,7 +673,7 @@ internal fun RoutineDetailSheet(
                 timezoneRule = "local",
                 timezone = resolvedPreviewZone,
                 scheduleMode = modeKey.ifEmpty { if (effectiveCron != null) "custom" else "" },
-                timeOfDay = routine.timeOfDay?.trim()?.takeIf(SchedulePreview::isValidTimeOfDay)
+                timeOfDay = SchedulePreview.normalizeTimeOfDay(routine.timeOfDay)
                     ?: SchedulePreview.parseCronFixedTime(effectiveCron),
                 daysOfWeek = routine.daysOfWeek,
                 dayOfMonth = routine.dayOfMonth ?: SchedulePreview.parseCronFixedDayOfMonth(effectiveCron),
@@ -798,7 +806,17 @@ internal fun RoutineDetailSheet(
                     if (onSwitchTimezoneRule != null && canManage) {
                         SecondaryActionButton(
                             label = if (isLocalRule) "기존 규칙으로 되돌리기" else "지역 시간대로 전환",
-                            onClick = { onSwitchTimezoneRule(if (isLocalRule) "legacy" else "local") },
+                            onClick = {
+                                val nextRule = if (isLocalRule) "legacy" else "local"
+                                if (nextRule == "local" && explicitTimezone == null) {
+                                    localSwitchError = "시간대가 지정되지 않아 전환할 수 없습니다. 편집에서 지역을 먼저 선택해 주세요."
+                                } else if (nextRule == "local" && !SchedulePreview.isValidIanaTimezone(canonicalTimezone)) {
+                                    localSwitchError = "알 수 없는 시간대입니다. 편집에서 지역을 먼저 선택해 주세요."
+                                } else {
+                                    localSwitchError = null
+                                    onSwitchTimezoneRule(nextRule)
+                                }
+                            },
                             enabled = !isBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -909,10 +927,11 @@ internal fun RoutineDetailSheet(
                     tone = NoticeTone.WARN,
                 )
             }
-            if (errorMessage != null) {
+            val visibleErrorMessage = errorMessage ?: localSwitchError
+            if (visibleErrorMessage != null) {
                 NoticeBox(
                     title = "요청을 처리하지 못했습니다",
-                    body = errorMessage,
+                    body = visibleErrorMessage,
                     tone = NoticeTone.WARN,
                 )
             }
@@ -1296,7 +1315,9 @@ fun RoutineEditorSheet(
                 !parsedDraft.cron.isNullOrBlank() -> "custom"
                 else -> scheduleMode
             }
-            parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let { timeOfDay = it }
+            parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let {
+                timeOfDay = SchedulePreview.normalizeTimeOfDay(it) ?: it
+            }
             val draftDays = parsedDraft.daysOfWeek.filter { it in 0..7 }.map { if (it == 7) 0 else it }.toSet()
             if (draftDays.isNotEmpty()) selectedWeekdays = draftDays
             parsedDraft.dayOfMonth?.takeIf { it in 1..31 }?.let { dayOfMonthText = it.toString() }
@@ -1308,13 +1329,6 @@ fun RoutineEditorSheet(
                 intervalValueText = parsedDraft.intervalMinutes.toString()
             }
             parsedDraft.cron?.takeIf { it.isNotBlank() }?.let { cron = it }
-            parsedDraft.timezone
-                ?.let(SchedulePreview::normalizeTimezone)
-                ?.takeIf { it.isNotBlank() && SchedulePreview.isValidIanaTimezone(it) }
-                ?.let {
-                    timezone = it
-                    timezoneModified = true
-                }
             deepDrill = parsedDraft.deepDrill
             deepDrillModified = true
             scheduleModified = true
@@ -1363,7 +1377,7 @@ fun RoutineEditorSheet(
     }
     val scheduleValidationError = when {
         preserveExistingSchedule -> {
-            if (isLocalRule && timezoneRuleModified && !isNonTimedMode && canonicalTimezone.isNotEmpty() && previewZone == null) {
+            if (isLocalRule && timezoneRuleModified && !isNonTimedMode && previewZone == null) {
                 "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
             } else {
                 null
@@ -1934,7 +1948,8 @@ fun RoutineEditorSheet(
                     onClick = {
                         val isCreate = initialRoutine == null
                         val includeSchedule = isCreate || scheduleModified
-                        val includeTimezone = isCreate || timezoneModified
+                        val switchingToLocal = !isCreate && timezoneRuleModified && isLocalRule
+                        val includeTimezone = isCreate || timezoneModified || (switchingToLocal && !isNonTimedMode && previewZone != null)
                         val includeTimezoneRule = isCreate || timezoneRuleModified
                         val includeDeepDrill = isCreate || deepDrillModified
                         val savedTimezone = if (includeTimezone) canonicalTimezone else initialTzRaw
@@ -1944,7 +1959,11 @@ fun RoutineEditorSheet(
                                 title = title.trim().ifBlank { promptMd.trim().take(48).ifBlank { "예약 스케줄" } },
                                 promptMd = promptMd.trim().ifBlank { title.trim() },
                                 scheduleMode = if (includeSchedule) scheduleMode else initialModeRaw,
-                                timeOfDay = if (includeSchedule && scheduleMode != "custom" && scheduleMode != "interval" && !isNonTimedMode) timeOfDay.trim() else null,
+                                timeOfDay = if (includeSchedule && scheduleMode != "custom" && scheduleMode != "interval" && !isNonTimedMode) {
+                                    SchedulePreview.normalizeTimeOfDay(timeOfDay) ?: timeOfDay.trim()
+                                } else {
+                                    null
+                                },
                                 daysOfWeek = if (includeSchedule) effectiveDays else null,
                                 dayOfMonth = if (includeSchedule) effectiveDom else null,
                                 intervalMinutes = if (includeSchedule) effectiveIntervalMinutes else null,

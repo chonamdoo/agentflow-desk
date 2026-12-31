@@ -44,6 +44,7 @@ pub const PRESET_TIMEZONES: [&str; 5] = [
 
 const MAX_INTERVAL_MINUTES: u32 = 365 * 24 * 60;
 const MAX_PREVIEW_INTERVAL_MINUTES: u32 = 1440;
+const DST_LOOKAHEAD_DAYS: i64 = 370;
 const DST_NOTE_KO: &str = "서머타임 예외: 사라진 시각은 전환 직후 첫 유효 시각으로 조정되고, 반복 시각은 첫 1회만 실행됩니다.";
 const LEGACY_NOTE_KO: &str = "기존 규칙으로 계산되는 예약입니다. 원문·실행 이력·다음 실행 커서를 유지합니다. 규칙을 '지역 시간대'로 바꾸면 누락분 재실행 없이 다음 시각부터 맞춥니다.";
 const PREVIEW_NOT_CONNECTED: &str = "서버에 연결되지 않아 다음 실행 시각을 확인할 수 없습니다.";
@@ -394,6 +395,7 @@ pub struct RoutineModalState {
     pub mode: SchedulePresetMode,
     pub(super) draft_weekdays: bool,
     pub timezone_idx: usize,
+    timezone_selected: bool,
     pub custom_timezone: Option<String>,
     pub timezone_rule: TimezoneRule,
     pub paused: bool,
@@ -437,6 +439,7 @@ impl Default for RoutineModalState {
             mode: SchedulePresetMode::Daily,
             draft_weekdays: false,
             timezone_idx: 0,
+            timezone_selected: true,
             custom_timezone: None,
             timezone_rule: TimezoneRule::Local,
             paused: true,
@@ -572,22 +575,14 @@ impl RoutineModalState {
                 .timezone
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    routine
-                        .quiet_hours
-                        .as_ref()?
-                        .timezone
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
+                .filter(|s| !s.is_empty());
             let normalized_tz = timezone.map(normalize_timezone);
             match normalized_tz.as_deref() {
                 Some(tz) => self.apply_timezone(tz),
                 None => {
                     self.timezone_idx = 0;
                     self.custom_timezone = None;
+                    self.timezone_selected = false;
                 }
             }
             self.timezone_rule = TimezoneRule::from_wire(routine.timezone_rule.as_deref());
@@ -802,6 +797,7 @@ impl RoutineModalState {
             self.custom_timezone = None;
             return;
         }
+        self.timezone_selected = true;
         if let Some(idx) = PRESET_TIMEZONES.iter().position(|p| *p == norm) {
             self.timezone_idx = idx;
             self.custom_timezone = None;
@@ -809,6 +805,15 @@ impl RoutineModalState {
             self.timezone_idx = PRESET_TIMEZONES.len();
             self.custom_timezone = Some(norm);
         }
+    }
+
+    fn has_selected_timezone(&self) -> bool {
+        self.timezone_selected
+            || self.custom_timezone.is_some()
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|edit| self.timezone_idx != edit.timezone_idx)
     }
 
     pub fn timezone(&self) -> &str {
@@ -842,6 +847,9 @@ impl RoutineModalState {
         }
         if self.editing_routine_id.is_some() && self.timezone_rule == TimezoneRule::Legacy {
             return Err(PreviewSkipReason::LegacyRule);
+        }
+        if !self.has_selected_timezone() {
+            return Err(PreviewSkipReason::Invalid("시간대를 먼저 선택해 주세요."));
         }
         let tz = normalize_timezone(self.timezone());
         if !is_valid_iana_shape(&tz) {
@@ -1222,7 +1230,9 @@ impl RoutineModalState {
                 end: format!("{eh:02}:{em:02}"),
                 timezone: match prev_quiet {
                     Some(qh) => qh.timezone.clone(),
-                    None => Some(self.timezone().to_string()),
+                    None => self
+                        .has_selected_timezone()
+                        .then(|| self.timezone().to_string()),
                 },
             })
         } else {
@@ -1238,10 +1248,24 @@ impl RoutineModalState {
             if edit.paused && !self.paused && effective_paused {
                 return Err("전체 정지나 재개 대기를 해제한 뒤 일정을 재개해 주세요.".into());
             }
-            let tz_changed = self.timezone_idx != edit.timezone_idx
-                || normalize_timezone(self.timezone())
-                    != normalize_timezone(edit.timezone.as_deref().unwrap_or(PRESET_TIMEZONES[0]));
+            let has_selected_tz = self.has_selected_timezone();
+            let normalized_tz = normalize_timezone(self.timezone());
+            let tz_changed = match edit.timezone.as_deref() {
+                Some(orig_tz) => {
+                    self.timezone_idx != edit.timezone_idx
+                        || normalized_tz != normalize_timezone(orig_tz)
+                }
+                None => has_selected_tz,
+            };
             let rule_changed = self.timezone_rule != edit.timezone_rule;
+            let switching_to_local = rule_changed && self.timezone_rule == TimezoneRule::Local;
+            if (tz_changed || switching_to_local) && !has_selected_tz {
+                return Err("지역 시간대로 바꾸려면 시간대를 먼저 선택해 주세요.".to_string());
+            }
+            if (tz_changed || switching_to_local) && !is_valid_iana_shape(&normalized_tz) {
+                return Err("알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.".to_string());
+            }
+            let send_timezone = (tz_changed || switching_to_local).then_some(normalized_tz);
             Ok(RoutineSavePayload::Patch {
                 bot_id: self.bot_id.clone(),
                 routine_id: routine_id.clone(),
@@ -1255,7 +1279,7 @@ impl RoutineModalState {
                     day_of_month,
                     interval_minutes,
                     interval_hours,
-                    timezone: tz_changed.then(|| normalize_timezone(self.timezone())),
+                    timezone: send_timezone,
                     timezone_rule: rule_changed
                         .then(|| self.timezone_rule.wire_value().to_string()),
                     paused: (self.paused != edit.paused).then_some(self.paused),
@@ -1333,18 +1357,17 @@ fn parse_cron_fixed_dom(cron: Option<&str>) -> Option<u8> {
 }
 
 fn is_dst_observed_zone(raw: &str) -> bool {
-    matches!(
-        normalize_timezone(raw).to_ascii_lowercase().as_str(),
-        "america/los_angeles"
-            | "america/denver"
-            | "america/chicago"
-            | "america/new_york"
-            | "europe/london"
-            | "europe/berlin"
-            | "europe/paris"
-            | "europe/kyiv"
-            | "australia/sydney"
-    )
+    use chrono_tz::OffsetComponents;
+
+    let Ok(tz) = normalize_timezone(raw).parse::<chrono_tz::Tz>() else {
+        return false;
+    };
+    let start = chrono::Utc::now();
+    let initial = start.with_timezone(&tz).offset().dst_offset();
+    (1..=DST_LOOKAHEAD_DAYS).any(|day| {
+        let sample = start + chrono::Duration::days(day);
+        sample.with_timezone(&tz).offset().dst_offset() != initial
+    })
 }
 
 fn normalize_preview_dow_token(tok: &str) -> Option<&'static str> {
@@ -1580,6 +1603,7 @@ pub struct RoutineModal {
     pub(crate) preview_schedule: PreviewScheduleHandler,
     pub(crate) load_workflows: LoadWorkflowsHandler,
     workflows_gen: u64,
+    dst_cache: Option<(String, i64, bool)>,
 }
 
 impl RoutineModal {
@@ -1612,7 +1636,21 @@ impl RoutineModal {
             preview_schedule: preview_not_connected(),
             load_workflows: Arc::new(|_, _| {}),
             workflows_gen: 0,
+            dst_cache: None,
         }
+    }
+
+    fn is_dst_observed_cached(&mut self, normalized_tz: &str) -> bool {
+        let day = chrono::Utc::now().timestamp().div_euclid(86_400);
+        if let Some((tz, cached_day, observed)) = &self.dst_cache
+            && tz == normalized_tz
+            && *cached_day == day
+        {
+            return *observed;
+        }
+        let observed = is_dst_observed_zone(normalized_tz);
+        self.dst_cache = Some((normalized_tz.to_string(), day, observed));
+        observed
     }
 
     pub(crate) fn invalidate_in_flight(&mut self, cx: &mut Context<Self>) {
@@ -1654,7 +1692,9 @@ impl RoutineModal {
     }
 
     fn select_timezone(&mut self, tz: String, cx: &mut Context<Self>) {
-        if normalize_timezone(self.state.timezone()) == normalize_timezone(&tz) {
+        if self.state.has_selected_timezone()
+            && normalize_timezone(self.state.timezone()) == normalize_timezone(&tz)
+        {
             return;
         }
         self.state.apply_timezone(&tz);
@@ -2361,19 +2401,24 @@ impl Render for RoutineModal {
             }
         });
         let is_timed_mode = self.state.is_timed_mode();
+        let has_selected_tz = self.state.has_selected_timezone();
         let show_local_preview =
             is_timed_mode && (!is_editing || self.state.timezone_rule == TimezoneRule::Local);
-        let dst_note = show_local_preview && is_dst_observed_zone(self.state.timezone());
-        let tz_choices = self.state.timezone_choices();
         let current_tz = normalize_timezone(self.state.timezone());
-        let current_tz_idx = tz_choices
-            .iter()
-            .position(|(val, _)| val == &current_tz)
-            .unwrap_or(0);
-        let current_tz_label = tz_choices
-            .get(current_tz_idx)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| timezone_label_ko(&current_tz));
+        let dst_note =
+            show_local_preview && has_selected_tz && self.is_dst_observed_cached(&current_tz);
+        let tz_choices = self.state.timezone_choices();
+        let current_tz_idx = has_selected_tz
+            .then(|| tz_choices.iter().position(|(val, _)| val == &current_tz))
+            .flatten();
+        let current_tz_label = if !has_selected_tz {
+            "미지정".to_string()
+        } else {
+            tz_choices
+                .get(current_tz_idx.unwrap_or(0))
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| timezone_label_ko(&current_tz))
+        };
         let modal_for_tz = cx.entity().clone();
         let tz_menu_items: Vec<ChoiceMenuEntry> = tz_choices
             .into_iter()
@@ -2717,7 +2762,7 @@ impl Render for RoutineModal {
                                         .child(format!("시간대: {current_tz_label}")),
                                 ),
                             items: tz_menu_items,
-                            current: Some(current_tz_idx),
+                            current: current_tz_idx,
                             palette,
                         })
                     })

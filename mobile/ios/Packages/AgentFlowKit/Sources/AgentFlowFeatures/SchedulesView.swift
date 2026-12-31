@@ -294,6 +294,7 @@ public struct SchedulesView: View {
         .onDisappear {
             loadGeneration &+= 1
             parseGeneration &+= 1
+            isParsing = false
             onConsumeInitialRoutineId?()
         }
         .sheet(isPresented: $showCreateSheet, onDismiss: {
@@ -696,12 +697,14 @@ public struct SchedulesView: View {
                   hostContextKey == requestedHostKey,
                   canManage else { return }
             let overrideDeep = userToggledDeepDrill ? quickDeepDrill : (parsed.deepDrill || quickDeepDrill)
-            createInitialDraft = ScheduleDraftInput.from(
+            var draft = ScheduleDraftInput.from(
                 draft: parsed,
                 botId: targetBot,
                 fallbackTimezone: deviceTimezone,
                 deepDrillOverride: overrideDeep
             )
+            draft.timezone = deviceTimezone
+            createInitialDraft = draft
             quickParseError = nil
             showCreateSheet = true
         } catch {
@@ -763,9 +766,20 @@ public struct SchedulesView: View {
         defer { busyRoutineIds.remove(routine.routineId) }
         let isLocal = nextRule == ScheduleDraftInput.timezoneRuleLocal
         let draft = ScheduleDraftInput.from(routine: routine, fallbackTimezone: editFallbackTimezone)
-        let targetTimezone = isLocal
-            ? (SchedulePreviewCalculator.canonicalTimezone(timezone) ?? SchedulePreviewCalculator.canonicalTimezone(routine.timezone) ?? editFallbackTimezone)
-            : (routine.timezone ?? "")
+        let rawRoutineTz = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawRequestedTz = timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetTimezone: String
+        if isLocal {
+            if !rawRoutineTz.isEmpty {
+                targetTimezone = SchedulePreviewCalculator.canonicalTimezone(rawRoutineTz) ?? rawRoutineTz
+            } else if !rawRequestedTz.isEmpty {
+                targetTimezone = SchedulePreviewCalculator.canonicalTimezone(rawRequestedTz) ?? rawRequestedTz
+            } else {
+                targetTimezone = editFallbackTimezone
+            }
+        } else {
+            targetTimezone = routine.timezone ?? ""
+        }
         if isLocal && SchedulePreviewCalculator.canonicalTimezone(targetTimezone) == nil {
             throw DomainError.serverRefused(code: "invalid_timezone", message: "알 수 없는 시간대입니다. 편집에서 지역을 먼저 선택해 주세요.")
         }
@@ -1411,10 +1425,16 @@ public struct ScheduleDetailSheetView: View {
         ) else { return }
         do {
             let response = try await onPreviewNextRuns(ticket.key.request)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                previewCoordinator.cancel(key: ticket.key, generation: ticket.generation)
+                return
+            }
             _ = previewCoordinator.completeSuccess(response: response, key: ticket.key, generation: ticket.generation)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                previewCoordinator.cancel(key: ticket.key, generation: ticket.generation)
+                return
+            }
             _ = previewCoordinator.completeFailure(error: error, key: ticket.key, generation: ticket.generation)
         }
     }
@@ -1679,21 +1699,35 @@ public struct RoutineEditorSheetView: View {
     }
 
     private var previewTaskKey: String {
-        let daysKey = selectedWeekdays.sorted().map(String.init).joined(separator: ",")
+        let planKey: String
+        switch previewPlan {
+        case .hidden:
+            planKey = "hidden"
+        case .legacyKept:
+            planKey = "legacy"
+        case .invalid(let error):
+            planKey = "invalid|\(error.messageKo)"
+        case .request(let request):
+            let daysKey = request.daysOfWeek?.joined(separator: ",") ?? ""
+            planKey = [
+                "req",
+                request.timezoneRule,
+                request.timezone,
+                request.scheduleMode,
+                request.timeOfDay ?? "",
+                daysKey,
+                request.dayOfMonth.map(String.init) ?? "",
+                request.intervalMinutes.map(String.init) ?? "",
+                request.intervalHours.map(String.init) ?? "",
+                request.cron ?? "",
+            ].joined(separator: "|")
+        }
         return [
             hostContextKey,
             isOnline ? "1" : "0",
             canPreview ? "std" : "ro",
             initialRoutine?.routineId ?? "new",
-            timezoneRule,
-            scheduleMode,
-            timeOfDay,
-            daysKey,
-            String(dayOfMonth),
-            intervalUnit,
-            intervalValueText,
-            cron,
-            timezone,
+            planKey,
         ].joined(separator: "|")
     }
 
@@ -1799,7 +1833,7 @@ public struct RoutineEditorSheetView: View {
                         .accessibilityIdentifier("schedule-editor-timezone-rule")
                         .onChange(of: timezoneRule) { _, next in
                             if next == ScheduleDraftInput.timezoneRuleLocal,
-                               SchedulePreviewCalculator.canonicalTimezone(timezone) == nil {
+                               timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 timezone = SchedulePreviewCalculator.canonicalTimezone(defaultTimezone)
                                     ?? SchedulePreviewCalculator.deviceLocalTimezone(for: .current)
                             }
@@ -2008,10 +2042,12 @@ public struct RoutineEditorSheetView: View {
             }
             .onChange(of: hostContextKey) { _, _ in
                 parseGeneration &+= 1
+                isParsingNL = false
                 previewCoordinator.reset()
             }
             .onDisappear {
                 parseGeneration &+= 1
+                isParsingNL = false
                 previewCoordinator.reset()
             }
         }
@@ -2052,10 +2088,16 @@ public struct RoutineEditorSheetView: View {
         ) else { return }
         do {
             let response = try await onPreviewNextRuns(ticket.key.request)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                previewCoordinator.cancel(key: ticket.key, generation: ticket.generation)
+                return
+            }
             _ = previewCoordinator.completeSuccess(response: response, key: ticket.key, generation: ticket.generation)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                previewCoordinator.cancel(key: ticket.key, generation: ticket.generation)
+                return
+            }
             _ = previewCoordinator.completeFailure(error: error, key: ticket.key, generation: ticket.generation)
         }
     }
@@ -2103,7 +2145,10 @@ public struct RoutineEditorSheetView: View {
             intervalValueText = String(max(1, merged.intervalValue))
             timeOfDay = merged.timeOfDay
             cron = merged.cron
-            timezone = merged.timezone
+            if initialRoutine == nil, timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                timezone = SchedulePreviewCalculator.canonicalTimezone(defaultTimezone)
+                    ?? SchedulePreviewCalculator.deviceLocalTimezone(for: .current)
+            }
             deepDrill = merged.deepDrill
             nlNotice = preservedContent
                 ? "일정 칸만 채웠습니다. 기존 제목·지침·딥 드릴 설정은 유지했습니다."

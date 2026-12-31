@@ -276,7 +276,7 @@ internal object SchedulePreview {
         if (canonicalTz.isEmpty() || !isValidIanaTimezone(canonicalTz)) return null
         return when (val mode = scheduleMode.trim()) {
             "daily", "weekdays" -> {
-                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                val time = normalizeTimeOfDay(timeOfDay) ?: return null
                 SchedulePreviewRequest(
                     timezoneRule = "local",
                     timezone = canonicalTz,
@@ -285,7 +285,7 @@ internal object SchedulePreview {
                 )
             }
             "weekly" -> {
-                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                val time = normalizeTimeOfDay(timeOfDay) ?: return null
                 val days = daysOfWeek
                     ?.filter { it in 0..7 }
                     ?.map { (if (it == 7) 0 else it).toString() }
@@ -302,7 +302,7 @@ internal object SchedulePreview {
                 )
             }
             "monthly" -> {
-                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                val time = normalizeTimeOfDay(timeOfDay) ?: return null
                 val dom = dayOfMonth?.takeIf { it in 1..31 } ?: return null
                 SchedulePreviewRequest(
                     timezoneRule = "local",
@@ -352,7 +352,7 @@ internal object SchedulePreview {
     }
 
     fun resolveTimeOfDay(timeOfDay: String?, cron: String?): String =
-        timeOfDay?.trim()?.takeIf(::isValidTimeOfDay)
+        normalizeTimeOfDay(timeOfDay)
             ?: parseCronFixedTime(cron)
             ?: "09:00"
 
@@ -396,6 +396,13 @@ internal object SchedulePreview {
             "" -> explicitCron
             else -> null
         }
+    }
+
+    fun normalizeTimeOfDay(raw: String?): String? {
+        val match = timeRegex.matchEntire(raw?.trim().orEmpty()) ?: return null
+        val hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        return String.format(Locale.ROOT, "%02d:%02d", hour, minute)
     }
 
     fun isValidTimeOfDay(raw: String): Boolean = timeRegex.matches(raw.trim())

@@ -289,6 +289,14 @@ public struct SchedulePreviewCoordinator: Sendable {
         }
     }
 
+    public mutating func cancel(key: SchedulePreviewKey, generation: UInt64) {
+        guard self.generation == generation, self.activeKey == key, state == .loading else { return }
+        self.generation &+= 1
+        activeKey = nil
+        completedKey = nil
+        state = .hidden
+    }
+
     public mutating func completeSuccess(
         response: SchedulePreviewResponse,
         key: SchedulePreviewKey,
@@ -787,6 +795,16 @@ public enum SchedulePreviewCalculator {
         "europe/kiev": "Europe/Kyiv",
     ]
 
+    private static func isFixedOffsetTimezoneIdentifier(_ raw: String) -> Bool {
+        let upper = raw.uppercased()
+        return upper.hasPrefix("UTC+")
+            || upper.hasPrefix("UTC-")
+            || upper.hasPrefix("GMT+")
+            || upper.hasPrefix("GMT-")
+            || upper.hasPrefix("+")
+            || upper.hasPrefix("-")
+    }
+
     public static func canonicalTimezone(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -797,8 +815,14 @@ public enum SchedulePreviewCalculator {
             || normalized.caseInsensitiveCompare("GMT") == .orderedSame {
             return "UTC"
         }
+        if isFixedOffsetTimezoneIdentifier(normalized) {
+            return nil
+        }
         if let tz = TimeZone(identifier: normalized) {
             let resolved = tz.identifier
+            if isFixedOffsetTimezoneIdentifier(resolved) {
+                return nil
+            }
             return timezoneAliases[resolved.lowercased()] ?? resolved
         }
         return nil

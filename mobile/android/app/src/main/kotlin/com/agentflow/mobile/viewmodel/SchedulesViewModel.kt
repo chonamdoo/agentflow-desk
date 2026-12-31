@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.model.SchedulePreviewRequest
 import com.agentflow.mobile.core.model.SchedulePreviewState
 import com.agentflow.mobile.core.model.ScheduleUpcomingItem
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.ui.screens.SchedulePreview
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.TimeZone
 import javax.inject.Inject
@@ -252,17 +253,34 @@ class SchedulesViewModel @Inject constructor(
             } else {
                 parsed.deepDrill || latest.quickDeepDrill
             }
+            val parsedTz = parsed.timezone
+                ?.let(SchedulePreview::normalizeTimezone)
+                ?.takeIf(SchedulePreview::isValidIanaTimezone)
+            val calendarTz = SchedulePreview.normalizeTimezone(latest.timezone)
+                .takeIf(SchedulePreview::isValidIanaTimezone)
+            val resolvedTimezone = SchedulePreview.deviceDefaultIanaTimezone()
+                ?: parsedTz
+                ?: calendarTz
+            if (resolvedTimezone == null) {
+                val message = "알 수 없는 시간대입니다. '+ 새 일정'에서 지역을 직접 선택해 주세요."
+                mutableState.value = latest.copy(
+                    isSubmittingQuickCreate = false,
+                    parseErrorMessage = message,
+                )
+                effectChannel.trySend(message)
+                return@launch
+            }
             val spec = RoutineWriteSpec(
                 title = parsed.title.ifBlank { text.take(60) },
                 promptMd = parsed.promptMd.ifBlank { text },
                 scheduleMode = parsed.scheduleMode,
-                timeOfDay = parsed.timeOfDay,
+                timeOfDay = parsed.timeOfDay?.let { SchedulePreview.normalizeTimeOfDay(it) ?: it },
                 daysOfWeek = parsed.daysOfWeek.takeIf { it.isNotEmpty() },
                 dayOfMonth = parsed.dayOfMonth,
                 intervalMinutes = parsed.intervalMinutes,
                 intervalHours = parsed.intervalHours,
                 cron = parsed.cron,
-                timezone = parsed.timezone ?: latest.timezone.ifBlank { TimeZone.getDefault().id },
+                timezone = resolvedTimezone,
                 timezoneRule = "local",
                 deepDrill = effectiveDeepDrill,
                 paused = true,
