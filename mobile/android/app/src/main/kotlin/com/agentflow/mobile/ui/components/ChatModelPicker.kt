@@ -69,6 +69,21 @@ internal data class ResolvedActiveAccount(
     val isUnknown: Boolean = false,
 )
 
+internal fun rawAccountLabelsFor(
+    option: ChatModelOption,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+): List<String> {
+    val pKey = providers.keyOf(option.provider)
+    val item = accountDirectory.accountsFor(pKey, providers)
+        .firstOrNull { it.id == option.accountId }
+        ?: return emptyList()
+    return listOfNotNull(
+        item.label.trim().takeIf { it.isNotEmpty() },
+        item.displayAlias?.trim()?.takeIf { it.isNotEmpty() },
+    ).distinct()
+}
+
 internal fun buildProviderAccountEntries(
     providerKey: String,
     providers: ProviderDirectory,
@@ -76,7 +91,15 @@ internal fun buildProviderAccountEntries(
     choices: List<ChatModelOption> = emptyList(),
 ): List<AccountDisplayEntry> {
     if (providerKey.isEmpty()) return emptyList()
+    val choiceAccountIds = choices
+        .filter { providers.keyOf(it.provider) == providerKey }
+        .mapNotNull { it.accountId.trim().takeIf(String::isNotEmpty) }
+        .toSet()
     val serverAccounts = accountDirectory.accountsFor(providerKey, providers)
+        .filter { item ->
+            (item.enabled && item.isSubscriptionCli && item.isVerified) ||
+                item.id in choiceAccountIds
+        }
     val rawEntries = mutableListOf<Triple<String, String?, String>>()
     val seenIds = mutableSetOf<String>()
     serverAccounts.forEachIndexed { index, item ->
@@ -156,12 +179,14 @@ internal fun resolveActiveAccountInfo(
         )
     }
     val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, cleanAccountId, providers)
-    if (isHostDefault && choices.isEmpty()) {
+    if (isHostDefault && choices.isEmpty() && !cleanAccountId.startsWith("legacy:", ignoreCase = true)) {
+        val badgeInputs = entries.map { AccountBadgeInput(it.id, it.alias) } + AccountBadgeInput(cleanAccountId, null)
+        val computedBadge = AccountNameRules.badges(badgeInputs)[cleanAccountId].orEmpty()
         return ResolvedActiveAccount(
             providerKey = providerKey,
             accountId = cleanAccountId,
-            badge = if (entries.isNotEmpty()) "#${entries.size + 1}" else null,
-            displayName = if (entries.isNotEmpty()) "기본" else null,
+            badge = computedBadge.takeIf { it.isNotEmpty() },
+            displayName = "기본".takeIf { entries.isNotEmpty() },
             isMultiAccount = entries.isNotEmpty(),
             isUnknown = false,
         )
@@ -553,22 +578,34 @@ internal fun ChatModelPickerChips(
     currentServiceTier: String? = null,
     currentProvider: String? = null,
     currentAccountId: String? = null,
+    choices: List<ChatModelOption> = emptyList(),
+    showAccountContext: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
     val accountDirectory = LocalProviderAccounts.current
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeAccount = remember(activeProviderRaw, activeAccountIdRaw, providers, accountDirectory) {
-        resolveActiveAccountInfo(
-            activeProvider = activeProviderRaw,
-            activeAccountId = activeAccountIdRaw,
-            providers = providers,
-            accountDirectory = accountDirectory,
-        )
+    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
+        if (!showAccountContext) {
+            ResolvedActiveAccount()
+        } else {
+            resolveActiveAccountInfo(
+                activeProvider = activeProviderRaw,
+                activeAccountId = activeAccountIdRaw,
+                providers = providers,
+                accountDirectory = accountDirectory,
+                choices = choices,
+            )
+        }
     }
-    val labelText = selected?.label?.let(::localizedModelLabel)
-        ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
+    val labelText = selected?.let {
+        formatModelOptionTitle(
+            option = it,
+            providerName = formatProviderDisplayName(it.provider, it.providerLabel, providers),
+            rawAccountLabels = rawAccountLabelsFor(it, providers, accountDirectory),
+        )
+    } ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
         ?: "자동"
 
     BoxWithConstraints(modifier) {
@@ -758,6 +795,7 @@ internal fun ChatModelPicker(
         currentServiceTier = currentServiceTier,
         currentProvider = currentProvider,
         currentAccountId = currentAccountId,
+        choices = result?.getOrNull().orEmpty(),
     )
 
     if (open) {

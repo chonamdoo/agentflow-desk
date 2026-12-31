@@ -677,6 +677,7 @@ data class ProviderAccountDetailDto(
     val providerKind: String = "",
     val label: String = "",
     val authMode: String = "subscription_cli",
+    val profileIsolation: String? = null,
     val enabled: Boolean = true,
     val priority: Int = 0,
     val archivedAt: String? = null,

@@ -1,6 +1,8 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AccountImpact
+import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LoginAttemptState
 import com.agentflow.mobile.core.model.LoginInteraction
@@ -36,15 +38,16 @@ class AccountManagementRepositoryImpl @Inject constructor(
 
     override suspend fun createAccount(host: HostProfile, provider: ProviderId, alias: String?): Result<Unit> =
         write(host) { binding ->
-            val name = alias?.trim()?.takeIf { it.isNotEmpty() }
+            val name = when (val validated = AccountNameRules.validate(alias, emptyList())) {
+                is AccountNameValidation.Invalid -> throw ParityFailureException("invalid_account_name", validated.message)
+                is AccountNameValidation.Valid -> validated.name
+            }
             val body = buildJsonObject {
                 put("providerKind", provider.wire)
                 put("authMode", "subscription_cli")
                 put("profileIsolation", "isolated_dir")
-                name?.let {
-                    put("label", it)
-                    put("displayAlias", it)
-                }
+                put("label", name)
+                put("displayAlias", name)
             }
             guard.unwrap(api.createAccount(binding, body), "계정을 추가하지 못했어요")
         }

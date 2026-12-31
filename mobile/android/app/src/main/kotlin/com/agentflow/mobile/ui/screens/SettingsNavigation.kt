@@ -430,6 +430,7 @@ internal fun AccountDialog(
     save: suspend (WorkspaceEdit.Account) -> Result<String>,
 ) {
     val directory = LocalProviderDirectory.current
+    val focusManager = LocalFocusManager.current
     val providers = directory.entries
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var nameValue by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
@@ -444,11 +445,10 @@ internal fun AccountDialog(
     val existingBadgeAccounts = remember(providerAccounts) {
         providerAccounts.map { AccountBadgeInput(it.id, AccountNameRules.badgeAlias(it)) }
     }
-    val isComposing = nameValue.composition != null
     val validation = remember(nameValue.text, existingNames) {
         AccountNameRules.validate(nameValue.text, existingNames)
     }
-    val canSave = provider != null && !isComposing && validation is AccountNameValidation.Valid
+    val canSave = provider != null && validation is AccountNameValidation.Valid
     PreferenceDialog(
         title = "계정 추가",
         enabled = canSave,
@@ -456,13 +456,13 @@ internal fun AccountDialog(
         onSaveFailure = onSaveFailure,
         saveScope = saveScope,
         save = {
-            if (isComposing) {
-                Result.failure(IllegalArgumentException(AccountNameRules.EMPTY_HINT))
-            } else {
-                when (val checked = AccountNameRules.validate(nameValue.text, existingNames)) {
-                    is AccountNameValidation.Invalid -> Result.failure(IllegalArgumentException(checked.message))
-                    is AccountNameValidation.Valid -> save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), checked.name))
-                }
+            if (nameValue.composition != null) {
+                nameValue = nameValue.copy(composition = null)
+            }
+            focusManager.clearFocus()
+            when (val checked = AccountNameRules.validate(nameValue.text, existingNames)) {
+                is AccountNameValidation.Invalid -> Result.failure(IllegalArgumentException(checked.message))
+                is AccountNameValidation.Valid -> save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), checked.name))
             }
         },
     ) { busy ->

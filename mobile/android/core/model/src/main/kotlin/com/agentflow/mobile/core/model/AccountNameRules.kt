@@ -49,7 +49,19 @@ data class ProviderAccountDirectory(
         val targetKey = providers.keyOf(provider)
         val cleanId = accountId.trim()
         if (targetKey.isEmpty() || cleanId.isEmpty()) return false
-        return cleanId.equals("host:$targetKey", ignoreCase = true)
+        if (cleanId.equals("default", ignoreCase = true) || cleanId.equals("host", ignoreCase = true)) {
+            return true
+        }
+        val lower = cleanId.lowercase(Locale.ROOT)
+        val prefix = when {
+            lower.startsWith("host:") -> "host:"
+            lower.startsWith("default:") -> "default:"
+            lower.startsWith("legacy:") -> "legacy:"
+            else -> return false
+        }
+        val suffix = cleanId.substring(prefix.length).trim()
+        if (suffix.isEmpty()) return false
+        return providers.keyOf(suffix) == targetKey
     }
 
     companion object {
@@ -124,6 +136,12 @@ object AccountNameRules {
                 message = "자동으로 붙는 번호 대신 직접 정한 이름을 입력해 주세요.",
             )
         }
+        if (isSensitive(name)) {
+            return AccountNameValidation.Invalid(
+                reason = "sensitive",
+                message = "이메일, 경로, 비밀 키처럼 보이는 값은 이름으로 쓸 수 없어요.",
+            )
+        }
         val lowered = name.lowercase(Locale.ROOT)
         if (existingNames.any { normalize(it).lowercase(Locale.ROOT) == lowered }) {
             return AccountNameValidation.Invalid(
@@ -161,7 +179,7 @@ object AccountNameRules {
     }
 
     fun previewBadge(existing: List<AccountBadgeInput>, candidateName: String): String {
-        val candidateId = "__preview__"
+        val candidateId = "\uFFFF__preview__"
         val all = existing + AccountBadgeInput(id = candidateId, alias = candidateName)
         return badges(all)[candidateId].orEmpty()
     }
@@ -179,11 +197,10 @@ object AccountNameRules {
     fun aliasForValidation(item: ProviderAccountItem): String? = badgeAlias(item)
 
     fun displayName(item: ProviderAccountItem, fallbackIndex: Int? = null): String {
-        val alias = item.displayAlias?.let(::normalize)?.takeIf { it.isNotEmpty() && !isSensitive(it) }
-        if (alias != null) return alias
+        badgeAlias(item)?.let { return it }
         item.defaultDisplayNumber?.let { return "계정 $it" }
         val label = normalize(item.label)
-        if (label.isNotEmpty() && !isSensitive(label)) return label
+        if (label.isNotEmpty() && !isSensitive(label) && !isReservedName(label)) return label
         return fallbackIndex?.let { "#$it" } ?: "계정"
     }
 
@@ -193,7 +210,7 @@ object AccountNameRules {
         existingNames: List<String>,
         existingBadgeAccounts: List<AccountBadgeInput>,
     ): Pair<String, Boolean> {
-        if (isComposing || raw.isEmpty()) return EMPTY_HINT to false
+        if (raw.isEmpty()) return EMPTY_HINT to false
         return when (val result = validate(raw, existingNames)) {
             is AccountNameValidation.Invalid -> result.message to true
             is AccountNameValidation.Valid -> {

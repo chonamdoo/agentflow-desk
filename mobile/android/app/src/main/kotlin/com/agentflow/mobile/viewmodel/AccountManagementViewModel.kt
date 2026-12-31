@@ -116,6 +116,7 @@ class AccountManagementViewModel internal constructor(
     }
 
     override fun createAccount(provider: ProviderId, alias: String) {
+        if (host == null) return
         when (val result = AccountNameRules.validate(alias, emptyList())) {
             is AccountNameValidation.Invalid -> {
                 mutableState.update { it.copy(error = result.message, notice = null) }

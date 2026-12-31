@@ -197,14 +197,59 @@ internal fun stripProviderPrefix(label: String, providerName: String): String {
     return localizedModelLabel(stripped)
 }
 
+internal fun formatModelOptionTitle(
+    option: ChatModelOption,
+    providerName: String,
+    rawAccountLabels: Collection<String> = emptyList(),
+): String {
+    val prefixes = buildList {
+        val cleanProvider = providerName.trim()
+        if (cleanProvider.isNotEmpty()) add(cleanProvider)
+        option.providerLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        rawAccountLabels.forEach { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) add(trimmed)
+        }
+    }.distinctBy { it.lowercase() }
+    val rawLabel = option.label.trim()
+    val separators = listOf(" · ", " - ", " / ")
+    var stripped = rawLabel
+    for (prefix in prefixes) {
+        val matchedSep = separators.firstOrNull { sep ->
+            stripped.startsWith("$prefix$sep", ignoreCase = true)
+        }
+        if (matchedSep != null) {
+            stripped = stripped.substring(prefix.length + matchedSep.length).trim()
+            break
+        }
+    }
+    if (stripped == rawLabel) {
+        val sepIndex = rawLabel.indexOf(" · ")
+        if (sepIndex > 0) {
+            val head = rawLabel.substring(0, sepIndex).trim()
+            val tail = rawLabel.substring(sepIndex + 3).trim()
+            if (tail.isNotEmpty() && AccountNameRules.isSensitive(head)) {
+                stripped = tail
+            }
+        }
+    }
+    val candidate = localizedModelLabel(stripped)
+    return if (candidate.isBlank() || AccountNameRules.isSensitive(candidate)) {
+        localizedModelLabel(option.model)
+    } else {
+        candidate
+    }
+}
+
 internal fun matchesModelQuery(
     option: ChatModelOption,
     providerName: String,
     query: String,
     accountLabel: String? = null,
+    displayTitle: String? = null,
 ): Boolean {
-    val localized = localizedModelLabel(option.label)
-    val haystack = "${option.label} $localized ${option.model} $providerName ${accountLabel.orEmpty()}"
+    val safeTitle = displayTitle ?: formatModelOptionTitle(option, providerName)
+    val haystack = "$safeTitle ${option.model} $providerName ${accountLabel.orEmpty()}"
     return query.trim().split(Regex("\\s+")).all { haystack.contains(it, ignoreCase = true) }
 }
 
@@ -292,6 +337,7 @@ internal fun ChatModelPickerContent(
     currentEffort: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
+    showAccountContext: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -362,9 +408,13 @@ internal fun ChatModelPickerContent(
             .sortedWith(compareBy<Map.Entry<String, String>> { providers.orderOf(it.key) }.thenBy { it.key })
             .map { it.key to it.value }
     }
-    val accountEntriesByProvider = remember(railProviders, providers, accountDirectory, choices) {
-        railProviders.associate { (providerId, _) ->
-            providerId to buildProviderAccountEntries(providerId, providers, accountDirectory, choices)
+    val accountEntriesByProvider = remember(showAccountContext, railProviders, providers, accountDirectory, choices) {
+        if (!showAccountContext) {
+            emptyMap()
+        } else {
+            railProviders.associate { (providerId, _) ->
+                providerId to buildProviderAccountEntries(providerId, providers, accountDirectory, choices)
+            }
         }
     }
     fun accountEntryFor(option: ChatModelOption): AccountDisplayEntry? {
@@ -402,17 +452,21 @@ internal fun ChatModelPickerContent(
     }
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeAccount = remember(activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
-        resolveActiveAccountInfo(
-            activeProvider = activeProviderRaw,
-            activeAccountId = activeAccountIdRaw,
-            providers = providers,
-            accountDirectory = accountDirectory,
-            choices = choices,
-        )
+    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
+        if (!showAccountContext) {
+            ResolvedActiveAccount()
+        } else {
+            resolveActiveAccountInfo(
+                activeProvider = activeProviderRaw,
+                activeAccountId = activeAccountIdRaw,
+                providers = providers,
+                accountDirectory = accountDirectory,
+                choices = choices,
+            )
+        }
     }
-    val hasMultiAccountOrUnknown = remember(railItems, activeAccount.isUnknown) {
-        railItems.any { it.accountId != null } || activeAccount.isUnknown
+    val hasMultiAccountOrUnknown = remember(showAccountContext, railItems, activeAccount.isUnknown) {
+        showAccountContext && (railItems.any { it.accountId != null } || activeAccount.isUnknown)
     }
     val starred = choices.filter { it.favoriteKey() in favorites?.models.orEmpty() }
     fun railTabFor(provider: String?, accountId: String?): String? {
@@ -436,12 +490,19 @@ internal fun ChatModelPickerContent(
     val shown = when {
         searching -> choices.filter { option ->
             val pKey = providers.keyOf(option.provider)
+            val providerLabel = nameOf(option)
             val isMulti = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
+            val displayTitle = formatModelOptionTitle(
+                option = option,
+                providerName = providerLabel,
+                rawAccountLabels = rawAccountLabelsFor(option, providers, accountDirectory),
+            )
             matchesModelQuery(
                 option = option,
-                providerName = nameOf(option),
+                providerName = providerLabel,
                 query = query,
                 accountLabel = if (isMulti) accountEntryFor(option)?.displayName else null,
+                displayTitle = displayTitle,
             )
         }
         tab == FAVORITES_TAB -> starred
@@ -519,7 +580,7 @@ internal fun ChatModelPickerContent(
                         ModelRadioRow(
                             title = "자동",
                             caption = formatDefaultModelCaption(defaultModel, currentEffort),
-                            selected = selected == null,
+                            selected = selected == null && !activeAccount.isUnknown,
                             isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },
                         )
@@ -547,7 +608,11 @@ internal fun ChatModelPickerContent(
                         val providerLabel = nameOf(option)
                         val isMultiProvider = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
                         val accountName = if (isMultiProvider) accountEntryFor(option)?.displayName else null
-                        val rowTitle = stripProviderPrefix(option.label, providerLabel)
+                        val rowTitle = formatModelOptionTitle(
+                            option = option,
+                            providerName = providerLabel,
+                            rawAccountLabels = rawAccountLabelsFor(option, providers, accountDirectory),
+                        )
                         val rowCaption = if (searching || tab == FAVORITES_TAB) {
                             listOfNotNull(providerLabel, accountName).joinToString(" · ")
                         } else {
@@ -652,8 +717,13 @@ internal fun ChatModelPickerContent(
                 val activeProviderName = activeProviderRaw?.takeIf { it.isNotBlank() }?.let {
                     formatProviderDisplayName(it, selected?.providerLabel, providers)
                 }
-                val activeModelLabel = selected?.label?.let(::localizedModelLabel)
-                    ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
+                val activeModelLabel = selected?.let {
+                    formatModelOptionTitle(
+                        option = it,
+                        providerName = activeProviderName.orEmpty(),
+                        rawAccountLabels = rawAccountLabelsFor(it, providers, accountDirectory),
+                    )
+                } ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
                     ?: "자동"
                 val activeAccountText = when {
                     activeAccount.isUnknown -> AccountNameRules.UNKNOWN_LABEL
@@ -819,7 +889,7 @@ private fun ModelProviderRail(
                     size = 20.dp,
                     showTile = false,
                     ringColor = if (selectedTab == item.tabKey) tokens.sel else tokens.s1,
-                    badgeTestTag = item.accountId?.let { "model-picker-rail-badge-$it" },
+                    badgeTestTag = item.accountId?.let { "model-picker-rail-badge-${item.providerId}-$it" },
                     modifier = Modifier.clearAndSetSemantics {},
                 )
             }

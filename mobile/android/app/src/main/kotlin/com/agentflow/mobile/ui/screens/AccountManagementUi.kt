@@ -25,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -217,6 +218,7 @@ internal fun AccountAddSheet(
     onDismiss: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val focusManager = LocalFocusManager.current
     var aliasValue by rememberSaveable(slice.provider.wire, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
@@ -233,10 +235,19 @@ internal fun AccountAddSheet(
     val (hintText, showError) = remember(aliasValue.text, isComposing, existingNames, existingBadgeAccounts) {
         AccountNameRules.hintForInput(aliasValue.text, isComposing, existingNames, existingBadgeAccounts)
     }
-    val canSubmit = !state.busy && !isComposing && validation is AccountNameValidation.Valid
+    val canSubmit = !state.busy && validation is AccountNameValidation.Valid
     val submit: () -> Unit = {
-        if (!state.busy && !isComposing && validation is AccountNameValidation.Valid) {
-            actions.createAccount(slice.provider, validation.name)
+        if (!state.busy) {
+            if (aliasValue.composition != null) {
+                aliasValue = aliasValue.copy(composition = null)
+            }
+            when (val checked = AccountNameRules.validate(aliasValue.text, existingNames)) {
+                is AccountNameValidation.Valid -> {
+                    focusManager.clearFocus()
+                    actions.createAccount(slice.provider, checked.name)
+                }
+                is AccountNameValidation.Invalid -> Unit
+            }
         }
     }
     val completedAtOpen = remember(slice.provider.wire) { mutableLongStateOf(state.completed) }
@@ -269,7 +280,7 @@ internal fun AccountAddSheet(
                 singleLine = true,
                 enabled = !state.busy,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submit() }),
+                keyboardActions = KeyboardActions(onDone = { if (!isComposing) submit() }),
                 modifier = Modifier.fillMaxWidth().testTag("account-add-alias"),
             )
             PrimaryActionButton(
