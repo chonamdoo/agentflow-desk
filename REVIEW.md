@@ -164,7 +164,7 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
   - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
   - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
 - **No Over-Testing & Test Budget Gate (`ADR-0001`):**
-  - **Default path:** Run the affected existing journey or domain integration suite and record the result. Ordinary feature PRs add zero tests by default. Keep the existing invariant checks. Do not create a new top-level `server-rs/crates/af-desk-server/tests/*.rs` binary.
+  - **Default path:** Run the affected existing journey or domain integration suite and record the result. Ordinary feature PRs add zero tests by default. For user-visible changes, §8 and `ADR-0029-VERTICAL-SLICE-DOD` take precedence. If the existing journey misses the affected path or the diff gate requires a change, cover that path in the existing journey suite. Keep the existing invariant checks. Do not create a new top-level `server-rs/crates/af-desk-server/tests/*.rs` binary.
   - **Allowed new unit tests (require a one-line defect rationale in the PR description):**
     1. Protecting one of the 7 domain invariants (idempotency, authorization, state transitions, scheduling/recovery, data preservation, concurrency, security).
     2. Reproducing a real observed bug.
