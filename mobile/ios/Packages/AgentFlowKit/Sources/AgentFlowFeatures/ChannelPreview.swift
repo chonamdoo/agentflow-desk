@@ -146,18 +146,22 @@ struct ChannelManagementPreview: View {
     }
 
     private var panel: some View {
-        VStack(spacing: 0) {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        return VStack(spacing: 0) {
             HStack {
                 Text(confirming ? "연결을 해제할까요?" : "연결 관리")
                     .font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button { dismiss() } label: {
-                    Image(systemName: "xmark").frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                }.accessibilityLabel("미리보기 닫기")
+                    Image(systemName: "xmark")
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("미리보기 닫기")
             }
             .padding(.horizontal, AgentFlowLayout.connectionCardInset)
             .padding(.vertical, AgentFlowSpace.u1_5)
-            Divider()
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
                 HStack {
                     Image(systemName: "link")
@@ -181,7 +185,6 @@ struct ChannelManagementPreview: View {
                 } else {
                     management
                 }
-                Divider()
                 HStack {
                     Spacer()
                     Button {
@@ -203,7 +206,8 @@ struct ChannelManagementPreview: View {
             }
             .padding(.horizontal, AgentFlowLayout.connectionCardInset)
             .padding(.vertical, AgentFlowSpace.u3_5)
-        }.agentFlowCard(cornerRadius: AgentFlowRadius.lg)
+        }
+        .naraDialogSurface(palette: palette, cornerRadius: AgentFlowRadius.lg)
     }
 
     private var management: some View {

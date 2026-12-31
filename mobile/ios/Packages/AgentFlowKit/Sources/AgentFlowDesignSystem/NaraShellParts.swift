@@ -606,7 +606,6 @@ public struct NaraAlert: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text(model.title)
                 .font(AgentFlowFont.title)
@@ -629,8 +628,13 @@ public struct NaraAlert: View {
         }
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.sheetBg))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .naraDialogSurface(palette: palette)
+    }
+}
+
+public extension View {
+    func naraDialogSurface(palette: AgentFlowPalette, cornerRadius: CGFloat = AgentFlowRadius.xl) -> some View {
+        background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(palette.sheetBg))
     }
 }
 
