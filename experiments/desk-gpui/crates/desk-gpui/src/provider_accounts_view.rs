@@ -229,23 +229,37 @@ pub fn default_account_number(
     item: &ProviderAccountWithStatus,
     same_provider_items: &[&ProviderAccountWithStatus],
 ) -> i64 {
+    account_rank(item, same_provider_items.iter().copied())
+}
+
+fn account_rank<'a>(
+    item: &ProviderAccountWithStatus,
+    accounts: impl Iterator<Item = &'a ProviderAccountWithStatus> + Clone,
+) -> i64 {
     if let Some(n) = item.account.default_display_number
         && n > 0
     {
         return n;
     }
-    let mut ordered: Vec<&ProviderAccountWithStatus> = same_provider_items.to_vec();
-    ordered.sort_by(|a, b| {
-        a.account
-            .priority
-            .cmp(&b.account.priority)
-            .then_with(|| a.account.id.cmp(&b.account.id))
-    });
-    ordered
-        .iter()
-        .position(|entry| entry.account.id == item.account.id)
-        .map(|idx| (idx + 1) as i64)
-        .unwrap_or(1)
+    let Some(target_priority) = accounts
+        .clone()
+        .filter(|entry| entry.account.id == item.account.id)
+        .map(|entry| entry.account.priority)
+        .min()
+    else {
+        return 1;
+    };
+    let rank = accounts
+        .filter(|entry| {
+            entry
+                .account
+                .priority
+                .cmp(&target_priority)
+                .then_with(|| entry.account.id.cmp(&item.account.id))
+                .is_lt()
+        })
+        .count();
+    (rank + 1) as i64
 }
 
 pub fn default_account_number_label(
@@ -278,24 +292,33 @@ pub fn is_sensitive_account_name(raw: &str) -> bool {
             .is_some_and(|value| value.len() >= 16 && value.is_ascii() && !value.contains(' '))
 }
 
+pub(crate) fn non_sensitive_account_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !is_sensitive_account_name(trimmed)).then_some(trimmed)
+}
+
+fn safe_account_name(item: &ProviderAccountWithStatus) -> Option<&str> {
+    item.account
+        .display_alias
+        .as_deref()
+        .and_then(non_sensitive_account_name)
+        .or_else(|| non_sensitive_account_name(&item.account.label))
+}
+
+fn localize_account_name_text(name: &str, lang: NaraDisplayLang) -> String {
+    if lang == NaraDisplayLang::En && is_reserved_account_number(name) {
+        return name.replacen("계정", "Account", 1);
+    }
+    name.to_string()
+}
+
 pub fn effective_account_display_name(
     item: &ProviderAccountWithStatus,
     same_provider_items: &[&ProviderAccountWithStatus],
 ) -> String {
-    if let Some(alias) = item
-        .account
-        .display_alias
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_sensitive_account_name(s))
-    {
-        return alias.to_string();
-    }
-    let trimmed = item.account.label.trim();
-    if !trimmed.is_empty() && !is_sensitive_account_name(trimmed) {
-        return trimmed.to_string();
-    }
-    default_account_number_label(item, same_provider_items)
+    safe_account_name(item)
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_account_number_label(item, same_provider_items))
 }
 
 fn localized_account_name(
@@ -304,10 +327,22 @@ fn localized_account_name(
     lang: NaraDisplayLang,
 ) -> String {
     let name = effective_account_display_name(item, same_provider_items);
-    if lang == NaraDisplayLang::En && is_reserved_account_number(&name) {
-        return name.replacen("계정", "Account", 1);
+    localize_account_name_text(&name, lang)
+}
+
+fn localized_account_name_in_accounts(
+    item: &ProviderAccountWithStatus,
+    all_accounts: &[ProviderAccountWithStatus],
+    lang: NaraDisplayLang,
+) -> String {
+    if let Some(name) = safe_account_name(item) {
+        return localize_account_name_text(name, lang);
     }
-    name
+    let peers = all_accounts
+        .iter()
+        .filter(|entry| entry.account.provider_kind == item.account.provider_kind);
+    let num = account_rank(item, peers);
+    localize_account_name_text(&format!("계정 {num}"), lang)
 }
 
 pub fn localized_provider_name(
@@ -1853,12 +1888,13 @@ impl ProviderAccountsViewState {
             } else {
                 status
             };
+            let display_label = localized_account_name_in_accounts(item, &self.accounts, lang);
             meters.push(build_account_meter(
                 &self.registry,
                 MeterAccount {
                     id: &a.id,
                     provider: &a.provider_kind,
-                    label: &a.label,
+                    label: &display_label,
                     auth_warning: warning,
                 },
                 &raw,
@@ -1890,6 +1926,29 @@ impl ProviderAccountsViewState {
                     }
                 }
                 let mut meter = subscription_meter(entry, self.usage_failed, now, offset, lang);
+                if let Some(item) = account {
+                    let has_custom_alias = item
+                        .account
+                        .display_alias
+                        .as_deref()
+                        .and_then(non_sensitive_account_name)
+                        .is_some();
+                    let entry_label_sensitive = entry
+                        .account_label
+                        .as_deref()
+                        .is_some_and(is_sensitive_account_name);
+                    if has_custom_alias || entry_label_sensitive {
+                        let name = entry.display_name.trim();
+                        let name = if name.is_empty() {
+                            entry.provider.as_str()
+                        } else {
+                            name
+                        };
+                        let display_label =
+                            localized_account_name_in_accounts(item, &self.accounts, lang);
+                        meter.label = format_account_meter_label(name, &display_label);
+                    }
+                }
                 if let Some(item) = account
                     && matches!(
                         item.status.auth_state,
@@ -1919,14 +1978,17 @@ impl ProviderAccountsViewState {
             if !self.is_provider_disabled(provider) && raw.iter().any(|w| !window_expired(w, now)) {
                 let label = raw
                     .iter()
-                    .find_map(|w| w.account_label.as_deref())
-                    .unwrap_or_else(|| {
-                        if account.starts_with("default:") {
-                            ""
-                        } else {
-                            account.as_ref()
-                        }
-                    });
+                    .find_map(|w| {
+                        w.account_label
+                            .as_deref()
+                            .and_then(non_sensitive_account_name)
+                    })
+                    .or_else(|| {
+                        (!account.starts_with("default:"))
+                            .then(|| non_sensitive_account_name(account.as_ref()))
+                            .flatten()
+                    })
+                    .unwrap_or("");
                 meters.push(build_account_meter(
                     &self.registry,
                     MeterAccount {
@@ -2028,7 +2090,12 @@ fn subscription_meter(
     } else {
         name
     };
-    let label = format_account_meter_label(name, entry.account_label.as_deref().unwrap_or(""));
+    let safe_label = entry
+        .account_label
+        .as_deref()
+        .and_then(non_sensitive_account_name)
+        .unwrap_or("");
+    let label = format_account_meter_label(name, safe_label);
     let state = if failed {
         "failed"
     } else if quota_reset_passed(entry.resets_at.as_deref(), now) {
@@ -2763,16 +2830,9 @@ fn render_provider_accounts_settings_observed_internal(
                                         .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
-                                        .child(localized_account_name(
+                                        .child(localized_account_name_in_accounts(
                                             item,
-                                            &state
-                                                .accounts
-                                                .iter()
-                                                .filter(|entry| {
-                                                    entry.account.provider_kind
-                                                        == acct.provider_kind
-                                                })
-                                                .collect::<Vec<_>>(),
+                                            &state.accounts,
                                             lang,
                                         )),
                                 )
@@ -2823,18 +2883,21 @@ fn render_provider_accounts_settings_observed_internal(
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(
-                                    match (
-                                        &status.account_email,
-                                        acct.endpoint_url
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty()),
-                                    ) {
-                                        (Some(email), _) => format!("{email} · {quota_copy}"),
-                                        (None, Some(endpoint)) => {
-                                            format!("{endpoint} · {quota_copy}")
-                                        }
-                                        (None, None) => quota_copy,
+                                    match acct
+                                        .endpoint_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| {
+                                            s.split_once("://").is_some_and(|(scheme, _)| {
+                                                scheme.eq_ignore_ascii_case("http")
+                                                    || scheme.eq_ignore_ascii_case("https")
+                                            })
+                                        })
+                                        .map(desk_protocol::mcp::redact_mcp_url)
+                                        .filter(|s| !s.is_empty() && !s.contains('@'))
+                                    {
+                                        Some(endpoint) => format!("{endpoint} · {quota_copy}"),
+                                        None => quota_copy,
                                     },
                                 ),
                         )

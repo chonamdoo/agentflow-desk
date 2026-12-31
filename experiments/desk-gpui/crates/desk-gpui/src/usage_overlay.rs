@@ -581,11 +581,23 @@ impl UsageOverlayState {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format_provider_display_name(registry, &prov));
-                let raw_account_label = summary_entry
-                    .and_then(|e| e.account_label.as_deref())
-                    .or_else(|| wins.iter().find_map(|w| w.account_label.as_deref()))
-                    .or_else(|| account_status.map(|a| a.account.label.as_str()));
-                let account_label = mask_usage_account_label(raw_account_label, &acc_id, lang);
+                let safe_name = crate::provider_accounts_view::non_sensitive_account_name;
+                let raw_account_label = account_status
+                    .and_then(|a| a.account.display_alias.as_deref())
+                    .and_then(safe_name)
+                    .or_else(|| {
+                        summary_entry
+                            .and_then(|e| e.account_label.as_deref())
+                            .and_then(safe_name)
+                    })
+                    .or_else(|| {
+                        wins.iter()
+                            .find_map(|w| w.account_label.as_deref().and_then(safe_name))
+                    })
+                    .or_else(|| account_status.and_then(|a| safe_name(&a.account.label)));
+                let safe_account_id = safe_name(&acc_id).unwrap_or("");
+                let account_label =
+                    mask_usage_account_label(raw_account_label, safe_account_id, lang);
 
                 let billing_inactive = account_status.is_some_and(|item| {
                     item.status.failure_class.as_deref() == Some("billing_inactive")
