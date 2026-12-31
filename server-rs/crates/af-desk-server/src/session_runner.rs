@@ -1726,6 +1726,7 @@ pub enum SessionReseedReason {
     OneShotQuoteIsolation,
     IdleCacheExpired,
     ProjectSkillRevoked,
+    PmDelegationIsolation,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -1741,6 +1742,50 @@ fn is_pm_or_orchestrator_role(role: &str) -> bool {
         role.trim().to_ascii_lowercase().as_str(),
         "pm" | "orchestrator"
     )
+}
+
+const PM_DELEGATION_ISOLATION_FLAG_PREFIX: &str = "pm_delegation_isolated_v1:";
+
+fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
+    format!("{PM_DELEGATION_ISOLATION_FLAG_PREFIX}{session_id}")
+}
+
+fn requires_pm_delegation_isolation_reseed(role: &str, provider: &str) -> bool {
+    is_pm_or_orchestrator_role(role)
+        && SupportedProvider::from_id(provider)
+            .is_ok_and(SupportedProvider::requires_pm_delegation_isolation_reseed)
+}
+
+fn has_pm_delegation_isolated_resume(
+    d: &DeskDb,
+    session_id: &str,
+    resume_token: &str,
+) -> Result<bool, DbError> {
+    let token = resume_token.trim();
+    if token.is_empty() {
+        return Ok(false);
+    }
+    let key = pm_delegation_isolation_flag_key(session_id);
+    Ok(d.get_policy_flag(&key)?.as_deref().map(str::trim) == Some(token))
+}
+
+fn clear_pm_delegation_isolation_flag(d: &DeskDb, session_id: &str) {
+    let _ = d.delete_policy_flag(&pm_delegation_isolation_flag_key(session_id));
+}
+
+fn record_pm_delegation_isolation_flag(
+    d: &DeskDb,
+    session_id: &str,
+    resume_token: &str,
+    isolated: bool,
+) -> Result<(), DbError> {
+    let key = pm_delegation_isolation_flag_key(session_id);
+    if isolated {
+        d.set_policy_flag(&key, resume_token.trim())
+    } else {
+        let _ = d.delete_policy_flag(&key);
+        Ok(())
+    }
 }
 
 /// Evaluates whether a session turn should keep its provider `resume_token` or reseed with a clean structured handoff.
@@ -7022,6 +7067,15 @@ fn assess_session_reseed(
             effective_resume_token: None,
             reseed_reason: Some(SessionReseedReason::ProjectSkillRevoked),
             use_structured_handoff: false,
+        };
+    } else if requires_pm_delegation_isolation_reseed(role, provider)
+        && let Some(ref token) = decision.effective_resume_token
+        && !has_pm_delegation_isolated_resume(d, sid, token)?
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::PmDelegationIsolation),
+            use_structured_handoff: true,
         };
     } else if decision.effective_resume_token.is_none()
         && (crate::work_items::has_session_compaction_pending(d, sid)
@@ -12600,6 +12654,7 @@ pub fn spawn_session_turn_with_provenance(
             let pending_compaction_rec = pending_compaction;
             match run_db(&db, move |d| {
                 let cleared = d.clear_session_resume_token(&sid_clear)?;
+                clear_pm_delegation_isolation_flag(d, &sid_clear);
                 if cleared && let Some(rec) = pending_compaction_rec {
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
@@ -13988,9 +14043,13 @@ pub fn spawn_session_turn_with_provenance(
                 )
             {
                 let sid_clear = session.id.clone();
-                let cleared = run_db(&db, move |d| d.clear_session_resume_token(&sid_clear))
-                    .await
-                    .unwrap_or(false);
+                let cleared = run_db(&db, move |d| {
+                    let cleared = d.clear_session_resume_token(&sid_clear)?;
+                    clear_pm_delegation_isolation_flag(d, &sid_clear);
+                    Ok(cleared)
+                })
+                .await
+                .unwrap_or(false);
                 if cleared {
                     sync_db_events_and_notify(&db, &realtime).await;
                 }
@@ -15907,6 +15966,7 @@ pub fn spawn_session_turn_with_provenance(
                         let sid_clear = session.id.clone();
                         let _ = run_db(&db, move |d| {
                             let _ = d.clear_session_resume_token(&sid_clear)?;
+                            clear_pm_delegation_isolation_flag(d, &sid_clear);
                             Ok(())
                         })
                         .await;
@@ -15947,9 +16007,14 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
+                        let pm_delegation_check = is_pm_or_orchestrator_role(&session.role)
+                            && provider.requires_pm_delegation_isolation_reseed();
+                        let pm_delegation_isolated =
+                            pm_delegation_check && session_readonly_mcp.is_some();
                         let _ = run_db(&db, move |d| {
                             if !exposure_ok {
                                 let _ = d.clear_session_resume_token(&sid_tok)?;
+                                clear_pm_delegation_isolation_flag(d, &sid_tok);
                                 return Ok(());
                             }
                             d.set_session_resume_token_if_identity_matches_with_focus_delivery(
@@ -15967,6 +16032,14 @@ pub fn spawn_session_turn_with_provenance(
                                     &tok_owned,
                                     resolved_acct.as_deref(),
                                 )?;
+                                if pm_delegation_check {
+                                    record_pm_delegation_isolation_flag(
+                                        d,
+                                        &sid_tok,
+                                        &tok_owned,
+                                        pm_delegation_isolated,
+                                    )?;
+                                }
                                 if let Some(ref identity) = observed_agy_id
                                     && identity.source
                                         != crate::agy_account::AgyIdentitySource::None
@@ -16207,6 +16280,7 @@ pub fn spawn_session_turn_with_provenance(
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
                                 if clear_stale_resume {
                                     let _ = d.clear_session_resume_token(&sid)?;
+                                    clear_pm_delegation_isolation_flag(d, &sid);
                                 }
                                 if !downgraded {
                                     clear_account_rate_limit(
@@ -16277,6 +16351,10 @@ pub fn spawn_session_turn_with_provenance(
                             if let Some(tok) = anchor_token {
                                 let sid_anchor = session.id.clone();
                                 let resolved_acct = resolved_account_id.clone();
+                                let pm_delegation_check = is_pm_or_orchestrator_role(&session.role)
+                                    && provider.requires_pm_delegation_isolation_reseed();
+                                let pm_delegation_isolated =
+                                    pm_delegation_check && session_readonly_mcp.is_some();
                                 let _ = run_db(&db, move |d| {
                                     d.set_session_resume_anchor(
                                         &sid_anchor,
@@ -16292,6 +16370,14 @@ pub fn spawn_session_turn_with_provenance(
                                             &tok,
                                             resolved_acct.as_deref(),
                                         )?;
+                                        if pm_delegation_check {
+                                            record_pm_delegation_isolation_flag(
+                                                d,
+                                                &sid_anchor,
+                                                &tok,
+                                                pm_delegation_isolated,
+                                            )?;
+                                        }
                                         if let Some(ref identity) = observed_agy_id
                                             && identity.source
                                                 != crate::agy_account::AgyIdentitySource::None
@@ -16335,8 +16421,12 @@ pub fn spawn_session_turn_with_provenance(
                     && !stale_resume_cleared
                 {
                     let sid_clear = session.id.clone();
-                    if let Ok(true) =
-                        run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await
+                    if let Ok(true) = run_db(&db, move |d| {
+                        let cleared = d.clear_session_resume_token(&sid_clear)?;
+                        clear_pm_delegation_isolation_flag(d, &sid_clear);
+                        Ok(cleared)
+                    })
+                    .await
                     {
                         sync_db_events_and_notify(&db, &realtime).await;
                     }

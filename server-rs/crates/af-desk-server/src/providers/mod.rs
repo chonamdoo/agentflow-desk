@@ -187,6 +187,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn requires_pm_delegation_isolation_reseed(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::REQUIRES_PM_DELEGATION_ISOLATION_RESEED),+
+                }
+            }
+
             pub const fn marks_stale_on_probe_failure(self) -> bool {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::MARKS_STALE_ON_PROBE_FAILURE),+
@@ -2249,6 +2255,7 @@ pub trait ProviderAdapter:
     const EFFORT_GATED_BY_CLASS_B: bool = false;
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
+    const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = false;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;

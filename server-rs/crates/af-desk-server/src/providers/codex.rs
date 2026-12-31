@@ -308,6 +308,7 @@ impl ProviderAdapter for CodexAdapter {
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
+    const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -1199,6 +1200,12 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::Session | IsolationScope::Bot => CODEX_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
+        if matches!(request.isolation, IsolationScope::Session) && request.readonly_mcp.is_some() {
+            args.push("-c".to_string());
+            args.push("agents.enabled=false".to_string());
+            args.push("--disable".to_string());
+            args.push("multi_agent_v2".to_string());
+        }
         if let Some(m) = clean_model {
             args.push("-m".to_string());
             args.push(m.to_string());
