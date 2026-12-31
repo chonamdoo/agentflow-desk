@@ -42,6 +42,7 @@ const MOBILE_SESSION_DAYS: i64 = 30;
 const MAX_ACTIVE_PAIR_CODES: usize = 64;
 
 struct PairCodeGrant {
+    pair_id: String,
     code_digest: [u8; 32],
     bound_host: String,
     environment_id: String,
@@ -50,6 +51,7 @@ struct PairCodeGrant {
     allowed_project_ids: Vec<String>,
     allowed_platforms: Vec<String>,
     expires_at: Instant,
+    expires_at_rfc3339: String,
 }
 
 struct MobileSessionRecord {
@@ -88,7 +90,15 @@ pub struct QaNodeGrantScope {
     pub platforms: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePairCodeSummary {
+    pub pair_id: String,
+    pub scope: String,
+    pub expires_at: String,
+}
+
 pub struct IssuedPairCode {
+    pub pair_id: String,
     pub code: String,
     pub expires_at: String,
     pub expires_at_ms: i64,
@@ -740,6 +750,7 @@ impl Batch2State {
         scope: String,
         qa_grant: QaNodeGrantScope,
     ) -> IssuedPairCode {
+        let pair_id = new_uuid();
         let code = format!("afp_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let code_digest = sha256_digest(code.as_bytes());
         let code_key = encode_hex(&code_digest);
@@ -779,6 +790,7 @@ impl Batch2State {
             map.insert(
                 code_key,
                 PairCodeGrant {
+                    pair_id: pair_id.clone(),
                     code_digest,
                     bound_host: bound_host.clone(),
                     environment_id: environment_id.clone(),
@@ -787,11 +799,13 @@ impl Batch2State {
                     allowed_project_ids: allowed_project_ids.clone(),
                     allowed_platforms: allowed_platforms.clone(),
                     expires_at: expires_instant,
+                    expires_at_rfc3339: expires_at.clone(),
                 },
             );
         }
 
         IssuedPairCode {
+            pair_id,
             code,
             expires_at,
             expires_at_ms,
@@ -1273,6 +1287,30 @@ impl Batch2State {
         };
         codes.retain(|_, g| g.expires_at > now);
         codes.len()
+    }
+
+    pub fn latest_active_pair_code_for_host(
+        &self,
+        expected_host: &str,
+    ) -> Option<ActivePairCodeSummary> {
+        let now = Instant::now();
+        let mut codes = self.pair_codes.lock().ok()?;
+        codes.retain(|_, g| g.expires_at > now);
+        codes
+            .values()
+            .filter(|g| {
+                !is_loopback_bound_host(&g.bound_host) && hosts_match(&g.bound_host, expected_host)
+            })
+            .max_by(|a, b| {
+                a.expires_at
+                    .cmp(&b.expires_at)
+                    .then_with(|| a.pair_id.cmp(&b.pair_id))
+            })
+            .map(|g| ActivePairCodeSummary {
+                pair_id: g.pair_id.clone(),
+                scope: g.scope.clone(),
+                expires_at: g.expires_at_rfc3339.clone(),
+            })
     }
 
     pub fn peek_pair_code_bound_host(&self, code: &str) -> Option<String> {

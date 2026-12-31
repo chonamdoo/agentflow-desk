@@ -14707,6 +14707,10 @@ impl BackendController {
         });
     }
 
+    pub fn accepts_network_status(&self, request_gen: u64) -> bool {
+        request_gen == 0 || request_gen == self.network_status_gen.load(Ordering::Acquire)
+    }
+
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
         let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;

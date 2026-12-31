@@ -923,6 +923,7 @@ export interface AboutConnectionRequestView {
   readonly scopeLabel: string;
   readonly expiresAt: string;
   readonly isExpired: boolean;
+  readonly isCodeOnly?: boolean;
 }
 
 function formatPairingScopeLabel(scope: string, isKo: boolean): string {
@@ -953,14 +954,16 @@ export function buildVisibleConnectionRequests(input: {
 }): readonly AboutConnectionRequestView[] {
   const combined: AboutConnectionRequestInput[] = [];
   const seen = new Set<string>();
+  const codeOnlyIds = new Set<string>();
 
   if (input.activePairing) {
     seen.add(input.activePairing.pairId);
+    codeOnlyIds.add(input.activePairing.pairId);
     combined.push({
       id: input.activePairing.pairId,
       device: input.isKo
-        ? `대기 중인 페어링 (${input.activePairing.pairId})`
-        : `Pending pairing (${input.activePairing.pairId})`,
+        ? `발급된 페어링 코드 · 기기 미확인 (${input.activePairing.pairId})`
+        : `Issued pairing code · device unknown (${input.activePairing.pairId})`,
       scope: input.activePairing.scope,
       expiresAt: input.activePairing.expiresAt,
     });
@@ -984,6 +987,7 @@ export function buildVisibleConnectionRequests(input: {
         scopeLabel: formatPairingScopeLabel(req.scope, input.isKo),
         expiresAt: req.expiresAt,
         isExpired,
+        isCodeOnly: codeOnlyIds.has(req.id),
       };
     });
 }

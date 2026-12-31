@@ -312,6 +312,7 @@ export function AboutSettings({
   const readOnly =
     readOnlyOverride ?? (viewOnly || remoteSession || ownerAccess !== "owner" || networkUnverified);
 
+  const [view, setView] = useState<AboutSubview>(initialView);
   const tailscaleQuery = useQuery({
     queryKey: ["about", "tailscale", hostKey, connectionPeriod],
     queryFn: async () => {
@@ -323,10 +324,10 @@ export function AboutSettings({
     },
     enabled: hostOnline && !readOnly && !snapshotHostReplaced,
     staleTime: 30_000,
+    refetchInterval: view === "pairing" ? 5_000 : false,
     retry: false,
   });
 
-  const [view, setView] = useState<AboutSubview>(initialView);
   const [returnFocusId, setReturnFocusId] = useState<string | null>(null);
   const [noticeQuery, setNoticeQuery] = useState("");
   const [noticeMode, setNoticeMode] = useState<"list" | "raw">("list");
@@ -538,35 +539,45 @@ export function AboutSettings({
     [dismissedByHost, hostKey],
   );
 
+  const currentActivePairing =
+    hostOnline && !versions.hostReplaced ? (tailscaleData?.activePairing ?? null) : null;
+
   const visibleRequests = useMemo(() => {
-    const activePairing =
-      hostOnline && !versions.hostReplaced ? (tailscaleData?.activePairing ?? null) : null;
     return buildVisibleConnectionRequests({
-      activePairing,
+      activePairing: currentActivePairing,
       extraRequests: hostOnline && !versions.hostReplaced ? extraConnectionRequests : undefined,
       dismissedIds: dismissedSet,
       nowMs,
       isKo,
     });
   }, [
+    currentActivePairing,
     dismissedSet,
     extraConnectionRequests,
     hostOnline,
     isKo,
     nowMs,
-    tailscaleData,
     versions.hostReplaced,
   ]);
 
+  const activePairingDismissedOpen =
+    hostOnline &&
+    !readOnly &&
+    !versions.hostReplaced &&
+    tailscaleData?.state === "pairing_open" &&
+    currentActivePairing !== null &&
+    dismissedSet.has(currentActivePairing.pairId) &&
+    visibleRequests.length === 0;
   const pairingOpenWithoutDetails =
     hostOnline &&
     !readOnly &&
     !versions.hostReplaced &&
     tailscaleData?.state === "pairing_open" &&
-    !tailscaleData?.activePairing &&
+    !currentActivePairing &&
     visibleRequests.length === 0;
   const pairingStatusUnverified =
     visibleRequests.length === 0 &&
+    !activePairingDismissedOpen &&
     !pairingOpenWithoutDetails &&
     (!hostOnline || versions.hostReplaced || readOnly || tailscaleQuery.isError || !tailscaleData);
 
@@ -635,10 +646,13 @@ export function AboutSettings({
       if (current.includes(requestId)) return prev;
       return { ...prev, [hostKey]: [...current, requestId] };
     });
+    void queryClient.invalidateQueries({
+      queryKey: ["about", "tailscale", hostKey, connectionPeriod],
+    });
     setActionStatus(
       isKo
-        ? `${deviceLabel} 요청을 닫았어요. 닫기·거절·만료는 승인 처리가 아니에요(실제 승인 0건).`
-        : `Dismissed ${deviceLabel}. Dismissing, rejecting, or expiring never approves a device.`,
+        ? `${deviceLabel} 표시를 화면에서 닫았어요. 서버 취소는 지원되지 않으며 닫기·거절·만료는 승인 처리가 아니에요(실제 승인 0건).`
+        : `Dismissed ${deviceLabel} locally. Server-side cancel is unavailable; dismissing, rejecting, or expiring never approves a device.`,
     );
   };
 
@@ -976,17 +990,21 @@ export function AboutSettings({
 
         <SettingsSection
           title={
-            pairingOpenWithoutDetails
+            activePairingDismissedOpen
               ? isKo
-                ? "대기 중인 연결 요청 (열린 요청 있음)"
-                : "Pending connection requests (open request)"
-              : pairingStatusUnverified
+                ? "대기 중인 연결 요청 (화면에서 닫음 · 열린 코드 있음)"
+                : "Pending connection requests (dismissed · open code)"
+              : pairingOpenWithoutDetails
                 ? isKo
-                  ? "대기 중인 연결 요청 (확인 불가)"
-                  : "Pending connection requests (unverified)"
-                : isKo
-                  ? `대기 중인 연결 요청 (${visibleRequests.length})`
-                  : `Pending connection requests (${visibleRequests.length})`
+                  ? "대기 중인 연결 요청 (열린 요청 있음)"
+                  : "Pending connection requests (open request)"
+                : pairingStatusUnverified
+                  ? isKo
+                    ? "대기 중인 연결 요청 (확인 불가)"
+                    : "Pending connection requests (unverified)"
+                  : isKo
+                    ? `대기 중인 연결 요청 (${visibleRequests.length})`
+                    : `Pending connection requests (${visibleRequests.length})`
           }
           description={
             isKo
@@ -996,7 +1014,23 @@ export function AboutSettings({
         >
           {visibleRequests.length === 0 ? (
             <div className="p-[var(--s4u)]">
-              {pairingOpenWithoutDetails ? (
+              {activePairingDismissedOpen ? (
+                <EmptyView
+                  surface="card"
+                  data-testid="about-pairing-dismissed-open"
+                  iconName="blocked"
+                  title={
+                    isKo
+                      ? "화면에서 닫음 · 서버에 열린 코드 있음"
+                      : "Dismissed locally · Open code on server"
+                  }
+                  description={
+                    isKo
+                      ? "표시하던 페어링 코드를 화면에서 닫았어요. 서버에는 열린 코드가 아직 남아 있을 수 있으며, 닫기는 취소나 승인이 아니에요(실제 승인 0건)."
+                      : "The displayed pairing code was dismissed locally. Open codes may still remain on the server; dismissing never cancels or approves a device (approvals: 0)."
+                  }
+                />
+              ) : pairingOpenWithoutDetails ? (
                 <EmptyView
                   surface="card"
                   data-testid="about-pairing-open-unverified"
@@ -1067,8 +1101,8 @@ export function AboutSettings({
                           ? `${req.scopeLabel} · 만료됨 (만료는 승인이 아니에요)`
                           : `${req.scopeLabel} · Expired (expiration is not approval)`
                         : isKo
-                          ? `${req.scopeLabel} · 만료: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}`
-                          : `${req.scopeLabel} · Expires: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}`
+                          ? `${req.scopeLabel} · 만료: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}${req.isCodeOnly ? " · 서버 취소 불가(화면 닫기만 가능)" : ""}`
+                          : `${req.scopeLabel} · Expires: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}${req.isCodeOnly ? " · Server cancel unavailable (local dismiss only)" : ""}`
                     }
                     tone={req.isExpired ? "warning" : undefined}
                     action={

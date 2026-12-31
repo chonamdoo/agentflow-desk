@@ -12154,6 +12154,9 @@ impl DeskApp {
         if page == SettingsPage::Native(SettingsTab::UpdatesNetwork)
             || page == SettingsPage::Devices
         {
+            self.mobile_pairing_view.update(cx, |view, _| {
+                view.begin_network_refresh(true);
+            });
             self.backend.refresh_network_status();
         }
         if page == SettingsPage::Native(SettingsTab::About)
@@ -15842,7 +15845,9 @@ impl DeskApp {
                 self.show_mobile_pairing_modal = true;
                 self.pending_mobile_pairing_focus = true;
                 self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.set_modal_open(true, cx);
                     view.set_loading(true, cx);
+                    view.begin_network_refresh(false);
                 });
                 self.backend.refresh_network_status();
                 cx.notify();
@@ -15850,6 +15855,7 @@ impl DeskApp {
             BackendMsg::CloseMobilePairing => {
                 self.show_mobile_pairing_modal = false;
                 self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.set_modal_open(false, cx);
                     view.cancel_tailscale_opt_in(cx);
                 });
                 if self.settings_open {
@@ -15908,6 +15914,8 @@ impl DeskApp {
                 self.thread_pane
                     .update(cx, |pane, cx| pane.reset_login_again(cx));
             }
+            BackendMsg::NetworkStatusLoaded { request_gen, .. }
+                if !self.backend.accepts_network_status(request_gen) => {}
             BackendMsg::NetworkStatusLoaded {
                 request_gen,
                 result,
@@ -15951,11 +15959,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.mobile_pairing_view.update(cx, |view, cx| {
-                        if request_gen == 0 || request_gen >= view.network_status_gen {
-                            view.loading = false;
-                            view.error_message = Some(err);
-                            cx.notify();
-                        }
+                        view.apply_network_error_with_gen(request_gen, err, cx);
                     });
                 }
             },
