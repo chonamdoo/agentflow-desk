@@ -2183,6 +2183,87 @@ fn interrupt_running_turn_on_tx(
     Ok(running)
 }
 
+fn queued_session_turn_with_attachments_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    only: Option<&str>,
+) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
+    fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
+        let item: Value = serde_json::from_str(raw).ok()?;
+        prompt_and_attachments_from_input(&item)
+    }
+
+    if only.is_none() {
+        let session = get_session_on_conn(conn, session_id)?;
+        if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)? {
+            return Ok(None);
+        }
+    }
+    let queued: Option<(String, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT t.thread_id, t.id, \
+             (SELECT i.data FROM items i \
+              WHERE i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
+              ORDER BY i.position ASC, i.rowid ASC LIMIT 1), \
+             t.held_state \
+             FROM turns t \
+             WHERE t.session_id = ?1 AND t.status = 'queued' \
+             AND (?2 IS NULL OR t.id = ?2) \
+             AND (?2 IS NOT NULL OR COALESCE(t.held_state, '') <> ?4) \
+             AND COALESCE(t.kind, '') <> ?3 \
+             ORDER BY t.started_at ASC, t.rowid ASC \
+             LIMIT 1",
+            params![
+                session_id,
+                only,
+                crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+                crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((thread_id, turn_id, turn_item_raw, held_state)) = queued else {
+        return Ok(None);
+    };
+    if only.is_none() && held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
+        return Ok(None);
+    }
+    let (prompt, attachments) = turn_item_raw
+        .as_deref()
+        .and_then(prompt_and_attachments_from_item_json)
+        .or_else(|| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT data FROM items \
+                     WHERE session_id = ?1 AND kind = 'user_message' \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM turns t \
+                           WHERE t.session_id = items.session_id \
+                             AND t.id = items.turn_id \
+                             AND t.held_state = ?2 \
+                       ) \
+                     ORDER BY position DESC, rowid DESC",
+                )
+                .ok()?;
+            let mut rows = stmt
+                .query(params![
+                    session_id,
+                    crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
+                ])
+                .ok()?;
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(raw) = row.get::<_, String>(0)
+                    && let Some(found) = prompt_and_attachments_from_item_json(&raw)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| ("Continue the previous task.".to_string(), Vec::new()));
+    Ok(Some((thread_id, turn_id, prompt, attachments)))
+}
+
 impl DeskDb {
     pub fn queued_owner_input(&self, sid: &str, turn_id: &str) -> Result<Value, DbError> {
         self.with_conn(|conn| {
@@ -2197,6 +2278,26 @@ impl DeskDb {
         turn_id: &str,
         is_owner: bool,
     ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
+        self.put_queued_owner_turn_first_checked_inner(sid, turn_id, is_owner, None)
+    }
+
+    pub fn put_queued_owner_turn_first_checked_with_provenance(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        is_owner: bool,
+        last_turn_prov: &LastTurnProvenanceWrite<'_>,
+    ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
+        self.put_queued_owner_turn_first_checked_inner(sid, turn_id, is_owner, Some(last_turn_prov))
+    }
+
+    fn put_queued_owner_turn_first_checked_inner(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        is_owner: bool,
+        last_turn_prov: Option<&LastTurnProvenanceWrite<'_>>,
+    ) -> Result<QueuedSessionTurnWithAttachments, DbError> {
         self.with_write_tx(|tx| {
             let is_held =
                 crate::held_queue::guard_send_now_owner_turn_on_tx(tx, sid, turn_id, is_owner)?;
@@ -2207,13 +2308,21 @@ impl DeskDb {
                 crate::held_queue::release_held_turn_for_send_now_on_tx(tx, sid, turn_id, &now)?;
             }
             interrupt_running_turn_on_tx(tx, sid, &now, TURN_STOP_REASON_SYSTEM_INTERRUPTED)?;
-            Ok(())
-        })?;
-        self.queued_session_turn_with_attachments(sid, Some(turn_id))?
-            .ok_or_else(|| DbError::Conflict {
-                code: "already_sent",
-                message: "Message is no longer queued".to_string(),
+            if let Some(prov) = last_turn_prov {
+                crate::write::set_policy_flag_on_tx(
+                    tx,
+                    prov.key,
+                    prov.value,
+                    chrono::Utc::now().timestamp_millis(),
+                )?;
+            }
+            queued_session_turn_with_attachments_on_conn(tx, sid, Some(turn_id))?.ok_or_else(|| {
+                DbError::Conflict {
+                    code: "already_sent",
+                    message: "Message is no longer queued".to_string(),
+                }
             })
+        })
     }
 
     pub fn change_queued_owner_turn_checked(
@@ -5643,84 +5752,7 @@ impl DeskDb {
         session_id: &str,
         only: Option<&str>,
     ) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
-        fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
-            let item: Value = serde_json::from_str(raw).ok()?;
-            prompt_and_attachments_from_input(&item)
-        }
-
-        self.with_conn(|conn| {
-            if only.is_none() {
-                let session = get_session_on_conn(conn, session_id)?;
-                if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)? {
-                    return Ok(None);
-                }
-            }
-            let queued: Option<(String, String, Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT t.thread_id, t.id, \
-                     (SELECT i.data FROM items i \
-                      WHERE i.session_id = t.session_id AND i.turn_id = t.id AND i.kind = 'user_message' \
-                      ORDER BY i.position ASC, i.rowid ASC LIMIT 1), \
-                     t.held_state \
-                     FROM turns t \
-                     WHERE t.session_id = ?1 AND t.status = 'queued' \
-                     AND (?2 IS NULL OR t.id = ?2) \
-                     AND (?2 IS NOT NULL OR COALESCE(t.held_state, '') <> ?4) \
-                     AND COALESCE(t.kind, '') <> ?3 \
-                     ORDER BY t.started_at ASC, t.rowid ASC \
-                     LIMIT 1",
-                    params![
-                        session_id,
-                        only,
-                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
-                        crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
-                    ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((thread_id, turn_id, turn_item_raw, held_state)) = queued else {
-                return Ok(None);
-            };
-            if only.is_none()
-                && held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD)
-            {
-                return Ok(None);
-            }
-            let (prompt, attachments) = turn_item_raw
-                .as_deref()
-                .and_then(prompt_and_attachments_from_item_json)
-                .or_else(|| {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT data FROM items \
-                             WHERE session_id = ?1 AND kind = 'user_message' \
-                               AND NOT EXISTS ( \
-                                   SELECT 1 FROM turns t \
-                                   WHERE t.session_id = items.session_id \
-                                     AND t.id = items.turn_id \
-                                     AND t.held_state = ?2 \
-                               ) \
-                             ORDER BY position DESC, rowid DESC",
-                        )
-                        .ok()?;
-                    let mut rows = stmt
-                        .query(params![
-                            session_id,
-                            crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
-                        ])
-                        .ok()?;
-                    while let Ok(Some(row)) = rows.next() {
-                        if let Ok(raw) = row.get::<_, String>(0)
-                            && let Some(found) = prompt_and_attachments_from_item_json(&raw)
-                        {
-                            return Some(found);
-                        }
-                    }
-                    None
-                })
-                .unwrap_or_else(|| ("Continue the previous task.".to_string(), Vec::new()));
-            Ok(Some((thread_id, turn_id, prompt, attachments)))
-        })
+        self.with_conn(|conn| queued_session_turn_with_attachments_on_conn(conn, session_id, only))
     }
 
     /// Returns the oldest `'queued'` turn `(thread_id, turn_id, prompt_text)` for `session_id`, if any.
