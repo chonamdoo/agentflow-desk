@@ -1471,15 +1471,29 @@ public struct ProjectSessionView: View {
                         || isTurnInFlight
                         || state.isDeleted
                         || state.isSendBusy
-                    let a2uiOutcome = state.choiceOutcomesBySessionId[sessionId]?[
+                    let sessionOutcomes = state.choiceOutcomesBySessionId[sessionId] ?? [:]
+                    let a2uiOutcome = sessionOutcomes[
                         SessionChoiceOutcome.storageKey(messageId: dockedA2Ui.messageId, blockId: dockedA2Ui.payload.id)
                     ]
-                    let isChoiceUncertain = a2uiOutcome?.isUncertain == true
-                    let isChoiceChecking = a2uiOutcome?.checkState == .checking
-                    let isChoicePendingHere = state.sessionId == sessionId
+                    let messageUncertainOutcome = sessionOutcomes.values.first {
+                        $0.messageId == dockedA2Ui.messageId && $0.isUncertain
+                    }
+                    let effectiveOutcome = (a2uiOutcome?.isUncertain == true ? a2uiOutcome : nil)
+                        ?? messageUncertainOutcome
+                        ?? a2uiOutcome
+                    let isChoiceUncertain = effectiveOutcome?.isUncertain == true
+                    let isChoiceChecking = effectiveOutcome?.checkState == .checking
+                    let checkBlockId = effectiveOutcome?.blockId ?? dockedA2Ui.payload.id
+                    let checkDockKey = NaraQuestionDockKey.a2ui(messageId: dockedA2Ui.messageId, blockId: checkBlockId)
+                    let checkPayload = checkBlockId == dockedA2Ui.payload.id ? dockedA2Ui.payload : nil
+                    let isChoiceInFlight = state.pendingChoiceBySendToken.values.contains {
+                        $0.sessionId == sessionId && $0.messageId == dockedA2Ui.messageId
+                    }
+                    let isChoicePendingHere = (state.sessionId == sessionId
                         && state.isSending
                         && pendingChoiceSessionId == sessionId
-                        && pendingChoiceDockKey == a2uiKey
+                        && pendingChoiceDockKey == a2uiKey)
+                        || isChoiceInFlight
                     let a2uiBlockedReason = SessionQuestionCard.blockedReason(
                         sessionScope: a2uiScope,
                         isConnected: !disconnected,
@@ -1490,13 +1504,13 @@ public struct ProjectSessionView: View {
                     NaraQuestionDock(
                         payload: dockedA2Ui.payload,
                         state: questionDockBinding(for: a2uiKey),
-                        isLocked: a2uiEditLocked || isChoiceUncertain,
-                        isSendLocked: a2uiSendLocked || isChoiceUncertain,
+                        isLocked: a2uiEditLocked || isChoiceUncertain || isChoiceInFlight,
+                        isSendLocked: a2uiSendLocked || isChoiceUncertain || isChoiceInFlight,
                         isSending: isChoicePendingHere,
                         isStopping: state.isInterrupting,
-                        isFailed: a2uiOutcome.map { !$0.isUncertain && $0.isFailure } ?? false,
-                        phaseNotice: a2uiOutcome?.message,
-                        phaseIsFailure: a2uiOutcome?.isFailure ?? false,
+                        isFailed: effectiveOutcome.map { !$0.isUncertain && $0.isFailure } ?? false,
+                        phaseNotice: effectiveOutcome?.message,
+                        phaseIsFailure: effectiveOutcome?.isFailure ?? false,
                         blockedReason: a2uiBlockedReason,
                         isOutcomeUncertain: isChoiceUncertain,
                         isCheckingOutcome: isChoiceChecking,
@@ -1506,7 +1520,8 @@ public struct ProjectSessionView: View {
                             guard case .submitMessages(let text) = result,
                                   !a2uiSendLocked,
                                   !a2uiEditLocked,
-                                  !isChoiceUncertain else { return }
+                                  !isChoiceUncertain,
+                                  !isChoiceInFlight else { return }
                             submitA2UiChoice(
                                 text: text,
                                 messageId: dockedA2Ui.messageId,
@@ -1516,10 +1531,10 @@ public struct ProjectSessionView: View {
                         },
                         onCheckOutcome: {
                             checkA2UiChoiceOutcome(
-                                dockKey: a2uiKey,
+                                dockKey: checkDockKey,
                                 messageId: dockedA2Ui.messageId,
-                                blockId: dockedA2Ui.payload.id,
-                                payload: dockedA2Ui.payload
+                                blockId: checkBlockId,
+                                payload: checkPayload
                             )
                         },
                         onStop: dockStopAction
@@ -1801,7 +1816,7 @@ public struct ProjectSessionView: View {
                 activeWorkItemsDestination = nil
             }
         }
-        .onChange(of: sessionId) { _, _ in
+        .onChange(of: sessionId) { oldSessionId, newSessionId in
             #if canImport(UIKit)
             isKeyboardVisible = Self.keyboardIsVisible(
                 endFrame: lastKeyboardEndFrame,
@@ -1817,6 +1832,9 @@ public struct ProjectSessionView: View {
             lastActiveDockKey = nil
             clearPendingChoiceTracking()
             checkEpoch &+= 1
+            if oldSessionId != newSessionId {
+                store.send(.resetCheckingQuestionOutcomes(sessionId: oldSessionId))
+            }
             activeSelectionByMessageId.removeAll()
             keyboardAnswerMenuMessageId = nil
             closeSideChatSheet(force: true)
@@ -3737,8 +3755,11 @@ public struct ProjectSessionView: View {
             let sessionOutcomes = store.state.choiceOutcomesBySessionId[sessionId] ?? [:]
             let inlineOutcome = sessionOutcomes[storageKey]
             let isInlineUncertain = sessionOutcomes.values.contains { $0.messageId == messageId && $0.isUncertain }
+            let isChoiceInFlight = store.state.pendingChoiceBySendToken.values.contains {
+                $0.sessionId == sessionId && $0.messageId == messageId
+            }
             let isSubmitted = store.state.submittedChoiceMessageIdsBySessionId[sessionId]?.contains(messageId) ?? false
-            let active = canChoose && !isSubmitted && !isInlineUncertain
+            let active = canChoose && !isSubmitted && !isInlineUncertain && !isChoiceInFlight
             let enabled = active && (core.isSelectable || core.canSubmitForm || core.canSubmitCard)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 GenUiFrameView(

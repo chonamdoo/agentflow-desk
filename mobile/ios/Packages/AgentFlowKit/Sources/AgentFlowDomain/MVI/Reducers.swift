@@ -5151,11 +5151,19 @@ public struct ProjectSessionReducer: MviReducer {
             if next.submittedChoiceMessageIdsBySessionId[next.sessionId]?.contains(card.messageId) == true {
                 return ReduceResult(state: next)
             }
+            if next.pendingChoiceBySendToken.values.contains(where: { $0.sessionId == next.sessionId && $0.messageId == card.messageId }) {
+                return ReduceResult(state: next)
+            }
             if sessionOutcomes.values.contains(where: { $0.messageId == card.messageId && $0.isUncertain }) {
                 return ReduceResult(state: next)
             }
-        } else if sessionOutcomes.values.contains(where: \.isUncertain) {
-            return ReduceResult(state: next)
+        } else {
+            if next.pendingChoiceBySendToken.values.contains(where: { $0.sessionId == next.sessionId }) {
+                return ReduceResult(state: next)
+            }
+            if sessionOutcomes.values.contains(where: \.isUncertain) {
+                return ReduceResult(state: next)
+            }
         }
         next.nextSendToken += 1
         let token = next.nextSendToken

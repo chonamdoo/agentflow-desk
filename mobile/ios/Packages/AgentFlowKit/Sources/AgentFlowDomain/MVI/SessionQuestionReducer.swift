@@ -12,7 +12,7 @@ extension ProjectSessionState {
         let pendingRequestIds = Set(questions.filter { $0.status == .pending }.map(\.requestId))
         let settledRequestIds = Set(questions.filter { $0.status != .pending }.map(\.requestId))
         let keptUncertainIds = Set(questionPhases.compactMap { requestId, phase in
-            !settledRequestIds.contains(requestId) && phase.isUncertainOutcome ? requestId : nil
+            !settledRequestIds.contains(requestId) && (phase.isUncertainOutcome || phase == .sending) ? requestId : nil
         })
         let keepIds = pendingRequestIds.union(keptUncertainIds)
         questionDrafts = questionDrafts.filter { keepIds.contains($0.key) }
@@ -58,24 +58,40 @@ extension ProjectSessionReducer {
             return Self.sendQuestionResponse(.cancel, requestId: requestId, in: next)
 
         case .questionSettled(let settledSessionId, let requestId, let cancelled):
-            guard next.sessionId == settledSessionId, next.questionPhases[requestId] == .sending else {
+            let resolvedPhase: SessionQuestionPhase = cancelled ? .closed("답하지 않고 닫힌 질문입니다.") : .sent
+            if next.sessionId == settledSessionId {
+                guard next.questionPhases[requestId] == .sending else {
+                    return ReduceResult(state: next)
+                }
+                next.isOffline = false
+                next.questionPhases[requestId] = resolvedPhase
+                return Self.scheduleSubagentResync(in: next)
+            }
+            guard next.questionPhasesBySessionId[settledSessionId]?[requestId] == .sending else {
                 return ReduceResult(state: next)
             }
-            next.isOffline = false
-            next.questionPhases[requestId] = cancelled ? .closed("답하지 않고 닫힌 질문입니다.") : .sent
-            return Self.scheduleSubagentResync(in: next)
+            next.questionPhasesBySessionId[settledSessionId, default: [:]][requestId] = resolvedPhase
+            return ReduceResult(state: next)
 
         case .questionFailed(let failedSessionId, let requestId, let code, let message, let isUncertainOutcome):
-            guard next.sessionId == failedSessionId, next.questionPhases[requestId] == .sending else {
+            let phase: SessionQuestionPhase = isUncertainOutcome
+                ? .uncertain(.idle, SessionQuestionOutcomeCopy.uncertainNotice)
+                : SessionQuestionPhase.refusal(code: code, message: message)
+            if next.sessionId == failedSessionId {
+                guard next.questionPhases[requestId] == .sending else {
+                    return ReduceResult(state: next)
+                }
+                next.questionPhases[requestId] = phase
+                if isUncertainOutcome || phase.acceptsInput {
+                    return ReduceResult(state: next)
+                }
+                return Self.scheduleSubagentResync(in: next)
+            }
+            guard next.questionPhasesBySessionId[failedSessionId]?[requestId] == .sending else {
                 return ReduceResult(state: next)
             }
-            if isUncertainOutcome {
-                next.questionPhases[requestId] = .uncertain(.idle, SessionQuestionOutcomeCopy.uncertainNotice)
-                return ReduceResult(state: next)
-            }
-            let phase = SessionQuestionPhase.refusal(code: code, message: message)
-            next.questionPhases[requestId] = phase
-            return phase.acceptsInput ? ReduceResult(state: next) : Self.scheduleSubagentResync(in: next)
+            next.questionPhasesBySessionId[failedSessionId, default: [:]][requestId] = phase
+            return ReduceResult(state: next)
 
         case .beginQuestionOutcomeCheck(let requestId):
             guard next.userQuestions.contains(where: { $0.requestId == requestId }),
@@ -87,36 +103,46 @@ extension ProjectSessionReducer {
             return ReduceResult(state: next)
 
         case .questionOutcomeChecked(let checkedSessionId, let requestId, let result):
-            guard next.sessionId == checkedSessionId,
-                  case .uncertain? = next.questionPhases[requestId] else {
+            let isCurrentSession = next.sessionId == checkedSessionId
+            let currentPhase = isCurrentSession
+                ? next.questionPhases[requestId]
+                : next.questionPhasesBySessionId[checkedSessionId]?[requestId]
+            guard case .uncertain? = currentPhase else {
                 return ReduceResult(state: next)
             }
+            let nextPhase: SessionQuestionPhase
+            var shouldResync = false
             switch result {
             case .settled(let status):
                 switch status {
                 case .answered:
-                    next.questionPhases[requestId] = .sent
+                    nextPhase = .sent
+                    shouldResync = true
                 case .cancelled:
-                    next.questionPhases[requestId] = .closed("답하지 않고 닫힌 질문입니다.")
+                    nextPhase = .closed("답하지 않고 닫힌 질문입니다.")
+                    shouldResync = true
                 case .declined:
-                    next.questionPhases[requestId] = .closed("거절로 처리되었습니다.")
+                    nextPhase = .closed("거절로 처리되었습니다.")
+                    shouldResync = true
                 case .failed:
-                    next.questionPhases[requestId] = .closed("질문을 처리하지 못했습니다.")
+                    nextPhase = .closed("질문을 처리하지 못했습니다.")
+                    shouldResync = true
                 case .pending:
-                    next.questionPhases[requestId] = .failed(SessionQuestionOutcomeCopy.stillOpenNotice)
-                    return ReduceResult(state: next)
+                    nextPhase = .failed(SessionQuestionOutcomeCopy.stillOpenNotice)
                 }
-                return Self.scheduleSubagentResync(in: next)
             case .stillOpen:
-                next.questionPhases[requestId] = .failed(SessionQuestionOutcomeCopy.stillOpenNotice)
-                return ReduceResult(state: next)
+                nextPhase = .failed(SessionQuestionOutcomeCopy.stillOpenNotice)
             case .missing:
-                next.questionPhases[requestId] = .uncertain(.error, SessionQuestionOutcomeCopy.missingQuestionNotice)
-                return ReduceResult(state: next)
+                nextPhase = .uncertain(.error, SessionQuestionOutcomeCopy.missingQuestionNotice)
             case .error(let message):
-                next.questionPhases[requestId] = .uncertain(.error, message)
-                return ReduceResult(state: next)
+                nextPhase = .uncertain(.error, message)
             }
+            if isCurrentSession {
+                next.questionPhases[requestId] = nextPhase
+                return shouldResync ? Self.scheduleSubagentResync(in: next) : ReduceResult(state: next)
+            }
+            next.questionPhasesBySessionId[checkedSessionId, default: [:]][requestId] = nextPhase
+            return ReduceResult(state: next)
 
         case .beginChoiceOutcomeCheck(let targetSessionId, let messageId, let blockId):
             let key = SessionChoiceOutcome.storageKey(messageId: messageId, blockId: blockId)
