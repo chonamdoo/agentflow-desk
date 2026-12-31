@@ -280,13 +280,14 @@ impl BackendController {
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
                         let response = match client
-                            .send_session_message_with_recall(
+                            .send_session_message_with_recall_and_client_id(
                                 sid,
                                 &intent.content.text,
                                 &files,
                                 WhenBusy::Queue,
                                 intent.content.model_selection.as_ref(),
                                 intent.recall.as_ref(),
+                                intent.client_message_id(),
                             )
                             .await
                         {
@@ -308,13 +309,14 @@ impl BackendController {
                                     return Err(SendFailure::ConnectionChanged);
                                 }
                                 client
-                                    .send_session_message_with_recall(
+                                    .send_session_message_with_recall_and_client_id(
                                         sid,
                                         &intent.content.text,
                                         &files,
                                         WhenBusy::Queue,
                                         None,
                                         intent.recall.as_ref(),
+                                        intent.client_message_id(),
                                     )
                                     .await
                                     .map_err(classify_send_error)?

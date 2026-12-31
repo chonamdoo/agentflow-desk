@@ -1967,11 +1967,45 @@ impl DeskClient {
         model_selection: Option<&SendMessageModelSelection>,
         recall: Option<&crate::recall::RecallSelection>,
     ) -> Result<SendMessageResponse, DeskError> {
+        self.send_session_message_with_recall_and_client_id(
+            session_id,
+            text,
+            attachments,
+            when_busy,
+            model_selection,
+            recall,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_session_message_with_recall_and_client_id(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        when_busy: WhenBusy,
+        model_selection: Option<&SendMessageModelSelection>,
+        recall: Option<&crate::recall::RecallSelection>,
+        client_message_id: Option<&str>,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let client_message_id = match client_message_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(DeskError::InvalidConfig(
+                        "client_message_id must not be empty".to_string(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let url = self.session_url(session_id, "messages")?;
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
-            client_message_id: None,
+            client_message_id,
             model_selection,
             recall,
         };

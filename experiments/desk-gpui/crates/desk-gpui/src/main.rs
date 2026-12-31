@@ -5274,6 +5274,7 @@ impl DeskApp {
             let backend_for_queue_edit = backend_for_side_chat.clone();
             let backend_for_queue_delete = backend_for_side_chat.clone();
             let side_chat_add_tx = backend_for_side_chat.ui_tx.clone();
+            let check_question_tx = side_chat_add_tx.clone();
             pane.set_on_side_chat(Arc::new(
                 move |sid, question, attachments, existing_child_id| {
                     backend_for_side_chat.start_side_chat(
@@ -5284,6 +5285,11 @@ impl DeskApp {
                     );
                 },
             ));
+            pane.set_on_check_question_outcome(Arc::new(move |sid| {
+                check_question_tx
+                    .try_send(BackendMsg::CheckQuestionOutcome(sid))
+                    .is_ok()
+            }));
             pane.set_on_add_side_chat_to_parent(Arc::new(move |parent_session_id, answer| {
                 let _ = side_chat_add_tx.try_send(BackendMsg::AddSideChatToParent {
                     parent_session_id,
@@ -8669,6 +8675,7 @@ impl DeskApp {
                     ui_components::nara::classify_respond_close(
                         err.is_already_settled,
                         err.is_turn_not_active,
+                        err.is_not_found,
                     )
                     .is_some()
                 });
@@ -8676,6 +8683,16 @@ impl DeskApp {
                 self.thread_pane.update(cx, |pane, _| {
                     pane.question_dock
                         .record_respond_settled(session_id, request_id);
+                });
+            } else if result.as_ref().is_err_and(|err| err.is_uncertain) {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.question_dock.mark_outcome_uncertain(
+                        ui_components::nara::QuestionDockKey::Respond {
+                            session_id: session_id.to_string(),
+                            request_id: request_id.to_string(),
+                        },
+                        None,
+                    );
                 });
             }
             let refs: Vec<&crate::session_question_card::SessionQuestionMeta> =
@@ -11177,6 +11194,17 @@ impl DeskApp {
         self.thread_in_flight = Some((sid.clone(), t_gen));
         self.backend.request_thread(sid, t_gen);
         t_gen
+    }
+
+    fn request_thread_tracked_checked(&mut self, sid: String) -> Option<u64> {
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let prev = self.thread_in_flight.replace((sid.clone(), t_gen));
+        if self.backend.request_thread_checked(sid, t_gen) {
+            Some(t_gen)
+        } else {
+            self.thread_in_flight = prev;
+            None
+        }
     }
 
     fn request_active_thread_refresh(&mut self) {
@@ -16667,8 +16695,12 @@ impl DeskApp {
                                     && !q.questions.is_empty()
                             });
                         let snapshot_work_items_req_seq = self.backend.advance_work_items_req_seq();
-                        let (pane_was_active, new_settled_turn_item, should_refresh_history) =
-                            self.thread_pane.update(cx, |pane, cx| {
+                        let (
+                            pane_was_active,
+                            new_settled_turn_item,
+                            should_refresh_history,
+                            outcome_respond_settled,
+                        ) = self.thread_pane.update(cx, |pane, cx| {
                                 let same_pane_session =
                                     pane.session_id.as_deref() == Some(session_id.as_str());
                                 let pane_was_active = same_pane_session
@@ -16715,6 +16747,13 @@ impl DeskApp {
                                 );
                                 pane.set_side_chat_deliveries(side_chat_deliveries);
                                 pane.set_side_chat_completed_answer(side_chat_completed_answer);
+                                let outcome_respond_settled = pane
+                                    .apply_question_outcome_check_loaded(
+                                        &session_id,
+                                        generation,
+                                        &payload.items,
+                                        &user_questions,
+                                    );
                                 pane.set_items(session_id.clone(), payload.items);
                                 pane.sync_turn_rail(cx);
                                 pane.set_has_pending_user_question(has_pending_user_question);
@@ -16740,6 +16779,7 @@ impl DeskApp {
                                     pane_was_active,
                                     new_settled_turn_item,
                                     should_refresh_history,
+                                    outcome_respond_settled,
                                 )
                             });
                         if should_refresh_history {
@@ -16749,6 +16789,9 @@ impl DeskApp {
                         if self.thread_transcript_user_questions != user_questions {
                             self.thread_transcript_user_questions = user_questions;
                             cx.notify();
+                        }
+                        if outcome_respond_settled {
+                            self.sync_thread_pending_approvals(cx);
                         }
                         if let Some(recovered) =
                             self.pending_auth_expired_sessions.remove(&session_id)
@@ -16786,6 +16829,14 @@ impl DeskApp {
                             .mark_thread_loaded(payload.raw_item_count);
                     }
                     Err(err) => {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.apply_question_outcome_check_failed(
+                                &session_id,
+                                Some(generation),
+                                &err,
+                            );
+                            cx.notify();
+                        });
                         self.active_session_usage_sync.clear();
                         let err_lower = err.to_ascii_lowercase();
                         let should_wipe_html = Self::is_room_auth_revoked_error(&err)
@@ -17069,6 +17120,42 @@ impl DeskApp {
             }
             BackendMsg::OptimisticRemoveBotApproval(card_id) => {
                 self.optimistically_remove_bot_approval(&card_id, cx);
+            }
+            BackendMsg::CheckQuestionOutcome(sid) => {
+                if !self.surface_state.connection.connected {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_question_outcome_check_failed(
+                            &sid,
+                            None,
+                            "오프라인이라 처리 결과를 확인할 수 없어요.",
+                        );
+                        cx.notify();
+                    });
+                } else if self.active_session_id.as_deref() == Some(sid.as_str()) {
+                    if let Some(t_gen) = self.request_thread_tracked_checked(sid.clone()) {
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.bind_question_outcome_check_gen(&sid, t_gen);
+                        });
+                    } else {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.apply_question_outcome_check_failed(
+                                &sid,
+                                None,
+                                "서버 연결을 확인하지 못했어요.",
+                            );
+                            cx.notify();
+                        });
+                    }
+                } else {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_question_outcome_check_failed(
+                            &sid,
+                            None,
+                            "현재 열린 대화 세션이 바뀌어 결과를 확인하지 못했어요.",
+                        );
+                        cx.notify();
+                    });
+                }
             }
             BackendMsg::InboxActionResult { item_id, result } => {
                 let err_msg = result.err();
