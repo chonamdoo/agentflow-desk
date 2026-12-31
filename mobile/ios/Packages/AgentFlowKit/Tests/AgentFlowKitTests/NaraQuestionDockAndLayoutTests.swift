@@ -222,6 +222,64 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: false), .hidden)
     }
 
+    func testPhonePanelToggleAndOverviewReturnState() {
+        XCTAssertTrue(RootView.showsAdaptiveControlStrip(
+            tier: .phone,
+            isOnChat: true,
+            hidesTabsForCompactQuestion: false,
+            rightPanelOpen: false
+        ))
+        XCTAssertFalse(RootView.showsAdaptiveControlStrip(
+            tier: .phone,
+            isOnChat: false,
+            hidesTabsForCompactQuestion: false,
+            rightPanelOpen: false
+        ))
+        XCTAssertFalse(RootView.showsAdaptiveControlStrip(
+            tier: .phone,
+            isOnChat: true,
+            hidesTabsForCompactQuestion: true,
+            rightPanelOpen: false
+        ))
+        XCTAssertTrue(RootView.showsAdaptiveControlStrip(
+            tier: .phone,
+            isOnChat: true,
+            hidesTabsForCompactQuestion: true,
+            rightPanelOpen: true
+        ))
+        XCTAssertTrue(RootView.showsAdaptiveControlStrip(
+            tier: .narrow,
+            isOnChat: false,
+            hidesTabsForCompactQuestion: true,
+            rightPanelOpen: false
+        ))
+        XCTAssertTrue(RootView.showsPhoneRightPanel(tier: .phone, rightPanelOpen: true))
+        XCTAssertFalse(RootView.showsPhoneRightPanel(tier: .phone, rightPanelOpen: false))
+        XCTAssertFalse(RootView.showsPhoneRightPanel(tier: .narrow, rightPanelOpen: true))
+        XCTAssertFalse(RootView.showsPhoneRightPanel(tier: .medium, rightPanelOpen: true))
+        XCTAssertFalse(RootView.showsPhoneRightPanel(tier: .wide, rightPanelOpen: true))
+
+        var phone = NaraLayoutFoldState(width: 390, height: 844)
+        phone.resize(width: 390, height: 844, isVerticalSizeCompact: false, isOnChat: true)
+        XCTAssertEqual(phone.tier, .phone)
+        XCTAssertNil(phone.effectiveRightPanelId)
+
+        phone.toggleOverview()
+        XCTAssertEqual(phone.effectiveRightPanelId, "overview")
+
+        phone.resize(width: 844, height: 390, isVerticalSizeCompact: true, isOnChat: true)
+        XCTAssertEqual(phone.tier, .phone)
+        XCTAssertEqual(phone.effectiveRightPanelId, "overview")
+
+        phone.toggleOverview()
+        XCTAssertNil(phone.effectiveRightPanelId)
+
+        phone.toggleOverview()
+        XCTAssertEqual(phone.effectiveRightPanelId, "overview")
+        phone.didChangeConversation()
+        XCTAssertNil(phone.effectiveRightPanelId)
+    }
+
     func testDismissedQuestionSettlesAsClosedInsteadOfSent() {
         let item = SessionUserQuestion(
             id: "u-cancel",

@@ -2365,6 +2365,8 @@ private fun BotChatMessageItem(
                 messageId = message.messageId,
                 groups = menuGroups,
                 selectionActive = selectionController.hasActiveSelection,
+                onMenuOpened = { selectionController.snapshotSelection() },
+                onMenuClosed = { selectionController.clearMenuSnapshot() },
             ) {
                 NaraSelectionQuoteScope(
                     controller = selectionController,

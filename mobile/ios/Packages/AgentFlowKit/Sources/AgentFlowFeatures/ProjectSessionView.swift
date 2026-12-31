@@ -278,6 +278,7 @@ public struct ProjectSessionView: View {
         let sessionId: String
         let sendToken: Int
         let quote: String
+        let combined: String
         let originalDraft: String
     }
 
@@ -306,7 +307,7 @@ public struct ProjectSessionView: View {
     @State private var sideChatQuestionDraft = ""
     @State private var sideChatDraftsBySessionId: [String: String] = [:]
     @State private var composerQuotesBySessionId: [String: String] = [:]
-    @State private var pendingSentQuote: PendingSentQuote?
+    @State private var pendingSentQuotesBySessionId: [String: PendingSentQuote] = [:]
     @State private var activeSelectionByMessageId: [String: String] = [:]
     @State private var keyboardAnswerMenuMessageId: String?
     @State private var messageToast = NaraMessageToastState()
@@ -720,6 +721,44 @@ public struct ProjectSessionView: View {
         activeSelectionByMessageId.removeAll()
         composerFocused = true
         messageToast.show("선택한 구절을 인용했어요.")
+    }
+
+    private func resolvePendingSentQuotes(state: ProjectSessionState) {
+        let finishedSessionIds = pendingSentQuotesBySessionId.compactMap { sid, pending -> String? in
+            let stillInPendingList = state.pendingSubmissionsBySessionId[sid]?.contains(where: { $0.sendToken == pending.sendToken }) == true
+            let stillActive = sid == state.sessionId && state.activeSendToken == pending.sendToken
+            return (stillInPendingList || stillActive) ? nil : sid
+        }
+        for sid in finishedSessionIds {
+            guard let pending = pendingSentQuotesBySessionId.removeValue(forKey: sid) else {
+                continue
+            }
+            if sid == state.sessionId {
+                let failed = state.errorMessage != nil
+                    || state.recallSendRefusal != nil
+                    || state.materialSendRefusal != nil
+                if failed {
+                    let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                        currentDraft: state.composerText,
+                        originalDraft: pending.originalDraft,
+                        combinedDraft: pending.combined,
+                        quote: pending.quote
+                    )
+                    if resolution.draft != state.composerText {
+                        store.send(.updateComposer(resolution.draft))
+                    }
+                    if resolution.shouldRestoreQuote {
+                        composerQuotesBySessionId[sid] = pending.quote
+                    } else {
+                        composerQuotesBySessionId.removeValue(forKey: sid)
+                    }
+                } else {
+                    composerQuotesBySessionId.removeValue(forKey: sid)
+                }
+            } else {
+                composerQuotesBySessionId.removeValue(forKey: sid)
+            }
+        }
     }
 
     private func copyLiveSurfaceScreenshot(_ data: Data) {
@@ -1188,6 +1227,16 @@ public struct ProjectSessionView: View {
                     }
                 }
             )
+        }
+        #elseif os(iOS)
+        .onChange(
+            of: (sessionScope == nil || (state.sessionId == sessionId && (state.accessState.isUnavailable || state.isDeleted)))
+                ? sessionId
+                : nil,
+            initial: true
+        ) { _, revokedSessionId in
+            guard let revokedSessionId else { return }
+            TurnJumpBookmarkStore.shared.clear(scope: .session(revokedSessionId))
         }
         #endif
         .overlay(alignment: .bottom) {
@@ -1744,27 +1793,16 @@ public struct ProjectSessionView: View {
             guard revoked else { return }
             composerQuotesBySessionId.removeAll()
             sideChatDraftsBySessionId.removeAll()
-            pendingSentQuote = nil
+            pendingSentQuotesBySessionId.removeAll()
             activeSelectionByMessageId.removeAll()
             keyboardAnswerMenuMessageId = nil
             closeSideChatSheet(force: true)
         }
-        .onChange(of: store.state.activeSendToken) { previousToken, nextToken in
-            guard let pending = pendingSentQuote,
-                  pending.sendToken == previousToken,
-                  nextToken == nil else {
-                return
-            }
-            pendingSentQuote = nil
-            if store.state.sessionId != pending.sessionId {
-                return
-            }
-            if store.state.errorMessage != nil || store.state.recallSendRefusal != nil || store.state.materialSendRefusal != nil {
-                composerQuotesBySessionId[pending.sessionId] = pending.quote
-                store.send(.updateComposer(pending.originalDraft))
-            } else {
-                composerQuotesBySessionId.removeValue(forKey: pending.sessionId)
-            }
+        .onChange(of: store.state.activeSendToken) { _, _ in
+            resolvePendingSentQuotes(state: store.state)
+        }
+        .onChange(of: store.state.pendingSubmissionsBySessionId) { _, _ in
+            resolvePendingSentQuotes(state: store.state)
         }
         .onChange(of: workItemsSheetScopeKey) { _, _ in
             activeWorkItemsDestination = nil
@@ -3369,13 +3407,8 @@ public struct ProjectSessionView: View {
             .accessibilityActions {
                 answerMenuItems(message: message, isDisconnected: isDisconnected)
             }
-            .onKeyPress { press in
-                guard press.key == KeyEquivalent("\u{F70D}"),
-                      press.modifiers.contains(.shift) else {
-                    return .ignored
-                }
+            .naraKeyboardAnswerMenu(cornerRadius: AgentFlowRadius.md) {
                 keyboardAnswerMenuMessageId = message.id
-                return .handled
             }
             .confirmationDialog(
                 "답변 메뉴",
@@ -3696,10 +3729,10 @@ public struct ProjectSessionView: View {
                             if isCreatingSideChat {
                                 ProgressView()
                                     .controlSize(.small)
-                                    .tint(palette.actionInk)
+                                    .tint(canSubmit ? palette.actionInk : palette.fg3)
                             } else {
                                 Image(systemName: "arrow.up")
-                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                                     .foregroundStyle(canSubmit ? palette.actionInk : palette.fg3)
                             }
                         }
@@ -3839,7 +3872,10 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let disconnected = isDisconnected(state: state)
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
 
         if !canCompose {
             let session = state.session ?? cachedSession
@@ -4088,7 +4124,10 @@ public struct ProjectSessionView: View {
                                 questionFollowUpNotice = "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
                                 return
                             }
-                            guard state.attachedQuotes.isEmpty else {
+                            let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .isEmpty == false
+                            guard state.attachedQuotes.isEmpty && !hasSelectedQuote else {
                                 questionFollowUpNotice = "추가 질문에는 인용을 붙일 수 없어요. 인용을 빼고 다시 보내 주세요."
                                 return
                             }
@@ -4172,16 +4211,17 @@ public struct ProjectSessionView: View {
                                     draft: originalDraft
                                 )
                                 let nextToken = store.state.nextSendToken + 1
-                                pendingSentQuote = PendingSentQuote(
+                                pendingSentQuotesBySessionId[activeKey] = PendingSentQuote(
                                     sessionId: activeKey,
                                     sendToken: nextToken,
                                     quote: selectedQuote,
+                                    combined: combined,
                                     originalDraft: originalDraft
                                 )
                                 store.send(.updateComposer(combined))
                                 store.send(.sendMessage)
                                 if store.state.activeSendToken != nextToken {
-                                    pendingSentQuote = nil
+                                    pendingSentQuotesBySessionId.removeValue(forKey: activeKey)
                                     store.send(.updateComposer(originalDraft))
                                 }
                             } else {
@@ -4227,16 +4267,17 @@ public struct ProjectSessionView: View {
                                         draft: originalDraft
                                     )
                                     let nextToken = store.state.nextSendToken + 1
-                                    pendingSentQuote = PendingSentQuote(
+                                    pendingSentQuotesBySessionId[activeKey] = PendingSentQuote(
                                         sessionId: activeKey,
                                         sendToken: nextToken,
                                         quote: selectedQuote,
+                                        combined: combined,
                                         originalDraft: originalDraft
                                     )
                                     store.send(.updateComposer(combined))
                                     store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
                                     if store.state.activeSendToken != nextToken {
-                                        pendingSentQuote = nil
+                                        pendingSentQuotesBySessionId.removeValue(forKey: activeKey)
                                         store.send(.updateComposer(originalDraft))
                                     }
                                 } else {

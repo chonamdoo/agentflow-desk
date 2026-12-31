@@ -1442,6 +1442,8 @@ private fun RoomMessageRow(
                 messageId = message.messageId,
                 groups = menuGroups,
                 selectionActive = selectionController.hasActiveSelection,
+                onMenuOpened = { selectionController.snapshotSelection() },
+                onMenuClosed = { selectionController.clearMenuSnapshot() },
             ) {
                 DsCard {
                     Row(

@@ -466,8 +466,15 @@ public struct RoomDetailView: View {
     @State private var choosingMaterial = false
     @State private var scrollToEnd = ScrollToEndTracker()
     @State private var isReconnecting = false
+    private struct PendingSentRoomQuote: Equatable {
+        let id: String
+        let quote: String
+        let combined: String
+        let originalDraft: String
+    }
+
     @State private var composerQuotesByRoomId: [String: String] = [:]
-    @State private var pendingSentRoomQuote: (roomId: String, quote: String, originalDraft: String)?
+    @State private var pendingSentRoomQuotesByRoomId: [String: PendingSentRoomQuote] = [:]
     @State private var activeRoomSelectionByMessageId: [String: String] = [:]
     @State private var keyboardRoomMenuMessageId: String?
     @State private var messageToast = NaraMessageToastState()
@@ -872,6 +879,11 @@ public struct RoomDetailView: View {
                     }
                 )
             }
+        #elseif os(iOS)
+        .onChange(of: sessionScope == nil ? roomId : nil, initial: true) { _, revokedRoomId in
+            guard let revokedRoomId else { return }
+            TurnJumpBookmarkStore.shared.clear(scope: .room(revokedRoomId))
+        }
         #endif
             .scrollToEndPill(scrollToEnd)
             .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u2)
@@ -888,22 +900,38 @@ public struct RoomDetailView: View {
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
             composerQuotesByRoomId.removeAll()
-            pendingSentRoomQuote = nil
+            pendingSentRoomQuotesByRoomId.removeAll()
             activeRoomSelectionByMessageId.removeAll()
             keyboardRoomMenuMessageId = nil
         }
-        .onChange(of: store.state.isSending) { wasSending, isSending in
-            guard wasSending, !isSending,
-                  let pending = pendingSentRoomQuote,
-                  pending.roomId == roomId else {
-                return
-            }
-            pendingSentRoomQuote = nil
-            if store.state.errorMessage != nil {
-                composerQuotesByRoomId[pending.roomId] = pending.quote
-                store.send(.updateComposer(pending.originalDraft))
-            } else {
-                composerQuotesByRoomId.removeValue(forKey: pending.roomId)
+        .onChange(of: store.state.sendingRoomIds) { previousIds, nextIds in
+            let finishedIds = previousIds.subtracting(nextIds)
+            for finishedRoomId in finishedIds {
+                guard let pending = pendingSentRoomQuotesByRoomId.removeValue(forKey: finishedRoomId) else {
+                    continue
+                }
+                if finishedRoomId == roomId {
+                    if store.state.errorMessage != nil {
+                        let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                            currentDraft: store.state.composerText,
+                            originalDraft: pending.originalDraft,
+                            combinedDraft: pending.combined,
+                            quote: pending.quote
+                        )
+                        if resolution.draft != store.state.composerText {
+                            store.send(.updateComposer(resolution.draft))
+                        }
+                        if resolution.shouldRestoreQuote {
+                            composerQuotesByRoomId[pending.id] = pending.quote
+                        } else {
+                            composerQuotesByRoomId.removeValue(forKey: pending.id)
+                        }
+                    } else {
+                        composerQuotesByRoomId.removeValue(forKey: pending.id)
+                    }
+                } else {
+                    composerQuotesByRoomId.removeValue(forKey: pending.id)
+                }
             }
         }
         .screenBackground(palette)
@@ -1276,13 +1304,8 @@ public struct RoomDetailView: View {
             .accessibilityActions {
                 roomAnswerMenuItems(message: message, room: room, senderName: senderName)
             }
-            .onKeyPress { press in
-                guard press.key == KeyEquivalent("\u{F70D}"),
-                      press.modifiers.contains(.shift) else {
-                    return .ignored
-                }
+            .naraKeyboardAnswerMenu(cornerRadius: AgentFlowRadius.lg) {
                 keyboardRoomMenuMessageId = message.messageId
-                return .handled
             }
             .confirmationDialog(
                 "답변 메뉴",
@@ -1687,10 +1710,13 @@ public struct RoomDetailView: View {
             : nil
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
+        let hasSelectedQuote = composerQuotesByRoomId[roomId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
         let canSendNow = canCompose
             && room?.canSendMessage == true
             && !store.state.isSending
-            && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
+            && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty || hasSelectedQuote)
 
         let isOfflineError = Self.isOfflineConnectionError(store.state.errorMessage)
         let hasDraft = !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1928,11 +1954,16 @@ public struct RoomDetailView: View {
                             quote: selectedQuote,
                             draft: originalDraft
                         )
-                        pendingSentRoomQuote = (roomId: roomId, quote: selectedQuote, originalDraft: originalDraft)
+                        pendingSentRoomQuotesByRoomId[roomId] = PendingSentRoomQuote(
+                            id: roomId,
+                            quote: selectedQuote,
+                            combined: combined,
+                            originalDraft: originalDraft
+                        )
                         store.send(.updateComposer(combined))
                         store.send(.sendMessage(now: Date()))
-                        if !store.state.isSending {
-                            pendingSentRoomQuote = nil
+                        if !store.state.sendingRoomIds.contains(roomId) {
+                            pendingSentRoomQuotesByRoomId.removeValue(forKey: roomId)
                             store.send(.updateComposer(originalDraft))
                         }
                     } else {

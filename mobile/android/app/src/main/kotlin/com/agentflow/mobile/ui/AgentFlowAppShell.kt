@@ -1020,6 +1020,27 @@ fun AgentFlowAppShell(
         }
     }
     val activeSessionId = (currentKey as? AppDestination.ProjectSession)?.sessionId
+    val overviewHostKey = activeHost?.let(::pinHostKey)
+    var mirrorReturnOverviewTarget by remember { mutableStateOf<OverviewMirrorReturnTarget?>(null) }
+    LaunchedEffect(overviewHostKey, activeSessionId, hostResourcesOffline) {
+        val matchesCurrent = overviewHostKey != null &&
+            activeSessionId != null &&
+            mirrorReturnOverviewTarget == OverviewMirrorReturnTarget(overviewHostKey, activeSessionId)
+        if (hostResourcesOffline || !matchesCurrent) {
+            mirrorReturnOverviewTarget = null
+        }
+    }
+    val openMirrorFromOverview: () -> Unit = {
+        val reopenTarget = captureOverviewMirrorReturnTarget(
+            sheetOpen = hostResourcesState.sheetOpen,
+            hostKey = overviewHostKey,
+            sessionId = activeSessionId,
+            offline = hostResourcesOffline,
+        )
+        hostResourcesViewModel.closeSheet()
+        mirrorReturnOverviewTarget = reopenTarget
+        liveSurfaceViewModel.openOverlay()
+    }
     LaunchedEffect(
         activeHost?.id,
         activeHost?.displayName,
@@ -1082,14 +1103,14 @@ fun AgentFlowAppShell(
             sessionOverviewViewModel.openHostSwitcher()
         },
         onOpenServerUrl = { rawUrl ->
-            hostResourcesViewModel.closeSheet()
             val safeUrl = com.agentflow.mobile.core.model.SessionOverviewFormatter.safeExternalUri(rawUrl)
             when {
-                safeUrl == null -> Unit
+                safeUrl == null -> hostResourcesViewModel.closeSheet()
                 com.agentflow.mobile.core.model.SessionOverviewFormatter.isLoopbackHost(safeUrl) -> {
                     if (activeLiveSurfaceDeviceName != null) {
-                        liveSurfaceViewModel.openOverlay()
+                        openMirrorFromOverview()
                     } else {
+                        hostResourcesViewModel.closeSheet()
                         overviewScope.launch {
                             snackbarHostState.showAgentFlowSnackbar(
                                 "실행 컴퓨터 내부 주소는 휴대폰에서 바로 열 수 없어요. 원격 실행 화면으로 확인해 주세요.",
@@ -1097,7 +1118,10 @@ fun AgentFlowAppShell(
                         }
                     }
                 }
-                else -> runCatching { overviewUriHandler.openUri(safeUrl) }
+                else -> {
+                    hostResourcesViewModel.closeSheet()
+                    runCatching { overviewUriHandler.openUri(safeUrl) }
+                }
             }
         },
         onOpenFlowDetail = {
@@ -1127,12 +1151,7 @@ fun AgentFlowAppShell(
             hostResourcesViewModel.closeSheet()
             sessionOverviewViewModel.openGithubSheet()
         },
-        onOpenLiveSurface = activeLiveSurfaceDeviceName?.let {
-            {
-                hostResourcesViewModel.closeSheet()
-                liveSurfaceViewModel.openOverlay()
-            }
-        },
+        onOpenLiveSurface = activeLiveSurfaceDeviceName?.let { openMirrorFromOverview },
     )
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
@@ -1860,6 +1879,9 @@ fun AgentFlowAppShell(
                             lifecycle.removeObserver(observer)
                             projectSessionViewModel.closeSession(key.sessionId)
                             liveSurfaceViewModel.detachSession(key.sessionId)
+                            if (mirrorReturnOverviewTarget?.sessionId == key.sessionId) {
+                                mirrorReturnOverviewTarget = null
+                            }
                         }
                     }
                     FollowNewSession(projectSessionState, key.sessionId, backStack) { homeViewModel.refresh() }
@@ -2470,7 +2492,10 @@ fun AgentFlowAppShell(
                             },
                             onDismissAnswerMenuNotice = sessionParityViewModel::clearAnswerMenuNotice,
                             liveSurfaceState = liveSurfaceState.takeIf { it.sessionId == key.sessionId && liveSurfaceAvailable },
-                            onOpenLiveSurface = { liveSurfaceViewModel.openOverlay() },
+                            onOpenLiveSurface = {
+                                mirrorReturnOverviewTarget = null
+                                liveSurfaceViewModel.openOverlay()
+                            },
                             liveSurfaceToolSlot = if (
                                 liveSurfaceState.sessionId == key.sessionId && liveSurfaceCapabilities.isReported
                             ) {
@@ -2482,6 +2507,7 @@ fun AgentFlowAppShell(
                                         modifier = Modifier.testTag("live-surface-tool"),
                                     ) {
                                         dismiss()
+                                        mirrorReturnOverviewTarget = null
                                         liveSurfaceViewModel.openPicker()
                                     }
                                 }
@@ -2496,7 +2522,20 @@ fun AgentFlowAppShell(
                                     com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
                                         state = liveSurfaceState,
                                         frameBytes = liveSurfaceFrame,
-                                        onClose = liveSurfaceViewModel::closeOverlay,
+                                        onClose = {
+                                            val shouldReopenOverview = shouldReopenOverviewAfterMirrorClose(
+                                                savedTarget = mirrorReturnOverviewTarget,
+                                                currentHostKey = overviewHostKey,
+                                                currentSessionId = key.sessionId,
+                                                offline = hostResourcesOffline,
+                                                hostResourcesOffline = hostResourcesState.offline,
+                                            )
+                                            mirrorReturnOverviewTarget = null
+                                            liveSurfaceViewModel.closeOverlay()
+                                            if (shouldReopenOverview) {
+                                                hostResourcesViewModel.openSheet()
+                                            }
+                                        },
                                         onSwitchSurface = liveSurfaceViewModel::switchSurface,
                                         onReconnect = liveSurfaceViewModel::reconnect,
                                         onClaimControl = liveSurfaceViewModel::claimControl,
@@ -3623,6 +3662,32 @@ private data class LiveSurfaceOverviewSummary(
     val available: Boolean = false,
     val activeDeviceName: String? = null,
 )
+
+internal data class OverviewMirrorReturnTarget(
+    val hostKey: String,
+    val sessionId: String,
+)
+
+internal fun captureOverviewMirrorReturnTarget(
+    sheetOpen: Boolean,
+    hostKey: String?,
+    sessionId: String?,
+    offline: Boolean,
+): OverviewMirrorReturnTarget? {
+    if (!sheetOpen || offline || hostKey.isNullOrBlank() || sessionId.isNullOrBlank()) return null
+    return OverviewMirrorReturnTarget(hostKey = hostKey, sessionId = sessionId)
+}
+
+internal fun shouldReopenOverviewAfterMirrorClose(
+    savedTarget: OverviewMirrorReturnTarget?,
+    currentHostKey: String?,
+    currentSessionId: String,
+    offline: Boolean,
+    hostResourcesOffline: Boolean,
+): Boolean {
+    if (savedTarget == null || offline || hostResourcesOffline || currentHostKey.isNullOrBlank()) return false
+    return savedTarget.hostKey == currentHostKey && savedTarget.sessionId == currentSessionId
+}
 
 internal fun resolvePreservedProjectMode(
     cachedMatchFound: Boolean,

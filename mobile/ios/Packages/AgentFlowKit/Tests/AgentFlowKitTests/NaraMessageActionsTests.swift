@@ -94,4 +94,96 @@ final class NaraMessageActionsTests: XCTestCase {
         toast.dismiss()
         XCTAssertNil(toast.current)
     }
+
+    func testQuotedSendSuccessClearsMatchingDraftAndPreservesNewDraft() {
+        XCTAssertEqual(
+            NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                currentDraft: "이유는?",
+                originalDraft: "이유는?",
+                combinedDraft: "> 원문\n\n이유는?"
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                currentDraft: "> 원문\n\n이유는?",
+                originalDraft: "이유는?",
+                combinedDraft: "> 원문\n\n이유는?"
+            ),
+            ""
+        )
+        XCTAssertNil(
+            NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                currentDraft: "새로 쓴 글",
+                originalDraft: "이유는?",
+                combinedDraft: "> 원문\n\n이유는?"
+            )
+        )
+        XCTAssertNil(
+            NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                currentDraft: "새 글",
+                originalDraft: "   ",
+                combinedDraft: "> 원문"
+            )
+        )
+    }
+
+    func testQuotedSendFailurePreservesConcurrentDraftEditsWithoutDuplicatingQuote() {
+        let unchanged = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+            currentDraft: "> 원문\n\n이유는?",
+            originalDraft: "이유는?",
+            combinedDraft: "> 원문\n\n이유는?",
+            quote: "원문"
+        )
+        XCTAssertEqual(unchanged, .init(draft: "이유는?", shouldRestoreQuote: true))
+
+        let mergedRoomAppend = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+            currentDraft: "> 원문\n\n이유는?\n추가 입력",
+            originalDraft: "이유는?",
+            combinedDraft: "> 원문\n\n이유는?",
+            quote: "원문"
+        )
+        XCTAssertEqual(mergedRoomAppend, .init(draft: "이유는?\n추가 입력", shouldRestoreQuote: true))
+
+        let standaloneAppend = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+            currentDraft: "> 원문\n새 글",
+            originalDraft: "",
+            combinedDraft: "> 원문",
+            quote: "원문"
+        )
+        XCTAssertEqual(standaloneAppend, .init(draft: "새 글", shouldRestoreQuote: true))
+
+        let replacedDraft = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+            currentDraft: "완전히 새 글",
+            originalDraft: "이유는?",
+            combinedDraft: "> 원문\n\n이유는?",
+            quote: "원문"
+        )
+        XCTAssertEqual(replacedDraft, .init(draft: "완전히 새 글", shouldRestoreQuote: true))
+
+        let inlineQuoteRetained = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+            currentDraft: "> 원문\n\n고친 질문",
+            originalDraft: "이유는?",
+            combinedDraft: "> 원문\n\n이유는?",
+            quote: "원문"
+        )
+        XCTAssertEqual(inlineQuoteRetained, .init(draft: "> 원문\n\n고친 질문", shouldRestoreQuote: false))
+    }
+
+    func testSelectableBlockSegmentSplitsAroundTables() {
+        let blocks: [MarkdownBlock] = [
+            .paragraph("앞 문단"),
+            .heading(level: 2, text: "제목"),
+            .table(header: ["항목", "값"], rows: [["A", "1"]]),
+            .paragraph("뒤 문단")
+        ]
+        XCTAssertEqual(
+            NaraSelectableBlockSegment.split(blocks),
+            [
+                .blocks([.paragraph("앞 문단"), .heading(level: 2, text: "제목")]),
+                .table(header: ["항목", "값"], rows: [["A", "1"]]),
+                .blocks([.paragraph("뒤 문단")])
+            ]
+        )
+    }
 }

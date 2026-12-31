@@ -722,8 +722,16 @@ public struct BotLiveRunView: View {
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
     @State private var evidenceDetailNotice: BotDashboardEvidenceLink?
+    private struct PendingSentBotQuote: Equatable {
+        let id: String
+        let quote: String
+        let combined: String
+        let originalDraft: String
+        let sentCountAtSubmit: Int
+    }
+
     @State private var composerQuotesByBotId: [String: String] = [:]
-    @State private var pendingSentBotQuote: (botId: String, quote: String, originalDraft: String)?
+    @State private var pendingSentBotQuotesByBotId: [String: PendingSentBotQuote] = [:]
     @State private var activeBotSelectionByMessageId: [String: String] = [:]
     @State private var keyboardBotMenuMessageId: String?
     @State private var messageToast = NaraMessageToastState()
@@ -1006,11 +1014,30 @@ public struct BotLiveRunView: View {
             lastSubmittedPrompt: lastSubmittedPrompt,
             lastSubmittedAttachments: lastSubmittedAttachments
         )
-        draft = reconciled.text
+        var nextDraft = reconciled.text
+        var didClearQuotedDraft = false
+        if let pending = pendingSentBotQuotesByBotId.removeValue(forKey: botId) {
+            composerQuotesByBotId.removeValue(forKey: pending.id)
+            if let cleared = NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                currentDraft: nextDraft,
+                originalDraft: pending.originalDraft,
+                combinedDraft: pending.combined
+            ) {
+                nextDraft = cleared
+                didClearQuotedDraft = true
+            }
+        }
+        draft = nextDraft
         attachments = reconciled.attachments
-        if let pending = pendingSentBotQuote, pending.botId == botId {
-            composerQuotesByBotId.removeValue(forKey: pending.botId)
-            pendingSentBotQuote = nil
+        if didClearQuotedDraft, let onUpdateDraft {
+            let nextSnapshot = ComposerDraftSnapshot(
+                text: draft,
+                attachments: attachments,
+                attachedMaterial: attachedMaterial
+            )
+            if nextSnapshot != storedDraft {
+                onUpdateDraft(nextSnapshot)
+            }
         }
         lastSubmittedPrompt = nil
         lastSubmittedAttachments = []
@@ -1091,7 +1118,10 @@ public struct BotLiveRunView: View {
         let state = viewModel.sessionState
         let activities = viewModel.visibleActivities(hostId: hostId, botId: botId, conversationId: activeConversationId)
         let isPaused = botSummary?.state == .paused
-        let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        let hasSelectedQuote = composerQuotesByBotId[botId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+        let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || hasSelectedQuote)
         let header = Self.headerState(
             isPaused: isPaused,
             hasInterrupt: state.activeInterrupt != nil,
@@ -1521,6 +1551,11 @@ public struct BotLiveRunView: View {
                 }
             )
         }
+        #elseif os(iOS)
+        .onChange(of: sessionScope == nil ? botTurnScopeId : nil, initial: true) { _, revokedBotScopeId in
+            guard let revokedBotScopeId else { return }
+            TurnJumpBookmarkStore.shared.clear(scope: .bot(revokedBotScopeId))
+        }
         #endif
         .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, gap: 0)
         .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u2)
@@ -1658,7 +1693,13 @@ public struct BotLiveRunView: View {
                             draft: draft
                         )
                         if let selectedQuote, !selectedQuote.isEmpty {
-                            pendingSentBotQuote = (botId: botId, quote: selectedQuote, originalDraft: draft)
+                            pendingSentBotQuotesByBotId[botId] = PendingSentBotQuote(
+                                id: botId,
+                                quote: selectedQuote,
+                                combined: submittedPrompt,
+                                originalDraft: draft,
+                                sentCountAtSubmit: sentCount
+                            )
                         }
                         attachmentError = nil
                         lastSubmittedPrompt = submittedPrompt
@@ -1678,13 +1719,50 @@ public struct BotLiveRunView: View {
             syncedDraftBotId = nextBotId
             draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
             attachments = storedDraft.attachments
+            if let pending = pendingSentBotQuotesByBotId[nextBotId] {
+                if sentCount > pending.sentCountAtSubmit {
+                    pendingSentBotQuotesByBotId.removeValue(forKey: nextBotId)
+                    composerQuotesByBotId.removeValue(forKey: nextBotId)
+                    if let cleared = NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
+                        currentDraft: draft,
+                        originalDraft: pending.originalDraft,
+                        combinedDraft: pending.combined
+                    ) {
+                        draft = cleared
+                        if let onUpdateDraft {
+                            let nextSnapshot = ComposerDraftSnapshot(
+                                text: cleared,
+                                attachments: attachments,
+                                attachedMaterial: attachedMaterial
+                            )
+                            if nextSnapshot != storedDraft {
+                                onUpdateDraft(nextSnapshot)
+                            }
+                        }
+                    }
+                } else if let promptError, !promptError.isEmpty {
+                    pendingSentBotQuotesByBotId.removeValue(forKey: nextBotId)
+                    let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                        currentDraft: draft,
+                        originalDraft: pending.originalDraft,
+                        combinedDraft: pending.combined,
+                        quote: pending.quote
+                    )
+                    draft = resolution.draft
+                    if resolution.shouldRestoreQuote {
+                        composerQuotesByBotId[pending.id] = pending.quote
+                    } else {
+                        composerQuotesByBotId.removeValue(forKey: pending.id)
+                    }
+                }
+            }
             activeBotSelectionByMessageId.removeAll()
             keyboardBotMenuMessageId = nil
         }
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
             composerQuotesByBotId.removeAll()
-            pendingSentBotQuote = nil
+            pendingSentBotQuotesByBotId.removeAll()
             activeBotSelectionByMessageId.removeAll()
             keyboardBotMenuMessageId = nil
         }
@@ -1702,13 +1780,21 @@ public struct BotLiveRunView: View {
         }
         .onChange(of: promptError) { _, nextError in
             guard let nextError, !nextError.isEmpty,
-                  let pending = pendingSentBotQuote,
-                  pending.botId == botId else {
+                  let pending = pendingSentBotQuotesByBotId.removeValue(forKey: botId) else {
                 return
             }
-            draft = pending.originalDraft
-            composerQuotesByBotId[pending.botId] = pending.quote
-            pendingSentBotQuote = nil
+            let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                currentDraft: draft,
+                originalDraft: pending.originalDraft,
+                combinedDraft: pending.combined,
+                quote: pending.quote
+            )
+            draft = resolution.draft
+            if resolution.shouldRestoreQuote {
+                composerQuotesByBotId[pending.id] = pending.quote
+            } else {
+                composerQuotesByBotId.removeValue(forKey: pending.id)
+            }
         }
         .onChange(of: sentCount) { _, _ in
             handleSentCountChanged()
@@ -2411,13 +2497,8 @@ public struct BotLiveRunView: View {
             .accessibilityActions {
                 botAnswerMenuItems(message: message)
             }
-            .onKeyPress { press in
-                guard press.key == KeyEquivalent("\u{F70D}"),
-                      press.modifiers.contains(.shift) else {
-                    return .ignored
-                }
+            .naraKeyboardAnswerMenu(cornerRadius: AgentFlowRadius.lg) {
                 keyboardBotMenuMessageId = message.messageId
-                return .handled
             }
             .confirmationDialog(
                 "답변 메뉴",

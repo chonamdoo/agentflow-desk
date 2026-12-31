@@ -106,6 +106,61 @@ public enum NaraMessageActionPolicy {
         combineQuotedDraft(quote: quote, draft: question)
     }
 
+    public struct QuotedSendFailureResolution: Sendable, Equatable {
+        public let draft: String
+        public let shouldRestoreQuote: Bool
+
+        public init(draft: String, shouldRestoreQuote: Bool) {
+            self.draft = draft
+            self.shouldRestoreQuote = shouldRestoreQuote
+        }
+    }
+
+    public static func reconcileDraftAfterQuotedSendSuccess(
+        currentDraft: String,
+        originalDraft: String,
+        combinedDraft: String
+    ) -> String? {
+        if currentDraft == originalDraft || currentDraft == combinedDraft {
+            return ""
+        }
+        let trimmedCurrent = currentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOriginal = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCombined = combinedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (!trimmedOriginal.isEmpty && trimmedCurrent == trimmedOriginal)
+            || (!trimmedCombined.isEmpty && trimmedCurrent == trimmedCombined) {
+            return ""
+        }
+        return nil
+    }
+
+    public static func reconcileQuotedSendFailure(
+        currentDraft: String,
+        originalDraft: String,
+        combinedDraft: String,
+        quote: String
+    ) -> QuotedSendFailureResolution {
+        let trimmedCombined = combinedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentDraft == originalDraft
+            || currentDraft == combinedDraft
+            || (!trimmedCombined.isEmpty && currentDraft == trimmedCombined) {
+            return QuotedSendFailureResolution(draft: originalDraft, shouldRestoreQuote: true)
+        }
+        if !combinedDraft.isEmpty, currentDraft.hasPrefix(combinedDraft) {
+            let suffix = String(currentDraft.dropFirst(combinedDraft.count))
+            let merged: String
+            if originalDraft.isEmpty {
+                merged = String(suffix.drop(while: { $0 == "\n" || $0 == " " }))
+            } else {
+                merged = originalDraft + suffix
+            }
+            return QuotedSendFailureResolution(draft: merged, shouldRestoreQuote: true)
+        }
+        let quoteBlock = formatQuoteBlock(quote)
+        let alreadyContainsQuote = !quoteBlock.isEmpty && currentDraft.contains(quoteBlock)
+        return QuotedSendFailureResolution(draft: currentDraft, shouldRestoreQuote: !alreadyContainsQuote)
+    }
+
     public static func shouldDismissSideChat(
         activeAlertPresent: Bool,
         topOverlayId: String?,
@@ -216,6 +271,51 @@ public struct NaraMessageToastModifier: ViewModifier {
 public extension View {
     func naraMessageToast(_ state: NaraMessageToastState, bottomOffset: CGFloat = AgentFlowSpace.u2) -> some View {
         modifier(NaraMessageToastModifier(state: state, bottomOffset: bottomOffset))
+    }
+
+    func naraKeyboardAnswerMenu(
+        cornerRadius: CGFloat = AgentFlowRadius.md,
+        onOpenMenu: @escaping () -> Void
+    ) -> some View {
+        modifier(NaraKeyboardAnswerMenuModifier(cornerRadius: cornerRadius, onOpenMenu: onOpenMenu))
+    }
+}
+
+public struct NaraKeyboardAnswerMenuModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isFocused: Bool
+    private let cornerRadius: CGFloat
+    private let onOpenMenu: () -> Void
+
+    public init(
+        cornerRadius: CGFloat = AgentFlowRadius.md,
+        onOpenMenu: @escaping () -> Void
+    ) {
+        self.cornerRadius = cornerRadius
+        self.onOpenMenu = onOpenMenu
+    }
+
+    public func body(content: Content) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        content
+            .focusable()
+            .focused($isFocused)
+            .focusEffectDisabled(true)
+            .overlay {
+                if isFocused {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(palette.ring, lineWidth: AgentFlowBorder.focus)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onKeyPress { press in
+                guard press.key == KeyEquivalent("\u{F70D}"),
+                      press.modifiers.contains(.shift) else {
+                    return .ignored
+                }
+                onOpenMenu()
+                return .handled
+            }
     }
 }
 
@@ -367,8 +467,35 @@ public struct NaraSideChatQuoteBox: View {
     }
 }
 
+enum NaraSelectableBlockSegment: Sendable, Equatable {
+    case blocks([MarkdownBlock])
+    case table(header: [String], rows: [[String]])
+
+    static func split(_ blocks: [MarkdownBlock]) -> [NaraSelectableBlockSegment] {
+        var segments: [NaraSelectableBlockSegment] = []
+        var buffer: [MarkdownBlock] = []
+        for block in blocks {
+            if case .table(let header, let rows) = block {
+                if !buffer.isEmpty {
+                    segments.append(.blocks(buffer))
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                segments.append(.table(header: header, rows: rows))
+            } else {
+                buffer.append(block)
+            }
+        }
+        if !buffer.isEmpty {
+            segments.append(.blocks(buffer))
+        }
+        return segments
+    }
+}
+
 public struct NaraSelectableAnswerText: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var selectionBySegment: [Int: String] = [:]
     private let text: String
     private let font: Font
     private let color: Color?
@@ -402,18 +529,96 @@ public struct NaraSelectableAnswerText: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         #if os(iOS)
         if onQuoteSelection != nil || onSideChatSelection != nil || onSelectionChanged != nil {
-            NaraSelectableUITextView(
-                text: text,
-                palette: palette,
-                textColor: color ?? palette.fg,
-                lineSpacing: lineSpacing,
-                highlightsMentions: highlightsMentions,
-                isMonospaced: font == AgentFlowFont.monoSmall,
-                onQuoteSelection: onQuoteSelection,
-                onSideChatSelection: onSideChatSelection,
-                onSelectionChanged: onSelectionChanged
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
+            let resolvedColor = color ?? palette.fg
+            if text.contains("|") {
+                let parsed = MarkdownBlockParser.parse(text)
+                if parsed.contains(where: { if case .table = $0 { return true }; return false }) {
+                    let segments = NaraSelectableBlockSegment.split(parsed)
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                            switch segment {
+                            case .blocks(let segmentBlocks):
+                                NaraSelectableUITextView(
+                                    text: "",
+                                    preParsedBlocks: segmentBlocks,
+                                    colorScheme: colorScheme,
+                                    dynamicTypeSize: dynamicTypeSize,
+                                    palette: palette,
+                                    textColor: resolvedColor,
+                                    lineSpacing: lineSpacing,
+                                    highlightsMentions: highlightsMentions,
+                                    isMonospaced: font == AgentFlowFont.monoSmall,
+                                    onQuoteSelection: onQuoteSelection,
+                                    onSideChatSelection: onSideChatSelection,
+                                    onSelectionChanged: onSelectionChanged.map { handler in
+                                        { selected in
+                                            if let selected {
+                                                selectionBySegment[index] = selected
+                                                handler(selected)
+                                            } else {
+                                                selectionBySegment.removeValue(forKey: index)
+                                                if selectionBySegment.isEmpty {
+                                                    handler(nil)
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            case .table(let header, let rows):
+                                let rendered = MarkdownRenderedBlock.render(
+                                    [.table(header: header, rows: rows)],
+                                    highlightsMentions: highlightsMentions,
+                                    palette: palette
+                                )
+                                if case .tableCards(let cards)? = rendered.first {
+                                    MarkdownTableCardsView(
+                                        cards: cards,
+                                        font: font,
+                                        textColor: resolvedColor,
+                                        lineSpacing: lineSpacing,
+                                        palette: palette
+                                    )
+                                    .textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    NaraSelectableUITextView(
+                        text: text,
+                        preParsedBlocks: parsed,
+                        colorScheme: colorScheme,
+                        dynamicTypeSize: dynamicTypeSize,
+                        palette: palette,
+                        textColor: resolvedColor,
+                        lineSpacing: lineSpacing,
+                        highlightsMentions: highlightsMentions,
+                        isMonospaced: font == AgentFlowFont.monoSmall,
+                        onQuoteSelection: onQuoteSelection,
+                        onSideChatSelection: onSideChatSelection,
+                        onSelectionChanged: onSelectionChanged
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                NaraSelectableUITextView(
+                    text: text,
+                    preParsedBlocks: nil,
+                    colorScheme: colorScheme,
+                    dynamicTypeSize: dynamicTypeSize,
+                    palette: palette,
+                    textColor: resolvedColor,
+                    lineSpacing: lineSpacing,
+                    highlightsMentions: highlightsMentions,
+                    isMonospaced: font == AgentFlowFont.monoSmall,
+                    onQuoteSelection: onQuoteSelection,
+                    onSideChatSelection: onSideChatSelection,
+                    onSelectionChanged: onSelectionChanged
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         } else {
             MarkdownText(
                 text,
@@ -439,7 +644,23 @@ public struct NaraSelectableAnswerText: View {
 
 #if os(iOS)
 private struct NaraSelectableUITextView: UIViewRepresentable {
+    struct StyleKey: Equatable {
+        let text: String
+        let blocks: [MarkdownBlock]?
+        let colorScheme: ColorScheme
+        let dynamicTypeSize: DynamicTypeSize
+        let textColor: UIColor
+        let codeBgColor: UIColor
+        let accentColor: UIColor
+        let lineSpacing: CGFloat
+        let highlightsMentions: Bool
+        let isMonospaced: Bool
+    }
+
     let text: String
+    let preParsedBlocks: [MarkdownBlock]?
+    let colorScheme: ColorScheme
+    let dynamicTypeSize: DynamicTypeSize
     let palette: AgentFlowPalette
     let textColor: Color
     let lineSpacing: CGFloat
@@ -465,21 +686,29 @@ private struct NaraSelectableUITextView: UIViewRepresentable {
         textView.dataDetectorTypes = []
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.delegate = context.coordinator
-        textView.attributedText = buildAttributedText()
+        let key = makeStyleKey()
+        textView.attributedText = buildAttributedText(
+            styleKey: key,
+            traitCollection: textView.traitCollection
+        )
+        context.coordinator.lastStyleKey = key
         return textView
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
-        let nextAttributed = buildAttributedText()
-        if uiView.attributedText.string != nextAttributed.string || context.coordinator.lastTextKey != styleKey {
-            let selected = uiView.selectedRange
-            uiView.attributedText = nextAttributed
-            if selected.location != NSNotFound && NSMaxRange(selected) <= uiView.attributedText.length {
-                uiView.selectedRange = selected
-            }
-            context.coordinator.lastTextKey = styleKey
+        let key = makeStyleKey()
+        guard context.coordinator.lastStyleKey != key else { return }
+        let selected = uiView.selectedRange
+        uiView.attributedText = buildAttributedText(
+            styleKey: key,
+            traitCollection: uiView.traitCollection
+        )
+        if selected.location != NSNotFound && NSMaxRange(selected) <= uiView.attributedText.length {
+            uiView.selectedRange = selected
         }
+        context.coordinator.lastStyleKey = key
+        uiView.invalidateIntrinsicContentSize()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
@@ -489,25 +718,59 @@ private struct NaraSelectableUITextView: UIViewRepresentable {
         return CGSize(width: width, height: ceil(fitting.height))
     }
 
-    private var styleKey: String {
-        "\(isMonospaced)-\(highlightsMentions)-\(lineSpacing)-\(text.hashValue)"
+    private func makeStyleKey() -> StyleKey {
+        StyleKey(
+            text: preParsedBlocks == nil ? text : "",
+            blocks: preParsedBlocks,
+            colorScheme: colorScheme,
+            dynamicTypeSize: dynamicTypeSize,
+            textColor: UIColor(textColor),
+            codeBgColor: UIColor(palette.s2),
+            accentColor: UIColor(palette.running),
+            lineSpacing: lineSpacing,
+            highlightsMentions: highlightsMentions,
+            isMonospaced: isMonospaced
+        )
     }
 
-    private func buildAttributedText() -> NSAttributedString {
-        let baseFont: UIFont = isMonospaced
-            ? UIFont.monospacedSystemFont(ofSize: AgentFlowTypeSize.xxxs, weight: .medium)
-            : UIFont.preferredFont(forTextStyle: .callout)
-        let boldFont: UIFont = isMonospaced
-            ? UIFont.monospacedSystemFont(ofSize: AgentFlowTypeSize.xxxs, weight: .bold)
-            : UIFont.systemFont(ofSize: baseFont.pointSize, weight: .bold)
-        let codeFont = UIFont.monospacedSystemFont(ofSize: max(12, baseFont.pointSize - 1), weight: .regular)
-        let fgUIColor = UIColor(textColor)
-        let codeBg = UIColor(palette.s2)
-        let accentUIColor = UIColor(palette.running)
+    private func buildAttributedText(
+        styleKey: StyleKey,
+        traitCollection: UITraitCollection
+    ) -> NSAttributedString {
+        let baseFont: UIFont
+        let boldFont: UIFont
+        let codeFont: UIFont
+        if isMonospaced {
+            let monoMetrics = UIFontMetrics(forTextStyle: .caption1)
+            baseFont = monoMetrics.scaledFont(
+                for: UIFont.monospacedSystemFont(ofSize: AgentFlowTypeSize.xxxs, weight: .medium),
+                compatibleWith: traitCollection
+            )
+            boldFont = monoMetrics.scaledFont(
+                for: UIFont.monospacedSystemFont(ofSize: AgentFlowTypeSize.xxxs, weight: .bold),
+                compatibleWith: traitCollection
+            )
+            codeFont = monoMetrics.scaledFont(
+                for: UIFont.monospacedSystemFont(ofSize: AgentFlowTypeSize.xxxs, weight: .regular),
+                compatibleWith: traitCollection
+            )
+        } else {
+            let calloutMetrics = UIFontMetrics(forTextStyle: .callout)
+            baseFont = UIFont.preferredFont(forTextStyle: .callout, compatibleWith: traitCollection)
+            let boldDescriptor = baseFont.fontDescriptor.withSymbolicTraits(.traitBold) ?? baseFont.fontDescriptor
+            boldFont = UIFont(descriptor: boldDescriptor, size: 0)
+            codeFont = calloutMetrics.scaledFont(
+                for: UIFont.monospacedSystemFont(ofSize: max(AgentFlowTypeSize.xxxs, AgentFlowTypeSize.ui - 1), weight: .regular),
+                compatibleWith: traitCollection
+            )
+        }
+        let fgUIColor = styleKey.textColor
+        let codeBg = styleKey.codeBgColor
+        let accentUIColor = styleKey.accentColor
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
 
-        let blocks = MarkdownBlockParser.parse(text)
+        let blocks = preParsedBlocks ?? MarkdownBlockParser.parse(text)
         let output = NSMutableAttributedString()
 
         func appendInline(_ raw: String, forceBold: Bool = false) {
@@ -572,7 +835,7 @@ private struct NaraSelectableUITextView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: NaraSelectableUITextView
-        var lastTextKey: String = ""
+        var lastStyleKey: StyleKey?
 
         init(parent: NaraSelectableUITextView) {
             self.parent = parent

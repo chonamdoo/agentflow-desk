@@ -593,6 +593,24 @@ fun ProjectSessionScreen(
             .weight(1f)
             .fillMaxHeight(),
     ) {
+        val overviewActions = if (
+            isPhoneFrame &&
+            onOpenHostResourcesSheet != null &&
+            state.sessionId.isNotBlank() &&
+            !state.isDeleted &&
+            !isInaccessible
+        ) {
+            listOf(
+                NaraHeadAction(
+                    contentDescription = "한눈에 보기",
+                    icon = DsIcons.TabBoard,
+                    enabled = !effectiveOffline && !hostResourcesState.offline,
+                    onClick = onOpenHostResourcesSheet,
+                ),
+            )
+        } else {
+            emptyList()
+        }
         NaraHead(
             title = session?.displayTitle ?: "프로젝트 대화",
             subtitle = null,
@@ -603,6 +621,7 @@ fun ProjectSessionScreen(
             } else {
                 null
             },
+            actions = overviewActions,
         )
         pmWorkTasksTopBarSlot?.invoke()
         if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
@@ -1716,9 +1735,15 @@ fun ProjectSessionScreen(
     }
     }
         if (state.sideChat.isOpen) {
-            val sideChatCanSend = canSendRole && providerSupportsReadOnly && !effectiveOffline
+            val sideChatCanSend = sideChatAvailable &&
+                session?.isSideChat != true &&
+                canSendRole &&
+                providerSupportsReadOnly &&
+                !effectiveOffline
             val sideChatBlockedReason = when {
                 effectiveOffline -> "연결이 끊겨 있어요. 글은 그대로 남아 있어요."
+                session?.isSideChat == true -> "이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요."
+                !sideChatAvailable -> "현재 연결된 서버에서 읽기 전용 보조 대화(side_chat)를 지원하지 않아요. 글은 그대로 보존했어요."
                 lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 잠깐 물어보기를 보낼 수 없어요."
                 lockReason != null -> projectSessionLockNoticeText(lockReason)
                 !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 보낼 수 없어요."
@@ -2020,9 +2045,11 @@ internal fun SessionMessageRow(
                         }
                     }
                 }
-                if (message.content.isNotBlank()) {
+                val copyText = message.rawUserText?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: message.content.trim().takeIf { !message.hasAttachments && it.isNotEmpty() }
+                if (copyText != null) {
                     SentMessageCopyButton(
-                        text = message.content,
+                        text = copyText,
                         messageId = message.messageId,
                         onCopyResult = { ok, msg -> onToast?.invoke(ok, msg) },
                     )
@@ -2216,6 +2243,8 @@ internal fun SessionMessageRow(
                 messageId = message.messageId,
                 groups = menuGroups,
                 selectionActive = selectionController.hasActiveSelection,
+                onMenuOpened = { selectionController.snapshotSelection() },
+                onMenuClosed = { selectionController.clearMenuSnapshot() },
                 modifier = Modifier.testTag("nara-assistant-msg"),
             ) {
                 Column(

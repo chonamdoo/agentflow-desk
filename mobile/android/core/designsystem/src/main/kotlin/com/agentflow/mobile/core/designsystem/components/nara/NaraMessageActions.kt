@@ -4,7 +4,8 @@ import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuSession
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuDropdownProvider
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuToolbarProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuDataProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuProvider
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
@@ -63,6 +71,9 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
@@ -81,6 +92,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -104,6 +116,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -335,37 +349,150 @@ fun SentMessageCopyButton(
 class NaraSelectionController internal constructor() {
     var isShown by mutableStateOf(false)
         internal set
+    var capturedSelection by mutableStateOf<String?>(null)
+        internal set
+    var snapshotInFlight by mutableStateOf(false)
+        internal set
     internal var anchorRect by mutableStateOf(Rect.Zero)
     internal var onCopyRequested by mutableStateOf<(() -> Unit)?>(null)
     internal var onSelectAllRequested by mutableStateOf<(() -> Unit)?>(null)
+    internal var onCloseSession: (() -> Unit)? = null
     internal var pendingCapture: ((String) -> Unit)? = null
+    internal var pendingCaptureIsSnapshot: Boolean = false
+    internal var pendingCaptureSeq: Int = 0
+    internal var captureTimeoutJob: Job? = null
+    internal var scheduleCaptureTimeout: ((seq: Int) -> Job)? = null
+    internal var copyToClipboard: ((String) -> Unit)? = null
 
     val hasActiveSelection: Boolean
-        get() = isShown && onCopyRequested != null
+        get() = (isShown && onCopyRequested != null) ||
+            capturedSelection != null ||
+            snapshotInFlight
 
-    fun captureSelectedText(onCaptured: (String) -> Unit) {
-        val copy = onCopyRequested ?: return
+    internal fun showContextMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+        onCloseSession: (() -> Unit)?,
+    ) {
+        anchorRect = rect
+        this.onCopyRequested = onCopyRequested
+        this.onSelectAllRequested = onSelectAllRequested
+        this.onCloseSession = onCloseSession
+        isShown = onCopyRequested != null || onSelectAllRequested != null
+    }
+
+    internal fun consumeCapturedClip(extracted: String?) {
+        val capture = pendingCapture ?: return
+        val wasSnapshot = pendingCaptureIsSnapshot
+        clearPendingCapture()
+        if (!extracted.isNullOrBlank()) {
+            capture(extracted)
+        } else if (wasSnapshot) {
+            capturedSelection = null
+        }
+    }
+
+    internal fun clearPendingCapture() {
+        pendingCapture = null
+        pendingCaptureIsSnapshot = false
+        snapshotInFlight = false
+        captureTimeoutJob?.cancel()
+        captureTimeoutJob = null
+    }
+
+    internal fun expirePendingCapture(seq: Int) {
+        if (pendingCaptureSeq == seq) {
+            clearPendingCapture()
+        }
+    }
+
+    private fun startCapture(
+        copy: () -> Unit,
+        isSnapshot: Boolean,
+        onCaptured: (String) -> Unit,
+    ) {
+        val nextSeq = pendingCaptureSeq + 1
+        pendingCaptureSeq = nextSeq
+        captureTimeoutJob?.cancel()
         pendingCapture = onCaptured
+        pendingCaptureIsSnapshot = isSnapshot
+        snapshotInFlight = isSnapshot
+        captureTimeoutJob = scheduleCaptureTimeout?.invoke(nextSeq)
         try {
             copy()
         } catch (err: Throwable) {
-            pendingCapture = null
+            clearPendingCapture()
             throw err
         }
     }
 
-    fun copySelectedText() {
+    fun snapshotSelection() {
+        if (capturedSelection != null || snapshotInFlight) return
         val copy = onCopyRequested ?: return
-        pendingCapture = null
+        startCapture(copy = copy, isSnapshot = true) { selected ->
+            capturedSelection = selected
+        }
+    }
+
+    fun clearMenuSnapshot() {
+        capturedSelection = null
+        if (pendingCaptureIsSnapshot) {
+            clearPendingCapture()
+        }
+    }
+
+    fun captureSelectedText(onCaptured: (String) -> Unit) {
+        val snapped = capturedSelection
+        if (!snapped.isNullOrBlank()) {
+            capturedSelection = null
+            onCaptured(snapped)
+            return
+        }
+        if (snapshotInFlight && pendingCapture != null) {
+            pendingCapture = onCaptured
+            pendingCaptureIsSnapshot = false
+            snapshotInFlight = false
+            return
+        }
+        val copy = onCopyRequested ?: return
+        startCapture(copy = copy, isSnapshot = false, onCaptured = onCaptured)
+    }
+
+    fun copySelectedText() {
+        val snapped = capturedSelection
+        if (!snapped.isNullOrBlank()) {
+            capturedSelection = null
+            copyToClipboard?.invoke(snapped)
+            return
+        }
+        if (snapshotInFlight && pendingCapture != null) {
+            pendingCapture = { selected -> copyToClipboard?.invoke(selected) }
+            pendingCaptureIsSnapshot = false
+            snapshotInFlight = false
+            return
+        }
+        val copy = onCopyRequested ?: return
+        clearPendingCapture()
         copy()
     }
 
-    fun hide() {
-        pendingCapture = null
+    fun hide(closeSession: Boolean = true) {
+        val close = if (closeSession) onCloseSession else null
+        onCloseSession = null
         isShown = false
         anchorRect = Rect.Zero
         onCopyRequested = null
         onSelectAllRequested = null
+        close?.invoke()
+    }
+
+    internal fun dispose() {
+        hide(closeSession = true)
+        clearPendingCapture()
+        capturedSelection = null
+        scheduleCaptureTimeout = null
+        copyToClipboard = null
     }
 }
 
@@ -385,6 +512,8 @@ fun NaraSelectionQuoteScope(
 ) {
     val realClipboard = LocalClipboard.current
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    var anchorCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val currentOnQuote by rememberUpdatedState(onQuoteSelected)
     val currentOnSideChat by rememberUpdatedState(onSideChatSelected)
     val currentOnCopyResult by rememberUpdatedState(onCopyResult)
@@ -394,13 +523,8 @@ fun NaraSelectionQuoteScope(
             override suspend fun getClipEntry(): ClipEntry? = realClipboard.getClipEntry()
 
             override suspend fun setClipEntry(clipEntry: ClipEntry?) {
-                val capture = controller.pendingCapture
-                if (capture != null) {
-                    controller.pendingCapture = null
-                    val extracted = extractClipText(clipEntry)
-                    if (!extracted.isNullOrBlank()) {
-                        capture(extracted)
-                    }
+                if (controller.pendingCapture != null) {
+                    controller.consumeCapturedClip(extractClipText(clipEntry))
                     return
                 }
                 val text = extractClipText(clipEntry)
@@ -433,10 +557,12 @@ fun NaraSelectionQuoteScope(
                 onCutRequested: (() -> Unit)?,
                 onSelectAllRequested: (() -> Unit)?,
             ) {
-                controller.anchorRect = rect
-                controller.onCopyRequested = onCopyRequested
-                controller.onSelectAllRequested = onSelectAllRequested
-                controller.isShown = onCopyRequested != null || onSelectAllRequested != null
+                controller.showContextMenu(
+                    rect = rect,
+                    onCopyRequested = onCopyRequested,
+                    onSelectAllRequested = onSelectAllRequested,
+                    onCloseSession = null,
+                )
             }
 
             override fun showMenu(
@@ -451,14 +577,76 @@ fun NaraSelectionQuoteScope(
             }
 
             override fun hide() {
-                controller.hide()
+                controller.hide(closeSession = false)
             }
+        }
+    }
+
+    val quoteContextMenuProvider = remember(controller) {
+        object : TextContextMenuProvider {
+            override suspend fun showTextContextMenu(dataProvider: TextContextMenuDataProvider) {
+                val coords = anchorCoordinates?.takeIf { it.isAttached }
+                val rect = if (coords != null) {
+                    val localBounds = dataProvider.contentBounds(coords)
+                    val topLeft = coords.localToWindow(localBounds.topLeft)
+                    val bottomRight = coords.localToWindow(localBounds.bottomRight)
+                    Rect(topLeft, bottomRight)
+                } else {
+                    Rect.Zero
+                }
+                val components = dataProvider.data().components
+                val copyItem = components
+                    .filterIsInstance<TextContextMenuItem>()
+                    .firstOrNull { it.key == TextContextMenuKeys.CopyKey }
+                val selectAllItem = components
+                    .filterIsInstance<TextContextMenuItem>()
+                    .firstOrNull { it.key == TextContextMenuKeys.SelectAllKey }
+                val session = object : TextContextMenuSession {
+                    private val closed = CompletableDeferred<Unit>()
+                    override fun close() {
+                        closed.complete(Unit)
+                    }
+
+                    suspend fun awaitClose() {
+                        closed.await()
+                    }
+                }
+                controller.showContextMenu(
+                    rect = rect,
+                    onCopyRequested = copyItem?.let { item -> { item.onClick.invoke(session) } },
+                    onSelectAllRequested = selectAllItem?.let { item -> { item.onClick.invoke(session) } },
+                    onCloseSession = { session.close() },
+                )
+                try {
+                    session.awaitClose()
+                } finally {
+                    controller.hide(closeSession = false)
+                }
+            }
+        }
+    }
+
+    DisposableEffect(controller, realClipboard, scope) {
+        controller.scheduleCaptureTimeout = { seq ->
+            scope.launch {
+                delay(1500L)
+                controller.expirePendingCapture(seq)
+            }
+        }
+        controller.copyToClipboard = { text ->
+            scope.launch {
+                copyTextHonestly(realClipboard, text, currentOnCopyResult)
+            }
+        }
+        onDispose {
+            controller.scheduleCaptureTimeout = null
+            controller.copyToClipboard = null
         }
     }
 
     DisposableEffect(controller) {
         onDispose {
-            controller.hide()
+            controller.dispose()
         }
     }
 
@@ -467,10 +655,12 @@ fun NaraSelectionQuoteScope(
         focusManager.clearFocus(force = true)
     }
 
-    Box(modifier = modifier) {
+    Box(modifier = modifier.onGloballyPositioned { anchorCoordinates = it }) {
         CompositionLocalProvider(
             LocalClipboard provides interceptingClipboard,
             LocalTextToolbar provides quoteToolbar,
+            LocalTextContextMenuToolbarProvider provides quoteContextMenuProvider,
+            LocalTextContextMenuDropdownProvider provides quoteContextMenuProvider,
         ) {
             SelectionContainer {
                 content()
@@ -640,6 +830,7 @@ fun NaraAnswerActionSurface(
     menuTitle: String = "답변 메뉴",
     selectionActive: Boolean = false,
     onMenuOpened: (() -> Unit)? = null,
+    onMenuClosed: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     val nonEmptyGroups = remember(groups) { groups.filter { it.items.isNotEmpty() } }
@@ -655,14 +846,17 @@ fun NaraAnswerActionSurface(
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     var menuOpen by remember(messageId) { mutableStateOf(false) }
+    val currentSelectionActive by rememberUpdatedState(selectionActive)
     val shape = RoundedCornerShape(AgentFlowRadius.md)
 
     val openMenu: () -> Unit = {
         onMenuOpened?.invoke()
         menuOpen = true
     }
+    val currentOpenMenu by rememberUpdatedState(openMenu)
     val closeMenu: (restoreFocus: Boolean) -> Unit = { restoreFocus ->
         menuOpen = false
+        onMenuClosed?.invoke()
         if (restoreFocus) {
             runCatching { openerFocusRequester.requestFocus() }
         }
@@ -675,6 +869,7 @@ fun NaraAnswerActionSurface(
             .background(if (menuOpen) tokens.hov else tokens.bg.copy(alpha = 0f), shape)
             .naraFocusBorder(focused, shape)
             .focusRequester(openerFocusRequester)
+            .focusable(interactionSource = interactionSource)
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when {
@@ -689,18 +884,20 @@ fun NaraAnswerActionSurface(
                     else -> false
                 }
             }
-            .combinedClickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = {},
-                onLongClickLabel = NaraMessageActionCopy.OPEN_MENU_ACTION_LABEL,
-                onLongClick = {
-                    if (!selectionActive) {
-                        openMenu()
-                    }
-                },
-            )
+            .pointerInput(messageId) {
+                detectTapGestures(
+                    onLongPress = {
+                        if (!currentSelectionActive) {
+                            currentOpenMenu()
+                        }
+                    },
+                )
+            }
             .semantics {
+                onLongClick(label = NaraMessageActionCopy.OPEN_MENU_ACTION_LABEL) {
+                    openMenu()
+                    true
+                }
                 customActions = listOf(
                     CustomAccessibilityAction(NaraMessageActionCopy.OPEN_MENU_ACTION_LABEL) {
                         openMenu()
@@ -752,8 +949,8 @@ fun NaraAnswerActionSurface(
                             },
                             enabled = item.enabled,
                             onClick = {
-                                closeMenu(true)
                                 item.onClick()
+                                closeMenu(true)
                             },
                             modifier = Modifier
                                 .heightIn(min = NaraTouchMetrics.touchTarget)
@@ -772,8 +969,8 @@ fun NaraAnswerActionSurface(
             groups = nonEmptyGroups,
             onDismiss = { closeMenu(true) },
             onSelectItem = { item ->
-                closeMenu(true)
                 item.onClick()
+                closeMenu(true)
             },
         )
     }
