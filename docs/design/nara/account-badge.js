@@ -65,11 +65,15 @@
     if (sessionKind(active) === "host") return !hasProviderRegistered(active.p);
     return providers.every(item => accounts[item.id].length <= 1) && !!selected(active);
   };
-  const label = s => {
+  const accountLabel = s => {
     const kind = sessionKind(s);
-    if (kind === "host") return s.model + " · " + HOST_LABEL;
-    const a = selected(s);
-    return s.model + (!a ? " · 계정 미확인" : showName(s.p) ? " · " + a.alias : "");
+    if (kind === "host") return hasProviderRegistered(s.p) ? HOST_LABEL : "";
+    if (kind === "unknown") return "계정 미확인";
+    return showName(s.p) ? selected(s).alias : "";
+  };
+  const label = s => {
+    const name = accountLabel(s);
+    return name ? s.model + " · " + name : s.model;
   };
   const summary = s => provider(s.p).name + " · " + label(s);
   const badgeIcon = (p, a, key, kind) => {
@@ -255,10 +259,10 @@
     const activeKind = sessionKind(active);
     const draftKind = sessionKind(draft);
     const activeBadgeKind = singleLayout() ? "single" : activeKind;
-    const heading = draftKind === "host" ? HOST_LABEL : !chosen ? "계정 미확인" : showName(p.id) ? chosen.alias : "";
-    const notice = draftKind === "host"
+    const heading = accountLabel(draft);
+    const notice = draftKind === "host" && hasProviderRegistered(draft.p)
       ? '<div class="naraAcctNotice" data-testid="nara-acct-host-notice" role="status">서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.</div>'
-      : !chosen
+      : draftKind === "unknown"
         ? '<div class="naraAcctNotice" data-testid="nara-acct-unknown-notice" data-tone="warn" role="status">계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.</div>'
         : "";
     return `<div class="naraAcctSummaryStrip">
