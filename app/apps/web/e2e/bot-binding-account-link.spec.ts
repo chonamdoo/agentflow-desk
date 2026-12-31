@@ -69,6 +69,7 @@ test("editing the model of an account-linked binding saves and keeps the account
 
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const panel = page.getByTestId("bot-routing-panel");
   await panel.getByText("프로바이더 바인딩과 라우트 단계").click();
@@ -119,6 +120,7 @@ test("binding form names providers as the server does and keeps the chosen one a
   const openPanel = async () => {
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const panel = page.getByTestId("bot-routing-panel");
     await panel.getByText("프로바이더 바인딩과 라우트 단계").click();

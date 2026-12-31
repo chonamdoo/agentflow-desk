@@ -102,6 +102,7 @@ test("a save that finishes after switching bots leaves the other bot alone", asy
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
     const editor = page.getByTestId("workflow-editor-panel");
+    await page.getByTestId("ambient-actions").click();
     await toggle.click();
     await panel.locator("summary").click();
     await panel.getByRole("button", { name: "편집", exact: true }).click();
@@ -112,7 +113,10 @@ test("a save that finishes after switching bots leaves the other bot alone", asy
     await loadsDuring(async () => {
       await page.locator(`a[href="/bots/${other}"]`).first().click();
       await expect(page).toHaveURL(new RegExp(`/bots/${other}$`));
-      if (!(await panel.count())) await toggle.click();
+      if (!(await panel.count())) {
+        await page.getByTestId("ambient-actions").click();
+        await toggle.click();
+      }
     });
     await expect(panel.locator("summary")).toHaveText("워크플로우2");
     await expect(editor).toHaveCount(0);
@@ -185,6 +189,7 @@ test("run status reaches its end on screen without polling or reopening", async 
     };
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
+    await page.getByTestId("ambient-actions").click();
     await toggle.click();
     await panel.locator("summary").click();
 
@@ -239,6 +244,7 @@ test("M15 predicate authoring: explicit null, string 'null', value matrix, numer
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
     const openPanel = async () => {
+      await page.getByTestId("ambient-actions").click();
       await toggle.click();
       await panel.locator("summary").click();
     };
@@ -491,6 +497,7 @@ test("M15 predicate runtime: input errors block branch/file effects, fail post-h
 
     const toggle = page.getByTestId("toggle-inspector-btn");
     const panel = page.getByTestId("inspector-disclosure-workflows");
+    await page.getByTestId("ambient-actions").click();
     await toggle.click();
     await panel.locator("summary").click();
 

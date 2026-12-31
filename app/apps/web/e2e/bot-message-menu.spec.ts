@@ -1,8 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { startProxiedServer } from "./support/proxied-server";
 
 const QUESTION = "이번 주 점검할 항목을 정리해 줘.";
@@ -127,7 +127,7 @@ for (const harness of ["claude", "brand-new-cli"]) {
         if (process.env.SHOTS)
           await page.screenshot({ path: `${process.env.SHOTS}/settings-${harness}-${width}.png` });
         if (width < 1024) {
-          await page.getByTestId("toggle-inspector-btn").click();
+          await settings.getByTestId("inspector-close-btn").click();
         } else {
           await choose("봇 설정 닫기");
         }

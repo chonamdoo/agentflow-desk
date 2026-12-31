@@ -229,6 +229,7 @@ async function ensurePinnedSkillsOpen(page: Page) {
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
   const inspector = page.getByTestId("bot-inspector");
   if (!(await inspector.isVisible())) {
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
   }
   await expect(inspector).toBeVisible();

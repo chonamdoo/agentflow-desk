@@ -366,7 +366,17 @@ function renderTruthRow(
   );
 }
 
-function isBoardReady(
+export function getWorkBoardSummaryCounts(
+  projection: WorkBoardProjectionState,
+  filter?: WorkBoardFilter,
+  filterReady = true,
+): { readonly workingCount: number; readonly needsYouCount: number } {
+  return normalizeBotId(filter?.botId) !== null || filterReady === false
+    ? totalCountsFromBots(projection)
+    : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
+}
+
+export function isBoardReady(
   projection: WorkBoardProjectionState,
   loading: boolean,
   error: string | null,
@@ -821,10 +831,7 @@ export function CollapsibleWorkBoard({
   const [open, setOpen] = useState(defaultOpen);
   const { projection, filter, loading = false, error = null } = panelProps;
   const ready = isBoardReady(projection, loading, error);
-  const summaryCounts =
-    normalizeBotId(filter?.botId) !== null || panelProps.filterReady === false
-      ? totalCountsFromBots(projection)
-      : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
+  const summaryCounts = getWorkBoardSummaryCounts(projection, filter, panelProps.filterReady);
 
   return (
     <div data-testid="work-board-collapsible" className="flex flex-col gap-2">

@@ -149,6 +149,7 @@ test("owner registers a knowledge folder and opens the coding hand-off on an L3 
   const folder = realpathSync(mkdtempSync(join(tmpdir(), "closeout-knowledge-")));
   const { url, botId } = await createBot(page, "지식 폴더 확인", 3);
   await page.goto(`${url}/bots/${botId}`);
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const inspector = page.getByTestId("bot-inspector");
   await inspector.getByRole("tab", { name: "설정" }).click();

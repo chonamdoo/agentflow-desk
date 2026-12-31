@@ -184,6 +184,7 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
   ]);
   await expect(page.getByTestId("bot-thread-view")).toContainText(messageText);
 
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const inspector = page.getByTestId("bot-inspector");
   await expect(inspector).toBeVisible();
@@ -200,7 +201,9 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
     ),
     quickEnable.click(),
   ]);
-  await expect(page.getByTestId("bot-thread-view")).toContainText("위험할 때만 확인 ·");
+  await page.getByTestId("ambient-actions").click();
+  await expect(page.getByRole("menuitemradio", { name: "위험할 때만 확인" })).toBeChecked();
+  await page.keyboard.press("Escape");
 
   await expectNoHorizontalOverflow(page, "bot detail");
   await expectHeaderHealthy(page, "bot detail normal", true);

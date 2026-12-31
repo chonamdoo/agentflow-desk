@@ -116,7 +116,7 @@ test("work board retries a failed load, pages without duplicates and fits both t
   await page.goto(`${server.url}/bots`);
   await expect(page.getByTestId("work-board-toggle")).toContainText("진행 중");
   await page.locator('a[href="/inbox"]').first().click();
-  await expect(page).toHaveURL(`${server.url}/inbox`);
+  await expect(page.getByTestId("inbox-scroll")).toBeVisible();
   await page.context().setOffline(true);
   await page.goBack();
   await page.getByTestId("work-board-toggle").click();
@@ -378,9 +378,10 @@ test("a stopped bot chat shows the stop number and the work board does not", asy
     await page.goto(`${server.url}/bots/${botId}`);
     const chatNotice = page.getByTestId("bot-thread-view").getByTestId("stop-reason-estop");
     await expect(chatNotice).toContainText(/epoch \d+/);
-    await page.getByTestId("work-board-toggle").click();
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("bot-header-board-item").click();
     await expect(page.getByTestId("work-board-panel")).toBeVisible();
-    await expect(page.getByTestId("work-board-collapsible")).not.toContainText("epoch");
+    await expect(page.getByTestId("work-board-panel")).not.toContainText("epoch");
   } finally {
     await setStop(false);
   }

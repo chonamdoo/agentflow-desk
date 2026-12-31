@@ -232,6 +232,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
 
   await test.step("install Research & Watch Bot and toggle its routine via routine-toggle-*", async () => {
     await installPack("research_watch", "Research & Watch Bot");
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const inspector = page.getByTestId("bot-inspector");
     await expect(inspector).toBeVisible();
@@ -271,7 +272,10 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
       mode2Btn.click(),
     ]);
     await expect(mode2Btn).toContainText("선택됨");
-    await expect(page.getByTestId("bot-thread-view")).toContainText("바로 실행 ·");
+    await expect(inspector.getByRole("button", { name: "바로 실행", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   const promptText = `QA direct run ${Date.now()} ${"scroll-check-segment ".repeat(180).trim()}`;
@@ -304,8 +308,15 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
       .getByRole("link", { name: /Research & Watch Bot/ })
       .first();
     await botSidebarLink.click();
-    await expect(page.getByTestId("bot-thread-view")).toContainText("바로 실행 ·");
     await expect(page.getByTestId("bot-thread-view")).toContainText(promptText);
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("toggle-inspector-btn").click();
+    const inspector = page.getByTestId("bot-inspector");
+    await inspector.getByRole("tab", { name: "확인 기준" }).click();
+    await expect(inspector.getByRole("button", { name: "바로 실행", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   await test.step("hides global E-Stop engage controls and recovers when already halted", async () => {
@@ -344,7 +355,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
         }),
       )
       .toBe(true);
-    await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
+    await expect(page.getByTestId(/^bot-header-avatar-/)).toHaveAttribute("data-bot-state", "IDLE");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });
 
@@ -372,6 +383,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
   });
 
   await test.step("pause and resume the custom bot via inspector-toggle-bot-state", async () => {
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     const toggleBtn = page.getByTestId("inspector-toggle-bot-state");

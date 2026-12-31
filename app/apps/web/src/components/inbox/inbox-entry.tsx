@@ -392,8 +392,17 @@ export function InboxEntry({
       data-source={isAfItem ? "af" : "agent"}
       data-focused={focused || undefined}
       data-selected={selected || undefined}
-      onMouseDown={onSelect}
-      onFocusCapture={onSelect}
+      onMouseDown={(event) => {
+        if (
+          event.target instanceof Element &&
+          !event.target.closest("button, a, input, select, textarea, [role=button]")
+        )
+          onSelect?.();
+      }}
+      onClickCapture={onSelect}
+      onFocusCapture={(event) => {
+        if (event.target.matches(":focus-visible")) onSelect?.();
+      }}
     >
       <div className="mb-1.5 flex flex-wrap items-center gap-2 text-2xs text-muted-foreground">
         <BotCharacter

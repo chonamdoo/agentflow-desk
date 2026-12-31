@@ -149,6 +149,7 @@ const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
 const notice = (page: Page) => page.getByTestId("bot-view-only-notice");
 
 async function openSettings(page: Page) {
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await page.getByTestId("inspector-disclosure-routines").locator("summary").click();
 }
@@ -233,7 +234,7 @@ async function expectLocked(page: Page, width = 1440) {
   ];
   if (width < 1024) {
     if (await page.getByTestId("bot-inspector").isVisible()) {
-      await page.getByTestId("toggle-inspector-btn").click();
+      await page.getByTestId("inspector-close-btn").click();
     }
     for (const control of mainControls) {
       await expect(control).toBeVisible();
@@ -288,7 +289,7 @@ for (const width of [1440, 390]) {
       await expect(notice(page)).toBeVisible();
       await expectLocked(page, width);
       if (width < 1024) {
-        await page.getByTestId("toggle-inspector-btn").click();
+        await page.getByTestId("inspector-close-btn").click();
       }
       await expectComposerValue(composer(page), "keep this text");
       expect(writes).toEqual(["POST /api/bots/idle/messages 403"]);
@@ -439,9 +440,9 @@ test("a refusal before the first socket opens keeps the page locked", async ({
     await page.getByTestId("inspector-archive-bot").click();
     await page.getByTestId("bot-archive-confirm").click();
     await expect(notice(page)).toBeVisible();
-    await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(0);
     releaseSocket();
-    await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible();
     await expectLocked(page);
     await device.context.close();
   } finally {
@@ -472,13 +473,13 @@ test("a late refusal of the lost connection does not lock the new one", async ({
     });
     await device.open("idle");
     await openSettings(page);
-    await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible();
     await page.getByTestId("inspector-archive-bot").click();
     await page.getByTestId("bot-archive-confirm").click();
     await expect.poll(() => refused).toBe(true);
     device.reconnect();
-    await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
-    await expect(page.getByText("연결됨", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toHaveCount(0);
+    await expect(page.locator('[data-mobile-topbar-wrap="true"][data-socket="open"]')).toBeVisible({ timeout: 30_000 });
     const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
     releaseAnswer();
     await (await answered).finished();

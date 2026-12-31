@@ -95,30 +95,14 @@ test("find loaded messages only in this bot, without posting or changing the dra
           path: info.outputPath(`entry-${theme}-${width}.png`),
           animations: "disabled",
         });
-        const compact = width < 768;
-        const menuBtn = page.getByTestId("ambient-actions");
-        const openSearch = async () => {
-          if (compact) {
-            await menuBtn.click();
-            await page.getByRole("menuitem", { name: "대화에서 찾기", exact: true }).click();
-          } else {
-            await trigger.click();
-          }
-        };
-        const returnBtn = compact ? menuBtn : trigger;
-        await expect(returnBtn).toBeVisible({ timeout: 2500 });
+        await expect(trigger).toBeVisible({ timeout: 2500 });
         const placement = () =>
-          returnBtn.evaluate((el) => {
-            const group = el.parentElement;
-            if (!group) throw new Error("Missing actions");
-            const outer = group.getBoundingClientRect();
-            return [...group.children].map((child) => {
-              const bounds = child.getBoundingClientRect();
-              return [bounds.x - outer.x, bounds.y - outer.y, bounds.width, bounds.height];
-            });
+          page.locator('li[data-message-role="user"]').first().evaluate((el) => {
+            const bounds = el.getBoundingClientRect();
+            return [bounds.x, bounds.y, bounds.width, bounds.height];
           });
         const before = await placement();
-        await openSearch();
+        await trigger.click();
         await expect(input).toBeFocused();
         expect(await placement()).toEqual(before);
         await input.fill("점검");
@@ -142,10 +126,10 @@ test("find loaded messages only in this bot, without posting or changing the dra
         await page.keyboard.press("Shift+Enter");
         await expect(page.locator('li[data-message-role="user"]')).toBeFocused();
         await page.keyboard.press("Escape");
-        await expect(returnBtn).toBeFocused();
+        await expect(trigger).toBeFocused();
         await expect(input).toHaveCount(0);
         await expect(page.locator("li[data-message-role][tabindex]")).toHaveCount(0);
-        await openSearch();
+        await trigger.click();
         await expect(input).toBeFocused();
         await input.fill("점검");
         await input.press("Enter");
@@ -169,8 +153,8 @@ test("find loaded messages only in this bot, without posting or changing the dra
     expect(await original?.getAttribute("tabindex")).toBe("-1");
     await page.locator('a[href="/bots/other"]').first().click();
     await expect(page).toHaveURL(`${server.url}/bots/other`);
-    expect(await original?.getAttribute("tabindex")).toBeNull();
     await expect(input).toHaveCount(0);
+    expect(await original?.getAttribute("tabindex")).toBeNull();
     await trigger.click();
     await input.fill("점검");
     await expect(results).toHaveText("0건");
