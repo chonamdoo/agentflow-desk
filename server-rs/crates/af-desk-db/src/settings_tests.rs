@@ -2324,19 +2324,23 @@ fn project_skill_approval_version_guards_legacy_tampering_clearing_and_atomicity
         json!({ "projects": { "p1": null } }),
         json!({ "projects": null }),
     ] {
-        let err = db
-            .patch_settings_json_for_actor(&dir, &null_patch, SettingsWriter::Other)
-            .expect_err("non-owner cannot clear projects with skill approvals");
-        assert!(
-            matches!(
-                err,
-                DbError::Forbidden {
-                    code: "owner_required",
-                    ..
-                }
-            ),
-            "{null_patch}: {err:?}"
-        );
+        for write in [
+            DeskDb::patch_settings_json_for_actor_with_reply_style,
+            DeskDb::patch_settings_json_for_server_with_reply_style,
+        ] {
+            let err = write(&db, &dir, &null_patch, SettingsWriter::Other, false)
+                .expect_err("non-owner cannot clear projects with skill approvals");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Forbidden {
+                        code: "owner_required",
+                        ..
+                    }
+                ),
+                "{null_patch}: {err:?}"
+            );
+        }
     }
 
     for bad_patch in [
@@ -2683,7 +2687,10 @@ fn project_skill_approval_blocks_archived_and_missing_projects_in_db_tx() {
             SettingsWriter::LocalOwner,
         )
         .expect("archived project revocation with current version remains allowed");
-    assert_eq!(revoked["projects"][archived_id]["approvedSkills"], json!([]));
+    assert_eq!(
+        revoked["projects"][archived_id]["approvedSkills"],
+        json!([])
+    );
     assert_eq!(
         revoked["projects"][archived_id]["approvedSkillsVersion"],
         json!(2)
