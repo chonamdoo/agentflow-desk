@@ -1612,6 +1612,9 @@ export const enPages = {
   "limit.started": "Started a new conversation with another account",
   "limit.startedHint":
     "The earlier conversation was not carried over. It is still there, and changed files are in the same folder.",
+  "limit.startedKeptHint":
+    "Your current screen stayed open. Both the new conversation and existing drafts were kept.",
+  "limit.open": "Open",
   "limit.startError": "Couldn't start a new conversation",
   "limit.otherAccountHere":
     "To continue now, switch this conversation to another account. It continues here. Send the stopped request again after you switch.",

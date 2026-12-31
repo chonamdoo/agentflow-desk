@@ -1046,6 +1046,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.impactFailed": "영향 범위를 불러오지 못했습니다.",
   "providers.logoutFailed": "계정 로그아웃을 완료하지 못했습니다.",
   "providers.disconnectFailed": "계정 연결을 해제하지 못했습니다.",
+  "providers.addUnsupported": "이 서버에서 지원하지 않는 서비스입니다.",
+  "providers.addLoading": "서비스 정보를 불러오는 중입니다…",
   "providers.addDescription": "추가한 뒤 로그인하면, 서버가 계정을 확인하고 연결됨으로 표시해요.",
   "providers.addedSubscription": "계정을 추가했어요. 목록에서 로그인을 눌러 연결해 주세요.",
   "providers.subscriptionLoginUnavailable":

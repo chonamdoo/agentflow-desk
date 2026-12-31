@@ -28,7 +28,11 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { createClientMessageId, draftSendFingerprint, shouldPreserveClientMessageIdOnError } from "@/lib/client-message-id";
+import {
+  createClientMessageId,
+  draftSendFingerprint,
+  shouldPreserveClientMessageIdOnError,
+} from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -42,10 +46,9 @@ import { sendToSession } from "@/lib/send-to-session";
 import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
-import { latestTurnIdOf, useCompactionStatusStore } from "@/stores/compaction-status";
-import { useTranscriptsStore } from "@/stores/transcripts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { latestTurnIdOf, useCompactionStatusStore } from "@/stores/compaction-status";
 import {
   clearFailedDraftSend,
   type Draft,
@@ -62,6 +65,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
 import {
   AccountUnavailableNotice,
@@ -84,12 +88,13 @@ import {
   nextEffortLevel,
 } from "./effort-shortcut";
 import { type FollowupControl, FollowupSuggestionRow } from "./followup-suggestion";
+import { effectiveEffort, resolvedEfforts, resolveModel } from "./model-picker/logic";
 import {
-  effectiveEffort,
-  resolveModel,
-  resolvedEfforts,
-} from "./model-picker/logic";
-import { applySession, useAccountRecovery } from "./session-account";
+  applySession,
+  useAccountRecovery,
+  useIsSwitchingAccount,
+  useSessionOptionsKeys,
+} from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
 import { SideChatMenuItem } from "./side-chat-item";
@@ -162,10 +167,15 @@ export function Composer({
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const [mode, setMode] = useState<Exclude<SendMode, "send">>("queue");
   const [pendingAttachmentCount, setPendingAttachmentCount] = useState(0);
-  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source, {
-    segments: draft.segments,
-    attachments: draft.attachments,
-  });
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(
+    draftKey,
+    draft.text,
+    source,
+    {
+      segments: draft.segments,
+      attachments: draft.attachments,
+    },
+  );
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
   const followupBlocked = useConnectionStore(
@@ -570,8 +580,14 @@ export function SessionComposer({
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
   const archived = useProjectArchived(session.projectId);
   const sessionArchived = Boolean(session.archivedAt);
-  const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
-  const updatingOptions = useIsMutating({ mutationKey: ["session-options", session.id] }) > 0;
+  const switchingAccount = useIsSwitchingAccount(session.id);
+  const { scope: optionsScope, mutationKey: optionsMutationKey } = useSessionOptionsKeys(
+    session.id,
+  );
+  const updatingOptions =
+    useIsMutating({
+      mutationKey: optionsMutationKey,
+    }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
   const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
@@ -625,8 +641,8 @@ export function SessionComposer({
   const [pendingEffortKey, setPendingEffortKey] = useState<string | null>(null);
   const effortCyclePending = pendingEffortKey === effortTargetKey;
   const updateEffort = useMutation({
-    scope: { id: `session-options-${session.id}` },
-    mutationKey: ["session-options", session.id],
+    scope: optionsScope,
+    mutationKey: optionsMutationKey,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
   });
   const resolvedModel = resolveModel(provider, session.model);
@@ -854,9 +870,7 @@ export function SessionComposer({
       .catch(() => {
         if (!effortGuardRef.current.isCurrent(token, currentEffortTargetKeyRef.current)) return;
         toast.error(
-          lang === "ko"
-            ? "생각하는 정도를 바꾸지 못했어요"
-            : "Couldn't change reasoning effort",
+          lang === "ko" ? "생각하는 정도를 바꾸지 못했어요" : "Couldn't change reasoning effort",
         );
       })
       .finally(() => {

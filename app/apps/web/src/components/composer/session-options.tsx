@@ -27,7 +27,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { PlanToggle } from "./pickers";
-import { applySession, switchAccount } from "./session-account";
+import { applySession, useAccountSwitch, useSessionOptionsKeys } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   const isKo = useLocaleStore.getState().language === "ko";
@@ -109,26 +109,20 @@ export function SessionOptions({
   const autonomy = shownAutonomy(session);
   const requested = requestedAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
-  const scope = { id: `session-options-${session.id}` };
-  const account = useMutation({
-    scope,
-    mutationKey: ["session-account", session.id],
-    networkMode: "always",
-    retry: false,
-    mutationFn: (id: string) => switchAccount(client, queryClient, session.id, id),
-    onSuccess: (updated, id) => {
-      if (updated.id !== session.id) {
-        toast.success("새 계정으로 대화를 열었습니다. 기존 대화와 초안은 원래 계정에 보존됩니다.");
-        void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
-        return;
-      }
+  const { scope, mutationKey: optionsMutationKey } = useSessionOptionsKeys(session.id);
+  const account = useAccountSwitch({
+    sessionId: session.id,
+    onNewSession: () => ({
+      title: "새 계정으로 대화를 열었습니다. 기존 대화와 초안은 원래 계정에 보존됩니다.",
+    }),
+    onSameSession: (targetSessionId, id) => {
       const current =
         queryClient
           .getQueryData<Snapshot>(snapshotKey)
-          ?.sessions.find((x) => x.id === session.id) ??
-        queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+          ?.sessions.find((x) => x.id === targetSessionId) ??
+        queryClient.getQueryData<Session>(sessionRecordKey(targetSessionId));
       if (current?.accountId === id) {
-        useUiStore.getState().setAccountBlocked(session.id, undefined);
+        useUiStore.getState().setAccountBlocked(targetSessionId, undefined);
         toast.success("이 세션의 계정을 변경했습니다.");
       } else toast.warning("다른 변경이 있습니다. 전송 전에 현재 계정을 확인해 주세요.");
     },
@@ -138,7 +132,7 @@ export function SessionOptions({
   });
   const update = useMutation({
     scope,
-    mutationKey: ["session-options", session.id],
+    mutationKey: optionsMutationKey,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
       applySession(queryClient, updated);
@@ -243,7 +237,7 @@ export function SessionOptions({
               !update.isPending &&
               id !== (session.accountId ?? null)
             )
-              account.mutate(id);
+              account.start(id, undefined);
           },
         }}
         permissions={
