@@ -663,6 +663,21 @@ fn app_fixture(label: &str) -> AppFixture {
     );
     write_file(&core.join("Cargo.toml"), "[workspace]\n");
 
+    write_file(
+        &app.join("Contents/Info.plist"),
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+            "<plist version=\"1.0\">\n",
+            "<dict>\n",
+            "  <key>CFBundleShortVersionString</key>\n",
+            "  <string>0.7.14</string>\n",
+            "  <key>CFBundleVersion</key>\n",
+            "  <string>6</string>\n",
+            "</dict>\n",
+            "</plist>\n",
+        ),
+    );
     for relative in [
         "Contents/MacOS/desk-gpui",
         "Contents/Resources/bin/af-desk-server",
@@ -796,6 +811,12 @@ fn assert_refused(fixture: &AppFixture, names: &[&str]) {
 fn mac_app_carries_license_and_notices_built_from_the_shipped_parts() {
     let fixture = app_fixture("app-notices");
     let notices = bundled_notices(&fixture);
+    assert!(
+        notices.starts_with(
+            "Nara Third-Party Notices\n==================================\nDistribution version: 0.7.14 (6)\n"
+        ),
+        "missing version header\n{notices}"
+    );
     let license = fs::read_to_string(fixture.app.join("Contents/Resources/LICENSE"))
         .expect("read bundled LICENSE");
     assert!(license.contains("Copyright (c) 2026 Leon van Zyl"));
@@ -1223,4 +1244,38 @@ fn mac_app_notices_fail_when_required_server_dep_info_is_missing() {
         stderr.contains("af-desk-server") && stderr.contains("target/dist/af-desk-server.d"),
         "stderr: {stderr}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_app_notices_fail_without_valid_bundle_version() {
+    let missing_plist = app_fixture("missing-plist");
+    fs::remove_file(missing_plist.app.join("Contents/Info.plist")).expect("remove Info.plist");
+    assert_refused(&missing_plist, &["Info.plist"]);
+
+    let bad_short = app_fixture("bad-short-version");
+    write_file(
+        &bad_short.app.join("Contents/Info.plist"),
+        concat!(
+            "<plist><dict>\n",
+            "  <key>CFBundleShortVersionString</key>\n",
+            "  <true/>\n",
+            "</dict></plist>\n",
+        ),
+    );
+    assert_refused(&bad_short, &["CFBundleShortVersionString"]);
+
+    let bad_build = app_fixture("bad-build-version");
+    write_file(
+        &bad_build.app.join("Contents/Info.plist"),
+        concat!(
+            "<plist><dict>\n",
+            "  <key>CFBundleShortVersionString</key>\n",
+            "  <string>0.7.14</string>\n",
+            "  <key>CFBundleVersion</key>\n",
+            "  <string>6 bad</string>\n",
+            "</dict></plist>\n",
+        ),
+    );
+    assert_refused(&bad_build, &["CFBundleVersion"]);
 }

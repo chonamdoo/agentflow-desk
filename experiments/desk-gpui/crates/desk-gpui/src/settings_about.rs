@@ -200,6 +200,45 @@ fn normalize_version_token(raw: &str) -> String {
         .to_string()
 }
 
+fn declared_notices_version_matches(found: &str, installed: &InstalledMacAppBuild) -> bool {
+    let trimmed = found.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let (ver_part, build_part) = match without_v.split_once(char::is_whitespace) {
+        Some((ver, rest)) => {
+            let rest = rest.trim();
+            if rest.is_empty() {
+                (ver, None)
+            } else if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                let inner = inner.trim();
+                if inner.is_empty() {
+                    return false;
+                }
+                (ver, Some(inner))
+            } else {
+                return false;
+            }
+        }
+        None => (without_v, None),
+    };
+    let norm_found = normalize_version_token(ver_part);
+    let norm_expected = normalize_version_token(&installed.version);
+    if norm_found.is_empty() || norm_found != norm_expected {
+        return false;
+    }
+    match build_part {
+        Some(found_build) => installed
+            .build_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|expected_build| found_build == expected_build),
+        None => true,
+    }
+}
+
 pub fn extract_declared_notices_version(text: &str) -> Option<String> {
     for raw_line in text.lines().take(24) {
         let line = raw_line.trim();
@@ -353,9 +392,7 @@ pub fn load_bundled_notices_from_exe(
 
     let version_status = match extract_declared_notices_version(&full_text) {
         Some(found) => {
-            let norm_found = normalize_version_token(&found);
-            let norm_expected = normalize_version_token(&installed.version);
-            if norm_found != norm_expected {
+            if !declared_notices_version_matches(&found, installed) {
                 return BundledNoticesLoadState::VersionMismatch {
                     path_display: NOTICES_RELATIVE_PATH.to_string(),
                     expected_version: installed.display_label(),
@@ -2116,5 +2153,71 @@ mod tests {
             } if v == "0.7.14"
         ));
         let _ = std::fs::remove_dir_all(&root_matched);
+
+        let (root_matched_build, exe_matched_build) = temp_bundle_exe("matched-build");
+        let matched_build_file =
+            root_matched_build.join("Nara.app/Contents/Resources/THIRD_PARTY_NOTICES.txt");
+        std::fs::write(
+            &matched_build_file,
+            "Nara Third-Party Notices\n==================================\nDistribution version: 0.7.14 (6)\n- serde@1.0.229 (MIT)\n",
+        )
+        .expect("write matched build");
+        assert!(matches!(
+            load_bundled_notices_from_exe(Some(&exe_matched_build), &installed),
+            BundledNoticesLoadState::Loaded {
+                version_status: NoticesVersionStatus::Matched(ref v),
+                ..
+            } if v == "0.7.14 (6)"
+        ));
+        let installed_no_build = InstalledMacAppBuild {
+            version: "0.7.14".to_string(),
+            build_number: None,
+            source: InstalledBuildSource::MacAppBundle,
+        };
+        assert!(matches!(
+            load_bundled_notices_from_exe(Some(&exe_matched_build), &installed_no_build),
+            BundledNoticesLoadState::VersionMismatch {
+                ref expected_version,
+                ref found_version,
+                ..
+            } if expected_version == "0.7.14" && found_version == "0.7.14 (6)"
+        ));
+        let _ = std::fs::remove_dir_all(&root_matched_build);
+
+        let (root_build_mismatch, exe_build_mismatch) = temp_bundle_exe("build-mismatch");
+        let build_mismatch_file =
+            root_build_mismatch.join("Nara.app/Contents/Resources/THIRD_PARTY_NOTICES.txt");
+        std::fs::write(
+            &build_mismatch_file,
+            "Nara Third-Party Notices\n==================================\nDistribution version: 0.7.14 (5)\n- serde@1.0.229 (MIT)\n",
+        )
+        .expect("write build mismatch");
+        assert!(matches!(
+            load_bundled_notices_from_exe(Some(&exe_build_mismatch), &installed),
+            BundledNoticesLoadState::VersionMismatch {
+                ref expected_version,
+                ref found_version,
+                ..
+            } if expected_version == "0.7.14 (6)" && found_version == "0.7.14 (5)"
+        ));
+        let _ = std::fs::remove_dir_all(&root_build_mismatch);
+
+        let (root_trailing, exe_trailing) = temp_bundle_exe("trailing");
+        let trailing_file =
+            root_trailing.join("Nara.app/Contents/Resources/THIRD_PARTY_NOTICES.txt");
+        std::fs::write(
+            &trailing_file,
+            "Nara Third-Party Notices\n==================================\nDistribution version: 0.7.14 stale\n- serde@1.0.229 (MIT)\n",
+        )
+        .expect("write trailing");
+        assert!(matches!(
+            load_bundled_notices_from_exe(Some(&exe_trailing), &installed),
+            BundledNoticesLoadState::VersionMismatch {
+                ref expected_version,
+                ref found_version,
+                ..
+            } if expected_version == "0.7.14 (6)" && found_version == "0.7.14 stale"
+        ));
+        let _ = std::fs::remove_dir_all(&root_trailing);
     }
 }
