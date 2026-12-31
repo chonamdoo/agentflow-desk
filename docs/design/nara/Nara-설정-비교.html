@@ -106,15 +106,17 @@ const settingsExamples={"permissionScope":["limit-access","safety"],"limitPolicy
 Object.assign(desktop['설정'],{"permissionScope":"실행 권한과 적용 범위","limitPolicy":"한도가 풀린 뒤의 동작","suggestFollowup":"다음 질문과 추가 요청","readReply":"답변 읽기와 정지","forkConfirm":"대화를 분기하기 전 확인","aboutVersions":"앱과 서버 버전 및 기기 연결","aboutHelp":"오픈소스 고지와 개인정보","usageTime":"남은 한도와 초기화 시각"})
 handheld['설정']={"forkConfirm":"대화를 분기하기 전 확인","aboutVersions":"앱과 서버 버전 및 기기 연결","aboutHelp":"오픈소스 고지와 개인정보","usageTime":"남은 한도와 초기화 시각"}
 desktop['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
+desktop['작업 공간'].accountBadge='복수 계정 아이콘 배지·모델 선택 (#4849)'
 desktop['대화 결과'].desktopPreview='결과 파일 미리 보기 (6종 · A안)'
 handheld['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
+handheld['입력과 확인'].accountBadge='복수 계정 아이콘 배지·모델 선택 (#4849)'
 const onboarding={onboardTools:'도구 연결',onboardChecking:'도구 연결 · 확인 중',onboardNone:'도구 연결 · 준비된 도구 없음',onboardStatusError:'도구 연결 · 상태 확인 실패',onboardExtras:'음성과 알림 · 웹',onboardProject:'첫 프로젝트',onboardAdded:'첫 프로젝트 · 추가됨',onboardSaveError:'설정 저장 실패',onboardReopen:'설정에서 다시 열기'}
 const galleryScreens={gallerySwarm:'병렬 작업 묶음',galleryDraft:'초안 충돌 보호',galleryFirstRun:'작업 도구 설정 안내',galleryDecision:'보관 방식 선택'}
 const galleryMap={gallerySwarm:['chat','swarm'],galleryDraft:['threadEmpty','draft'],galleryFirstRun:['chat','firstRun'],galleryDecision:['chat','decision']}
 const pmWorkTaskScreens={pmWorkTasks:'PM 작업 목록 · 계획 승인',pmWorkTaskDetail:'PM 작업 세션 전환 · 결과·발송 승인'}
 const pmWorkTaskMap={pmWorkTasks:'list',pmWorkTaskDetail:'detail'}
 desktop['첫 실행']=onboarding
-const featureRows={"permissionScope":1083,"limitPolicy":1084,"suggestFollowup":1085,"readReply":1086,"forkConfirm":1087,"aboutVersions":1088,"aboutHelp":1089,"usageTime":1090,"desktopPreview":936,"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"botHeader":823,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044,"pmWorkTasks":1052,"pmWorkTaskDetail":1053}
+const featureRows={"permissionScope":1083,"limitPolicy":1084,"suggestFollowup":1085,"readReply":1086,"forkConfirm":1087,"aboutVersions":1088,"aboutHelp":1089,"usageTime":1090,"desktopPreview":936,"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"botHeader":823,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044,"pmWorkTasks":1052,"pmWorkTaskDetail":1053,"accountBadge":694}
 desktop['PM 작업 세션']=pmWorkTaskScreens
 handheld['PM 작업 세션']=pmWorkTaskScreens
 desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내',botHeader:'개별 봇 대화 머리줄 (목표 A안)'}
@@ -163,6 +165,7 @@ function syncLocation(){
  if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval','botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft','botDemo'])url.searchParams.delete(k)}
  else if(screenPick.value==='menuBot'){url.searchParams.delete('botConfirm');url.searchParams.delete('botOpen')}
  if(screenPick.value!=='botHeader'){for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft','botDemo'])url.searchParams.delete(k)}
+ if(screenPick.value!=='accountBadge'){for(const k of ['acctCase','acctOpen','acctProvider'])url.searchParams.delete(k)}
  if(!['jump','action949','action950'].includes(screenPick.value)){url.searchParams.delete('room');url.searchParams.delete('turns')}
  url.searchParams.set('layout',mode)
  url.searchParams.set('theme',theme.value)
@@ -204,7 +207,7 @@ function draw(){
  else btn.onclick=()=>draw()
  const frame=fig.querySelector('iframe'),area=fig.querySelector('.area'),shell=frame.parentElement
  if(isPhone)shell.classList.add('phone')
- const options=new URLSearchParams({mode:i?'overlay':'full',screen:(current==='threadApprovals'||current==='botHeader'||current==='desktopPreview')?(isPhone?'paired':'chat'):current==='voiceSettings'?'voice':current==='projectAdd'?'project':current,theme:theme.value})
+ const options=new URLSearchParams({mode:i?'overlay':'full',screen:(current==='threadApprovals'||current==='botHeader'||current==='desktopPreview'||current==='accountBadge')?(isPhone?'paired':'chat'):current==='voiceSettings'?'voice':current==='projectAdd'?'project':current,theme:theme.value})
  const _lp=new URLSearchParams(location.search)
  if(_lp.get('readOnly')==='1')options.set('readOnly','1')
  if(_lp.get('state')==='edge')options.set('state','edge')
@@ -215,7 +218,8 @@ function draw(){
   options.set('screen',isPhone?(base==='chat'?'paired':'prefs'):base)
   for(const k of ['preset','assistView','forkCase','scenario','view','usageView','deviceTz','serverTz','groupMode','limitView','server','card','notif','perm'])if(_lp.has(k))options.set(k,_lp.get(k))
  }
- const extra=example?'<link rel="stylesheet" href="settings-'+example[0]+'.css"><script defer src="settings-'+example[0]+'.js"><\/script>':''
+ const extra=(example?'<link rel="stylesheet" href="settings-'+example[0]+'.css"><script defer src="settings-'+example[0]+'.js"><\/script>':'')+(current==='accountBadge'?'<link rel="stylesheet" href="account-badge.css"><script defer src="account-name.js"><\/script><script defer src="account-badge.js"><\/script>':'')
+ if(current==='accountBadge'){options.set('accountBadge','1');for(const k of ['acctCase','acctOpen','acctProvider'])if(_lp.has(k))options.set(k,_lp.get(k))}
  if(_lp.get('botName'))options.set('botName',_lp.get('botName'))
  if(_lp.get('botConfirm'))options.set('botConfirm',_lp.get('botConfirm'))
  if(_lp.get('botOpen'))options.set('botOpen',_lp.get('botOpen'))
