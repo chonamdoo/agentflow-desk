@@ -4517,6 +4517,65 @@ pub fn is_revoked_reviewed_pin(
     })
 }
 
+fn rewrite_v1_alias_frontmatter_name(
+    raw_skill_md: &[u8],
+    alias_name: &str,
+    expected_body_sha256: &str,
+) -> Result<Vec<u8>, &'static str> {
+    af_skill_bundle::store::paths::validate_skill_name(alias_name)
+        .map_err(|_| "invalid_skill_name")?;
+    let text = std::str::from_utf8(raw_skill_md).map_err(|_| "skill_alias_rewrite_failed")?;
+    let after_open = text
+        .strip_prefix("---\n")
+        .ok_or("skill_alias_rewrite_failed")?;
+    let close_idx = after_open
+        .find("\n---\n")
+        .ok_or("skill_alias_rewrite_failed")?;
+    let frontmatter = &after_open[..close_idx];
+    let rest = &after_open[close_idx..];
+
+    let mut replaced = 0usize;
+    let mut out = String::with_capacity(text.len() + alias_name.len() + 2);
+    out.push_str("---\n");
+    for (idx, line) in frontmatter.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let is_top_level_name = !line.starts_with([' ', '\t', '#'])
+            && line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.trim() == "name");
+        if is_top_level_name {
+            replaced += 1;
+            if replaced > 1 {
+                return Err("skill_alias_rewrite_failed");
+            }
+            out.push_str("name: \"");
+            out.push_str(alias_name);
+            out.push('"');
+        } else {
+            out.push_str(line);
+        }
+    }
+    if replaced != 1 {
+        return Err("skill_alias_rewrite_failed");
+    }
+    out.push_str(rest);
+    let bytes = out.into_bytes();
+    let parsed = af_skill_bundle::skill_md::parse_desk_skill_md(&bytes)
+        .map_err(|_| "skill_alias_rewrite_failed")?;
+    if parsed.name != alias_name || parsed.body_sha256 != expected_body_sha256 {
+        return Err("skill_alias_rewrite_failed");
+    }
+    let rewritten_text = std::str::from_utf8(&bytes).map_err(|_| "skill_alias_rewrite_failed")?;
+    let strict_fm = af_skill_bundle::store::frontmatter::parse_skill_frontmatter(rewritten_text)
+        .map_err(|_| "skill_alias_rewrite_failed")?;
+    if strict_fm.name != alias_name {
+        return Err("skill_alias_rewrite_failed");
+    }
+    Ok(bytes)
+}
+
 fn bot_skill_db_error_code(err: &af_desk_db::DbError) -> &'static str {
     match err {
         af_desk_db::DbError::Conflict { code, .. }
@@ -4751,7 +4810,7 @@ async fn prepare_pins_with_skipped_for_project(
     let bots_root = data_dir.join("bots");
     let data_dir_for_project = data_dir.clone();
     let db_for_v3 = Arc::clone(&db);
-    let Ok((resolved_inputs, mut skipped_pins, prepared_v3)) = run_db(&db, move |conn_db| {
+    let Ok(prepared) = run_db(&db, move |conn_db| {
         let (project_snapshot, snapshot_error_reason) = match project_scope
             .as_ref()
             .map(|scope| verified_bot_project_snapshot(conn_db, &data_dir_for_project, &bid, scope))
@@ -4766,6 +4825,7 @@ async fn prepare_pins_with_skipped_for_project(
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
         let mut skipped = Vec::new();
+        let mut v1_skipped = Vec::new();
         let mut v3_reviewed_entries = Vec::new();
         let mut v3_reviewed_ids = BTreeSet::new();
         let mut v3_project_items: Vec<(
@@ -4798,10 +4858,23 @@ async fn prepare_pins_with_skipped_for_project(
             .collect();
         let names: Vec<&str> = entries.iter().map(|(name, _, _, _)| *name).collect();
         if bot_skill_host::opted_out(&query, &names) {
-            return Ok((out, skipped, None));
+            return Ok((out, skipped, v1_skipped, None));
+        }
+        let mut seen = BTreeSet::new();
+        let ambiguous_names: BTreeSet<&str> = names
+            .into_iter()
+            .filter(|name| !seen.insert(*name))
+            .collect();
+        for name in &ambiguous_names {
+            eprintln!("bot_skill_skipped reason=ambiguous_skill_name");
+            skipped.push(bot_skill_host::SkippedPin {
+                name: (*name).to_owned(),
+                reason_code: "ambiguous_skill_name",
+            });
         }
         for (name, listed_skill_id, catalog_description, listed_manifest) in entries {
-            if bot_skill_host::declines_named_skill(&query, name) {
+            if ambiguous_names.contains(name) || bot_skill_host::declines_named_skill(&query, name)
+            {
                 continue;
             }
             let mut is_gardener =
@@ -4817,8 +4890,23 @@ async fn prepare_pins_with_skipped_for_project(
                 });
                 continue;
             }
-            let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name) {
-                Ok(resolved) => resolved,
+            let lookup = listed_skill_id.unwrap_or(name);
+            let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, lookup)
+            {
+                Ok(resolved)
+                    if resolved.name == name
+                        && listed_skill_id.is_none_or(|id| resolved.skill_id == id) =>
+                {
+                    resolved
+                }
+                Ok(_) => {
+                    eprintln!("bot_skill_skipped reason=skill_resolve_failed");
+                    skipped.push(bot_skill_host::SkippedPin {
+                        name: name.to_owned(),
+                        reason_code: "skill_resolve_failed",
+                    });
+                    continue;
+                }
                 Err(err) => {
                     let reason_code = bot_skill_db_error_code(&err);
                     eprintln!("bot_skill_skipped reason={reason_code}");
@@ -4873,6 +4961,14 @@ async fn prepare_pins_with_skipped_for_project(
                     continue;
                 }
             }
+            if af_skill_bundle::store::paths::validate_skill_name(&resolved.name).is_err() {
+                eprintln!("bot_skill_skipped reason=invalid_skill_name");
+                skipped.push(bot_skill_host::SkippedPin {
+                    name: resolved.name,
+                    reason_code: "invalid_skill_name",
+                });
+                continue;
+            }
             let (skill_md_bytes, description, companion_files, reviewed, version) =
                 if let Some(binding) = resolved.release_binding.as_ref()
                     && let Ok(Some(rel)) =
@@ -4924,8 +5020,27 @@ async fn prepare_pins_with_skipped_for_project(
                             companion_files: companions.clone(),
                         });
                     }
+                    let v1_skill_md_bytes =
+                        if binding.skill_id != resolved.name || rel.parsed.name != resolved.name {
+                            match rewrite_v1_alias_frontmatter_name(
+                                rel.raw_skill_md,
+                                &resolved.name,
+                                &rel.parsed.body_sha256,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(reason_code) => {
+                                    v1_skipped.push(bot_skill_host::SkippedPin {
+                                        name: resolved.name,
+                                        reason_code,
+                                    });
+                                    continue;
+                                }
+                            }
+                        } else {
+                            rel.raw_skill_md.to_vec()
+                        };
                     (
-                        rel.raw_skill_md.to_vec(),
+                        v1_skill_md_bytes,
                         rel.parsed.description.clone(),
                         companions,
                         binding.skill_id == resolved.name,
@@ -5012,7 +5127,7 @@ async fn prepare_pins_with_skipped_for_project(
                         .map(ToString::to_string);
                     let raw = format!(
                         "---\nname: {}\ndescription: {}\n---\n\n{}\n",
-                        resolved.name,
+                        Value::String(resolved.name.clone()),
                         Value::String(description.clone()),
                         resolved.instructions_md
                     );
@@ -5145,13 +5260,14 @@ async fn prepare_pins_with_skipped_for_project(
         } else {
             None
         };
-        Ok((out, skipped, prepared_v3))
+        Ok((out, skipped, v1_skipped, prepared_v3))
     })
     .await
     else {
         return (None, Vec::new());
     };
 
+    let (resolved_inputs, mut skipped_pins, v1_skipped, prepared_v3) = prepared;
     if let Some(v3) = prepared_v3 {
         if transport == SkillTransport::Host {
             for name in v3.project_pin_names {
@@ -5223,6 +5339,11 @@ async fn prepare_pins_with_skipped_for_project(
                 });
             }
         }
+    }
+
+    for item in v1_skipped {
+        eprintln!("bot_skill_skipped reason={}", item.reason_code);
+        skipped_pins.push(item);
     }
 
     if resolved_inputs.is_empty() {
