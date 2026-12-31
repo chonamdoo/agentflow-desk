@@ -23,7 +23,7 @@ use desk_protocol::{
     SecretsListResponse, SettingsDocument, SetupStatusResponse, TokenSaverLevel,
     UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
     UpdateStatusResponse, VoiceInventoryResponse, is_limit_resume_split_available,
-    is_valid_http_endpoint_host,    validate_network_password, validate_secret_key,
+    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
