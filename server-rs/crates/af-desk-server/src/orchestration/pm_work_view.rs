@@ -8,8 +8,8 @@ use af_desk_db::{
 use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
 
+use crate::providers::SupportedProvider;
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
-use crate::providers::{SkillTransport, SupportedProvider};
 
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
@@ -290,14 +290,30 @@ impl WorkSnapshot {
         }
     }
 
+    fn is_unstarted_mcp_unsupported(&self, task: &PmWorkTask) -> bool {
+        task.plan_approved
+            && task.runs_in_session()
+            && !self.is_done(task)
+            && !self.is_over(task)
+            && task.request.is_none()
+            && !task.has_active_turn()
+            && (task.outbox.is_empty() || task.failure_code.is_none())
+            && task.slice.state == SliceState::Approved
+            && task.session_id.is_none()
+            && self.waiting_for(task).is_empty()
+            && !self.provider_refusals.contains_key(&task.slice.slice_id)
+            && self.session_lacks_mcp(task)
+    }
+
     pub fn is_mcp_unsupported(&self, task: &PmWorkTask) -> bool {
-        task.runs_in_session()
+        let completed_without_mcp = task.runs_in_session()
             && !task.has_active_turn()
             && task.request.is_none()
             && task.session_id.is_some()
             && task.outbox.is_empty()
             && task.turn.as_ref().map(|turn| turn.status.as_str()) == Some("completed")
-            && self.session_lacks_mcp(task)
+            && self.session_lacks_mcp(task);
+        completed_without_mcp || self.is_unstarted_mcp_unsupported(task)
     }
 
     pub fn can_resume_task(&self, task: &PmWorkTask) -> bool {
@@ -312,7 +328,7 @@ impl WorkSnapshot {
             .map(String::as_str)
             .unwrap_or(&task.slice.pinned_provider);
         SupportedProvider::from_id(effective_provider)
-            .is_ok_and(|provider| provider.skill_transport() == SkillTransport::Host)
+            .is_ok_and(|provider| !provider.supports_session_work_tools_mcp())
     }
 
     fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
@@ -341,6 +357,15 @@ impl WorkSnapshot {
         if task.session_id.is_none() || !task.outbox.is_empty() {
             if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
                 return Standing::new(WorkStatus::Paused, &refusal.code);
+            }
+            if task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty() {
+                return Standing::new(WorkStatus::Waiting, "dependency");
+            }
+            if task.session_id.is_none()
+                && task.slice.state == SliceState::Approved
+                && self.session_lacks_mcp(task)
+            {
+                return Standing::new(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED);
             }
             return self.queued(task);
         }

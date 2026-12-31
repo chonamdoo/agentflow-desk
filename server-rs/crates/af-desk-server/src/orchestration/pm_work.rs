@@ -553,6 +553,14 @@ impl WorkSupervisor {
     }
 
     async fn start(&self, task: &PmWorkTask, snapshot: &WorkSnapshot) -> bool {
+        if task.runs_in_session()
+            && (snapshot
+                .provider_refusals
+                .contains_key(&task.slice.slice_id)
+                || snapshot.is_mcp_unsupported(task))
+        {
+            return false;
+        }
         let backend = self.backend(&task.slice.project_id);
         let Ok(work) = backend.planned_task_text(&task.slice).await else {
             return false;
@@ -581,18 +589,23 @@ impl WorkSupervisor {
             }
             return started.is_ok() || !is_deferred(started.err().as_ref());
         }
-        if snapshot
-            .provider_refusals
-            .contains_key(&task.slice.slice_id)
-        {
-            return false;
-        }
         let Some(slot) = backend.admit_work_session(&task.slice).await else {
             return false;
         };
         let settings = af_desk_db::read_settings_json(&self.data_dir);
-        if super::pm_mcp::require_supported_provider(&task.slice.pinned_provider, &settings)
-            .is_err()
+        let Ok(resolved_provider) =
+            super::pm_mcp::require_supported_provider(&task.slice.pinned_provider, &settings)
+        else {
+            slot.release().await;
+            return false;
+        };
+        let effective_provider = snapshot
+            .session_providers
+            .get(&task.slice.slice_id)
+            .map(String::as_str)
+            .unwrap_or(&resolved_provider);
+        if crate::providers::SupportedProvider::from_id(effective_provider)
+            .is_ok_and(|provider| !provider.supports_session_work_tools_mcp())
         {
             slot.release().await;
             return false;

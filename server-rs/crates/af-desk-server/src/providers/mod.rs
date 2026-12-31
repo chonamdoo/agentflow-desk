@@ -102,6 +102,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn supports_session_work_tools_mcp(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::SUPPORTS_SESSION_WORK_TOOLS_MCP),+
+                }
+            }
+
             pub const fn orchestration_transport(self) -> OrchestrationTransport {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::ORCHESTRATION_TRANSPORT),+
@@ -2231,6 +2237,7 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
+    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = false;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport;
     const ACCOUNT_CAPABILITIES: ProviderAccountCapabilities =
         ProviderAccountCapabilities::DEFAULT_DISABLED;

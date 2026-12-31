@@ -1850,4 +1850,97 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[tokio::test]
+    async fn resume_preserves_provider_mcp_unsupported_and_refusal_priority() {
+        let mut unstarted = planned("unstarted");
+        unstarted.slice.pinned_provider = "grok".to_string();
+        let mut completed = planned("completed");
+        completed.slice.pinned_provider = "grok".to_string();
+        let bench = Bench::new(vec![unstarted, completed]);
+
+        let unstarted_detail = bench
+            .read(&format!(
+                "/api/sessions/{}/work-tasks/slice-unstarted",
+                bench.pm
+            ))
+            .await;
+        assert_eq!(unstarted_detail["task"]["status"], "paused");
+        assert_eq!(
+            unstarted_detail["task"]["reason"],
+            "unsupported_af_coding_provider"
+        );
+        assert_eq!(unstarted_detail["task"]["canPause"], false);
+        assert_eq!(unstarted_detail["task"]["canResume"], false);
+        assert!(unstarted_detail["task"]["sessionId"].is_null());
+
+        let (st, body) = bench
+            .call(
+                OWNER,
+                Method::POST,
+                &format!(
+                    "/api/sessions/{}/work-tasks/slice-unstarted/resume",
+                    bench.pm
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "unsupported_af_coding_provider");
+
+        let session_id = bench.start("completed");
+        bench
+            .db
+            .append_session_turn_message(
+                &session_id,
+                "messages",
+                &json!({ "input": { "text": "시작" }, "clientMessageId": "grok-done" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn");
+        bench
+            .db
+            .finish_pm_work_message("slice-completed", "work-start-slice-completed")
+            .expect("finish message");
+        bench
+            .db
+            .with_conn(|conn| {
+                let changed = conn.execute(
+                    "UPDATE turns SET status = 'completed', completed_at = ?2 \
+                     WHERE session_id = ?1 AND status = 'running'",
+                    af_desk_db::rusqlite::params![session_id, FIXED_TIME],
+                )?;
+                assert_eq!(changed, 1);
+                Ok(())
+            })
+            .expect("complete turn");
+
+        let completed_detail = bench
+            .read(&format!(
+                "/api/sessions/{}/work-tasks/slice-completed",
+                bench.pm
+            ))
+            .await;
+        assert_eq!(completed_detail["task"]["status"], "needs_review");
+        assert_eq!(
+            completed_detail["task"]["reason"],
+            "provider_mcp_unsupported"
+        );
+        assert_eq!(completed_detail["task"]["canPause"], false);
+        assert_eq!(completed_detail["task"]["canResume"], false);
+
+        let (st, body) = bench
+            .call(
+                OWNER,
+                Method::POST,
+                &format!(
+                    "/api/sessions/{}/work-tasks/slice-completed/resume",
+                    bench.pm
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "provider_mcp_unsupported");
+    }
 }
