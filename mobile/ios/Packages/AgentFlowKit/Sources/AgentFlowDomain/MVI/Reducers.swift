@@ -3527,11 +3527,17 @@ public struct ProjectSessionState: Sendable, Equatable {
     }
 
     public var sessionsSendingHere: Set<String> {
-        Set(pendingSubmissionsBySessionId.keys).union(isSending ? [sessionId] : [])
+        var sending = Set(pendingSubmissionsBySessionId.keys)
+        if isSending { sending.insert(sessionId) }
+        for (id, status) in compactionStatusBySessionId {
+            if case .busy = status.phase { sending.insert(id) }
+        }
+        return sending
     }
 
     public var isSendBusy: Bool {
-        isSending || sessionsSendingElsewhere.contains(sessionId)
+        if case .busy = compactionStatusBySessionId[sessionId]?.phase { return true }
+        return isSending || sessionsSendingElsewhere.contains(sessionId)
     }
 
     public var isTurnInFlight: Bool {
@@ -4750,9 +4756,6 @@ public struct ProjectSessionReducer: MviReducer {
                   next.session?.isArchived != true,
                   !next.isSendBusy,
                   !next.isTurnInFlight else {
-                return ReduceResult(state: next)
-            }
-            if case .busy = next.compactionStatusBySessionId[targetSessionId]?.phase {
                 return ReduceResult(state: next)
             }
             return Self.startCompaction(focus: nil, pendingText: nil, state: next)
