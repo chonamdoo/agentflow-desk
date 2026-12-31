@@ -170,9 +170,25 @@ public struct NaraQuestionDockPayload: Identifiable, Equatable, Hashable, Sendab
         submittedText: String? = nil,
         clientMessageId: String? = nil
     ) -> NaraExpressReplyCheckResult {
+        Self.evaluateChoiceReply(
+            in: messages,
+            messageId: messageId,
+            payload: self,
+            submittedText: submittedText,
+            clientMessageId: clientMessageId
+        )
+    }
+
+    public static func evaluateChoiceReply(
+        in messages: [ProjectSessionMessage],
+        messageId: String,
+        payload: NaraQuestionDockPayload?,
+        submittedText: String? = nil,
+        clientMessageId: String? = nil
+    ) -> NaraExpressReplyCheckResult {
         if let cleanClientId = clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !cleanClientId.isEmpty,
-           messages.contains(where: { $0.role == .user && $0.clientMessageId == cleanClientId }) {
+           messages.contains(where: { $0.role == .user && $0.turnState != .cancelled && $0.clientMessageId == cleanClientId }) {
             return .settled
         }
         guard let cardIndex = messages.firstIndex(where: { $0.id == messageId }) else {
@@ -181,7 +197,7 @@ public struct NaraQuestionDockPayload: Identifiable, Equatable, Hashable, Sendab
         let normalizedSubmitted = submittedText?
             .replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        for message in messages.dropFirst(cardIndex + 1) where message.role == .user {
+        for message in messages.dropFirst(cardIndex + 1) where message.role == .user && message.turnState != .cancelled {
             let raw = message.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? message.content
                 : message.rawText
@@ -191,7 +207,7 @@ public struct NaraQuestionDockPayload: Identifiable, Equatable, Hashable, Sendab
             if let normalizedSubmitted, !normalizedSubmitted.isEmpty, candidate == normalizedSubmitted {
                 return .settled
             }
-            if matchesExpressReply(userText: candidate) {
+            if let payload, payload.matchesExpressReply(userText: candidate) {
                 return .settled
             }
         }
@@ -1348,7 +1364,32 @@ public struct NaraQuestionDock: View {
                     .accessibilityLabel("멈추기")
                     .accessibilityIdentifier("session-question-stop")
                 }
-                if isOutcomeUncertain {
+                if isOutcomeUncertain && !isLast {
+                    Button {
+                        focusedQuestionId = nil
+                        state.step(by: 1, in: payload)
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            Text(NaraQuestionDockCopy.nextAction)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(
+                                    size: isPhone ? AgentFlowLayout.phoneNextChevronSize : AgentFlowComponentSize.iconSm,
+                                    weight: .semibold
+                                ))
+                        }
+                    }
+                    .buttonStyle(
+                        AchromaticPrimaryButtonStyle(
+                            fillsWidth: false,
+                            backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                            backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                        )
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .accessibilityIdentifier("session-question-next")
+                } else if isOutcomeUncertain {
                     Button {
                         focusedQuestionId = nil
                         onCheckOutcome?()

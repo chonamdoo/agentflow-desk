@@ -10,8 +10,13 @@ extension ProjectSessionState {
     mutating func replaceQuestions(with questions: [SessionUserQuestion]) {
         userQuestions = questions
         let pendingRequestIds = Set(questions.filter { $0.status == .pending }.map(\.requestId))
-        questionDrafts = questionDrafts.filter { pendingRequestIds.contains($0.key) }
-        questionPhases = questionPhases.filter { pendingRequestIds.contains($0.key) }
+        let settledRequestIds = Set(questions.filter { $0.status != .pending }.map(\.requestId))
+        let keptUncertainIds = Set(questionPhases.compactMap { requestId, phase in
+            !settledRequestIds.contains(requestId) && phase.isUncertainOutcome ? requestId : nil
+        })
+        let keepIds = pendingRequestIds.union(keptUncertainIds)
+        questionDrafts = questionDrafts.filter { keepIds.contains($0.key) }
+        questionPhases = questionPhases.filter { keepIds.contains($0.key) }
     }
 }
 
@@ -112,6 +117,119 @@ extension ProjectSessionReducer {
                 next.questionPhases[requestId] = .uncertain(.error, message)
                 return ReduceResult(state: next)
             }
+
+        case .beginChoiceOutcomeCheck(let targetSessionId, let messageId, let blockId):
+            let key = SessionChoiceOutcome.storageKey(messageId: messageId, blockId: blockId)
+            guard let existing = next.choiceOutcomesBySessionId[targetSessionId]?[key],
+                  existing.isUncertain,
+                  existing.checkState != .checking else {
+                return ReduceResult(state: next)
+            }
+            next.choiceOutcomesBySessionId[targetSessionId, default: [:]][key] = SessionChoiceOutcome(
+                messageId: existing.messageId,
+                blockId: existing.blockId,
+                submittedText: existing.submittedText,
+                clientMessageId: existing.clientMessageId,
+                isUncertain: true,
+                checkState: .checking,
+                message: SessionQuestionOutcomeCopy.checkingNotice,
+                isFailure: false
+            )
+            return ReduceResult(state: next)
+
+        case .choiceOutcomeChecked(let targetSessionId, let messageId, let blockId, let result):
+            let key = SessionChoiceOutcome.storageKey(messageId: messageId, blockId: blockId)
+            guard let existing = next.choiceOutcomesBySessionId[targetSessionId]?[key],
+                  existing.isUncertain else {
+                return ReduceResult(state: next)
+            }
+            switch result {
+            case .settled:
+                next.submittedChoiceMessageIdsBySessionId[targetSessionId, default: []].insert(messageId)
+                next.choiceOutcomesBySessionId[targetSessionId]?.removeValue(forKey: key)
+                if next.choiceOutcomesBySessionId[targetSessionId]?.isEmpty == true {
+                    next.choiceOutcomesBySessionId.removeValue(forKey: targetSessionId)
+                }
+                if next.sessionId == targetSessionId {
+                    next.loadGeneration += 1
+                    next.isFetching = true
+                    return ReduceResult(state: next, effects: [.fetchSession(sessionId: targetSessionId, generation: next.loadGeneration)])
+                }
+                return ReduceResult(state: next)
+            case .open:
+                next.choiceOutcomesBySessionId[targetSessionId, default: [:]][key] = SessionChoiceOutcome(
+                    messageId: existing.messageId,
+                    blockId: existing.blockId,
+                    submittedText: existing.submittedText,
+                    clientMessageId: existing.clientMessageId,
+                    isUncertain: false,
+                    checkState: .idle,
+                    message: SessionQuestionOutcomeCopy.stillOpenNotice,
+                    isFailure: false
+                )
+                return ReduceResult(state: next)
+            case .missing:
+                next.choiceOutcomesBySessionId[targetSessionId, default: [:]][key] = SessionChoiceOutcome(
+                    messageId: existing.messageId,
+                    blockId: existing.blockId,
+                    submittedText: existing.submittedText,
+                    clientMessageId: existing.clientMessageId,
+                    isUncertain: true,
+                    checkState: .error,
+                    message: SessionQuestionOutcomeCopy.missingCardNotice,
+                    isFailure: true
+                )
+                return ReduceResult(state: next)
+            case .error(let message):
+                next.choiceOutcomesBySessionId[targetSessionId, default: [:]][key] = SessionChoiceOutcome(
+                    messageId: existing.messageId,
+                    blockId: existing.blockId,
+                    submittedText: existing.submittedText,
+                    clientMessageId: existing.clientMessageId,
+                    isUncertain: true,
+                    checkState: .error,
+                    message: message,
+                    isFailure: true
+                )
+                return ReduceResult(state: next)
+            }
+
+        case .resetCheckingQuestionOutcomes(let targetSessionId):
+            if next.sessionId == targetSessionId {
+                for (requestId, phase) in next.questionPhases where phase.isCheckingOutcome {
+                    next.questionPhases[requestId] = .uncertain(.error, SessionQuestionOutcomeCopy.checkFailedNotice)
+                }
+            }
+            if var savedPhases = next.questionPhasesBySessionId[targetSessionId] {
+                var changed = false
+                for (requestId, phase) in savedPhases where phase.isCheckingOutcome {
+                    savedPhases[requestId] = .uncertain(.error, SessionQuestionOutcomeCopy.checkFailedNotice)
+                    changed = true
+                }
+                if changed {
+                    next.questionPhasesBySessionId[targetSessionId] = savedPhases
+                }
+            }
+            if var outcomes = next.choiceOutcomesBySessionId[targetSessionId] {
+                var changed = false
+                for (key, existing) in outcomes where existing.isUncertain && existing.checkState == .checking {
+                    outcomes[key] = SessionChoiceOutcome(
+                        messageId: existing.messageId,
+                        blockId: existing.blockId,
+                        submittedText: existing.submittedText,
+                        clientMessageId: existing.clientMessageId,
+                        isUncertain: true,
+                        checkState: .error,
+                        message: SessionQuestionOutcomeCopy.checkFailedNotice,
+                        isFailure: true
+                    )
+                    changed = true
+                }
+                if changed {
+                    next.choiceOutcomesBySessionId[targetSessionId] = outcomes
+                }
+            }
+            return ReduceResult(state: next)
 
         default:
             return ReduceResult(state: next)

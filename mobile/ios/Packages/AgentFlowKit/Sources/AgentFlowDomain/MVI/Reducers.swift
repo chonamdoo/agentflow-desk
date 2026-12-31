@@ -3341,6 +3341,11 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var userQuestions: [SessionUserQuestion]
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
+    public var questionDraftsBySessionId: [String: [String: SessionQuestionDraft]] = [:]
+    public var questionPhasesBySessionId: [String: [String: SessionQuestionPhase]] = [:]
+    public var choiceOutcomesBySessionId: [String: [String: SessionChoiceOutcome]] = [:]
+    public var submittedChoiceMessageIdsBySessionId: [String: Set<String>] = [:]
+    public var pendingChoiceBySendToken: [Int: SessionPendingChoiceContext] = [:]
     public var compactedSessionId: String? = nil
     public var compactionStatusBySessionId: [String: SessionCompactionStatus] = [:]
     public var followups: SessionFollowups? = nil
@@ -3649,6 +3654,10 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessage
     case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
+    case submitChoiceForCard(String, messageId: String, blockId: String)
+    case beginChoiceOutcomeCheck(sessionId: String, messageId: String, blockId: String)
+    case choiceOutcomeChecked(sessionId: String, messageId: String, blockId: String, result: SessionChoiceCheckVerdict)
+    case resetCheckingQuestionOutcomes(sessionId: String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case compactSucceeded(sessionId: String, sendToken: Int)
     case compactFailed(sessionId: String, message: String, sendToken: Int)
@@ -3797,6 +3806,16 @@ public struct ProjectSessionReducer: MviReducer {
                     } else {
                         next.draftsBySessionId.removeValue(forKey: next.sessionId)
                     }
+                    if next.questionDrafts.isEmpty {
+                        next.questionDraftsBySessionId.removeValue(forKey: next.sessionId)
+                    } else {
+                        next.questionDraftsBySessionId[next.sessionId] = next.questionDrafts
+                    }
+                    if next.questionPhases.isEmpty {
+                        next.questionPhasesBySessionId.removeValue(forKey: next.sessionId)
+                    } else {
+                        next.questionPhasesBySessionId[next.sessionId] = next.questionPhases
+                    }
                 }
                 let restored = next.draftsBySessionId[sessionId] ?? .empty
                 next.sessionId = sessionId
@@ -3815,8 +3834,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.subagentStopPhases = [:]
                 next.expiredSubagentControlIds = []
                 next.userQuestions = []
-                next.questionDrafts = [:]
-                next.questionPhases = [:]
+                next.questionDrafts = next.questionDraftsBySessionId[sessionId] ?? [:]
+                next.questionPhases = next.questionPhasesBySessionId[sessionId] ?? [:]
                 next.followups = nil
                 next.dismissedFollowupItemId = nil
                 next.followupIndex = 0
@@ -4562,46 +4581,10 @@ public struct ProjectSessionReducer: MviReducer {
             )
 
         case .submitChoice(let text):
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.sessionId.isEmpty,
-                  !next.accessState.isUnavailable,
-                  !trimmed.isEmpty,
-                  !next.isSendBusy,
-                  !next.isTurnInFlight,
-                  !next.isDeleted,
-                  next.session?.isArchived != true else {
-                return ReduceResult(state: next)
-            }
-            next.nextSendToken += 1
-            let token = next.nextSendToken
-            let choiceKey = SessionChoiceClientMessageKey(
-                sessionId: next.sessionId,
-                anchorMessageId: next.lastSentMessage?.id,
-                text: trimmed
-            )
-            let clientMessageId = Self.resolveChoiceClientMessageId(in: &next, key: choiceKey)
-            next.clientMessageIdsBySendToken[token] = clientMessageId
-            next.activeSendToken = token
-            next.activeSendIsChoice = true
-            next.lastChoiceSendFailure = nil
-            next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
-            next.activeSendModel = next.selectedModel
-            next.isSending = true
-            next.sendingAttachmentCount = 0
-            next.errorMessage = nil
-            return ReduceResult(
-                state: next,
-                effects: [
-                    .postMessage(
-                        sessionId: next.sessionId,
-                        text: trimmed,
-                        sendToken: token,
-                        model: next.selectedModel,
-                        attachments: [],
-                        clientMessageId: clientMessageId
-                    )
-                ]
-            )
+            return Self.reduceSubmitChoice(text, card: nil, in: next)
+
+        case .submitChoiceForCard(let text, let messageId, let blockId):
+            return Self.reduceSubmitChoice(text, card: (messageId: messageId, blockId: blockId), in: next)
 
         case .messageMoved(let sentSessionId, let destination, let sentText, let sendToken):
             return moved(
@@ -4613,6 +4596,18 @@ public struct ProjectSessionReducer: MviReducer {
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
+            let sentChoiceContext = next.pendingChoiceBySendToken.removeValue(forKey: sendToken)
+            if let sentChoiceContext {
+                next.submittedChoiceMessageIdsBySessionId[sentChoiceContext.sessionId, default: []].insert(sentChoiceContext.messageId)
+                let storageKey = SessionChoiceOutcome.storageKey(
+                    messageId: sentChoiceContext.messageId,
+                    blockId: sentChoiceContext.blockId
+                )
+                next.choiceOutcomesBySessionId[sentChoiceContext.sessionId]?.removeValue(forKey: storageKey)
+                if next.choiceOutcomesBySessionId[sentChoiceContext.sessionId]?.isEmpty == true {
+                    next.choiceOutcomesBySessionId.removeValue(forKey: sentChoiceContext.sessionId)
+                }
+            }
             if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken) {
                 Self.forgetClientMessageId(sentClientMessageId, in: &next)
             }
@@ -4801,30 +4796,48 @@ public struct ProjectSessionReducer: MviReducer {
             return Self.startCompaction(focus: current?.focus, pendingText: nil, state: next)
 
         case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId, let isUncertainOutcome):
+            let failedChoiceContext = next.pendingChoiceBySendToken.removeValue(forKey: sendToken)
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
             if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken),
                !preserveClientMessageId {
                 Self.forgetClientMessageId(sentClientMessageId, in: &next)
             }
+            if let failedChoiceContext {
+                let storageKey = SessionChoiceOutcome.storageKey(
+                    messageId: failedChoiceContext.messageId,
+                    blockId: failedChoiceContext.blockId
+                )
+                next.choiceOutcomesBySessionId[failedChoiceContext.sessionId, default: [:]][storageKey] = SessionChoiceOutcome(
+                    messageId: failedChoiceContext.messageId,
+                    blockId: failedChoiceContext.blockId,
+                    submittedText: failedChoiceContext.submittedText,
+                    clientMessageId: failedChoiceContext.clientMessageId,
+                    isUncertain: isUncertainOutcome,
+                    checkState: .idle,
+                    message: isUncertainOutcome ? SessionQuestionOutcomeCopy.uncertainNotice : message,
+                    isFailure: true
+                )
+            }
             guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
-            let wasChoice = next.activeSendIsChoice
+            let wasChoice = next.activeSendIsChoice || failedChoiceContext != nil
             next.activeSendToken = nil
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = false
             next.activeSendModel = nil
             next.isSending = false
             next.sendingAttachmentCount = 0
-            next.materialSendRefusal = refusal
-            next.recallSendRefusal = recallRefusal
-            next.errorMessage = message
             if wasChoice {
                 next.lastChoiceSendFailure = SessionChoiceSendFailure(
                     sendToken: sendToken,
                     message: message,
                     isUncertainOutcome: isUncertainOutcome
                 )
+            } else {
+                next.materialSendRefusal = refusal
+                next.recallSendRefusal = recallRefusal
+                next.errorMessage = message
             }
             return ReduceResult(state: next)
 
@@ -4941,7 +4954,8 @@ public struct ProjectSessionReducer: MviReducer {
             }
 
         case .toggleQuestionOption, .updateQuestionText, .answerQuestion, .dismissQuestion,
-             .questionSettled, .questionFailed, .beginQuestionOutcomeCheck, .questionOutcomeChecked:
+             .questionSettled, .questionFailed, .beginQuestionOutcomeCheck, .questionOutcomeChecked,
+             .beginChoiceOutcomeCheck, .choiceOutcomeChecked, .resetCheckingQuestionOutcomes:
             return Self.reduceQuestion(intent, in: next)
 
         case .realtimeSubagentUpdated(let eventSessionId, let incoming):
@@ -5114,6 +5128,79 @@ public struct ProjectSessionReducer: MviReducer {
             clientMessageId: created
         )
         return created
+    }
+
+    private static func reduceSubmitChoice(
+        _ text: String,
+        card: (messageId: String, blockId: String)?,
+        in state: ProjectSessionState
+    ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
+        var next = state
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !next.sessionId.isEmpty,
+              !next.accessState.isUnavailable,
+              !trimmed.isEmpty,
+              !next.isSendBusy,
+              !next.isTurnInFlight,
+              !next.isDeleted,
+              next.session?.isArchived != true else {
+            return ReduceResult(state: next)
+        }
+        let sessionOutcomes = next.choiceOutcomesBySessionId[next.sessionId] ?? [:]
+        if let card {
+            if next.submittedChoiceMessageIdsBySessionId[next.sessionId]?.contains(card.messageId) == true {
+                return ReduceResult(state: next)
+            }
+            if sessionOutcomes.values.contains(where: { $0.messageId == card.messageId && $0.isUncertain }) {
+                return ReduceResult(state: next)
+            }
+        } else if sessionOutcomes.values.contains(where: \.isUncertain) {
+            return ReduceResult(state: next)
+        }
+        next.nextSendToken += 1
+        let token = next.nextSendToken
+        let choiceKey = SessionChoiceClientMessageKey(
+            sessionId: next.sessionId,
+            anchorMessageId: next.lastSentMessage?.id,
+            text: trimmed
+        )
+        let clientMessageId = Self.resolveChoiceClientMessageId(in: &next, key: choiceKey)
+        next.clientMessageIdsBySendToken[token] = clientMessageId
+        if let card {
+            let storageKey = SessionChoiceOutcome.storageKey(messageId: card.messageId, blockId: card.blockId)
+            next.choiceOutcomesBySessionId[next.sessionId]?.removeValue(forKey: storageKey)
+            if next.choiceOutcomesBySessionId[next.sessionId]?.isEmpty == true {
+                next.choiceOutcomesBySessionId.removeValue(forKey: next.sessionId)
+            }
+            next.pendingChoiceBySendToken[token] = SessionPendingChoiceContext(
+                sessionId: next.sessionId,
+                messageId: card.messageId,
+                blockId: card.blockId,
+                submittedText: trimmed,
+                clientMessageId: clientMessageId
+            )
+        }
+        next.activeSendToken = token
+        next.activeSendIsChoice = true
+        next.lastChoiceSendFailure = nil
+        next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
+        next.activeSendModel = next.selectedModel
+        next.isSending = true
+        next.sendingAttachmentCount = 0
+        next.errorMessage = nil
+        return ReduceResult(
+            state: next,
+            effects: [
+                .postMessage(
+                    sessionId: next.sessionId,
+                    text: trimmed,
+                    sendToken: token,
+                    model: next.selectedModel,
+                    attachments: [],
+                    clientMessageId: clientMessageId
+                )
+            ]
+        )
     }
 
     private static func resolveChoiceClientMessageId(

@@ -183,6 +183,70 @@ public struct SessionQuestionDraft: Sendable, Equatable, Hashable {
     }
 }
 
+public enum SessionChoiceCheckVerdict: Sendable, Equatable, Hashable {
+    case settled
+    case open
+    case missing
+    case error(String)
+}
+
+public struct SessionChoiceOutcome: Sendable, Equatable, Hashable {
+    public let messageId: String
+    public let blockId: String
+    public let submittedText: String
+    public let clientMessageId: String?
+    public let isUncertain: Bool
+    public let checkState: SessionQuestionCheckState
+    public let message: String
+    public let isFailure: Bool
+
+    public init(
+        messageId: String,
+        blockId: String,
+        submittedText: String,
+        clientMessageId: String?,
+        isUncertain: Bool,
+        checkState: SessionQuestionCheckState,
+        message: String,
+        isFailure: Bool
+    ) {
+        self.messageId = messageId
+        self.blockId = blockId
+        self.submittedText = submittedText
+        self.clientMessageId = clientMessageId
+        self.isUncertain = isUncertain
+        self.checkState = checkState
+        self.message = message
+        self.isFailure = isFailure
+    }
+
+    public static func storageKey(messageId: String, blockId: String) -> String {
+        "\(messageId)\u{0000}\(blockId)"
+    }
+}
+
+public struct SessionPendingChoiceContext: Sendable, Equatable, Hashable {
+    public let sessionId: String
+    public let messageId: String
+    public let blockId: String
+    public let submittedText: String
+    public let clientMessageId: String
+
+    public init(
+        sessionId: String,
+        messageId: String,
+        blockId: String,
+        submittedText: String,
+        clientMessageId: String
+    ) {
+        self.sessionId = sessionId
+        self.messageId = messageId
+        self.blockId = blockId
+        self.submittedText = submittedText
+        self.clientMessageId = clientMessageId
+    }
+}
+
 public enum SessionQuestionResponse: Sendable, Equatable {
     case answer([String: [String]])
     case cancel
@@ -253,7 +317,7 @@ public enum SessionQuestionPhase: Sendable, Equatable, Hashable {
                 return true
             case .serverRefused(let code, _):
                 let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if clean == "af_timeout" || clean == "timeout" || clean == "network" || clean == "http_408" {
+                if clean == "af_timeout" || clean == "timeout" || clean == "network" || clean == "http_408" || clean == "database_error" {
                     return true
                 }
                 if clean.range(of: #"^http_5[0-9]{2}$"#, options: .regularExpression) != nil {
