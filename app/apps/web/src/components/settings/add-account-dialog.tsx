@@ -196,8 +196,9 @@ export function AddAccountDialog({
   const needsEndpoint = authSupport.needsEndpoint;
   const contractsReady = contractsStatus === "ready";
   const descriptorReady =
-    providers === undefined || descriptor !== undefined || contract !== undefined;
-  const waitingForProviderInfo = Boolean(effectiveProvider) && contractsReady && !descriptorReady;
+    providers === undefined || descriptor !== undefined || contract?.auth.allowsCliLogin === false;
+  const missingProviderInfo = Boolean(effectiveProvider) && contractsReady && !descriptorReady;
+  const unsupportedProvider = Boolean(providers?.length) && !contract && !descriptor;
   const authReady = Boolean(effectiveProvider) && descriptorReady && contractsReady;
   const selectedAuthSupported =
     resolvedAuthMode === "subscription_cli"
@@ -305,13 +306,17 @@ export function AddAccountDialog({
               지원 인증 방식을 불러오는 중입니다…
             </p>
           )}
-          {waitingForProviderInfo && (
+          {missingProviderInfo && (
             <p
               role="status"
-              data-testid="add-account-provider-loading"
+              data-testid={
+                unsupportedProvider
+                  ? "add-account-provider-unsupported"
+                  : "add-account-provider-loading"
+              }
               className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
             >
-              서비스 정보를 불러오는 중입니다…
+              {unsupportedProvider ? t("providers.addUnsupported") : t("providers.addLoading")}
             </p>
           )}
           {contractsStatus === "error" && (

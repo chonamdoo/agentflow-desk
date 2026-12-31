@@ -1065,6 +1065,8 @@ export const enSettings = {
   "providers.impactFailed": "Could not load what this affects.",
   "providers.logoutFailed": "Could not sign the account out.",
   "providers.disconnectFailed": "Could not disconnect the account.",
+  "providers.addUnsupported": "This server does not support this provider.",
+  "providers.addLoading": "Loading provider details…",
   "providers.addDescription":
     "Sign in after adding it. It shows as connected once the server checks the account.",
   "providers.addedSubscription": "Account added. Choose Sign in from the list to connect it.",
