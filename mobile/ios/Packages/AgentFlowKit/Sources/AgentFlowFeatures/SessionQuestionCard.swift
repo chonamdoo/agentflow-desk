@@ -14,6 +14,7 @@ public struct SessionQuestionCard: View {
     private let viewportHeight: CGFloat
     private let isStopping: Bool
     private let onStop: (() -> Void)?
+    private let onCheckOutcome: (() -> Void)?
     private let send: (ProjectSessionIntent) -> Void
     @State private var localDockState = NaraQuestionDockState()
 
@@ -28,6 +29,7 @@ public struct SessionQuestionCard: View {
         viewportHeight: CGFloat = 0,
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
+        onCheckOutcome: (() -> Void)? = nil,
         send: @escaping (ProjectSessionIntent) -> Void
     ) {
         self.item = item
@@ -40,6 +42,7 @@ public struct SessionQuestionCard: View {
         self.viewportHeight = viewportHeight
         self.isStopping = isStopping
         self.onStop = onStop
+        self.onCheckOutcome = onCheckOutcome
         self.send = send
     }
 
@@ -104,6 +107,8 @@ public struct SessionQuestionCard: View {
         switch phase {
         case .failed(let message):
             return (message, true)
+        case .uncertain(let checkState, let message):
+            return (message, checkState != .checking)
         case .sending, .sent, .closed, nil:
             return nil
         }
@@ -112,6 +117,14 @@ public struct SessionQuestionCard: View {
     private var isFailed: Bool {
         if case .failed = phase { return true }
         return false
+    }
+
+    private var isOutcomeUncertain: Bool {
+        phase?.isUncertainOutcome ?? false
+    }
+
+    private var isCheckingOutcome: Bool {
+        phase?.isCheckingOutcome ?? false
     }
 
     private var stateBinding: Binding<NaraQuestionDockState> {
@@ -172,6 +185,8 @@ public struct SessionQuestionCard: View {
                     phaseIsFailure: phaseNotice?.isFailure ?? false,
                     blockedReason: blockedReason,
                     showsDismiss: item.mcpServer != nil,
+                    isOutcomeUncertain: isOutcomeUncertain,
+                    isCheckingOutcome: isCheckingOutcome,
                     isCompactLandscape: isCompactLandscape,
                     viewportHeight: viewportHeight,
                     onToggleOption: { questionId, optionId in
@@ -206,6 +221,7 @@ public struct SessionQuestionCard: View {
                         }
                         send(.answerQuestion(requestId: item.requestId))
                     },
+                    onCheckOutcome: onCheckOutcome,
                     onStop: onStop,
                     onDismiss: item.mcpServer != nil ? {
                         send(.dismissQuestion(requestId: item.requestId))
