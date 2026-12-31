@@ -25565,11 +25565,10 @@ impl DeskApp {
                 if matches!(self.overview_override, Some((_, true))) {
                     self.saved_fold_overview_override = self.overview_override;
                 }
-                self.overview_override = None;
             } else {
                 self.saved_fold_overview_override = None;
-                self.overview_override = Some((self.center_mode, false));
             }
+            self.overview_override = None;
         } else if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
@@ -25632,24 +25631,42 @@ impl DeskApp {
                         let saved_overview = self.saved_fold_overview_override.take();
                         if self.overview_override.is_none()
                             && let Some((mode, open)) = saved_overview
-                            && mode == self.center_mode
+                            && overview_rail::overview_override_matches_mode(mode, self.center_mode)
                         {
                             self.overview_override = Some((mode, open));
                         }
-                        if !self.live_surface_panel.read(cx).state.dismissed {
+                        if overview_rail::holds_conversation(self.center_mode)
+                            && can_restore_live_surface(&self.live_surface_panel.read(cx).state)
+                        {
+                            let restore_session_id = self.active_session_id.clone();
+                            let restore_conn_gen = self.backend.connection_generation();
                             self.right_panel.open_live_surface();
                             let app = cx.weak_entity();
                             cx.defer(move |cx| {
                                 let _ = app.update(cx, |this, cx| {
-                                    if this.right_panel.live_surface_open {
-                                        let slot = &this.right_panel;
+                                    if !this.right_panel.live_surface_open
+                                        || this.active_right_panel()
+                                            != ActiveRightPanel::LiveSurface
+                                        || this.active_session_id != restore_session_id
+                                        || this.backend.connection_generation() != restore_conn_gen
+                                    {
+                                        return;
+                                    }
+                                    let slot = &this.right_panel;
+                                    let keep_slot =
                                         this.live_surface_panel.update(cx, |panel, cx| {
                                             if apply_slot_restore_if_owned(slot, &mut panel.state) {
                                                 panel.sync_after_slot_restore(cx);
+                                                true
+                                            } else {
+                                                panel.state.mode
+                                                    == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                                                    && can_restore_live_surface(&panel.state)
                                             }
                                         });
-                                    } else {
-                                        this.sync_live_surface_slot_collapsed(cx);
+                                    if !keep_slot {
+                                        this.right_panel.close_live_surface();
+                                        cx.notify();
                                     }
                                 });
                             });
@@ -25802,7 +25819,6 @@ impl DeskApp {
                 .set_left_drawer_open(self.narrow_start_rail_expanded);
             if self.narrow_start_rail_expanded {
                 self.close_right_drawers(cx);
-                self.overview_override = Some((self.center_mode, false));
             }
         } else if self.sidebar_auto_collapsed_for_live_surface(vw, vh) {
             self.action_notice = Some((
@@ -37038,14 +37054,16 @@ fn apply_slot_collapse_if_unowned(
     false
 }
 
+fn can_restore_live_surface(state: &features::live_surface::state::LiveSurfaceViewState) -> bool {
+    !state.dismissed && state.active_surface().is_some() && state.has_live_surface_capability()
+}
+
 fn apply_slot_restore_if_owned(
     slot: &RightPanelSlotState,
     state: &mut features::live_surface::state::LiveSurfaceViewState,
 ) -> bool {
     if slot.live_surface_open
-        && !state.dismissed
-        && state.active_surface_id.is_some()
-        && state.has_live_surface_capability()
+        && can_restore_live_surface(state)
         && state.mode != features::live_surface::state::LiveSurfacePanelMode::RightPanel
     {
         state.expand_to_right_panel();

@@ -504,10 +504,19 @@ async fn wait_until(
     label: &str,
     pred: impl Fn(&DeskApp) -> bool,
 ) {
+    wait_until_app(cx, app, label, |app, _| pred(app)).await;
+}
+
+async fn wait_until_app(
+    cx: &mut AsyncApp,
+    app: &Entity<DeskApp>,
+    label: &str,
+    pred: impl Fn(&DeskApp, &App) -> bool,
+) {
     let started = Instant::now();
     loop {
         let met = app
-            .read_with(cx, |app, _| pred(app))
+            .read_with(cx, |app, cx| pred(app, cx))
             .unwrap_or_else(|err| panic!("read app: {err}"));
         if met {
             return;
@@ -520,6 +529,39 @@ async fn wait_until(
             .timer(StdDuration::from_millis(25))
             .await;
     }
+}
+
+async fn resize_window_and_draw(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    width: f32,
+    height: f32,
+) {
+    let target = size(px(width), px(height));
+    cx.update_window(window, |_, w, _| {
+        w.resize(target);
+    })
+    .expect("resize viewport");
+    let deadline = Instant::now() + StdDuration::from_secs(3);
+    loop {
+        let current = cx
+            .update_window(window, |_, w, _| w.viewport_size())
+            .expect("read viewport size");
+        if current == target {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for viewport resize to {target:?}, got {current:?}"
+        );
+        cx.background_executor()
+            .timer(StdDuration::from_millis(16))
+            .await;
+    }
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw resized viewport");
 }
 
 fn sample_a2ui_express_item(session_id: &str, message_id: &str) -> ThreadItemView {
@@ -1066,23 +1108,36 @@ pub fn run() {
                         app.workspace_rail_width_for_viewport(1100.0, 720.0),
                         crate::theme::nara_layout::SIDEBAR_WIDE_PX
                     );
+                    {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert!(
+                            !st.dismissed
+                                && st.has_live_surface_capability()
+                                && st.surfaces.is_empty()
+                                && st.active_surface().is_none()
+                                && !st.connected,
+                            "expected un-dismissed empty mirror with capability: dismissed={} cap={} surfaces={} active={:?} connected={}",
+                            st.dismissed,
+                            st.has_live_surface_capability(),
+                            st.surfaces.len(),
+                            st.active_surface_id,
+                            st.connected,
+                        );
+                    }
                     app.right_panel.close_live_surface();
                     assert!(app.overview_open(960.0, 720.0));
                     app.overview_override = None;
                     app.sync_nara_fold(1440.0, 900.0, cx);
-                    assert!(app.right_panel.live_surface_open);
+                    assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
                     assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.live_surface_width_px, 620.0);
-
-                    app.sync_nara_fold(960.0, 720.0, cx);
-                    app.live_surface_panel.update(cx, |panel, _| {
-                        panel.state.dismiss();
-                    });
-                    app.sync_nara_fold(1440.0, 900.0, cx);
-                    assert!(!app.right_panel.live_surface_open);
-                    app.live_surface_panel.update(cx, |panel, _| {
-                        panel.state.dismissed = false;
-                    });
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
                     app.overview_override = None;
                 })
                 .expect("verify 3->2->1 fold restore");
@@ -1225,13 +1280,139 @@ pub fn run() {
                     .expect("read width after right key");
                 assert_eq!(after_right_w, before_resize_w);
 
+                use crate::features::live_surface::state::LiveSurfacePanelMode;
+
                 app.update(cx, |app, cx| {
+                    app.show_sidebar = true;
+                    app.live_surface_width_px = 620.0;
+                    cx.notify();
+                })
+                .expect("set 620px width");
+                cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                    .expect("draw 620px mirror baseline");
+
+                let mirror_sid = app
+                    .read_with(cx, |app, cx| {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                        assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                        assert_eq!(st.mode, LiveSurfacePanelMode::RightPanel);
+                        assert!(st.connected && !st.dismissed && app.overview_open(1440.0, 900.0));
+                        assert!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0));
+                        assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), 0.0);
+                        st.active_surface_id.clone().expect("active mirror id")
+                    })
+                    .expect("read connected mirror baseline");
+
+                let side_w = |ov: bool| {
+                    if ov { 0.0 } else { crate::theme::nara_layout::SIDEBAR_WIDE_PX }
+                };
+                let assert_mirror_fold = |app: &DeskApp, cx: &App, restored: bool, ov: bool| {
+                    let st = &app.live_surface_panel.read(cx).state;
+                    let (rp, saved) = if restored {
+                        (ActiveRightPanel::LiveSurface, None)
+                    } else {
+                        (ActiveRightPanel::None, Some(FoldableRightPanel::LiveSurface))
+                    };
+                    assert_eq!(app.active_right_panel(), rp);
+                    assert_eq!(app.nara_fold.saved_right_panel(), saved);
+                    if restored {
+                        assert_eq!(app.overview_open(1440.0, 900.0), ov);
+                        assert_eq!(app.overview_override, Some((app.center_mode, ov)));
+                        assert_eq!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0), ov);
+                        assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), side_w(ov));
+                    } else {
+                        assert!(!app.overview_open(960.0, 720.0));
+                        if !ov {
+                            assert_eq!(app.overview_override, Some((app.center_mode, false)));
+                        }
+                    }
+                    assert!(!st.dismissed && st.connected);
+                    assert!(!st.pending_claim_request && !st.holds_local_control_lease);
+                    assert_eq!(st.active_surface_id.as_deref(), Some(mirror_sid.as_str()));
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
+                };
+
+                for (label, toggle_before, ov) in [
+                    ("overview-on", false, true),
+                    ("overview-hidden", true, false),
+                    ("overview-reopened", true, true),
+                ] {
+                    if toggle_before {
+                        app.update(cx, |app, cx| {
+                            app.toggle_overview(1440.0, 900.0, cx);
+                            assert_eq!(app.overview_open(1440.0, 900.0), ov);
+                            assert_eq!(app.overview_override, Some((app.center_mode, ov)));
+                            assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                            assert_eq!(
+                                app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                                side_w(ov)
+                            );
+                        })
+                        .expect("toggle overview with connected mirror");
+                    }
+                    for (w, h, tier, open, mode, restored) in [
+                        (
+                            960.0,
+                            720.0,
+                            NaraDesktopTier::Medium,
+                            false,
+                            LiveSurfacePanelMode::Pip,
+                            false,
+                        ),
+                        (
+                            1440.0,
+                            900.0,
+                            NaraDesktopTier::Wide,
+                            true,
+                            LiveSurfacePanelMode::RightPanel,
+                            true,
+                        ),
+                    ] {
+                        resize_window_and_draw(cx, window, w, h).await;
+                        wait_until_app(cx, &app, &format!("mirror {w} ({label})"), |app, cx| {
+                            let st = &app.live_surface_panel.read(cx).state;
+                            app.nara_fold.tier() == tier
+                                && app.right_panel.live_surface_open == open
+                                && st.mode == mode
+                                && (!restored || st.connected)
+                        })
+                        .await;
+                        if restored {
+                            cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                                .expect("draw restored mirror");
+                        }
+                        app.read_with(cx, |app, cx| assert_mirror_fold(app, cx, restored, ov))
+                            .expect("verify connected mirror fold state");
+                    }
+                }
+
+                resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                wait_until_app(cx, &app, "mirror collapsed before dismiss", |app, cx| {
+                    app.nara_fold.tier() == NaraDesktopTier::Medium
+                        && !app.right_panel.live_surface_open
+                        && app.live_surface_panel.read(cx).state.mode == LiveSurfacePanelMode::Pip
+                })
+                .await;
+                app.update(cx, |app, cx| {
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::LiveSurface)
+                    );
                     app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.request_delete_confirmation(cx);
+                        assert!(panel.state.confirm_delete_matches_active());
                         panel.dismiss(cx);
                     });
                     app.right_panel.close_live_surface();
                 })
-                .expect("dismiss live surface via X");
+                .expect("dismiss live surface via X while collapsed");
+                resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                wait_until_app(cx, &app, "wide after dismissed mirror", |app, _| {
+                    app.nara_fold.tier() == NaraDesktopTier::Wide
+                })
+                .await;
                 let (after_x_status, after_x_body) = http_json(
                     &server_url,
                     "GET",
@@ -1246,15 +1427,18 @@ pub fn run() {
                     "X must keep both server surfaces alive: {after_x_body}"
                 );
                 app.read_with(cx, |app, cx| {
-                    let panel = app.live_surface_panel.read(cx);
-                    assert!(panel.state.dismissed);
-                    assert!(!panel.state.connected);
-                    assert!(!panel.state.holds_local_control_lease);
-                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
-                    assert_eq!(
-                        app.thread_pane.read(cx).composer.text(),
-                        "미러 초안 유지"
+                    let st = &app.live_surface_panel.read(cx).state;
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                    assert_eq!(app.nara_fold.saved_right_panel(), None);
+                    assert!(st.dismissed && st.mode == LiveSurfacePanelMode::Hidden);
+                    assert!(
+                        !st.connected && !st.holds_local_control_lease && !st.pending_claim_request
                     );
+                    assert!(st.confirm_delete_surface_id.is_none() && st.text_notice.is_none());
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
                 })
                 .expect("verify state preserved after X");
 
