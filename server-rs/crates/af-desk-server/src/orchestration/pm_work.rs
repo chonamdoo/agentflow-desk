@@ -263,8 +263,9 @@ impl WorkTasks {
         let settings = af_desk_db::read_settings_json(data_dir);
         for task in &snapshot.tasks {
             if task.slice.state == SliceState::Approved
-                && let Err(err) = super::pm_mcp::require_supported_provider(
+                && let Err(err) = super::pm_mcp::require_provider_for_slice(
                     &task.slice.pinned_provider,
+                    !task.runs_in_session(),
                     &settings,
                 )
             {
@@ -593,19 +594,27 @@ impl WorkSupervisor {
             return false;
         };
         let settings = af_desk_db::read_settings_json(&self.data_dir);
-        let Ok(resolved_provider) =
-            super::pm_mcp::require_supported_provider(&task.slice.pinned_provider, &settings)
-        else {
+        let Ok(resolved_provider) = super::pm_mcp::require_provider_for_slice(
+            &task.slice.pinned_provider,
+            false,
+            &settings,
+        ) else {
             slot.release().await;
             return false;
         };
-        let effective_provider = snapshot
-            .session_providers
-            .get(&task.slice.slice_id)
-            .map(String::as_str)
-            .unwrap_or(&resolved_provider);
-        if crate::providers::SupportedProvider::from_id(effective_provider)
-            .is_ok_and(|provider| !provider.supports_session_work_tools_mcp())
+        let effective_id = match snapshot.session_providers.get(&task.slice.slice_id) {
+            Some(provider) if provider != &resolved_provider => {
+                let Ok(id) = super::pm_mcp::require_provider_for_slice(provider, false, &settings)
+                else {
+                    slot.release().await;
+                    return false;
+                };
+                id
+            }
+            _ => resolved_provider,
+        };
+        if !crate::providers::SupportedProvider::from_id(&effective_id)
+            .is_ok_and(crate::providers::SupportedProvider::supports_session_work_tools_mcp)
         {
             slot.release().await;
             return false;

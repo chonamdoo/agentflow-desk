@@ -1852,7 +1852,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_preserves_provider_mcp_unsupported_and_refusal_priority() {
+    async fn resume_refuses_missing_submission_before_and_after_session_start() {
         let mut unstarted = planned("unstarted");
         unstarted.slice.pinned_provider = "grok".to_string();
         let mut completed = planned("completed");
@@ -1865,10 +1865,10 @@ mod tests {
                 bench.pm
             ))
             .await;
-        assert_eq!(unstarted_detail["task"]["status"], "paused");
+        assert_eq!(unstarted_detail["task"]["status"], "needs_review");
         assert_eq!(
             unstarted_detail["task"]["reason"],
-            "unsupported_af_coding_provider"
+            "provider_mcp_unsupported"
         );
         assert_eq!(unstarted_detail["task"]["canPause"], false);
         assert_eq!(unstarted_detail["task"]["canResume"], false);
@@ -1886,7 +1886,7 @@ mod tests {
             )
             .await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "unsupported_af_coding_provider");
+        assert_eq!(body["error"]["code"], "provider_mcp_unsupported");
 
         let session_id = bench.start("completed");
         bench

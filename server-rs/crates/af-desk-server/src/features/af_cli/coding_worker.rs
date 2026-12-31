@@ -32,7 +32,7 @@ pub fn configured_provider<'a>(
         })
 }
 
-pub fn select_coding_worker(
+pub fn select_enabled_provider(
     requested: Option<&str>,
     project_default: Option<&str>,
     settings: &Value,
@@ -54,27 +54,33 @@ pub fn select_coding_worker(
         });
     };
     let name = provider.descriptor().display_name;
-    let refuse = |code: &str, missing: Option<&str>, message: String| FactoryWorkerRefusal {
-        provider: Some(provider.id().to_string()),
-        code: code.to_string(),
-        missing: missing.map(ToString::to_string),
-        message,
-    };
     if is_provider_disabled(provider.id(), &disabled_providers_from_settings(settings)) {
-        return Err(refuse(
-            PROVIDER_DISABLED,
-            None,
-            format!("{name}이(가) 꺼져 있어요. 설정에서 켤 수 있어요."),
-        ));
+        return Err(FactoryWorkerRefusal {
+            provider: Some(provider.id().to_string()),
+            code: PROVIDER_DISABLED.to_string(),
+            missing: None,
+            message: format!("{name}이(가) 꺼져 있어요. 설정에서 켤 수 있어요."),
+        });
     }
+    Ok(provider)
+}
+
+pub fn select_coding_worker(
+    requested: Option<&str>,
+    project_default: Option<&str>,
+    settings: &Value,
+) -> Result<SupportedProvider, FactoryWorkerRefusal> {
+    let provider = select_enabled_provider(requested, project_default, settings)?;
+    let name = provider.descriptor().display_name;
     if !provider.descriptor().capabilities.af_coding_delegation {
-        return Err(refuse(
-            UNSUPPORTED_AF_CODING_PROVIDER,
-            Some(ATTACHED_CAPABILITY),
-            format!(
+        return Err(FactoryWorkerRefusal {
+            provider: Some(provider.id().to_string()),
+            code: UNSUPPORTED_AF_CODING_PROVIDER.to_string(),
+            missing: Some(ATTACHED_CAPABILITY.to_string()),
+            message: format!(
                 "{name}은(는) 코딩 작업자로 쓸 수 없어요. 없는 기능: 세션 붙이기. 다른 프로바이더를 골라 주세요."
             ),
-        ));
+        });
     }
     Ok(provider)
 }

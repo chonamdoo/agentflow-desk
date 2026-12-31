@@ -4172,6 +4172,161 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
     fx.release("follow");
 }
 
+#[cfg(feature = "synthetic-provider")]
+#[tokio::test]
+async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
+    let unsupported = SupportedProvider::Synthetic;
+    assert!(
+        unsupported.descriptor().capabilities.af_coding_delegation,
+        "synthetic provider must stay selectable for coding delegation"
+    );
+    assert!(
+        !unsupported.supports_session_work_tools_mcp(),
+        "synthetic provider must stay unsupported for session work tools MCP"
+    );
+
+    let fx = Fx::start("mcp-unsupported-after-approve").await;
+    let synthetic_log = fx.root.join("logs/synthetic-exec.log");
+    write_exec(
+        &fx.root
+            .join("bin")
+            .join(unsupported.descriptor().binary_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+            synthetic_log.display()
+        ),
+    );
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    let count_sessions = || -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count sessions")
+    };
+
+    fx.rule(
+        "# follow",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "Independent ready", "content": "ok" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "blocked",
+                    unsupported.id(),
+                    json!({
+                        "kind": "ad",
+                        "completion": "human_approval",
+                        "model": af_desk_server::providers::synthetic::SYNTHETIC_MODEL_ID
+                    })
+                ),
+                slice(
+                    "follow",
+                    "codex",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let before_sessions = count_sessions();
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert!(fx.af_calls("start").is_empty());
+
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let blocked = task(&view, "blocked");
+    let follow = task(&view, "follow");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+    assert!(blocked["sessionId"].is_null(), "{blocked}");
+    assert!(follow["sessionId"].is_string(), "{follow}");
+    assert_eq!(count_sessions(), before_sessions + 1);
+    assert!(!synthetic_log.exists(), "unsupported provider executed");
+
+    let blocked_id = blocked["id"].as_str().expect("blocked id");
+    let stored = db
+        .get_pm_work_task(blocked_id)
+        .expect("load blocked")
+        .expect("blocked task");
+    assert!(stored.plan_approved, "{stored:?}");
+    assert_eq!(
+        stored.slice.state,
+        af_desk_db::SliceState::Approved,
+        "{stored:?}"
+    );
+    assert!(stored.session_id.is_none(), "{stored:?}");
+    assert!(stored.started_at.is_none(), "{stored:?}");
+    assert!(stored.outbox.is_empty(), "{stored:?}");
+    assert!(stored.turn.is_none(), "{stored:?}");
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&blocked, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+
+    let (status, answered) = fx
+        .answer(
+            &follow,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let settled = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "done", None),
+            ],
+        )
+        .await;
+    assert!(
+        task(&settled, "blocked")["sessionId"].is_null(),
+        "{settled}"
+    );
+    assert_eq!(count_sessions(), before_sessions + 1);
+    assert!(!synthetic_log.exists(), "unsupported provider executed");
+    assert!(
+        fx.turns().iter().all(|turn| {
+            !turn["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("# blocked"))
+        }),
+        "blocked task started a provider turn"
+    );
+    assert!(fx.af_calls("start").is_empty());
+}
+
 #[tokio::test]
 async fn blocked_run_cannot_be_resumed() {
     let fx = Fx::start("blocked-no-resume").await;
