@@ -664,6 +664,8 @@ public struct RootView: View {
             tier: tier,
             rightPanelOpen: rightPanelId != nil
         )
+        let coversMainWithOverlay = (tier == .narrow && layoutState.isLeftDrawerOpen)
+            || (!tier.docksRightPanelInline && tier != .phone && rightPanelId != nil)
 
         return ZStack(alignment: .leading) {
             HStack(spacing: 0) {
@@ -720,6 +722,7 @@ public struct RootView: View {
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                 }
             }
+            .accessibilityHidden(coversMainWithOverlay)
 
             if tier == .narrow && layoutState.isLeftDrawerOpen {
                 palette.scrim

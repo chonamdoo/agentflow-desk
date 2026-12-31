@@ -233,6 +233,7 @@ struct UsageSettingsSectionView: View {
     @State private var isLoading = false
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var errorIsLocalValidation = false
     @State private var statusMessage: String?
     @FocusState private var focusedField: Field?
 
@@ -244,7 +245,7 @@ struct UsageSettingsSectionView: View {
         let isInputLocked = !canEdit || isSaving
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "사용량 · 예산 설정")
-            if let errorMessage, !hasShellConnectionBanner {
+            if let errorMessage, errorIsLocalValidation || !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: "사용량 설정 오류", detail: errorMessage)
             }
             if let statusMessage {
@@ -318,10 +319,12 @@ struct UsageSettingsSectionView: View {
         guard let client = connection.state.workspace?.wave3ParityClient() else {
             preferences = nil
             errorMessage = nil
+            errorIsLocalValidation = false
             return
         }
         isLoading = true
         errorMessage = nil
+        errorIsLocalValidation = false
         statusMessage = nil
         defer { isLoading = false }
         do {
@@ -333,6 +336,7 @@ struct UsageSettingsSectionView: View {
         } catch {
             guard DirectoryScope(connection.state) == expectedScope else { return }
             preferences = nil
+            errorIsLocalValidation = false
             errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 불러오지 못했습니다."
         }
     }
@@ -349,12 +353,14 @@ struct UsageSettingsSectionView: View {
         } else if let value = Int(trimmedPct) {
             parsedPct = value
         } else {
+            errorIsLocalValidation = true
             errorMessage = "한도 경고 비율은 1~100 사이 정수여야 합니다."
             return
         }
         let editedTimezone = trimmedTz.isEmpty ? nil : trimmedTz
         isSaving = true
         errorMessage = nil
+        errorIsLocalValidation = false
         statusMessage = nil
         defer { isSaving = false }
         do {
@@ -376,6 +382,11 @@ struct UsageSettingsSectionView: View {
                 : "사용량 설정을 저장했습니다."
         } catch {
             guard DirectoryScope(connection.state) == expectedScope else { return }
+            if case DomainError.invalidInput = error {
+                errorIsLocalValidation = true
+            } else {
+                errorIsLocalValidation = false
+            }
             errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 저장하지 못했습니다."
         }
     }
