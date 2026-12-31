@@ -941,12 +941,36 @@ function formatPairingScopeLabel(scope: string, isKo: boolean): string {
   }
 }
 
+export interface AboutActivePairingSummary {
+  readonly pairId: string;
+  readonly scope: MobileScope;
+  readonly expiresAt: string;
+}
+
+export function resolveServerActivePairings(input: {
+  readonly activePairing?: AboutActivePairingSummary | null;
+  readonly activePairings?: readonly AboutActivePairingSummary[];
+}): readonly AboutActivePairingSummary[] {
+  const source =
+    input.activePairings !== undefined
+      ? input.activePairings
+      : input.activePairing
+        ? [input.activePairing]
+        : [];
+  const result: AboutActivePairingSummary[] = [];
+  const seen = new Set<string>();
+  for (const active of source) {
+    const pairId = active.pairId.trim();
+    if (!pairId || seen.has(pairId)) continue;
+    seen.add(pairId);
+    result.push({ ...active, pairId });
+  }
+  return result;
+}
+
 export function buildVisibleConnectionRequests(input: {
-  readonly activePairing?: {
-    readonly pairId: string;
-    readonly scope: MobileScope;
-    readonly expiresAt: string;
-  } | null;
+  readonly activePairing?: AboutActivePairingSummary | null;
+  readonly activePairings?: readonly AboutActivePairingSummary[];
   readonly extraRequests?: readonly AboutConnectionRequestInput[];
   readonly dismissedIds: ReadonlySet<string>;
   readonly nowMs: number;
@@ -956,16 +980,16 @@ export function buildVisibleConnectionRequests(input: {
   const seen = new Set<string>();
   const codeOnlyIds = new Set<string>();
 
-  if (input.activePairing) {
-    seen.add(input.activePairing.pairId);
-    codeOnlyIds.add(input.activePairing.pairId);
+  for (const active of resolveServerActivePairings(input)) {
+    seen.add(active.pairId);
+    codeOnlyIds.add(active.pairId);
     combined.push({
-      id: input.activePairing.pairId,
+      id: active.pairId,
       device: input.isKo
-        ? `발급된 페어링 코드 · 기기 미확인 (${input.activePairing.pairId})`
-        : `Issued pairing code · device unknown (${input.activePairing.pairId})`,
-      scope: input.activePairing.scope,
-      expiresAt: input.activePairing.expiresAt,
+        ? `발급된 페어링 코드 · 기기 미확인 (${active.pairId})`
+        : `Issued pairing code · device unknown (${active.pairId})`,
+      scope: active.scope,
+      expiresAt: active.expiresAt,
     });
   }
 

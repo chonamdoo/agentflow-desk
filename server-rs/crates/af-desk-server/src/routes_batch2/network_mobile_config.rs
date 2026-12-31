@@ -3801,15 +3801,22 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
             "serve_ready" | "paired_active" | "pairing_open"
         )
         && let Some(expected_host) = status.host.as_deref()
-        && let Some(active) = ctx.state.latest_active_pair_code_for_host(expected_host)
     {
-        status.state = "pairing_open";
+        let active_list = ctx.state.active_pair_codes_for_host(expected_host);
+        if !active_list.is_empty() {
+            status.state = "pairing_open";
+        }
         if !is_remote_network_caller(ctx) {
-            status.active_pairing = Some(crate::tailscale_serve::TailscaleActivePairing {
-                pair_id: active.pair_id,
-                scope: active.scope,
-                expires_at: active.expires_at,
-            });
+            let mapped: Vec<crate::tailscale_serve::TailscaleActivePairing> = active_list
+                .into_iter()
+                .map(|active| crate::tailscale_serve::TailscaleActivePairing {
+                    pair_id: active.pair_id,
+                    scope: active.scope,
+                    expires_at: active.expires_at,
+                })
+                .collect();
+            status.active_pairing = mapped.first().cloned();
+            status.active_pairings = Some(mapped);
         }
     }
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)

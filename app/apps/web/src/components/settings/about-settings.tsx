@@ -59,6 +59,7 @@ import {
   NOTICE_PUBLIC_PATH,
   rememberAboutReturnFocus,
   resolveAboutVersions,
+  resolveServerActivePairings,
   resolveWebNoticeStatus,
   type WebNoticeFetchOutcome,
   type WebNoticeResolutionState,
@@ -541,10 +542,21 @@ export function AboutSettings({
 
   const currentActivePairing =
     hostOnline && !versions.hostReplaced ? (tailscaleData?.activePairing ?? null) : null;
+  const currentActivePairings =
+    hostOnline && !versions.hostReplaced ? tailscaleData?.activePairings : undefined;
+  const serverActivePairings = useMemo(
+    () =>
+      resolveServerActivePairings({
+        activePairing: currentActivePairing,
+        activePairings: currentActivePairings,
+      }),
+    [currentActivePairing, currentActivePairings],
+  );
 
   const visibleRequests = useMemo(() => {
     return buildVisibleConnectionRequests({
       activePairing: currentActivePairing,
+      activePairings: currentActivePairings,
       extraRequests: hostOnline && !versions.hostReplaced ? extraConnectionRequests : undefined,
       dismissedIds: dismissedSet,
       nowMs,
@@ -552,6 +564,7 @@ export function AboutSettings({
     });
   }, [
     currentActivePairing,
+    currentActivePairings,
     dismissedSet,
     extraConnectionRequests,
     hostOnline,
@@ -565,15 +578,15 @@ export function AboutSettings({
     !readOnly &&
     !versions.hostReplaced &&
     tailscaleData?.state === "pairing_open" &&
-    currentActivePairing !== null &&
-    dismissedSet.has(currentActivePairing.pairId) &&
+    serverActivePairings.length > 0 &&
+    serverActivePairings.some((active) => dismissedSet.has(active.pairId)) &&
     visibleRequests.length === 0;
   const pairingOpenWithoutDetails =
     hostOnline &&
     !readOnly &&
     !versions.hostReplaced &&
     tailscaleData?.state === "pairing_open" &&
-    !currentActivePairing &&
+    serverActivePairings.length === 0 &&
     visibleRequests.length === 0;
   const pairingStatusUnverified =
     visibleRequests.length === 0 &&

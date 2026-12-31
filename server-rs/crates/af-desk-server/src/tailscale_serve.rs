@@ -98,6 +98,8 @@ pub struct TailscaleStatus {
     pub tailscale_ips: Vec<String>,
     pub https_serve_enabled: bool,
     pub active_pairing: Option<TailscaleActivePairing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pairings: Option<Vec<TailscaleActivePairing>>,
     pub paired_device_count: u32,
     pub last_error: Option<TailscaleLastError>,
 }
@@ -1022,6 +1024,7 @@ impl TailscaleServeManager {
                         tailscale_ips: snap.tailscale_ips,
                         https_serve_enabled: true,
                         active_pairing: None,
+                        active_pairings: None,
                         paired_device_count,
                         last_error,
                     };
@@ -1079,6 +1082,7 @@ impl TailscaleServeManager {
                         tailscale_ips: snap.tailscale_ips,
                         https_serve_enabled: true,
                         active_pairing: None,
+                        active_pairings: None,
                         paired_device_count,
                         last_error,
                     };
@@ -1210,6 +1214,7 @@ impl TailscaleServeManager {
             tailscale_ips: probe.tailscale_ips,
             https_serve_enabled: probe.https_serve_enabled,
             active_pairing: None,
+            active_pairings: None,
             paired_device_count,
             last_error,
         }
@@ -1289,6 +1294,7 @@ impl TailscaleServeManager {
                     tailscale_ips: snap.tailscale_ips,
                     https_serve_enabled: true,
                     active_pairing: None,
+                    active_pairings: None,
                     paired_device_count,
                     last_error: None,
                 });
@@ -1574,6 +1580,7 @@ impl TailscaleServeManager {
             tailscale_ips: probe.tailscale_ips,
             https_serve_enabled: true,
             active_pairing: None,
+            active_pairings: None,
             paired_device_count,
             last_error: None,
         })

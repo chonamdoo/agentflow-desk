@@ -1497,23 +1497,66 @@ pub fn dismiss_pending_pairing_request_in_list(
     Some(requests.remove(pos))
 }
 
+fn safe_pairing_request_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.to_ascii_lowercase().starts_with("afp_")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn format_code_only_request_label(
+    pair_id: &str,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    let base = lang.text(
+        "발급된 페어링 코드 · 기기 미확인",
+        "Issued pairing code · device unknown",
+    );
+    match safe_pairing_request_id(pair_id) {
+        Some(id) => format!("{base} ({id})"),
+        None => base.to_string(),
+    }
+}
+
+fn effective_active_pairings(status: &TailscaleStatus) -> &[desk_protocol::TailscaleActivePairing] {
+    match status.active_pairings.as_deref() {
+        Some(list) => list,
+        None => status
+            .active_pairing
+            .as_ref()
+            .map_or(&[], std::slice::from_ref),
+    }
+}
+
 pub fn sync_pending_requests_from_tailscale(
     tailscale: Option<&TailscaleStatus>,
     dismissed_ids: &BTreeSet<String>,
 ) -> Vec<PendingPairingRequestItem> {
-    let Some(active) = tailscale.and_then(|status| status.active_pairing.as_ref()) else {
+    let Some(status) = tailscale else {
         return Vec::new();
     };
-    let id = active.pair_id.trim();
-    if id.is_empty() || dismissed_ids.contains(id) {
-        return Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    for active in effective_active_pairings(status) {
+        let id = active.pair_id.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) || dismissed_ids.contains(id) {
+            continue;
+        }
+        items.push(PendingPairingRequestItem {
+            id: id.to_string(),
+            device_label: String::new(),
+            scope: active.scope,
+            expires_at_secs: parse_rfc3339_unix_secs(&active.expires_at),
+        });
     }
-    vec![PendingPairingRequestItem {
-        id: id.to_string(),
-        device_label: String::new(),
-        scope: active.scope,
-        expires_at_secs: parse_rfc3339_unix_secs(&active.expires_at),
-    }]
+    items
 }
 
 fn has_dismissed_open_pairing(
@@ -1522,7 +1565,7 @@ fn has_dismissed_open_pairing(
 ) -> bool {
     tailscale.is_some_and(|status| {
         status.state == TailscaleServeState::PairingOpen
-            && status.active_pairing.as_ref().is_some_and(|active| {
+            && effective_active_pairings(status).iter().any(|active| {
                 let id = active.pair_id.trim();
                 !id.is_empty() && dismissed_ids.contains(id)
             })
@@ -1533,7 +1576,10 @@ const AUTO_REFRESH_ERROR_THRESHOLD: u32 = 2;
 
 fn has_open_pairing_without_detail(tailscale: Option<&TailscaleStatus>) -> bool {
     tailscale.is_some_and(|status| {
-        status.state == TailscaleServeState::PairingOpen && status.active_pairing.is_none()
+        status.state == TailscaleServeState::PairingOpen
+            && !effective_active_pairings(status)
+                .iter()
+                .any(|active| !active.pair_id.trim().is_empty())
     })
 }
 
@@ -1899,9 +1945,7 @@ impl MobilePairingView {
             self.dismissed_pending_request_ids
                 .insert(removed.id.clone());
             let name = if removed.device_label.trim().is_empty() {
-                self.display_lang
-                    .text("발급된 페어링 코드", "Issued pairing code")
-                    .to_string()
+                format_code_only_request_label(&removed.id, self.display_lang)
             } else {
                 format_remote_device_name(&removed.device_label, self.display_lang)
             };
@@ -1935,6 +1979,7 @@ impl MobilePairingView {
         self.dismissed_pending_request_ids.clear();
         if let Some(ts) = self.tailscale.as_mut() {
             ts.active_pairing = None;
+            ts.active_pairings = None;
             if ts.state == TailscaleServeState::PairingOpen {
                 ts.state = TailscaleServeState::Unknown;
             }
@@ -3870,11 +3915,7 @@ impl MobilePairingView {
             let ttl_label = format_remaining_ttl_ko(req.expires_at_secs, now_secs);
             let is_code_only = req.device_label.trim().is_empty();
             let display_name = if is_code_only {
-                lang.text(
-                    "발급된 페어링 코드 (기기 미확인)",
-                    "Issued pairing code (device unknown)",
-                )
-                .to_string()
+                format_code_only_request_label(&req.id, lang)
             } else {
                 format_remote_device_name(&req.device_label, lang)
             };
@@ -3905,6 +3946,8 @@ impl MobilePairingView {
                             render_wrap_row_tight_clamped()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
@@ -4856,7 +4899,9 @@ mod tests {
             ..Default::default()
         };
         assert!(has_open_pairing_without_detail(Some(&open_without_detail)));
-        assert!(sync_pending_requests_from_tailscale(Some(&open_without_detail), &dismissed).is_empty());
+        assert!(
+            sync_pending_requests_from_tailscale(Some(&open_without_detail), &dismissed).is_empty()
+        );
 
         let with_active = TailscaleStatus {
             state: TailscaleServeState::PairingOpen,
