@@ -6,6 +6,8 @@ import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 test.setTimeout(120_000);
 
+const evaluationProvider = "claude";
+
 function mismatchHash(hash: string): string {
   return `${hash.startsWith("0") ? "1" : "0"}${hash.slice(1)}`;
 }
@@ -46,7 +48,7 @@ function buildCliRows(qaHash: string, runIds: readonly [string, string, string, 
     },
   ] as const;
   return tasks.map((entry, idx) => ({
-    provider: "claude" as const,
+    provider: evaluationProvider,
     model: "fixed-cli",
     task: entry.task,
     arm: entry.arm,
@@ -147,8 +149,18 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
     const projectSelect = section.getByLabel("평가 대상 프로젝트");
     const autoEvalSwitch = section.getByRole("switch", { name: "자동 평가" });
     const claudeChip = section.getByRole("button", { name: "Claude", exact: true });
-    const codexChip = section.getByRole("button", { name: "Codex", exact: true });
-    const agyChip = section.getByRole("button", { name: "Antigravity", exact: true });
+    const { providers } = await apiJson<{ providers: { id: string; displayName: string }[] }>(
+      page,
+      server,
+      "GET",
+      "/snapshot",
+    );
+    expect(providers.map(({ displayName }) => displayName)).toEqual(
+      expect.arrayContaining(["Claude", "Codex", "Antigravity", "Grok Build"]),
+    );
+    const otherChips = providers
+      .filter(({ id }) => id !== evaluationProvider)
+      .map(({ displayName }) => section.getByRole("button", { name: displayName, exact: true }));
     const saveButton = section.getByRole("button", { name: "설정 저장" });
     const cliApprove = section.getByRole("button", { name: "CLI 경량 비교 계획 승인" });
     const exportLink = section.getByRole("link", { name: "CLI 비교 계획 내보내기" });
@@ -162,14 +174,13 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       await expect(autoEvalSwitch).toHaveAttribute("aria-checked", "true");
       await expect(claudeChip).toHaveAttribute("aria-pressed", "true");
 
-      if ((await codexChip.getAttribute("aria-pressed")) === "true") {
-        await codexChip.click();
+      for (const chip of otherChips) {
+        await expect(chip).toBeVisible();
+        if ((await chip.getAttribute("aria-pressed")) === "true") {
+          await chip.click();
+        }
+        await expect(chip).toHaveAttribute("aria-pressed", "false");
       }
-      if ((await agyChip.getAttribute("aria-pressed")) === "true") {
-        await agyChip.click();
-      }
-      await expect(codexChip).toHaveAttribute("aria-pressed", "false");
-      await expect(agyChip).toHaveAttribute("aria-pressed", "false");
       await expect(claudeChip).toBeDisabled();
 
       await expect(saveButton).toBeEnabled();
@@ -225,7 +236,7 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       expect(parsedExport).toEqual(plan);
       expect(approvedState.planId).toBe(plan.id);
       expect(plan.projectId).toBe(projectA.id);
-      expect(plan.providers).toEqual(["claude"]);
+      expect(plan.providers).toEqual([evaluationProvider]);
       expect(plan.axis).toBe("cli");
       expect(hash).toMatch(/^[a-f0-9]{64}$/);
       expect(Date.parse(plan.expiresAt)).toBeGreaterThan(Date.now());
@@ -241,8 +252,9 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       await projectSelect.selectOption(projectA.id);
       await expect(autoEvalSwitch).toHaveAttribute("aria-checked", "true");
       await expect(claudeChip).toHaveAttribute("aria-pressed", "true");
-      await expect(codexChip).toHaveAttribute("aria-pressed", "false");
-      await expect(agyChip).toHaveAttribute("aria-pressed", "false");
+      for (const chip of otherChips) {
+        await expect(chip).toHaveAttribute("aria-pressed", "false");
+      }
       await expect(exportLink).toBeVisible();
       await expect(section).toContainText(`QA 해시 · ${qaHash}`);
 
