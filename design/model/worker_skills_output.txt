@@ -1,13 +1,26 @@
-예산 0  상태 27  전이 38  반례 0
-예산 1  상태 52  전이 70  반례 0
-예산 2  상태 52  전이 70  반례 0
+예산 0  상태 27  전이 138  반례 0
+예산 1  상태 52  전이 170  반례 0
+예산 2  상태 52  전이 170  반례 0
   InlineFallback -> unsolicited-body
   CopyOnList -> eager-copy
   FakeList -> unreachable
   LaunchWithoutSubmit -> no-submit
+  LaunchWithoutIsolation -> no-isolation
+  ReadAsSubmit -> no-submit
+  RequireAttachedForWork -> over-reject
+  RequireAttachedForDevKind -> over-reject
+  SkipCodingEligibility -> coding-ineligible
+  SkipAttachedForNonDevKind -> coding-ineligible
+  RunWhenBlocked -> unverified-run
+  ConsumeApprovalOnBlock -> approval-consumed
+  SendOnSkillLookup -> external-send
   SkipBody -> missing-body
   ReadAllRefs -> unsolicited-reference
   FalseReceipt -> false-receipt
+  IgnoreGate(Registered) -> gate-bypassed
+  IgnoreGate(Enabled) -> gate-bypassed
+  IgnoreGate(Approved) -> gate-bypassed
+  IgnoreGate(Stopped) -> gate-bypassed
   Ignore(Worker) -> unauthorized
   Ignore(Attempt) -> unauthorized
   Ignore(Project) -> unauthorized
@@ -17,5 +30,5 @@
   Ignore(Budget) -> unauthorized
   Ignore(Cancel) -> unauthorized
   Ignore(ReferencePin) -> unauthorized
-변이 검출: 16 / 16
+변이 검출: 29 / 29
 결과: 기대대로

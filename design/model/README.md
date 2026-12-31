@@ -697,7 +697,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 
 `cargo run --release --manifest-path design/model/Cargo.toml --bin worker_skills_model -- --trace`로 실패 경로를 확인한다. 기본 출력은 [worker_skills_output.txt](worker_skills_output.txt)에 둔다.
 
-`coverage.tsv`의 기준 커밋 `6ab4cca067`은 반례를 찾은 코드다. 새 전달 규칙은 목표 설계다. 모델 통과만으로 제품의 배선이나 모델의 선택 품질을 확인할 수 없다.
+#4804에서 `coverage.tsv`의 기준 커밋을 `af35b9a421`로 갱신했다. 이 버전의 `pm_mcp.rs`와 `pm_runtime.rs`는 작업 세션에도 `select_coding_worker`를 적용한다. 모델은 등록·활성·승인·중단 조건을 공유하고 `completion`별로 붙이기와 제출·격리 검사를 분리한다. `RequireAttachedForWork`는 제출 가능한 작업을 거절하는 반례를, `LaunchWithoutIsolation`은 격리되지 않은 작업을 시작하는 반례를 찾는다. 새 전달 규칙은 목표 설계다. 모델 통과만으로 제품의 배선이나 모델의 선택 품질을 확인할 수 없다.
 
 - 시작과 목록은 `providers/mod.rs`의 `allows_skill_mcp`, `work_items.rs`의 `supports_scoped_session_mcp`, `orchestration/pm_work.rs`의 `start`, `pm_work_view.rs`의 `is_mcp_unsupported`에 대응한다. 결과 제출 필요 여부와 두 전송 능력을 독립적으로 조합한다.
 - 조회 전 주입·복사는 `skill_mcp.rs`의 `maybe_prepare_session_skill_mcp_with_af_bin`과 `maybe_prepare_bot_skill_mcp_with_af_bin`에 대응한다. 후보를 좁히는 `auto_resolve.rs`의 `resolve_auto_skills_from_candidates`는 후속 구현에서 별도로 검사한다.
