@@ -89,7 +89,7 @@ VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "
                 "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
                 "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
                 "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
-                "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
                 "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
                 "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "T3_", "T3CODE_", "OTEL_", "VSCODE_", "ITERM_", "XPC_")
@@ -1454,6 +1454,10 @@ def cacheable(task, args):
         names = [arg for arg in args if not arg.startswith("-")]
         return bool(names) and len(names) == len(args) and all(
             name.rsplit(":", 1)[-1].startswith("test") for name in names)
+    if task == "server":
+        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR")
+        if migrations and migrations != str(ROOT / "server-rs/crates/af-desk-db/migrations"):
+            return False
     if task in ("server", "gpui"):
         return "--no-run" not in args
     return True
