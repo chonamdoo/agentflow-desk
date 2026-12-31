@@ -1529,6 +1529,8 @@ fn has_dismissed_open_pairing(
     })
 }
 
+const AUTO_REFRESH_ERROR_THRESHOLD: u32 = 2;
+
 fn has_open_pairing_without_detail(tailscale: Option<&TailscaleStatus>) -> bool {
     tailscale.is_some_and(|status| {
         status.state == TailscaleServeState::PairingOpen && status.active_pairing.is_none()
@@ -1568,6 +1570,8 @@ pub struct MobilePairingView {
     modal_open: bool,
     network_refresh_in_flight: bool,
     network_refresh_is_auto: bool,
+    auto_refresh_failure_count: u32,
+    auto_refresh_error: Option<String>,
     pub now_override_secs: Option<i64>,
     pub loading: bool,
     pub pair_busy: bool,
@@ -1636,6 +1640,8 @@ impl MobilePairingView {
             modal_open: false,
             network_refresh_in_flight: false,
             network_refresh_is_auto: false,
+            auto_refresh_failure_count: 0,
+            auto_refresh_error: None,
             now_override_secs: None,
             loading: false,
             pair_busy: false,
@@ -1708,7 +1714,7 @@ impl MobilePairingView {
     }
 
     fn finish_network_refresh(&mut self) -> bool {
-        let preserve_ui = self.network_refresh_is_auto;
+        let preserve_ui = !self.network_refresh_in_flight || self.network_refresh_is_auto;
         self.clear_network_refresh_in_flight();
         preserve_ui
     }
@@ -1718,6 +1724,7 @@ impl MobilePairingView {
             || self.loading
             || self.devices_busy
             || self.tailscale_busy
+            || self.pair_busy
         {
             return;
         }
@@ -1801,6 +1808,7 @@ impl MobilePairingView {
         let req_gen = self.next_tailscale_request_gen();
         self.requested_issuance = enable.then_some(IssuanceSource::Tailscale);
         self.tailscale_busy = true;
+        self.loading = false;
         self.clear_network_refresh_in_flight();
         self.error_message = None;
         self.tailscale_error = None;
@@ -1812,6 +1820,7 @@ impl MobilePairingView {
         let req_gen = self.next_tailscale_request_gen();
         self.requested_issuance = Some(IssuanceSource::Tailscale);
         self.tailscale_busy = true;
+        self.loading = false;
         self.clear_network_refresh_in_flight();
         self.error_message = None;
         self.tailscale_error = None;
@@ -1909,7 +1918,7 @@ impl MobilePairingView {
                 "{name} 표시를 화면에서 닫았습니다. 서버 취소는 지원되지 않으며 로컬 표시만 닫히고 기기 승인은 아닙니다. {tail}"
             ));
             self.error_message = None;
-            self.begin_network_refresh(false);
+            self.begin_network_refresh(true);
             (self.callbacks.on_refresh)();
             self.sync_expiry_ticker(cx);
             cx.notify();
@@ -1936,6 +1945,8 @@ impl MobilePairingView {
         self.pair_busy = false;
         self.loading = false;
         self.clear_network_refresh_in_flight();
+        self.auto_refresh_failure_count = 0;
+        self.auto_refresh_error = None;
         self.next_tailscale_request_gen();
         self.next_mobile_pair_request_gen();
         cx.notify();
@@ -1995,12 +2006,15 @@ impl MobilePairingView {
         );
         self.network = network;
         self.tailscale = tailscale;
-        self.tailscale_error = tailscale_error.map(|e| format_tailscale_raw_error_ko(&e));
-        self.vpn_probe = vpn_probe;
         let preserve_ui = self.finish_network_refresh();
+        if !preserve_ui || tailscale_error.is_some() {
+            self.tailscale_error = tailscale_error.map(|e| format_tailscale_raw_error_ko(&e));
+        }
+        self.vpn_probe = vpn_probe;
+        self.auto_refresh_failure_count = 0;
+        self.auto_refresh_error = None;
         if !preserve_ui {
             self.loading = false;
-            self.devices_busy = false;
             self.error_message = None;
         }
         self.sync_expiry_ticker(cx);
@@ -2020,9 +2034,14 @@ impl MobilePairingView {
             self.network_status_gen = request_gen;
         }
         let preserve_ui = self.finish_network_refresh();
-        if !preserve_ui {
+        if preserve_ui {
+            self.auto_refresh_failure_count = self.auto_refresh_failure_count.saturating_add(1);
+            self.auto_refresh_error = Some(err);
+        } else {
             self.loading = false;
             self.error_message = Some(err);
+            self.auto_refresh_failure_count = 0;
+            self.auto_refresh_error = None;
         }
         cx.notify();
     }
@@ -2098,6 +2117,7 @@ impl MobilePairingView {
             Ok(status) => {
                 self.tailscale_busy = keep_busy && status.enabled;
                 if !self.tailscale_busy {
+                    self.loading = false;
                     self.clear_network_refresh_in_flight();
                 }
                 if !status.enabled {
@@ -2129,6 +2149,7 @@ impl MobilePairingView {
             }
             Err(err) => {
                 self.tailscale_busy = false;
+                self.loading = false;
                 self.clear_network_refresh_in_flight();
                 self.clear_active_issuance();
                 self.error_message = None;
@@ -2156,6 +2177,7 @@ impl MobilePairingView {
         }
         match res {
             Ok(pair) if pair.enabled == Some(false) => {
+                self.loading = false;
                 self.clear_network_refresh_in_flight();
                 self.clear_active_issuance();
                 self.error_message = None;
@@ -2171,10 +2193,12 @@ impl MobilePairingView {
                     self.tailscale_error = None;
                     self.status_banner = Some(ISSUANCE_READY_BANNER.to_string());
                     self.set_active_issuance(issuance, cx);
-                    self.begin_network_refresh(false);
+                    self.loading = false;
+                    self.begin_network_refresh(true);
                     (self.callbacks.on_refresh)();
                 }
                 Err(err) => {
+                    self.loading = false;
                     self.clear_network_refresh_in_flight();
                     self.clear_active_issuance();
                     self.error_message = None;
@@ -2182,6 +2206,7 @@ impl MobilePairingView {
                 }
             },
             Err(err) => {
+                self.loading = false;
                 self.clear_network_refresh_in_flight();
                 self.clear_active_issuance();
                 self.error_message = None;
@@ -2199,6 +2224,7 @@ impl MobilePairingView {
         cx: &mut Context<Self>,
     ) {
         self.devices_busy = false;
+        self.loading = false;
         self.clear_network_refresh_in_flight();
         match res {
             Ok(update) => {
@@ -2210,6 +2236,8 @@ impl MobilePairingView {
                 self.tailscale = update.tailscale;
                 self.tailscale_error = update.tailscale_error;
                 self.vpn_probe = update.vpn_probe;
+                self.auto_refresh_failure_count = 0;
+                self.auto_refresh_error = None;
                 self.error_message = None;
                 self.status_banner = Some(update.message);
                 self.sync_expiry_ticker(cx);
@@ -3700,6 +3728,8 @@ impl MobilePairingView {
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.devices_busy = true;
+                                    this.loading = false;
+                                    this.clear_network_refresh_in_flight();
                                     cx.notify();
                                     on_revoke(dev_id.clone());
                                 }))
@@ -3985,6 +4015,8 @@ impl MobilePairingView {
                                 .when(!self.devices_busy, |d| {
                                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                         this.devices_busy = true;
+                                        this.loading = false;
+                                        this.clear_network_refresh_in_flight();
                                         cx.notify();
                                         on_revoke_all();
                                     }))
@@ -4158,7 +4190,22 @@ impl Render for MobilePairingView {
             );
         }
 
-        if let Some(banner) = self.status_banner.as_deref() {
+        let auto_notice = (self.auto_refresh_failure_count >= AUTO_REFRESH_ERROR_THRESHOLD)
+            .then_some(self.auto_refresh_error.as_deref())
+            .flatten()
+            .map(|err| {
+                format!(
+                    "자동 확인 실패 ({}회 연속): {err}",
+                    self.auto_refresh_failure_count
+                )
+            });
+        let status_banner_text = match (self.status_banner.as_deref(), auto_notice.as_deref()) {
+            (Some(banner), Some(notice)) => Some(format!("{banner} · {notice}")),
+            (Some(banner), None) => Some(banner.to_string()),
+            (None, Some(notice)) => Some(notice.to_string()),
+            (None, None) => None,
+        };
+        if let Some(banner) = status_banner_text {
             body_col = body_col.child(
                 div()
                     .w_full()
@@ -4171,7 +4218,7 @@ impl Render for MobilePairingView {
                     .border_color(palette.active_border())
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg))
-                    .child(banner.to_string()),
+                    .child(banner),
             );
         }
 

@@ -11799,7 +11799,7 @@ impl DeskApp {
             || page == SettingsPage::Devices
         {
             self.mobile_pairing_view.update(cx, |view, _| {
-                view.begin_network_refresh(false);
+                view.begin_network_refresh(true);
             });
             self.backend.refresh_network_status();
         }
@@ -15553,6 +15553,8 @@ impl DeskApp {
                 self.thread_pane
                     .update(cx, |pane, cx| pane.reset_login_again(cx));
             }
+            BackendMsg::NetworkStatusLoaded { request_gen, .. }
+                if !self.backend.accepts_network_status(request_gen) => {}
             BackendMsg::NetworkStatusLoaded {
                 request_gen,
                 result,
