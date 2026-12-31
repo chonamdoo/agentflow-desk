@@ -308,6 +308,7 @@ impl ProviderAdapter for CodexAdapter {
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
+    const REQUIRES_PM_DELEGATION_ISOLATION_RESEED: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
@@ -639,6 +640,38 @@ impl ProviderAdapter for CodexAdapter {
             crate::account_selection::persist_probe_entry(data_dir, acct_id, snap);
         }
         (rec.code, rec.message)
+    }
+
+    fn apply_pm_delegation_isolation(&self, mut transport: TurnTransport) -> TurnTransport {
+        if let TurnTransport::OneShotCli { spawn, .. } = &mut transport {
+            let has_agents_off = spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "agents.enabled=false"]);
+            let has_v2_off = spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["--disable", "multi_agent_v2"]);
+            let mut extra = Vec::new();
+            if !has_agents_off {
+                extra.push("-c".to_string());
+                extra.push("agents.enabled=false".to_string());
+            }
+            if !has_v2_off {
+                extra.push("--disable".to_string());
+                extra.push("multi_agent_v2".to_string());
+            }
+            if !extra.is_empty() {
+                let insert_at = CODEX_SESSION_ISOLATION_ARGS
+                    .last()
+                    .and_then(|last| spawn.args.iter().position(|a| a == last))
+                    .map(|idx| idx + 1)
+                    .or_else(|| spawn.args.iter().position(|a| a == "-" || a == "--"))
+                    .unwrap_or(spawn.args.len());
+                spawn.args.splice(insert_at..insert_at, extra);
+            }
+        }
+        transport
     }
 
     fn format_headless_worker_args(

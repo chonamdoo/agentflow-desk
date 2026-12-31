@@ -1100,14 +1100,16 @@ struct ReseedOfferedGuard {
     db: Arc<DeskDb>,
     session_id: String,
     active: bool,
+    pm_reseed_active: bool,
 }
 
 impl ReseedOfferedGuard {
-    fn new(db: Arc<DeskDb>, session_id: String, active: bool) -> Self {
+    fn new(db: Arc<DeskDb>, session_id: String, active: bool, pm_reseed_active: bool) -> Self {
         Self {
             db,
             session_id,
             active,
+            pm_reseed_active,
         }
     }
 
@@ -1117,14 +1119,24 @@ impl ReseedOfferedGuard {
 
     fn disarm(&mut self) {
         self.active = false;
+        self.pm_reseed_active = false;
     }
 
     async fn revert_now(&mut self) {
-        if self.active {
+        if self.active || self.pm_reseed_active {
+            let revert_account = self.active;
+            let revert_pm = self.pm_reseed_active;
             self.active = false;
+            self.pm_reseed_active = false;
             let sid = self.session_id.clone();
             let _ = run_db(&self.db, move |d| {
-                d.revert_session_account_reseed_to_pending(&sid)
+                if revert_account {
+                    let _ = d.revert_session_account_reseed_to_pending(&sid)?;
+                }
+                if revert_pm {
+                    let _ = d.revert_pm_delegation_reseed_to_pending(&sid)?;
+                }
+                Ok(())
             })
             .await;
         }
@@ -1137,6 +1149,11 @@ impl Drop for ReseedOfferedGuard {
             let _ = self
                 .db
                 .revert_session_account_reseed_to_pending(&self.session_id);
+        }
+        if self.pm_reseed_active {
+            let _ = self
+                .db
+                .revert_pm_delegation_reseed_to_pending(&self.session_id);
         }
     }
 }
@@ -1726,6 +1743,7 @@ pub enum SessionReseedReason {
     OneShotQuoteIsolation,
     IdleCacheExpired,
     ProjectSkillRevoked,
+    PmDelegationIsolation,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -1741,6 +1759,12 @@ fn is_pm_or_orchestrator_role(role: &str) -> bool {
         role.trim().to_ascii_lowercase().as_str(),
         "pm" | "orchestrator"
     )
+}
+
+fn requires_pm_delegation_isolation_reseed(role: &str, provider: &str) -> bool {
+    is_pm_or_orchestrator_role(role)
+        && SupportedProvider::from_id(provider)
+            .is_ok_and(SupportedProvider::requires_pm_delegation_isolation_reseed)
 }
 
 /// Evaluates whether a session turn should keep its provider `resume_token` or reseed with a clean structured handoff.
@@ -7023,9 +7047,20 @@ fn assess_session_reseed(
             reseed_reason: Some(SessionReseedReason::ProjectSkillRevoked),
             use_structured_handoff: false,
         };
+    } else if requires_pm_delegation_isolation_reseed(role, provider)
+        && let Some(ref token) = decision.effective_resume_token
+        && !d.has_pm_delegation_isolated_resume(sid, token)?
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::PmDelegationIsolation),
+            use_structured_handoff: true,
+        };
     } else if decision.effective_resume_token.is_none()
         && (crate::work_items::has_session_compaction_pending(d, sid)
-            || d.has_session_manual_compact_handoff_pending(sid)?)
+            || d.has_session_manual_compact_handoff_pending(sid)?
+            || (requires_pm_delegation_isolation_reseed(role, provider)
+                && d.has_pm_delegation_reseed_pending(sid)?))
     {
         decision.use_structured_handoff = true;
     }
@@ -8335,6 +8370,32 @@ async fn complete_turn_and_notify(
     realtime: &Arc<Batch4State>,
     turn: &SessionTurn<'_>,
     text: String,
+    resume_and_checks: (
+        Option<String>,
+        af_desk_db::write_sessions::CompactFocusDelivery,
+        Option<af_desk_db::human_checks::HumanCheckTurnFinalize>,
+    ),
+    file_evidence: Option<Value>,
+    genui: crate::session_genui::SessionGenuiBlocks,
+) -> (bool, bool) {
+    complete_turn_and_notify_with_pm_isolation(
+        db,
+        realtime,
+        turn,
+        text,
+        resume_and_checks,
+        file_evidence,
+        genui,
+        None,
+    )
+    .await
+}
+
+async fn complete_turn_and_notify_with_pm_isolation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    turn: &SessionTurn<'_>,
+    text: String,
     (resume_token, compact_focus_delivery, human_check_finalize): (
         Option<String>,
         af_desk_db::write_sessions::CompactFocusDelivery,
@@ -8342,6 +8403,7 @@ async fn complete_turn_and_notify(
     ),
     file_evidence: Option<Value>,
     genui: crate::session_genui::SessionGenuiBlocks,
+    pm_delegation_isolated: Option<bool>,
 ) -> (bool, bool) {
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let cards = if metrics_enabled {
@@ -8356,7 +8418,7 @@ async fn complete_turn_and_notify(
     let expected_provider = turn.session.provider.clone();
     let expected_account_id = turn.session.account_id.clone();
     let val = match run_db(db, move |d| {
-        d.complete_session_turn_with_human_check(
+        d.complete_session_turn_with_human_check_and_pm_isolation(
             af_desk_db::write_sessions::CompleteSessionTurnParams {
                 session_id: &sid,
                 thread_id: &tid,
@@ -8370,6 +8432,7 @@ async fn complete_turn_and_notify(
             },
             compact_focus_delivery,
             human_check_finalize,
+            pm_delegation_isolated,
         )
     })
     .await
@@ -12581,6 +12644,10 @@ pub fn spawn_session_turn_with_provenance(
             };
             prev_last_context_tokens = None;
         }
+        let pm_reseed_reason =
+            resume_decision.reseed_reason == Some(SessionReseedReason::PmDelegationIsolation);
+        let pm_delegation_check = is_pm_or_orchestrator_role(&session.role)
+            && provider.requires_pm_delegation_isolation_reseed();
         let mut reseed_guard = {
             let offered =
                 if resume_decision.reseed_reason == Some(SessionReseedReason::AccountChanged) {
@@ -12593,13 +12660,28 @@ pub fn spawn_session_turn_with_provenance(
                 } else {
                     false
                 };
-            ReseedOfferedGuard::new(Arc::clone(&db), session.id.clone(), offered)
+            let pm_offered = if !pm_reseed_reason
+                && resume_decision.reseed_reason.is_none()
+                && pm_delegation_check
+            {
+                let sid_off = session.id.clone();
+                run_db(&db, move |d| d.mark_pm_delegation_reseed_offered(&sid_off))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                pm_reseed_reason
+            };
+            ReseedOfferedGuard::new(Arc::clone(&db), session.id.clone(), offered, pm_offered)
         };
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
             let pending_compaction_rec = pending_compaction;
             match run_db(&db, move |d| {
-                let cleared = d.clear_session_resume_token(&sid_clear)?;
+                let cleared = if pm_reseed_reason {
+                    d.clear_session_resume_token_for_pm_reseed(&sid_clear)?
+                } else {
+                    d.clear_session_resume_token(&sid_clear)?
+                };
                 if cleared && let Some(rec) = pending_compaction_rec {
                     let _ = d.record_session_compaction_event(
                         &sid_clear,
@@ -13463,11 +13545,17 @@ pub fn spawn_session_turn_with_provenance(
         })
         .await;
         stage_timing.mark_spawn_started();
+        let pm_or_home_role = is_pm_or_orchestrator_role(&session.role);
         let apply_runtime_launch = |transport: crate::providers::TurnTransport| {
             let traced = transport.with_trace(&trace);
+            let isolated = if pm_or_home_role {
+                provider.apply_pm_delegation_isolation(traced)
+            } else {
+                traced
+            };
             match runtime_launch_override.as_ref() {
-                Some(rt) => traced.with_runtime_launch(rt),
-                None => traced,
+                Some(rt) => isolated.with_runtime_launch(rt),
+                None => isolated,
             }
         };
         let launch_session_turn = |launch_prompt: &str| {
@@ -13873,9 +13961,16 @@ pub fn spawn_session_turn_with_provenance(
                                 },
                             )
                             .ok()
-                            .map(|transport| match runtime_launch_override.as_ref() {
-                                Some(rt) => transport.with_runtime_launch(rt),
-                                None => transport,
+                            .map(|transport| {
+                                let isolated = if pm_or_home_role {
+                                    provider.apply_pm_delegation_isolation(transport)
+                                } else {
+                                    transport
+                                };
+                                match runtime_launch_override.as_ref() {
+                                    Some(rt) => isolated.with_runtime_launch(rt),
+                                    None => isolated,
+                                }
                             })
                     },
                 );
@@ -15947,17 +16042,19 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
+                        let pm_delegation_isolated = pm_delegation_check.then_some(true);
                         let _ = run_db(&db, move |d| {
                             if !exposure_ok {
                                 let _ = d.clear_session_resume_token(&sid_tok)?;
                                 return Ok(());
                             }
-                            d.set_session_resume_token_if_identity_matches_with_focus_delivery(
+                            d.set_session_resume_token_if_identity_matches_with_focus_and_pm_isolation(
                                 &sid_tok,
                                 &tok_owned,
                                 &exp_provider,
                                 exp_account.as_deref(),
                                 focus_delivery,
+                                pm_delegation_isolated,
                             )?;
                             if d.get_session(&sid_tok)?.resume_token.as_deref()
                                 == Some(tok_owned.as_str())
@@ -16107,16 +16204,19 @@ pub fn spawn_session_turn_with_provenance(
                         let human_check_finalize = human_check_turn
                             .as_ref()
                             .and_then(|ask_turn| ask_turn.build_finalize(&final_text));
-                        let (committed, identity_matches) = complete_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            final_text,
-                            (persisted_resume_token, focus_delivery, human_check_finalize),
-                            files,
-                            final_genui_blocks,
-                        )
-                        .await;
+                        let pm_delegation_isolated = pm_delegation_check.then_some(true);
+                        let (committed, identity_matches) =
+                            complete_turn_and_notify_with_pm_isolation(
+                                &db,
+                                &realtime,
+                                &turn,
+                                final_text,
+                                (persisted_resume_token, focus_delivery, human_check_finalize),
+                                files,
+                                final_genui_blocks,
+                                pm_delegation_isolated,
+                            )
+                            .await;
                         if let Some(pending) = pending_turn_results.take() {
                             pending.commit().await;
                         }
