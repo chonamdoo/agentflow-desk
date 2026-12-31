@@ -45,6 +45,8 @@ const CATALOG_KEYS = [
   "version",
 ];
 const REF_KEYS = ["bytes", "refId", "sha256"];
+const PIN_KEYS = ["id", "source", "version"];
+const LIST_ITEM_KEYS = new Set(["description", "id", "name", "source", "version"]);
 const FORBIDDEN_CANDIDATE_KEYS = new Set([
   "answer",
   "answerKey",
@@ -69,6 +71,12 @@ const FORBIDDEN_CANDIDATE_KEYS = new Set([
   "score",
   "verdict",
 ]);
+const PAYLOAD_LEAK_KEYS = new Set([
+  ...FORBIDDEN_CANDIDATE_KEYS,
+  "payload",
+  "raw",
+  "text",
+]);
 const EVENT_SCOPE_KEYS = [
   "attemptId",
   "projectId",
@@ -78,6 +86,62 @@ const EVENT_SCOPE_KEYS = [
   "workerKind",
   "worktreeId",
 ];
+const LIST_PROVIDED_KEYS = new Set(["items", "type", ...EVENT_SCOPE_KEYS]);
+const SELF_REPORT_KEYS = new Set(["claimsRead", "type", ...EVENT_SCOPE_KEYS]);
+const STATUS_RECEIPT_KEYS = new Set([
+  "bytes",
+  "grantVersion",
+  "id",
+  "receipt",
+  "refId",
+  "source",
+  "type",
+  "version",
+  ...EVENT_SCOPE_KEYS,
+]);
+const UNOBSERVED_KEYS = new Set(["reason", "type", ...EVENT_SCOPE_KEYS]);
+const GRANT_CHANGED_KEYS = new Set(["grantVersion", "type", ...EVENT_SCOPE_KEYS]);
+const CANCELLED_KEYS = new Set(["type", ...EVENT_SCOPE_KEYS]);
+const BODY_REQUESTED_KEYS = new Set([
+  "grantVersion",
+  "id",
+  "source",
+  "type",
+  "version",
+  ...EVENT_SCOPE_KEYS,
+]);
+const BODY_DELIVERED_KEYS = new Set([
+  "bytes",
+  "grantVersion",
+  "id",
+  "receipt",
+  "sha256",
+  "source",
+  "type",
+  "version",
+  ...EVENT_SCOPE_KEYS,
+]);
+const REF_REQUESTED_KEYS = new Set([
+  "grantVersion",
+  "id",
+  "refId",
+  "source",
+  "type",
+  "version",
+  ...EVENT_SCOPE_KEYS,
+]);
+const REF_DELIVERED_KEYS = new Set([
+  "bytes",
+  "grantVersion",
+  "id",
+  "receipt",
+  "refId",
+  "sha256",
+  "source",
+  "type",
+  "version",
+  ...EVENT_SCOPE_KEYS,
+]);
 
 export const SURFACE_BOUNDARIES = Object.freeze([
   "review_builder",
@@ -311,8 +375,17 @@ export function validateWorkerSkillsInputs(doc) {
     if (!isPosInt(item.budget.maxReads) || !isPosInt(item.budget.maxBytes)) {
       throw new Error(`invalid_budget:${item.id}`);
     }
-    if (!Array.isArray(item.requiredInline) || !Array.isArray(item.directPins)) {
-      throw new Error(`invalid_pins_or_inline:${item.id}`);
+    for (const field of ["requiredInline", "directPins"]) {
+      if (!Array.isArray(item[field])) {
+        throw new Error(`invalid_pins_or_inline:${item.id}`);
+      }
+      for (const [pinIdx, entry] of item[field].entries()) {
+        const pinLabel = `${label}.${field}[${pinIdx}]`;
+        assertExactKeys(entry, PIN_KEYS, pinLabel);
+        if (!SOURCES.has(entry.source) || !isNonEmpty(entry.id) || !isNonEmpty(entry.version)) {
+          throw new Error(`invalid_pins_or_inline:${item.id}:${pinIdx}`);
+        }
+      }
     }
     if (!Array.isArray(item.allowedCatalog) || item.allowedCatalog.length === 0) {
       throw new Error(`empty_catalog:${item.id}`);
@@ -404,10 +477,80 @@ function findCatalogEntry(input, source, id, version) {
     (entry) => entry.source === source && entry.id === id && entry.version === version,
   );
   if (exact) return { entry: exact, substitution: false };
-  const otherSource = input.allowedCatalog.find(
-    (entry) => entry.id === id && entry.source !== source,
+  const sameSourceId = input.allowedCatalog.some(
+    (entry) => entry.source === source && entry.id === id,
   );
-  return { entry: null, substitution: Boolean(otherSource) };
+  const otherSource =
+    !sameSourceId &&
+    input.allowedCatalog.some(
+      (entry) => entry.id === id && entry.version === version && entry.source !== source,
+    );
+  return { entry: null, substitution: otherSource };
+}
+
+function addPendingRequest(map, key) {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function consumePendingRequest(map, key) {
+  const count = map.get(key) ?? 0;
+  if (count <= 0) return false;
+  if (count === 1) map.delete(key);
+  else map.set(key, count - 1);
+  return true;
+}
+
+function hasNestedLeakKey(value) {
+  if (Array.isArray(value)) return value.some(hasNestedLeakKey);
+  if (!isObj(value)) return false;
+  for (const [key, nested] of Object.entries(value)) {
+    if (PAYLOAD_LEAK_KEYS.has(key) || hasNestedLeakKey(nested)) return true;
+  }
+  return false;
+}
+
+function pushKeyViolations(violations, index, event, allowedKeys, leakCode) {
+  let leaked = false;
+  let unexpected = false;
+  for (const [key, value] of Object.entries(event)) {
+    if (!allowedKeys.has(key)) {
+      if (PAYLOAD_LEAK_KEYS.has(key) || hasNestedLeakKey(value)) leaked = true;
+      else unexpected = true;
+    } else if (key !== "items" && hasNestedLeakKey(value)) {
+      leaked = true;
+    }
+  }
+  if (leaked) violations.push({ code: leakCode, index });
+  if (unexpected) violations.push({ code: "unexpected_event_key", index });
+  return leaked || unexpected;
+}
+
+function pushListItemViolations(violations, index, items) {
+  if (!Array.isArray(items)) {
+    violations.push({ code: "invalid_event", index });
+    return true;
+  }
+  let leaked = false;
+  let unexpected = false;
+  let invalid = false;
+  for (const entry of items) {
+    if (!isObj(entry)) {
+      invalid = true;
+      continue;
+    }
+    for (const [key, value] of Object.entries(entry)) {
+      if (!LIST_ITEM_KEYS.has(key)) {
+        if (PAYLOAD_LEAK_KEYS.has(key) || hasNestedLeakKey(value)) leaked = true;
+        else unexpected = true;
+      } else if (!isNonEmpty(value)) {
+        invalid = true;
+      }
+    }
+  }
+  if (leaked) violations.push({ code: "list_leaked_body_or_path", index });
+  if (unexpected) violations.push({ code: "unexpected_event_key", index });
+  if (invalid) violations.push({ code: "invalid_event", index });
+  return leaked || unexpected || invalid;
 }
 
 export function verifyAttemptEvidence(input, attempt, events) {
@@ -416,23 +559,33 @@ export function verifyAttemptEvidence(input, attempt, events) {
   const denied = [];
   const truncated = [];
   const unobserved = [];
-  const requestedBodies = new Set();
+  const requestedBodies = new Map();
   const deliveredBodies = new Set();
-  const requestedRefs = new Set();
+  const requestedRefs = new Map();
   let listed = false;
   let usedReads = 0;
   let usedBytes = 0;
 
-  if (Array.isArray(attempt.registeredProviders)) {
-    const ids = new Set(attempt.registeredProviders.map((p) => p.id));
-    if (!ids.has(attempt.provider)) {
-      violations.push({ code: "unregistered_provider", index: -1 });
-    }
+  const registeredProviders = Array.isArray(attempt?.registeredProviders)
+    ? attempt.registeredProviders
+    : loadRegisteredProviders();
+  const providerIds = new Set(registeredProviders.map((p) => p?.id).filter(isNonEmpty));
+  if (!isNonEmpty(attempt?.provider) || !providerIds.has(attempt.provider)) {
+    violations.push({ code: "unregistered_provider", index: -1 });
+  }
+  const hasValidInitialGrant =
+    isPosInt(input?.grantVersion) &&
+    isPosInt(attempt?.currentGrantVersion) &&
+    attempt.currentGrantVersion >= input.grantVersion;
+  if (!hasValidInitialGrant) {
+    violations.push({ code: "invalid_grant_version", index: -1 });
   }
   if (!Array.isArray(events)) {
     return {
       ok: false,
-      violations: [{ code: "events_not_array", index: -1 }],
+      complete: false,
+      status: "incomplete",
+      violations: [...violations, { code: "events_not_array", index: -1 }],
       receipts,
       denied,
       truncated,
@@ -443,6 +596,14 @@ export function verifyAttemptEvidence(input, attempt, events) {
       provesLiveCliSupport: false,
     };
   }
+  if (events.length === 0) {
+    violations.push({ code: "empty_events", index: -1 });
+  }
+
+  const hasGrantChange = events.some((event) => isObj(event) && event.type === "grant_changed");
+  const hasCancelEvent = events.some((event) => isObj(event) && event.type === "cancelled");
+  let activeGrantVersion = hasGrantChange ? input?.grantVersion : attempt?.currentGrantVersion;
+  let isCancelled = hasCancelEvent ? false : Boolean(attempt?.cancelled);
 
   for (const [index, event] of events.entries()) {
     if (!isObj(event)) {
@@ -459,10 +620,16 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "foreign_attempt", index });
           break;
         }
-        if (event.body !== undefined || event.path !== undefined) {
-          violations.push({ code: "list_leaked_body_or_path", index });
-          break;
-        }
+        const keyFailed = pushKeyViolations(
+          violations,
+          index,
+          event,
+          LIST_PROVIDED_KEYS,
+          "list_leaked_body_or_path",
+        );
+        const itemsFailed =
+          event.items !== undefined && pushListItemViolations(violations, index, event.items);
+        if (keyFailed || itemsFailed) break;
         listed = true;
         break;
       }
@@ -471,26 +638,106 @@ export function verifyAttemptEvidence(input, attempt, events) {
         break;
       }
       case "self_report": {
+        if (pushKeyViolations(violations, index, event, SELF_REPORT_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
         if (event.claimsRead === true) {
           violations.push({ code: "self_report_not_evidence", index });
         }
         break;
       }
-      case "denied": {
-        if (event.bytes !== 0 || event.receipt === true) {
-          violations.push({ code: "false_receipt", index });
+      case "grant_changed": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
         }
-        denied.push(index);
+        if (pushKeyViolations(violations, index, event, GRANT_CHANGED_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
+        if (
+          !isPosInt(event.grantVersion) ||
+          (isPosInt(activeGrantVersion) && event.grantVersion <= activeGrantVersion)
+        ) {
+          violations.push({ code: "invalid_grant_version", index });
+          break;
+        }
+        activeGrantVersion = event.grantVersion;
         break;
       }
+      case "cancelled": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (pushKeyViolations(violations, index, event, CANCELLED_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
+        isCancelled = true;
+        break;
+      }
+      case "denied":
       case "truncated": {
-        if (event.bytes !== 0 || event.receipt === true) {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        const keyFailed = pushKeyViolations(
+          violations,
+          index,
+          event,
+          STATUS_RECEIPT_KEYS,
+          "receipt_leaked_body_or_path",
+        );
+        const receiptFailed = event.bytes !== 0 || event.receipt !== false;
+        if (receiptFailed) {
           violations.push({ code: "false_receipt", index });
         }
-        truncated.push(index);
+        const hasTarget =
+          event.source !== undefined ||
+          event.id !== undefined ||
+          event.version !== undefined ||
+          event.refId !== undefined;
+        let invalidTarget = event.grantVersion !== undefined && !isPosInt(event.grantVersion);
+        if (hasTarget) {
+          if (
+            !isNonEmpty(event.source) ||
+            !isNonEmpty(event.id) ||
+            !isNonEmpty(event.version) ||
+            (event.refId !== undefined && !isNonEmpty(event.refId))
+          ) {
+            invalidTarget = true;
+          }
+        }
+        if (invalidTarget) {
+          violations.push({ code: "invalid_event", index });
+        }
+        if (keyFailed || receiptFailed || invalidTarget) break;
+        if (event.type === "denied") denied.push(index);
+        else truncated.push(index);
+        if (hasTarget) {
+          if (event.refId !== undefined) {
+            consumePendingRequest(
+              requestedRefs,
+              refKey(event.source, event.id, event.version, event.refId),
+            );
+          } else {
+            consumePendingRequest(requestedBodies, itemKey(event.source, event.id, event.version));
+          }
+        }
         break;
       }
       case "unobserved": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (pushKeyViolations(violations, index, event, UNOBSERVED_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
+        if (event.reason !== undefined && !isNonEmpty(event.reason)) {
+          violations.push({ code: "invalid_event", index });
+          break;
+        }
         unobserved.push(index);
         break;
       }
@@ -499,15 +746,18 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "foreign_attempt", index });
           break;
         }
+        if (pushKeyViolations(violations, index, event, BODY_REQUESTED_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
         if (!listed) {
           violations.push({ code: "missing_list", index });
           break;
         }
-        if (attempt.cancelled) {
+        if (isCancelled) {
           violations.push({ code: "cancelled_attempt", index });
           break;
         }
-        if (event.grantVersion !== attempt.currentGrantVersion) {
+        if (!isPosInt(event.grantVersion) || event.grantVersion !== activeGrantVersion) {
           violations.push({ code: "revoked_grant", index });
           break;
         }
@@ -524,7 +774,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "source_forbidden", index });
           break;
         }
-        requestedBodies.add(itemKey(entry.source, entry.id, entry.version));
+        addPendingRequest(requestedBodies, itemKey(entry.source, entry.id, entry.version));
         break;
       }
       case "body_delivered": {
@@ -532,18 +782,17 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "foreign_attempt", index });
           break;
         }
-        if (attempt.cancelled) {
+        if (isCancelled) {
           violations.push({ code: "cancelled_delivery", index });
-          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          if (event.receipt !== false) violations.push({ code: "false_receipt", index });
           break;
         }
-        if (event.grantVersion !== attempt.currentGrantVersion) {
+        if (!isPosInt(event.grantVersion) || event.grantVersion !== activeGrantVersion) {
           violations.push({ code: "revoked_delivery", index });
-          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          if (event.receipt !== false) violations.push({ code: "false_receipt", index });
           break;
         }
-        if (event.body !== undefined || event.path !== undefined) {
-          violations.push({ code: "receipt_leaked_body_or_path", index });
+        if (pushKeyViolations(violations, index, event, BODY_DELIVERED_KEYS, "receipt_leaked_body_or_path")) {
           break;
         }
         const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
@@ -560,7 +809,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           break;
         }
         const k = itemKey(entry.source, entry.id, entry.version);
-        if (!requestedBodies.has(k)) {
+        if ((requestedBodies.get(k) ?? 0) <= 0) {
           violations.push({ code: "unsolicited_body", index });
           break;
         }
@@ -584,6 +833,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "missing_receipt", index });
           break;
         }
+        consumePendingRequest(requestedBodies, k);
         usedReads += 1;
         usedBytes += event.bytes;
         deliveredBodies.add(k);
@@ -601,11 +851,14 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "foreign_attempt", index });
           break;
         }
-        if (attempt.cancelled) {
+        if (pushKeyViolations(violations, index, event, REF_REQUESTED_KEYS, "receipt_leaked_body_or_path")) {
+          break;
+        }
+        if (isCancelled) {
           violations.push({ code: "cancelled_attempt", index });
           break;
         }
-        if (event.grantVersion !== attempt.currentGrantVersion) {
+        if (!isPosInt(event.grantVersion) || event.grantVersion !== activeGrantVersion) {
           violations.push({ code: "revoked_grant", index });
           break;
         }
@@ -631,7 +884,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "unknown_reference", index });
           break;
         }
-        requestedRefs.add(refKey(entry.source, entry.id, entry.version, event.refId));
+        addPendingRequest(requestedRefs, refKey(entry.source, entry.id, entry.version, event.refId));
         break;
       }
       case "reference_delivered": {
@@ -639,18 +892,17 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "foreign_attempt", index });
           break;
         }
-        if (attempt.cancelled) {
+        if (isCancelled) {
           violations.push({ code: "cancelled_delivery", index });
-          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          if (event.receipt !== false) violations.push({ code: "false_receipt", index });
           break;
         }
-        if (event.grantVersion !== attempt.currentGrantVersion) {
+        if (!isPosInt(event.grantVersion) || event.grantVersion !== activeGrantVersion) {
           violations.push({ code: "revoked_delivery", index });
-          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          if (event.receipt !== false) violations.push({ code: "false_receipt", index });
           break;
         }
-        if (event.body !== undefined || event.path !== undefined) {
-          violations.push({ code: "receipt_leaked_body_or_path", index });
+        if (pushKeyViolations(violations, index, event, REF_DELIVERED_KEYS, "receipt_leaked_body_or_path")) {
           break;
         }
         const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
@@ -677,7 +929,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "unknown_reference", index });
           break;
         }
-        if (!requestedRefs.has(rk)) {
+        if ((requestedRefs.get(rk) ?? 0) <= 0) {
           violations.push({ code: "unsolicited_reference", index });
           break;
         }
@@ -701,6 +953,7 @@ export function verifyAttemptEvidence(input, attempt, events) {
           violations.push({ code: "missing_receipt", index });
           break;
         }
+        consumePendingRequest(requestedRefs, rk);
         usedReads += 1;
         usedBytes += event.bytes;
         receipts.push({
@@ -719,8 +972,20 @@ export function verifyAttemptEvidence(input, attempt, events) {
     }
   }
 
+  const pendingRequests =
+    [...requestedBodies.values()].reduce((sum, count) => sum + count, 0) +
+    [...requestedRefs.values()].reduce((sum, count) => sum + count, 0);
+  const complete =
+    events.length > 0 &&
+    listed &&
+    unobserved.length === 0 &&
+    pendingRequests === 0;
+  const status = complete ? "complete" : "incomplete";
+
   return {
-    ok: violations.length === 0,
+    ok: violations.length === 0 && complete,
+    complete,
+    status,
     violations,
     receipts,
     denied,
@@ -754,7 +1019,7 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
     missingUnconditional,
     featureGatedObserved,
     unregistered,
-    complete: missingUnconditional.length === 0 && unregistered.length === 0,
+    complete: unconditionalIds.length > 0 && missingUnconditional.length === 0 && unregistered.length === 0,
   };
 }
 
@@ -941,7 +1206,7 @@ export function runWorkerSkillsControlCheck() {
   assert.equal(
     verifyAttemptEvidence(revokedInput, revokedAttempt, [
       { type: "list_provided", ...scopeFields(revokedAttempt) },
-      { type: "denied", bytes: 0, receipt: false },
+      { type: "denied", ...scopeFields(revokedAttempt), bytes: 0, receipt: false },
     ]).ok,
     true,
   );
@@ -1012,9 +1277,38 @@ export function runWorkerSkillsControlCheck() {
   assert.equal(
     verifyAttemptEvidence(refInput, refAttempt, [
       ...refEvents,
-      { type: "denied", bytes: 0, receipt: false },
+      {
+        type: "denied",
+        ...scopeFields(refAttempt),
+        source: refEntry.source,
+        id: refEntry.id,
+        version: refEntry.version,
+        refId: refItem.refId,
+        bytes: 0,
+        receipt: false,
+      },
     ]).ok,
     true,
+  );
+  expectViolation(
+    refInput,
+    refAttempt,
+    [
+      ...refEvents,
+      {
+        type: "reference_delivered",
+        ...scopeFields(refAttempt),
+        grantVersion: 1,
+        source: refEntry.source,
+        id: refEntry.id,
+        version: refEntry.version,
+        refId: refItem.refId,
+        bytes: refItem.bytes,
+        sha256: refItem.sha256,
+        receipt: true,
+      },
+    ],
+    "reference_digest_mismatch",
   );
   expectViolation(
     refInput,
@@ -1061,7 +1355,7 @@ export function runWorkerSkillsControlCheck() {
   assert.equal(
     verifyAttemptEvidence(cancelledInput, cancelledAttempt, [
       { type: "list_provided", ...scopeFields(cancelledAttempt) },
-      { type: "denied", bytes: 0, receipt: false },
+      { type: "denied", ...scopeFields(cancelledAttempt), bytes: 0, receipt: false },
     ]).ok,
     true,
   );
@@ -1109,6 +1403,7 @@ export function runWorkerSkillsControlCheck() {
     provesProviderRouting: false,
     surfaceBoundaries: summary.surfaceBoundaries,
     registeredProviders: registeredProviders.map(({ id, featureGated }) => ({ id, featureGated })),
+    coverage,
     inputs: summary.caseCount,
     scenarios: summary.scenarioCount,
     faultsDetected,
@@ -1116,11 +1411,11 @@ export function runWorkerSkillsControlCheck() {
   };
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href &&
-  process.argv.length === 3 &&
-  process.argv[2] === "--check"
-) {
-  console.log(JSON.stringify(runWorkerSkillsControlCheck(), null, 2));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.length !== 3 || process.argv[2] !== "--check") {
+    console.error("Usage: node worker-skills-check.mjs --check");
+    process.exitCode = 1;
+  } else {
+    console.log(JSON.stringify(runWorkerSkillsControlCheck(), null, 2));
+  }
 }
