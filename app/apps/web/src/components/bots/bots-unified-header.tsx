@@ -45,6 +45,7 @@ export interface BotsUnifiedHeaderProps {
   readonly activeRoom?: BotRoomSummary | null;
   readonly botHeaderContent?: ReactNode;
   readonly botMenuItems?: ReactNode;
+  readonly botSearchOpen?: boolean;
   readonly status: BotsStatusPayload | null;
   readonly viewOnly?: boolean;
   readonly lastDispatchedTicket: string | null;
@@ -68,6 +69,7 @@ export function BotsUnifiedHeader({
   activeRoom = null,
   botHeaderContent = null,
   botMenuItems = null,
+  botSearchOpen = false,
   status,
   viewOnly = false,
   lastDispatchedTicket,
@@ -145,28 +147,104 @@ export function BotsUnifiedHeader({
     openStopAll(true);
   };
 
-  const stackHeaderRows = estopActive || view === "bot";
+  const stackHeaderRows = estopActive;
+  const isBotHeader = view === "bot";
+  const isBotSearching = isBotHeader && botSearchOpen;
+
+  const connectionPopoverContent = (
+    <PopoverContent
+      align="start"
+      data-testid="ambient-connection-popover"
+      className="w-72 space-y-[var(--s3u)] p-[var(--s3_5u)] text-[length:var(--t-2xs)]"
+    >
+      <div className="flex items-center justify-between gap-[var(--s2u)]">
+        <div className="flex items-center gap-[var(--s2u)] font-semibold text-fg">
+          <Monitor aria-hidden="true" className="size-4 text-fg3" />
+          <span>{t("ambient.connectionMenu")}</span>
+        </div>
+        <span className="rounded-[var(--r-pill)] bg-s2 px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-fg2">
+          {socket === "closed" ? t("ambient.offline") : runnerStatusText(socket, runner).label}
+        </span>
+      </div>
+      <p className="text-fg3">{t("ambient.connectionDesc")}</p>
+      {hasRouter ? (
+        <>
+          <TodayUsageLink
+            enabled={connectionOpen}
+            data-testid="connection-today"
+            onSelect={() => setConnectionOpen(false)}
+          />
+          <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
+            <Link
+              to="/settings/$section"
+              params={{ section: "network" }}
+              onClick={() => setConnectionOpen(false)}
+              className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+            >
+              {t("ambient.deviceSettings")}
+            </Link>
+            <Link
+              to="/channels"
+              onClick={() => setConnectionOpen(false)}
+              className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+            >
+              {t("ambient.channelSettings")}
+            </Link>
+          </div>
+        </>
+      ) : null}
+    </PopoverContent>
+  );
+
+  const botOfflineButton =
+    isBotHeader && !estopActive && socket === "closed" ? (
+      <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            data-testid="bot-header-offline-btn"
+            aria-label={`${t("ambient.offline")}, ${t("ambient.connectionMenu")}`}
+            title={t("ambient.offline")}
+            className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+          >
+            <span
+              aria-hidden="true"
+              className="size-1.5 shrink-0 rounded-full"
+              style={{ background: "var(--failed)" }}
+            />
+            <span>{t("ambient.offline")}</span>
+          </button>
+        </PopoverTrigger>
+        {connectionPopoverContent}
+      </Popover>
+    ) : null;
 
   return (
     <div
       data-keep-focus
       data-mobile-topbar-wrap="true"
       data-testid={viewport.phone ? undefined : "ambient-bar"}
+      data-socket={socket}
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
         "flex max-h-[50%] shrink-0 gap-x-[var(--s2u)] gap-y-[var(--s1_5u)] overflow-y-auto scroll-thin border-b px-[var(--s2u)] py-[var(--s2u)] max-md:flex-col max-md:items-stretch max-md:gap-0 max-md:border-0 max-md:p-0 md:gap-x-[var(--s3u)] md:px-[var(--s4u)]",
         stackHeaderRows
           ? "flex-col items-stretch"
-          : "flex-wrap items-center xl:flex-nowrap [&:has(search)]:flex-wrap",
+          : isBotHeader
+            ? "flex-nowrap items-center"
+            : "flex-wrap items-center xl:flex-nowrap [&:has(search)]:flex-wrap",
         estopActive ? "border-[var(--halt-line)] bg-[var(--halt-bg)]" : "border-line bg-bg",
       )}
     >
       <header
         data-mobile-topbar="true"
         className={cn(
-          "flex min-w-0 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] max-md:border-b max-md:px-[var(--s2u)] md:gap-x-[var(--s2u)] [&:has(search)]:flex-wrap",
+          "flex min-w-0 flex-nowrap items-center gap-x-[var(--s1u)] gap-y-[var(--s1_5u)] max-md:border-b max-md:px-[var(--s2u)] md:gap-x-[var(--s2u)]",
+          !isBotHeader && "[&:has(search)]:flex-wrap",
           estopActive ? "max-md:border-[var(--halt-line)]" : "max-md:border-line",
-          stackHeaderRows ? "w-full" : "max-xl:basis-full max-md:basis-auto xl:flex-1",
+          stackHeaderRows || isBotHeader
+            ? "w-full"
+            : "max-xl:basis-full max-md:basis-auto xl:flex-1",
         )}
       >
         {view === "list" ? (
@@ -176,7 +254,11 @@ export function BotsUnifiedHeader({
             asChild
             variant="ghost"
             size="icon-sm"
-            className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+            className={cn(
+              "shrink-0 max-md:size-[var(--sz-control-lg)]",
+              isBotHeader && "size-10 max-[653px]:size-11",
+              isBotSearching && "hidden",
+            )}
           >
             <Link to="/bots" data-testid="bot-back-to-list-btn" aria-label="봇 목록으로 돌아가기">
               <ArrowLeft aria-hidden="true" />
@@ -190,15 +272,37 @@ export function BotsUnifiedHeader({
             data-testid="bot-back-to-list-btn"
             aria-label="봇 목록으로 돌아가기"
             onClick={onBackToList}
-            className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+            className={cn(
+              "shrink-0 max-md:size-[var(--sz-control-lg)]",
+              isBotHeader && "size-10 max-[653px]:size-11",
+              isBotSearching && "hidden",
+            )}
           >
             <ArrowLeft aria-hidden="true" />
           </Button>
         )}
 
         <h1 className="sr-only">{t("nav.bots")}</h1>
-        {view === "bot" && botHeaderContent ? (
-          botHeaderContent
+        {isBotHeader && botHeaderContent ? (
+          <>
+            {isBotSearching ? botOfflineButton : null}
+            <fieldset
+              aria-label={titleText}
+              onContextMenu={
+                isBotSearching
+                  ? undefined
+                  : (event) => {
+                      if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
+                      event.preventDefault();
+                      setActionsOpen(true);
+                    }
+              }
+              className="m-0 flex min-w-0 flex-1 items-center gap-x-[var(--s1u)] border-0 p-0 md:gap-x-[var(--s2u)]"
+            >
+              {botHeaderContent}
+            </fieldset>
+            {!isBotSearching ? botOfflineButton : null}
+          </>
         ) : (
           <div
             className={cn(
@@ -234,12 +338,15 @@ export function BotsUnifiedHeader({
             data-testid="ambient-estop-latched"
             aria-label={t("ambient.estopLatched")}
             title={t("ambient.estopLatched")}
-            className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] max-md:px-[var(--s1_5u)] max-md:py-[var(--s1u)]"
+            className={cn(
+              "inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)] max-md:px-[var(--s1_5u)] max-md:py-[var(--s1u)]",
+              isBotSearching && "hidden",
+            )}
           >
             <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" />
             <span className="max-md:sr-only">{t("ambient.estopLatched")}</span>
           </span>
-        ) : (
+        ) : !isBotHeader ? (
           <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
             <PopoverTrigger asChild>
               <button
@@ -257,52 +364,11 @@ export function BotsUnifiedHeader({
                 <ChevronDown aria-hidden="true" className="size-3.5 opacity-70" />
               </button>
             </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              data-testid="ambient-connection-popover"
-              className="w-72 space-y-[var(--s3u)] p-[var(--s3_5u)] text-[length:var(--t-2xs)]"
-            >
-              <div className="flex items-center justify-between gap-[var(--s2u)]">
-                <div className="flex items-center gap-[var(--s2u)] font-semibold text-fg">
-                  <Monitor aria-hidden="true" className="size-4 text-fg3" />
-                  <span>{t("ambient.connectionMenu")}</span>
-                </div>
-                <span className="rounded-[var(--r-pill)] bg-s2 px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-fg2">
-                  {runnerStatusText(socket, runner).label}
-                </span>
-              </div>
-              <p className="text-fg3">{t("ambient.connectionDesc")}</p>
-              {hasRouter ? (
-                <>
-                  <TodayUsageLink
-                    enabled={connectionOpen}
-                    data-testid="connection-today"
-                    onSelect={() => setConnectionOpen(false)}
-                  />
-                  <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
-                    <Link
-                      to="/settings/$section"
-                      params={{ section: "network" }}
-                      onClick={() => setConnectionOpen(false)}
-                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
-                    >
-                      {t("ambient.deviceSettings")}
-                    </Link>
-                    <Link
-                      to="/channels"
-                      onClick={() => setConnectionOpen(false)}
-                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
-                    >
-                      {t("ambient.channelSettings")}
-                    </Link>
-                  </div>
-                </>
-              ) : null}
-            </PopoverContent>
+            {connectionPopoverContent}
           </Popover>
-        )}
+        ) : null}
 
-        {confirmCount > 0 && hasRouter ? (
+        {!isBotHeader && confirmCount > 0 && hasRouter ? (
           <Link
             to="/inbox"
             data-testid="ambient-needs-you"
@@ -317,7 +383,9 @@ export function BotsUnifiedHeader({
           </Link>
         ) : null}
 
-        <div className="flex shrink-0 items-center gap-[var(--s2u)]">
+        <div
+          className={cn("flex shrink-0 items-center gap-[var(--s2u)]", isBotSearching && "hidden")}
+        >
           {view === "list" ? (
             <>
               <Button
@@ -353,17 +421,19 @@ export function BotsUnifiedHeader({
             </>
           ) : null}
 
-          <button
-            type="button"
-            data-testid="ambient-palette-trigger"
-            aria-label={t("nav.search")}
-            onClick={(event) => openPalette(true, event.currentTarget)}
-            className="ds-press hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-line bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] lg:inline-flex"
-          >
-            <Search aria-hidden="true" className="size-3.5 text-fg3" />
-            <span>{t("nav.search")}</span>
-            <Hotkey keys={formatCombo(shortcut("palette").combo)} />
-          </button>
+          {!isBotHeader && (
+            <button
+              type="button"
+              data-testid="ambient-palette-trigger"
+              aria-label={t("nav.search")}
+              onClick={(event) => openPalette(true, event.currentTarget)}
+              className="ds-press hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-line bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] lg:inline-flex"
+            >
+              <Search aria-hidden="true" className="size-3.5 text-fg3" />
+              <span>{t("nav.search")}</span>
+              <Hotkey keys={formatCombo(shortcut("palette").combo)} />
+            </button>
+          )}
 
           <DropdownMenu open={actionsOpen} onOpenChange={setActionsOpen}>
             <DropdownMenuTrigger asChild>
@@ -374,8 +444,12 @@ export function BotsUnifiedHeader({
                 size="icon"
                 data-testid="ambient-actions"
                 data-opens-stop-all={estopActive ? "" : undefined}
-                aria-label={t("ambient.actions")}
-                className="size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)]"
+                aria-label={isBotHeader ? "봇 메뉴" : t("ambient.actions")}
+                className={
+                  isBotHeader
+                    ? "size-10 shrink-0 max-[653px]:size-11"
+                    : "size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)]"
+                }
               >
                 <Ellipsis aria-hidden="true" />
               </Button>
@@ -393,6 +467,12 @@ export function BotsUnifiedHeader({
                 }
               }}
             >
+              {isBotHeader && botMenuItems ? (
+                <>
+                  {botMenuItems}
+                  <DropdownMenuSeparator />
+                </>
+              ) : null}
               <DropdownMenuLabel className="flex items-center justify-between gap-[var(--s2u)] px-[var(--s2u)] py-[var(--s1_5u)] font-normal">
                 <span className="inline-flex min-w-0 items-center gap-[var(--s1_5u)] text-[length:var(--t-2xs)] font-medium text-fg">
                   <span
@@ -406,12 +486,6 @@ export function BotsUnifiedHeader({
                   {runnerStatusText(socket, runner).label}
                 </span>
               </DropdownMenuLabel>
-              {view === "bot" && botMenuItems ? (
-                <>
-                  {botMenuItems}
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
               <DropdownMenuItem
                 onSelect={() => {
                   openingDialogRef.current = true;

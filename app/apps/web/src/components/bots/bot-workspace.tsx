@@ -91,6 +91,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -632,6 +634,8 @@ export interface BotWorkspaceProps {
     paused: boolean,
   ) => void | Promise<string | null | undefined>;
   readonly onOpenCreateBot?: () => void;
+  readonly boardCount?: number;
+  readonly onOpenBoard?: () => void;
   readonly boardSnapshot?: WorkBoardSnapshot | null;
   readonly boardStreamMessage?: WorkBoardStreamMessage | null;
   readonly onSubscribeBoardStream?: (
@@ -677,6 +681,7 @@ export interface BotWorkspaceProps {
   readonly renderBotChrome?: (args: {
     readonly header: ReactNode;
     readonly botMenuItems: ReactNode;
+    readonly botSearchOpen?: boolean;
     readonly thread: ReactNode;
     readonly rail?: ReactNode;
     readonly composer: ReactNode;
@@ -2017,6 +2022,8 @@ export function BotWorkspace({
   onRunBot,
   onToggleRoutine,
   onOpenCreateBot,
+  boardCount = 0,
+  onOpenBoard,
   boardSnapshot,
   boardStreamMessage = null,
   onSubscribeBoardStream,
@@ -2069,6 +2076,7 @@ export function BotWorkspace({
   const roomMessagesListRef = useRef<HTMLDivElement>(null);
   const roomComposerFormRef = useRef<HTMLFormElement>(null);
   const messageSearchRef = useRef<BotMessageSearchHandle>(null);
+  const [botSearchState, setBotSearchState] = useState<{ key: string; open: boolean } | null>(null);
   const inspectorRef = useRef<HTMLElement>(null);
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
@@ -3170,6 +3178,8 @@ export function BotWorkspace({
     () => JSON.stringify([activeBot?.botId, activeBotConversationId]),
     [activeBot?.botId, activeBotConversationId],
   );
+  const botSearchOpen =
+    selectedView === "bot" && botSearchState?.key === messageSearchKey && botSearchState.open;
   const avatarEditorKey = useMemo(
     () => JSON.stringify([activeBot?.botId, draftEpoch]),
     [activeBot?.botId, draftEpoch],
@@ -5251,107 +5261,232 @@ export function BotWorkspace({
       : "";
   const botMenuItemsNode =
     selectedView === "bot" && activeBot ? (
-      <>
-        <DropdownMenuLabel className="flex flex-col gap-[var(--s0_5u)] px-[var(--s2u)] py-[var(--s1_5u)] font-normal min-[1400px]:hidden">
-          <span className="text-[length:var(--t-2xs)] font-medium text-fg xl:hidden">
-            {activeBotModeAndStatusLabel}
-          </span>
-          <span className="text-[length:var(--t-3xs)] text-fg3">
-            {activeBotGuaranteeGradeLabel}
-          </span>
-        </DropdownMenuLabel>
-        <DropdownMenuSeparator className="min-[1400px]:hidden" />
-        <DropdownMenuItem
-          className="md:hidden"
-          onSelect={() => {
-            onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
-            messageSearchRef.current?.open();
-          }}
-        >
-          대화에서 찾기
-        </DropdownMenuItem>
-        {!renderBotChrome ? (
+      renderBotChrome ? (
+        <>
+          <DropdownMenuItem
+            data-testid="toggle-inspector-btn"
+            onSelect={() => {
+              openBotSettings(true);
+            }}
+          >
+            {t("botMenu.settings")}
+          </DropdownMenuItem>
+          {onOpenBoard ? (
+            <DropdownMenuItem
+              data-testid="bot-header-board-item"
+              onSelect={() => {
+                onBeforeOpenOverlay?.();
+                onOpenBoard();
+              }}
+            >
+              <span className="min-w-0 flex-1">{t("bots.board.title")}</span>
+              <span className="shrink-0 text-[length:var(--t-3xs)] text-fg3 tabular-nums">
+                {t("bots.board.group.count", { count: boardCount })}
+              </span>
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuSeparator />
+          {onAutonomyChange ? (
+            <>
+              <DropdownMenuLabel className="px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-3xs)] font-normal text-fg3">
+                {t("botMenu.confirmRule")}
+              </DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={String(activeBot.autonomyLevel >= 2 ? 2 : activeBot.autonomyLevel)}
+                onValueChange={(value) => {
+                  if (viewOnly || disconnected || estopActive) return;
+                  const parsed = Number(value);
+                  if (parsed === 0 || parsed === 1 || parsed === 2) {
+                    onAutonomyChange(activeBot.botId, parsed);
+                  }
+                }}
+              >
+                <DropdownMenuRadioItem value="0" disabled={viewOnly || disconnected || estopActive}>
+                  {t("botMenu.confirmAlways")}
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="1" disabled={viewOnly || disconnected || estopActive}>
+                  {t("botMenu.confirmRisky")}
+                </DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="2" disabled={viewOnly || disconnected || estopActive}>
+                  {t("botMenu.confirmAuto")}
+                </DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            </>
+          ) : (
+            <DropdownMenuItem
+              onSelect={() => {
+                setInspectorOpen(true);
+                setInspectorTab("permissions");
+              }}
+            >
+              확인 기준
+            </DropdownMenuItem>
+          )}
+          {activeBot.routines.length > 0 ? (
+            <DropdownMenuItem
+              onSelect={() => {
+                setInspectorOpen(true);
+                setInspectorTab("overview");
+                setRoutinesDisclosureOpen(true);
+              }}
+            >
+              예약 확인
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuSeparator />
+          {onToggleBotState ? (
+            <DropdownMenuItem
+              disabled={viewOnly || disconnected || (estopActive && activeBot.status === "paused")}
+              onSelect={() => {
+                if (activeBot.status === "paused") {
+                  onToggleBotState(activeBot.botId, "active");
+                } else {
+                  onBeforeOpenOverlay?.();
+                  requestPause(activeBot.botId);
+                }
+              }}
+            >
+              {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuItem
+            onSelect={() => {
+              void navigator.clipboard?.writeText(activeBot.botId);
+              toast.success(t("botMenu.copyId"));
+            }}
+          >
+            {t("botMenu.copyId")}
+          </DropdownMenuItem>
+          {onDeleteBot ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={viewOnly || disconnected}
+                onSelect={() => {
+                  onBeforeOpenOverlay?.();
+                  requestArchive(activeBot.botId);
+                }}
+              >
+                {t("botMenu.delete")}
+              </DropdownMenuItem>
+            </>
+          ) : null}
+          <DropdownMenuSeparator />
+          <DropdownMenuLabel className="flex flex-col gap-[var(--s0_5u)] px-[var(--s2u)] py-[var(--s1u)] font-normal">
+            <span className="text-[length:var(--t-2xs)] font-medium text-fg">
+              {activeBotModeAndStatusLabel}
+            </span>
+            <span className="text-[length:var(--t-3xs)] text-fg3">
+              {activeBotGuaranteeGradeLabel}
+            </span>
+          </DropdownMenuLabel>
+        </>
+      ) : (
+        <>
+          <DropdownMenuLabel className="flex flex-col gap-[var(--s0_5u)] px-[var(--s2u)] py-[var(--s1_5u)] font-normal min-[1400px]:hidden">
+            <span className="text-[length:var(--t-2xs)] font-medium text-fg xl:hidden">
+              {activeBotModeAndStatusLabel}
+            </span>
+            <span className="text-[length:var(--t-3xs)] text-fg3">
+              {activeBotGuaranteeGradeLabel}
+            </span>
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator className="min-[1400px]:hidden" />
+          <DropdownMenuItem
+            className="md:hidden"
+            onSelect={() => {
+              onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
+              messageSearchRef.current?.open();
+            }}
+          >
+            대화에서 찾기
+          </DropdownMenuItem>
           <DropdownMenuItem className="lg:hidden" onSelect={() => openPalette(true)}>
             {t("nav.search")}
           </DropdownMenuItem>
-        ) : null}
-        <DropdownMenuItem
-          onSelect={() => {
-            setInspectorOpen(true);
-            setInspectorTab("permissions");
-          }}
-        >
-          확인 기준
-        </DropdownMenuItem>
-        {activeBot.routines.length > 0 ? (
           <DropdownMenuItem
             onSelect={() => {
               setInspectorOpen(true);
-              setInspectorTab("overview");
-              setRoutinesDisclosureOpen(true);
+              setInspectorTab("permissions");
             }}
           >
-            예약 확인
+            확인 기준
           </DropdownMenuItem>
-        ) : null}
-        <DropdownMenuItem
-          onSelect={() => {
-            openBotSettings(true);
-          }}
-        >
-          {t("botMenu.settings")}
-        </DropdownMenuItem>
-        {onToggleBotState ? (
-          <DropdownMenuItem
-            disabled={viewOnly || disconnected || (estopActive && activeBot.status === "paused")}
-            onSelect={() => {
-              if (activeBot.status === "paused") {
-                onToggleBotState(activeBot.botId, "active");
-              } else {
-                onBeforeOpenOverlay?.();
-                requestPause(activeBot.botId);
-              }
-            }}
-          >
-            {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
-          </DropdownMenuItem>
-        ) : null}
-        {onDeleteBot ? (
-          <>
-            <DropdownMenuSeparator />
+          {activeBot.routines.length > 0 ? (
             <DropdownMenuItem
-              variant="destructive"
-              disabled={viewOnly || disconnected}
               onSelect={() => {
-                onBeforeOpenOverlay?.();
-                requestArchive(activeBot.botId);
+                setInspectorOpen(true);
+                setInspectorTab("overview");
+                setRoutinesDisclosureOpen(true);
               }}
             >
-              {t("botMenu.delete")}
+              예약 확인
             </DropdownMenuItem>
-          </>
-        ) : null}
-      </>
+          ) : null}
+          <DropdownMenuItem
+            onSelect={() => {
+              openBotSettings(true);
+            }}
+          >
+            {t("botMenu.settings")}
+          </DropdownMenuItem>
+          {onToggleBotState ? (
+            <DropdownMenuItem
+              disabled={viewOnly || disconnected || (estopActive && activeBot.status === "paused")}
+              onSelect={() => {
+                if (activeBot.status === "paused") {
+                  onToggleBotState(activeBot.botId, "active");
+                } else {
+                  onBeforeOpenOverlay?.();
+                  requestPause(activeBot.botId);
+                }
+              }}
+            >
+              {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
+            </DropdownMenuItem>
+          ) : null}
+          {onDeleteBot ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={viewOnly || disconnected}
+                onSelect={() => {
+                  onBeforeOpenOverlay?.();
+                  requestArchive(activeBot.botId);
+                }}
+              >
+                {t("botMenu.delete")}
+              </DropdownMenuItem>
+            </>
+          ) : null}
+        </>
+      )
     ) : null;
 
   const botHeaderRow =
     selectedView === "bot" && activeBot
-      ? (() => {
-          const guaranteeGradeLabel = activeBotGuaranteeGradeLabel;
-          const modeAndStatusLabel = activeBotModeAndStatusLabel;
-          const botRoleLabel = sanitizeBotSummaryDisplay(activeBot.role);
-          return (
-            <>
-              <div className="flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]">
-                <BotAvatar
-                  bot={activeBot}
-                  state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
-                  size={28}
-                  ground="var(--bg)"
-                  className="shrink-0 max-[360px]:hidden"
-                  testId={`bot-header-avatar-${activeBot.botId}`}
-                />
-                <div className="min-w-0 flex-1">
+      ? renderBotChrome
+        ? (() => {
+            const stateBadgeText =
+              activeBot.status === "paused" ? "일시 정지" : viewOnly ? "보기 전용" : null;
+            return (
+              <>
+                <div
+                  className={cn(
+                    "flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]",
+                    botSearchOpen && "hidden",
+                  )}
+                >
+                  <BotAvatar
+                    bot={activeBot}
+                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                    size={28}
+                    ground="var(--bg)"
+                    className="shrink-0 max-[360px]:hidden"
+                    testId={`bot-header-avatar-${activeBot.botId}`}
+                  />
                   <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
                     <h2
                       title={activeBotDisplayName}
@@ -5359,74 +5494,124 @@ export function BotWorkspace({
                     >
                       {activeBotDisplayName}
                     </h2>
-                    {activeBotPackCopy?.packId &&
-                    activeBotPackCopy.title !== activeBotDisplayName ? (
+                    {stateBadgeText ? (
                       <span
-                        data-testid="bot-thread-localized-title"
-                        title={activeBotPackCopy.title}
-                        className="hidden shrink-0 truncate text-[length:var(--t-2xs)] font-medium text-fg3 xl:inline"
+                        data-testid="bot-header-state"
+                        className="shrink-0 whitespace-nowrap rounded-full bg-s2 px-1.5 py-0.5 text-[length:var(--t-2xs)] font-normal text-fg3"
                       >
-                        {activeBotPackCopy.title}
+                        {stateBadgeText}
                       </span>
                     ) : null}
                   </div>
-                  <p
-                    title={botRoleLabel}
-                    className="hidden truncate text-[length:var(--t-2xs)] text-fg3 md:block"
-                  >
-                    {botRoleLabel}
-                  </p>
                 </div>
-              </div>
-              <BotMessageSearch
-                ref={messageSearchRef}
-                key={messageSearchKey}
-                botId={activeBot.botId}
-                conversationId={activeBotConversationId}
-                messages={chronologicalMessages}
-                feed={botRunsListRef}
-                hasOlder={Boolean(hasOlderMessages)}
-                triggerClassName="max-md:hidden"
-                returnFocusTo={searchReturnFocusRef}
-                onBeforeOpen={closeInspectorOnCompact}
-                badges={
-                  <>
-                    <span
-                      data-testid="m4-guarantee-grade"
-                      title={guaranteeGradeLabel}
-                      className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] text-fg3 min-[1400px]:inline"
+                <BotMessageSearch
+                  ref={messageSearchRef}
+                  key={messageSearchKey}
+                  inline
+                  botId={activeBot.botId}
+                  conversationId={activeBotConversationId}
+                  messages={chronologicalMessages}
+                  feed={botRunsListRef}
+                  hasOlder={Boolean(hasOlderMessages)}
+                  returnFocusTo={searchReturnFocusRef}
+                  onBeforeOpen={closeInspectorOnCompact}
+                  onOpenChange={(open) =>
+                    setBotSearchState(open ? { key: messageSearchKey, open: true } : null)
+                  }
+                />
+              </>
+            );
+          })()
+        : (() => {
+            const guaranteeGradeLabel = activeBotGuaranteeGradeLabel;
+            const modeAndStatusLabel = activeBotModeAndStatusLabel;
+            const botRoleLabel = sanitizeBotSummaryDisplay(activeBot.role);
+            return (
+              <>
+                <div className="flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]">
+                  <BotAvatar
+                    bot={activeBot}
+                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                    size={28}
+                    ground="var(--bg)"
+                    className="shrink-0 max-[360px]:hidden"
+                    testId={`bot-header-avatar-${activeBot.botId}`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
+                      <h2
+                        title={activeBotDisplayName}
+                        className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
+                      >
+                        {activeBotDisplayName}
+                      </h2>
+                      {activeBotPackCopy?.packId &&
+                      activeBotPackCopy.title !== activeBotDisplayName ? (
+                        <span
+                          data-testid="bot-thread-localized-title"
+                          title={activeBotPackCopy.title}
+                          className="hidden shrink-0 truncate text-[length:var(--t-2xs)] font-medium text-fg3 xl:inline"
+                        >
+                          {activeBotPackCopy.title}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p
+                      title={botRoleLabel}
+                      className="hidden truncate text-[length:var(--t-2xs)] text-fg3 md:block"
                     >
-                      {guaranteeGradeLabel}
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className="hidden shrink-0 text-[length:var(--t-2xs)] text-fg4 min-[1400px]:inline"
-                    >
-                      ·
-                    </span>
-                    <span
-                      title={modeAndStatusLabel}
-                      className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-medium text-fg2 xl:inline"
-                    >
-                      {modeAndStatusLabel}
-                    </span>
-                  </>
-                }
-              >
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="toggle-inspector-btn"
-                  aria-expanded={inspectorOpen}
-                  onClick={() => {
-                    setInspectorOpen((prev) => !prev);
-                  }}
-                  className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                      {botRoleLabel}
+                    </p>
+                  </div>
+                </div>
+                <BotMessageSearch
+                  ref={messageSearchRef}
+                  key={messageSearchKey}
+                  botId={activeBot.botId}
+                  conversationId={activeBotConversationId}
+                  messages={chronologicalMessages}
+                  feed={botRunsListRef}
+                  hasOlder={Boolean(hasOlderMessages)}
+                  triggerClassName="max-md:hidden"
+                  returnFocusTo={searchReturnFocusRef}
+                  onBeforeOpen={closeInspectorOnCompact}
+                  badges={
+                    <>
+                      <span
+                        data-testid="m4-guarantee-grade"
+                        title={guaranteeGradeLabel}
+                        className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] text-fg3 min-[1400px]:inline"
+                      >
+                        {guaranteeGradeLabel}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="hidden shrink-0 text-[length:var(--t-2xs)] text-fg4 min-[1400px]:inline"
+                      >
+                        ·
+                      </span>
+                      <span
+                        title={modeAndStatusLabel}
+                        className="hidden shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-medium text-fg2 xl:inline"
+                      >
+                        {modeAndStatusLabel}
+                      </span>
+                    </>
+                  }
                 >
-                  {inspectorOpen ? "설정 닫기" : "설정"}
-                </Button>
-                {!renderBotChrome ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="toggle-inspector-btn"
+                    aria-expanded={inspectorOpen}
+                    onClick={() => {
+                      setInspectorOpen((prev) => !prev);
+                    }}
+                    className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    {inspectorOpen ? "설정 닫기" : "설정"}
+                  </Button>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button
@@ -5444,11 +5629,10 @@ export function BotWorkspace({
                       {botMenuItemsNode}
                     </DropdownMenuContent>
                   </DropdownMenu>
-                ) : null}
-              </BotMessageSearch>
-            </>
-          );
-        })()
+                </BotMessageSearch>
+              </>
+            );
+          })()
       : null;
 
   const emptySectionNode =
@@ -8498,30 +8682,44 @@ export function BotWorkspace({
             : "ds-drawer-enter flex min-w-0 flex-col gap-[var(--s3u)] border-t border-line bg-bg py-[var(--s3u)] lg:col-span-4 lg:border-t-0 lg:border-l lg:pl-[var(--s4u)]"
         }
       >
-        <div
-          role="tablist"
-          aria-label="봇 설정 탭"
-          className="grid grid-cols-3 items-center gap-1 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-1"
-        >
-          {INSPECTOR_TABS.map((tab) => {
-            const active = inspectorTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setInspectorTab(tab.id)}
-                className={`rounded-[var(--r-md)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-semibold transition-colors ${
-                  active
-                    ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line,var(--border))]"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-[var(--s2u)]">
+          <div
+            role="tablist"
+            aria-label="봇 설정 탭"
+            className="grid min-w-0 flex-1 grid-cols-3 items-center gap-1 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-1"
+          >
+            {INSPECTOR_TABS.map((tab) => {
+              const active = inspectorTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setInspectorTab(tab.id)}
+                  className={`rounded-[var(--r-md)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-semibold transition-colors ${
+                    active
+                      ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line,var(--border))]"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            data-testid="inspector-close-btn"
+            aria-label="설정 닫기"
+            title="설정 닫기"
+            className="shrink-0 max-md:size-[var(--sz-control-lg)]"
+            onClick={() => setInspectorOpen(false)}
+          >
+            <X aria-hidden="true" />
+          </Button>
         </div>
 
         <div
@@ -9480,6 +9678,7 @@ export function BotWorkspace({
             {renderBotChrome({
               header: botHeaderRow,
               botMenuItems: botMenuItemsNode,
+              botSearchOpen,
               thread: threadNode,
               rail: botTurnRailNode,
               composer: botRunFormNode,

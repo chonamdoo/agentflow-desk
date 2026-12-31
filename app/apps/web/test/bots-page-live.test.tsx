@@ -775,6 +775,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     expect(stream.closed).toBe(true);
 
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
+    fireEvent.keyDown(screen.getByTestId("ambient-actions"), { key: "Enter" });
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     const inspector = screen.getByTestId("bot-inspector");
     fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
@@ -1772,6 +1773,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(screen.getByRole("heading", { name: "Alpha Bot" })).toBeTruthy();
     });
 
+    fireEvent.keyDown(screen.getByTestId("ambient-actions"), { key: "Enter" });
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     fireEvent.click(screen.getByTestId("routine-create-btn"));
     const alphaTitleInput = screen.getByTestId("routine-title-input") as HTMLInputElement;
@@ -2010,6 +2012,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       expect(screen.getByRole("heading", { name: "Alpha Bot" })).toBeTruthy();
     });
 
+    fireEvent.keyDown(screen.getByTestId("ambient-actions"), { key: "Enter" });
     fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
     fireEvent.click(screen.getByTestId("routine-create-btn"));
     fireEvent.change(screen.getByTestId("routine-title-input"), {

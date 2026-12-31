@@ -42,7 +42,7 @@ export const enPages = {
   "bots.pauseAction": "Pause bot",
   "bots.archiveTitle": "Delete bot",
   "bots.archiveScope":
-    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. Only group rooms where this bot holds the current turn are halted; membership and other bots' turns stay unchanged.",
+    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. This bot’s schedules will not run. Only group rooms where this bot holds the current turn are halted. Membership and other bots' turns stay unchanged.",
   "bots.archiveAction": "Delete bot",
   "bots.stoppedRun":
     "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
