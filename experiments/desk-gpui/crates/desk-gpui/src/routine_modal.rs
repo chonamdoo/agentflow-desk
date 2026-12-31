@@ -3868,7 +3868,20 @@ mod tests {
         );
         assert_eq!(state.schedule_arg_composer.text(), "120");
         assert_eq!(state.timezone(), "UTC+05:30");
+        assert!(matches!(
+            state.build_preview_request(),
+            Err(PreviewSkipReason::Invalid(_))
+        ));
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().expect("keep offset")
+        else {
+            panic!("expected patch");
+        };
+        assert!(patch.timezone.is_none());
+        assert!(patch.timezone_rule.is_none());
+
+        state.apply_timezone("Asia/Kolkata");
         let req = state.build_preview_request().expect("120m preview request");
+        assert_eq!(req.timezone, "Asia/Kolkata");
         assert_eq!(req.interval_minutes, Some(120));
         assert!(req.interval_hours.is_none());
 
@@ -3882,6 +3895,7 @@ mod tests {
         };
         assert_eq!(patch.interval_minutes, Some(90));
         assert_eq!(patch.interval_hours, Some(0));
+        assert_eq!(patch.timezone.as_deref(), Some("Asia/Kolkata"));
         assert!(patch.cron.is_none());
         assert!(patch.paused.is_none());
         assert!(patch.timezone_rule.is_none());
