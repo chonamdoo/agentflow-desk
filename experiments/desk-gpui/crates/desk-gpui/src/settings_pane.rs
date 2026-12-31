@@ -1625,7 +1625,113 @@ impl Focusable for SettingsPane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputerPermissionActionGate {
+    Allowed,
+    CapabilityUnavailable,
+    RemoteReadOnly,
+    ConnectionUnverified,
+    PlatformUnverified,
+    PlatformUnsupported,
+}
+
+fn computer_permission_gate_pill(
+    gate: ComputerPermissionActionGate,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match gate {
+        ComputerPermissionActionGate::RemoteReadOnly => lang.text(
+            "원격 연결에서는 읽기 전용",
+            "Read-only over remote connection",
+        ),
+        ComputerPermissionActionGate::ConnectionUnverified => {
+            lang.text("로컬 연결 확인 필요", "Local connection unverified")
+        }
+        ComputerPermissionActionGate::PlatformUnverified => {
+            lang.text("기기 플랫폼 확인 필요", "Device platform unverified")
+        }
+        ComputerPermissionActionGate::PlatformUnsupported => {
+            lang.text("이 기기에서는 미지원", "Not supported on this device")
+        }
+        ComputerPermissionActionGate::Allowed
+        | ComputerPermissionActionGate::CapabilityUnavailable => "",
+    }
+}
+
+fn computer_permission_gate_message(
+    gate: ComputerPermissionActionGate,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match gate {
+        ComputerPermissionActionGate::RemoteReadOnly => lang.text(
+            "원격 연결에서는 이 기기의 시스템 권한을 변경하지 않습니다.",
+            "System permissions cannot be changed over a remote connection.",
+        ),
+        ComputerPermissionActionGate::ConnectionUnverified => lang.text(
+            "로컬 Nara 서버 연결을 확인하지 못해 권한을 변경하지 않았습니다.",
+            "Couldn't verify the local Nara server connection, so permissions were not changed.",
+        ),
+        ComputerPermissionActionGate::PlatformUnverified => lang.text(
+            "대상 기기 플랫폼을 확인하지 못해 권한을 변경하지 않았습니다.",
+            "Couldn't verify the target device platform, so permissions were not changed.",
+        ),
+        ComputerPermissionActionGate::PlatformUnsupported => lang.text(
+            "macOS 기기에서만 시스템 권한 설정과 초기화를 지원합니다.",
+            "System permission settings and resets are only supported on macOS.",
+        ),
+        ComputerPermissionActionGate::Allowed
+        | ComputerPermissionActionGate::CapabilityUnavailable => "",
+    }
+}
+
 impl SettingsPane {
+    fn computer_permission_action_gate(&self) -> ComputerPermissionActionGate {
+        if !self.is_capability_available(CapabilityId::BotsComputerControl) {
+            return ComputerPermissionActionGate::CapabilityUnavailable;
+        }
+        if let Some(slot) = self.client_slot.as_ref() {
+            match slot.lock() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(client) if client.config().is_remote_attach() => {
+                        return ComputerPermissionActionGate::RemoteReadOnly;
+                    }
+                    Some(_) => {}
+                    None => return ComputerPermissionActionGate::ConnectionUnverified,
+                },
+                Err(_) => return ComputerPermissionActionGate::ConnectionUnverified,
+            }
+        }
+        if self.server_switched_unverified {
+            return ComputerPermissionActionGate::ConnectionUnverified;
+        }
+        match self.computer_status.as_ref() {
+            None => ComputerPermissionActionGate::PlatformUnverified,
+            Some(status) if status.platform.trim().is_empty() => {
+                ComputerPermissionActionGate::PlatformUnverified
+            }
+            Some(status) if !status.platform.eq_ignore_ascii_case("macos") => {
+                ComputerPermissionActionGate::PlatformUnsupported
+            }
+            Some(_) => ComputerPermissionActionGate::Allowed,
+        }
+    }
+
+    fn guard_computer_permission_action(&mut self, cx: &mut Context<Self>) -> bool {
+        let gate = self.computer_permission_action_gate();
+        if gate == ComputerPermissionActionGate::Allowed {
+            return true;
+        }
+        if gate != ComputerPermissionActionGate::CapabilityUnavailable {
+            self.apply_computer_action_result(
+                Err(computer_permission_gate_message(gate, self.display_lang).to_string()),
+                cx,
+            );
+        } else {
+            cx.notify();
+        }
+        false
+    }
+
     pub(crate) fn new(
         cx: &mut Context<Self>,
         factory_stop: Entity<FactoryStopControl>,
@@ -4563,8 +4669,8 @@ impl SettingsPane {
             ));
         }
 
-        let computer_control_avail =
-            self.is_capability_available(CapabilityId::BotsComputerControl);
+        let permission_gate = self.computer_permission_action_gate();
+        let can_modify_permissions = permission_gate == ComputerPermissionActionGate::Allowed;
         let (reset_fg, reset_bg, reset_border) = danger_pill_colors(palette);
 
         let actions = div()
@@ -4589,7 +4695,7 @@ impl SettingsPane {
                 },
                 cx,
             ))
-            .when(computer_control_avail, |row| {
+            .when(can_modify_permissions, |row| {
                 let reset_btn = div()
                     .id("settings-computer-reset")
                     .flex_shrink_0()
@@ -4606,13 +4712,16 @@ impl SettingsPane {
                     .text_color(reset_fg)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.guard_computer_permission_action(cx) {
+                            return;
+                        }
                         this.computer_feedback = Some((
                             this.display_lang.text("컴퓨터 제어 권한을 초기화하고 있습니다...", "Resetting computer control permissions…").to_string(),
                             false,
                         ));
                         if let Some((client, _)) = this.backend_client_and_runtime() {
                             let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
+                            this.spawn_computer_action(cx, async move {
                                 match client.reset_computer_permissions("all").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
@@ -4641,13 +4750,12 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                            cx.notify();
+                        if !this.guard_computer_permission_action(cx) {
                             return;
                         }
                         if let Some((client, _)) = this.backend_client_and_runtime() {
                             let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
+                            this.spawn_computer_action(cx, async move {
                                 match client.open_computer_permissions("accessibility").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
@@ -4678,13 +4786,12 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                            cx.notify();
+                        if !this.guard_computer_permission_action(cx) {
                             return;
                         }
                         if let Some((client, _)) = this.backend_client_and_runtime() {
                             let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
+                            this.spawn_computer_action(cx, async move {
                                 match client.open_computer_permissions("screen_recording").await {
                                     Ok(_) => (
                                         client.get_computer_status().await.ok(),
@@ -4711,14 +4818,16 @@ this.spawn_computer_action(cx, async move {
                 ))
                 .child(reset_btn)
             })
-            .when(!computer_control_avail, |row| {
-                let reason = self.capability_unavailable_text(CapabilityId::BotsComputerControl);
-                row.child(status_pill(
-                    palette,
-                    "○",
-                    lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}"),
-                    StatusTone::Idle,
-                ))
+            .when(!can_modify_permissions, |row| {
+                let label = match permission_gate {
+                    ComputerPermissionActionGate::CapabilityUnavailable => {
+                        let reason =
+                            self.capability_unavailable_text(CapabilityId::BotsComputerControl);
+                        lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}")
+                    }
+                    _ => computer_permission_gate_pill(permission_gate, lang).to_string(),
+                };
+                row.child(status_pill(palette, "○", label, StatusTone::Idle))
             });
 
         card = card.child(self.probe_children("computer-control-actions", actions));

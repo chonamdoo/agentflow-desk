@@ -66,7 +66,7 @@ pub(crate) fn build_device_permission_entries(
 ) -> Vec<DevicePermissionEntry> {
     let is_macos = status
         .map(|s| s.platform.eq_ignore_ascii_case("macos"))
-        .unwrap_or(IS_MACOS);
+        .unwrap_or(false);
     let can_open_host = computer_control_available && is_macos && !is_remote;
     let ax_state = status
         .map(ComputerStatusDto::effective_accessibility_state)
@@ -245,6 +245,8 @@ impl SettingsPane {
         let is_remote = is_remote_client_connection(self.client_slot.as_ref());
         let computer_control_avail =
             self.is_capability_available(CapabilityId::BotsComputerControl);
+        let can_open_host =
+            self.computer_permission_action_gate() == ComputerPermissionActionGate::Allowed;
         let entries = build_device_permission_entries(
             self.computer_status.as_ref(),
             computer_control_avail,
@@ -542,7 +544,7 @@ impl SettingsPane {
                     .items_center()
                     .gap(px(space::S2U))
                     .child(status_pill(palette, glyph, label, tone));
-                if computer_control_avail && let Some(pane) = entry.open_pane {
+                if can_open_host && let Some(pane) = entry.open_pane {
                     let pane_owned = pane.to_string();
                     let btn_id = format!("privacy-open-perm-{}", entry.id);
                     trailing = trailing.child(Self::render_action_button(
@@ -551,8 +553,7 @@ impl SettingsPane {
                         false,
                         palette,
                         move |this, _, cx| {
-                            if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                                cx.notify();
+                            if !this.guard_computer_permission_action(cx) {
                                 return;
                             }
                             if let Some((client, _)) = this.backend_client_and_runtime() {
@@ -580,6 +581,17 @@ impl SettingsPane {
                                         ),
                                     }
                                 });
+                            } else if this.client_slot.is_some() {
+                                this.apply_computer_action_result(
+                                    Err(this
+                                        .display_lang
+                                        .text(
+                                            "Nara 서버에 연결되지 않았습니다.",
+                                            "Not connected to the Nara server.",
+                                        )
+                                        .to_string()),
+                                    cx,
+                                );
                             } else {
                                 (this.callbacks.on_open_computer_permissions)(pane_owned.clone());
                             }
