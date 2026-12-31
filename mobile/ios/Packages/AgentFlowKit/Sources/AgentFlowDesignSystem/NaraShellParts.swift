@@ -628,13 +628,21 @@ public struct NaraAlert: View {
         }
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .naraDialogSurface(palette: palette)
+        .naraDialogSurface(scheme: colorScheme)
     }
 }
 
 public extension View {
-    func naraDialogSurface(palette: AgentFlowPalette, cornerRadius: CGFloat = AgentFlowRadius.xl) -> some View {
-        background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(palette.sheetBg))
+    func naraDialogSurface(scheme: ColorScheme, cornerRadius: CGFloat = AgentFlowRadius.xl) -> some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        let elevation = AgentFlowElevation.lift1
+        let isDark = scheme == .dark
+        let shadow = ShadowStyle.drop(
+            color: elevation.shadowColor(isDark: isDark),
+            radius: elevation.shadowRadius(isDark: isDark),
+            y: elevation.shadowY()
+        )
+        return background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(palette.sheetBg.shadow(shadow)))
     }
 }
 

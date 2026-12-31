@@ -176,9 +176,11 @@ struct ChannelManagementPreview: View {
                     Text("예시 연결").font(.footnote.weight(.semibold))
                 }
                 if confirming {
-                    PreviewNotice(text: ChannelIndex.Entry.channel(account).status == .active
+                    Text(verbatim: ChannelIndex.Entry.channel(account).status == .active
                         ? "해제하면 이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 이 예시는 실제 계정에 영향을 주지 않습니다."
                         : "현재 활성 연결이 아닙니다. 연결된 계정을 해제하면 봇이 해당 도구를 쓸 수 없습니다. 여기서는 예시만 닫습니다.")
+                        .font(.footnote)
+                        .foregroundStyle(palette.fg2)
                     Button { preview.cancelDisconnect() } label: {
                         Label("관리로 돌아가기", systemImage: "arrow.left").frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                     }
@@ -207,7 +209,7 @@ struct ChannelManagementPreview: View {
             .padding(.horizontal, AgentFlowLayout.connectionCardInset)
             .padding(.vertical, AgentFlowSpace.u3_5)
         }
-        .naraDialogSurface(palette: palette, cornerRadius: AgentFlowRadius.lg)
+        .naraDialogSurface(scheme: scheme, cornerRadius: AgentFlowRadius.lg)
     }
 
     private var management: some View {
@@ -215,7 +217,9 @@ struct ChannelManagementPreview: View {
             Text("실제 계정 · \(account.stateLabelKo)").font(.footnote).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
             PreviewPicker(title: "사용할 프로젝트", selection: $preview.project, options: [("", UserFacingCopy.noProjectTitle)] + projects.map { ($0.id, $0.name) })
             PreviewPicker(title: "사용할 봇", selection: $preview.bot, options: [("", "연결 안 함")] + bots.map { ($0.id, $0.displayName) })
-            PreviewNotice(text: "외부 메시지는 따로 읽고 발송 전 소유자 승인이 필요합니다.")
+            Text("외부 메시지는 따로 읽고 발송 전 소유자 승인이 필요합니다.")
+                .font(.footnote)
+                .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
             DisclosureGroup("연결 방식") {
                 Text(verbatim: account.transportLabelKo)
             }
