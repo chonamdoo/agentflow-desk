@@ -395,8 +395,30 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
           const eventKey = attentionEventKey(item);
           resolvedInboxKeys.add(eventKey);
           if (known) rememberInbox(known, item);
+          if (isToolApprovalInboxId(item.id)) {
+            resolvedApprovals.add(item.id);
+            known?.add(item.id);
+            liveApprovals.delete(item.id);
+            cacheApprovals.delete(item.id);
+          } else {
+            for (const [approvalItemId, entry] of [...liveApprovals.entries()]) {
+              if (attentionEventKey(entry.item) === eventKey) {
+                resolvedApprovals.add(approvalItemId);
+                known?.add(approvalItemId);
+                liveApprovals.delete(approvalItemId);
+              }
+            }
+            for (const [approvalItemId, cachedItem] of [...cacheApprovals.entries()]) {
+              if (attentionEventKey(cachedItem) === eventKey) {
+                resolvedApprovals.add(approvalItemId);
+                known?.add(approvalItemId);
+                cacheApprovals.delete(approvalItemId);
+              }
+            }
+          }
           if (toasts.has(item.id)) dismiss(item.id);
           dismissMatchingEventKey(eventKey);
+          updateCues(snapshot, currentFocused());
         }
         return;
       }

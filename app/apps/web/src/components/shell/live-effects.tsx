@@ -62,7 +62,17 @@ export function LiveEffects() {
   const serverTheme = data?.settings.appearance.theme;
   const lastSyncedLanguageRef = useRef<UiLanguage | null>(null);
   const lastSyncedThemeRef = useRef<ThemePreference | null>(null);
-  const grouper = useMemo(() => createUpdateGrouper(), []);
+  const unauthorized = auth === "unauthorized";
+  const updates = useMemo(
+    () => ({
+      hostInstanceId,
+      accountScope,
+      unauthorized,
+      seen: new Set<string>(),
+      grouper: createUpdateGrouper(),
+    }),
+    [hostInstanceId, accountScope, unauthorized],
+  );
 
   useEffect(() => {
     if (data?.sessions) {
@@ -149,15 +159,30 @@ export function LiveEffects() {
       if (env.type === "provider.failover") {
         return;
       }
-      if (env.type !== "inbox.created") return;
+      if (env.type !== "inbox.created" && env.type !== "inbox.updated") return;
+      const item = env.payload.item;
+      if (updates.unauthorized || isBlockingKind(item) || updates.seen.has(item.id)) return;
+      if (env.type === "inbox.updated" && item.status === "open") return;
+      const current = useConnectionStore.getState();
+      if (
+        current.auth === "unauthorized" ||
+        current.hostInstanceId !== updates.hostInstanceId ||
+        current.accountScope !== updates.accountScope
+      ) return;
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
       if (!snap) return;
-      const item = env.payload.item;
-      if (isBlockingKind(item)) return;
+      const host = getSnapshotHost(queryClient);
+      if (host !== undefined && host !== updates.hostInstanceId) return;
+      updates.seen.add(item.id);
+      if (updates.seen.size > 2048) {
+        const oldest = updates.seen.values().next().value;
+        if (oldest !== undefined) updates.seen.delete(oldest);
+      }
+      if (item.status !== "open" || snap.inbox.some((i) => i.id === item.id && i.status !== "open")) return;
       const settings = snap.settings.notifications;
       if (!settings.toasts && !settings.browser) return;
       if (!notifiesFor(item, settings)) return;
-      const batch = grouper.add(item);
+      const batch = updates.grouper.add(item);
       const view = describeUpdates(batch.items);
       const open = () => void navigate(view.target);
       deliverNotificationChannel({
@@ -181,7 +206,7 @@ export function LiveEffects() {
       offBot();
       offLive();
     };
-  }, [queryClient, navigate, router, grouper]);
+  }, [queryClient, navigate, router, updates]);
 
   // Read the final message aloud when any session's turn completes (§11.3).
   useEffect(() => startReadAloud(client, queryClient), [client, queryClient]);
