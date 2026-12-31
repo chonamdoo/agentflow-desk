@@ -75,7 +75,7 @@ else if(t0==='sheet:n_c_msg'){
 else if(t0.startsWith('sx:')){const q=SIT.findIndex(x=>x.t==t0.slice(3));if(q<0)return{ok:0,why:'상황 없음',n,log};HD.sxgo(q);draw()}
 else if(t0.startsWith('sv:')){svE(t0.slice(3));draw()}
 else if(t0.startsWith('cd:')){S.cd=t0.slice(3);draw()}
-else if(t0.startsWith('w:')){const fo=[...layer().querySelectorAll('[data-a^="open:more"][aria-expanded=false]')][0];if(!layer().querySelector('textarea,input:not([type=range])')&&fo){act0(fo);draw()}const e=(S.pan=='side'&&!S.sheet&&layer().querySelector('#smsg'))||[...layer().querySelectorAll('textarea,input:not([type=range])')].find(e=>!e.value||e.id=='msg')||layer().querySelector('textarea,input');if(!e)return{ok:0,why:'적을 칸 없음',n,log};e.value=t0.slice(2);e.dispatchEvent(new Event('input',{bubbles:true}))}
+else if(t0.startsWith('w:')){const fo=[...layer().querySelectorAll('[data-a^="open:more"][aria-expanded=false]')][0];if(!layer().querySelector('textarea,input:not([type=range])')&&fo){act0(fo);draw()}const e=(S.pan=='side'&&!S.sheet&&layer().querySelector('#smsg'))||[...layer().querySelectorAll('textarea,input:not([type=range]):not(#setQuery)')].find(e=>!e.value||e.id=='msg')||layer().querySelector('textarea,input');if(!e)return{ok:0,why:'적을 칸 없음',n,log};e.value=t0.slice(2);e.dispatchEvent(new Event('input',{bubbles:true}))}
 else if(t0.startsWith('!')){const e=findT(t0.slice(1));return{ok:+!e,why:e?'눌리면 안 되는데 눌림':'',n,log}}
 else{const t=conv0(t0),g0=t.startsWith('go:')?t.slice(3).split(':')[0]:t.startsWith('pan:')?'x_'+t.slice(4):t.startsWith('sheet:n_')?t.slice(8):t.startsWith('ac1:')?'acct1':'';const tap=a=>{const y=findT(a);if(!y)return 0;log.push(a);n+=act0(y);return 1};let ok=0,nav=0;
 for(let g=0;g<14&&!ok;g++){S.toast='';

@@ -61,6 +61,13 @@
     const single = providers.every(item => accounts[item.id].length === 1) && !!selected(active);
     if (original) {
       original.hidden = !single;
+      if (single) {
+        const model = original.querySelector(".smallhide.cut");
+        if (model) model.textContent = " · " + active.model;
+        original.setAttribute("aria-haspopup", "dialog");
+        original.setAttribute("aria-expanded", String(!!root && !newAccount));
+        original.title = "모델 선택 · " + summary(active);
+      }
       original.toggleAttribute("data-nara-acct-orig", !single);
       if (!original.dataset.naraBound) {
         original.dataset.naraBound = "1";

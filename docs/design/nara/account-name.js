@@ -29,7 +29,7 @@ const NaraAccountName = (() => {
       const key = mark(account.alias);
       const ids = groups.get(key);
       const badge = ids.length === 1 ? key : key + (ids.indexOf(account.id) + 1);
-      return { ...account, badge: key ? badge : String(ids.indexOf(account.id) + 1) };
+      return { ...account, badge: key ? badge : "#" + (ids.indexOf(account.id) + 1) };
     });
   };
   return { limit, normalize, mark, validate, badges };
