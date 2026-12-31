@@ -192,13 +192,10 @@ function browserSpeechSynthesis(): SpeechSynthesis | undefined {
 }
 
 export function browserVoiceLocality(voiceId?: string | null): BrowserVoiceLocality {
+  if (!voiceId) return "unknown";
   const synth = browserSpeechSynthesis();
   if (!synth) return "unknown";
-  const list = synth.getVoices();
-  if (list.length === 0) return "unknown";
-  const target = voiceId
-    ? list.find((v) => v.voiceURI === voiceId)
-    : (list.find((v) => v.default) ?? list[0]);
+  const target = synth.getVoices().find((v) => v.voiceURI === voiceId);
   if (!target) return "unknown";
   if (target.localService === true) return "local";
   if (target.localService === false) return "remote";

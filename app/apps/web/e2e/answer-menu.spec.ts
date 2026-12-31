@@ -630,7 +630,7 @@ test("manual read-aloud plays once, stops, blocks late callbacks, keeps auto-rea
       "true",
     );
     const playItem = page.getByRole("menuitem", { name: /지금 한 번 읽기/ });
-    await expect(playItem).toContainText("기기 내 · 요약 서버");
+    await expect(playItem).toContainText("브라우저 음성 · 요약 서버");
     await page.screenshot({ path: info.outputPath("read-aloud-menu.png") });
     await playItem.click();
 

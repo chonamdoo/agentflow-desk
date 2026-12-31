@@ -1,4 +1,5 @@
 import {
+  CAPABILITIES_SCHEMA,
   defaultSettings,
   type EventEnvelope,
   READ_ALOUD_FULL_MAX_CHARS,
@@ -154,6 +155,7 @@ afterEach(() => {
     rightSheetOpen: false,
   });
   useConnectionStore.setState({
+    viewOnly: false,
     disconnected: false,
     hostOriginExpired: false,
     hostInstanceId: null,
@@ -359,18 +361,20 @@ describe("manual per-message read-aloud", () => {
     expect(cUnsupported.voice.tts).not.toHaveBeenCalled();
 
     const browser = stubBrowserSpeech();
-    const cSummaryFail = client(new Error("summary unavailable"));
-    await playMessageOnce({
-      client: cSummaryFail,
-      settings: settings("summary", { enabled: false, engine: "elevenlabs" }),
-      sessionId: "s-1",
-      messageId: "m-sum-fail",
-      markdown: REPORT,
-    });
-    expect(useManualReadAloudStore.getState().status).toBe("failed");
-    expect(useManualReadAloudStore.getState().errorCode).toBe("summary_failed");
-    expect(cSummaryFail.voice.tts).not.toHaveBeenCalled();
-    expect(browser.speak).not.toHaveBeenCalled();
+    for (const engine of ["browser", "elevenlabs"] as const) {
+      const cSummaryFail = client(new Error("summary unavailable"));
+      await playMessageOnce({
+        client: cSummaryFail,
+        settings: settings("summary", { enabled: false, engine }),
+        sessionId: "s-1",
+        messageId: "m-sum-fail",
+        markdown: REPORT,
+      });
+      expect(useManualReadAloudStore.getState().status).toBe("failed");
+      expect(useManualReadAloudStore.getState().errorCode).toBe("summary_failed");
+      expect(cSummaryFail.voice.tts).not.toHaveBeenCalled();
+      expect(browser.speak).not.toHaveBeenCalled();
+    }
   });
 
   it("excludes speaker metadata and rejects empty summaries on external synthesis", async () => {
@@ -539,6 +543,27 @@ describe("manual per-message read-aloud", () => {
     manualGate.resolve({ text: "늦은 요약", source: "plain" });
     await runManual;
     expect(cManual.voice.tts).not.toHaveBeenCalled();
+
+    const permissionGate = Promise.withResolvers<SpeechSummaryResponse>();
+    const remote = client(() => permissionGate.promise);
+    let permitted = true;
+    const pending = playMessageOnce({
+      client: remote,
+      settings: settings("summary", { enabled: false, engine: "elevenlabs" }),
+      getServerSpeechAccess: () => permitted,
+      sessionId: "s-1",
+      messageId: "m-lost-permission",
+      markdown: REPORT,
+    });
+    await vi.waitFor(() => expect(remote.speechSummary).toHaveBeenCalledTimes(1));
+    permitted = false;
+    permissionGate.resolve({ text: "늦은 요약", source: "plain" });
+    await pending;
+    expect(remote.voice.tts).not.toHaveBeenCalled();
+    expect(useManualReadAloudStore.getState()).toMatchObject({
+      status: "failed",
+      errorCode: "server_unavailable",
+    });
 
     const hostGate = Promise.withResolvers<SpeechSummaryResponse>();
     const cHost = client(() => hostGate.promise);
@@ -743,6 +768,7 @@ describe("manual per-message read-aloud", () => {
     expect(browserVoiceLocality("local-v")).toBe("local");
     expect(browserVoiceLocality("remote-v")).toBe("remote");
     expect(browserVoiceLocality("missing-v")).toBe("unknown");
+    expect(browserVoiceLocality(null)).toBe("unknown");
 
     const c = client(new Error("should not call"));
     const s = settings("summary", { enabled: false, engine: "browser" });
@@ -764,5 +790,212 @@ describe("manual per-message read-aloud", () => {
     expect(useManualReadAloudStore.getState().status).toBe("failed");
     expect(c.speechSummary).not.toHaveBeenCalled();
     expect(c.voice.tts).not.toHaveBeenCalled();
+  });
+
+  it("keeps auto playback and queue on conversation switch and stops manual", async () => {
+    const browser = stubBrowserSpeech();
+    useLayoutStore.setState({ activeRightSessionId: "s-1" });
+    const c = client(new Error("unused"));
+    const s = settings("summary", { enabled: true, engine: "browser" });
+
+    const autoGate = Promise.withResolvers<void>();
+    const autoAborted: boolean[] = [];
+    const autoFirstPlay = vi.fn((signal: AbortSignal) => {
+      signal.addEventListener("abort", () => autoAborted.push(true), { once: true });
+      return autoGate.promise;
+    });
+    const autoSecondPlay = vi.fn(async () => undefined);
+    speechQueue.enqueue({ key: "auto-switch-1", allowed: () => true, play: autoFirstPlay });
+    speechQueue.enqueue({ key: "auto-switch-2", allowed: () => true, play: autoSecondPlay });
+    await vi.waitFor(() => expect(autoFirstPlay).toHaveBeenCalledTimes(1));
+
+    stopManualReadAloud("conversation_switch");
+    expect(autoAborted).toHaveLength(0);
+    expect(browser.cancel).not.toHaveBeenCalled();
+    expect(speechQueue.waiting()).toEqual(["auto-switch-2"]);
+    autoGate.resolve();
+    await vi.waitFor(() => expect(autoSecondPlay).toHaveBeenCalledTimes(1));
+
+    const manualRun = playMessageOnce({
+      client: c,
+      settings: s,
+      sessionId: "s-1",
+      messageId: "m-switch-preserve",
+      markdown: "수동 답변입니다.",
+    });
+    await vi.waitFor(() => expect(browser.speak).toHaveBeenCalledTimes(1));
+    browser.cancel.mockClear();
+
+    const autoAfterManual = vi.fn(async () => undefined);
+    speechQueue.enqueue({
+      key: "auto-after-manual-switch",
+      allowed: () => true,
+      play: autoAfterManual,
+    });
+    expect(autoAfterManual).not.toHaveBeenCalled();
+    expect(useManualReadAloudStore.getState().status).toBe("playing");
+
+    stopManualReadAloud("conversation_switch");
+    await manualRun;
+    expect(browser.cancel).toHaveBeenCalledTimes(1);
+    expect(useManualReadAloudStore.getState().status).toBe("idle");
+    await vi.waitFor(() => expect(autoAfterManual).toHaveBeenCalledTimes(1));
+  });
+
+  it("blocks auto server posts without access while keeping local speech", async () => {
+    const browser = stubBrowserSpeech();
+    stubHtmlAudio();
+    vi.spyOn(platform, "isFocused").mockReturnValue(false);
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const baseSession = baseSnap.sessions[0];
+    if (!baseSession) throw new Error("missing fixture session");
+
+    const ts = "2026-12-31T00:00:00.000Z";
+    const rootThreadId = baseSession.rootThreadId ?? "th-auto-access";
+    const makeAutoClient = (turnId: string, summaryImpl?: () => Promise<SpeechSummaryResponse>) => {
+      const ttsSpy = vi.fn(async () => new Blob(["ok"], { type: "audio/mpeg" }));
+      const autoClient = {
+        ...baseClient,
+        speechSummary: vi.fn(
+          summaryImpl ?? (async () => ({ text: "요약", source: "plain" as const })),
+        ),
+        voice: { ...baseClient.voice, tts: ttsSpy },
+        getSessionSnapshot: vi.fn(async () => ({
+          session: { ...baseSession, rootThreadId, status: "idle" as const },
+          seq: 1,
+          threads: [
+            {
+              id: rootThreadId,
+              sessionId: baseSession.id,
+              parentThreadId: null,
+              parentItemId: null,
+              title: null,
+              agentType: null,
+              createdAt: ts,
+            },
+          ],
+          turns: [
+            {
+              id: turnId,
+              threadId: rootThreadId,
+              sessionId: baseSession.id,
+              status: "completed" as const,
+              kind: "work" as const,
+              startedAt: ts,
+              completedAt: ts,
+              error: null,
+            },
+          ],
+          items: [
+            {
+              sessionId: baseSession.id,
+              threadId: rootThreadId,
+              turnId,
+              position: 0,
+              createdAt: ts,
+              updatedAt: ts,
+              item: {
+                id: `msg-${turnId}`,
+                kind: "assistant_message" as const,
+                status: "completed" as const,
+                text: REPORT,
+              },
+            },
+          ],
+          earlierTurns: 0,
+          hasMoreTurns: false,
+        })),
+      };
+      return { autoClient, ttsSpy };
+    };
+
+    let listener: Parameters<typeof realtime.onLiveEvent>[0] | undefined;
+    vi.spyOn(realtime, "onLiveEvent").mockImplementation((cb) => {
+      listener = cb;
+      return () => {
+        listener = undefined;
+      };
+    });
+    const emitFinish = () => {
+      for (const [seq, status] of [
+        [1, "running"],
+        [2, "idle"],
+      ] as const) {
+        listener?.({
+          seq,
+          sessionId: null,
+          ts,
+          type: "session.updated",
+          payload: { session: { ...baseSession, status } },
+        } as EventEnvelope);
+      }
+    };
+    const unavailableCaps = {
+      schema: CAPABILITIES_SCHEMA,
+      items: {
+        ...baseSnap.capabilities?.items,
+        "voice.speech": { state: "unavailable" as const, reason: "disabled" as const },
+      },
+    };
+
+    for (const [turnId, engine, viewOnly, capabilities] of [
+      ["turn-ro-ext", "elevenlabs", true, baseSnap.capabilities],
+      ["turn-cap-ext", "elevenlabs", false, unavailableCaps],
+      ["turn-ro-local", "browser", true, baseSnap.capabilities],
+      ["turn-cap-local", "browser", false, unavailableCaps],
+    ] as const) {
+      browser.speak.mockClear();
+      browser.spoken.length = 0;
+      useConnectionStore.setState({ viewOnly });
+      const { autoClient, ttsSpy } = makeAutoClient(turnId);
+      const queryClient = new QueryClient();
+      queryClient.setQueryData<Snapshot>(snapshotKey, {
+        ...baseSnap,
+        capabilities,
+        settings: settings("summary", { enabled: true, engine }),
+      });
+      const queue = new SpeechQueue({ stopAudio: () => undefined });
+      const stop = startReadAloud(autoClient, queryClient, queue);
+      emitFinish();
+      if (engine === "elevenlabs") {
+        await new Promise((r) => setTimeout(r, 0));
+        expect(autoClient.getSessionSnapshot).not.toHaveBeenCalled();
+        expect(autoClient.speechSummary).not.toHaveBeenCalled();
+        expect(ttsSpy).not.toHaveBeenCalled();
+        expect(browser.speak).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(browser.speak).toHaveBeenCalledTimes(1));
+        expect(autoClient.speechSummary).not.toHaveBeenCalled();
+        expect(ttsSpy).not.toHaveBeenCalled();
+        expect(browser.spoken[0]?.length).toBeGreaterThan(0);
+      }
+      stop();
+    }
+
+    for (const engine of ["browser", "elevenlabs"] as const) {
+      browser.speak.mockClear();
+      useConnectionStore.setState({ viewOnly: false });
+      const midGate = Promise.withResolvers<SpeechSummaryResponse>();
+      const { autoClient: midClient, ttsSpy: midTts } = makeAutoClient(
+        `turn-mid-ro-${engine}`,
+        () => midGate.promise,
+      );
+      const midQuery = new QueryClient();
+      midQuery.setQueryData<Snapshot>(snapshotKey, {
+        ...baseSnap,
+        settings: settings("summary", { enabled: true, engine }),
+      });
+      const midQueue = new SpeechQueue({ stopAudio: () => undefined });
+      const stopMid = startReadAloud(midClient, midQuery, midQueue);
+      emitFinish();
+      await vi.waitFor(() => expect(midClient.speechSummary).toHaveBeenCalledTimes(1));
+      useConnectionStore.setState({ viewOnly: true });
+      midGate.resolve({ text: "늦은 요약", source: "plain" });
+      await vi.waitFor(() => expect(midQueue.playing).toBeNull());
+      expect(midTts).not.toHaveBeenCalled();
+      expect(browser.speak).not.toHaveBeenCalled();
+      stopMid();
+    }
   });
 });

@@ -23,7 +23,9 @@ import { withSpeaker } from "./speaker";
 
 export type ManualReadAloudStatus = "idle" | "preparing" | "playing" | "stopped" | "failed";
 
-export type ManualReadAloudFailureCode = ReadAloudErrorCode;
+type SpeechAccessFailure = "server_read_only" | "server_unavailable";
+type Interruption = "user" | "conversation_switch" | SpeechAccessFailure;
+export type ManualReadAloudFailureCode = ReadAloudErrorCode | SpeechAccessFailure;
 
 export interface ManualReadAloudState {
   status: ManualReadAloudStatus;
@@ -68,11 +70,19 @@ function settleActiveDone(): void {
   done?.();
 }
 
-function finishInterrupted(token: number, reason: "user" | "conversation_switch"): void {
+function finishInterrupted(token: number, reason: Interruption): void {
   if (token !== generation) return;
   generation += 1;
   detachWatchers();
   settleActiveDone();
+  setInterruptedState(reason);
+}
+
+function setInterruptedState(reason: Interruption | "reset"): void {
+  if (reason === "server_read_only" || reason === "server_unavailable") {
+    useManualReadAloudStore.setState({ status: "failed", errorCode: reason, errorMessage: null });
+    return;
+  }
   const prev = useManualReadAloudStore.getState();
   if (reason === "user") {
     useManualReadAloudStore.setState({
@@ -91,8 +101,7 @@ function finishInterrupted(token: number, reason: "user" | "conversation_switch"
 
 function attachWatchers(
   sessionId: string,
-  initialHost: string,
-  consentStillCurrent: () => boolean,
+  interruption: () => Interruption | null,
   subscribeSettings?: (onChange: () => void) => () => void,
 ): void {
   detachWatchers();
@@ -123,18 +132,12 @@ function attachWatchers(
       stopManualReadAloud("conversation_switch");
     }
   });
-  unsubscribeConnection = useConnectionStore.subscribe(() => {
-    if (connectionHostKey() !== initialHost) {
-      stopManualReadAloud("conversation_switch");
-    }
-  });
-  if (subscribeSettings) {
-    unsubscribeSettings = subscribeSettings(() => {
-      if (!consentStillCurrent()) {
-        stopManualReadAloud(connectionHostKey() !== initialHost ? "conversation_switch" : "user");
-      }
-    });
-  }
+  const recheck = () => {
+    const reason = interruption();
+    if (reason) stopManualReadAloud(reason);
+  };
+  unsubscribeConnection = useConnectionStore.subscribe(recheck);
+  unsubscribeSettings = subscribeSettings?.(recheck) ?? null;
 }
 
 function classifyFailure(
@@ -151,27 +154,18 @@ function classifyFailure(
 }
 
 export function stopManualReadAloud(
-  reason: "user" | "conversation_switch" | "reset" = "user",
+  reason: Interruption | "reset" = "user",
 ): void {
   generation += 1;
   detachWatchers();
-  speechQueue.clear();
-  cancelSpeech();
-  settleActiveDone();
-  const prev = useManualReadAloudStore.getState();
-  if (reason === "user") {
-    useManualReadAloudStore.setState({
-      status: "stopped",
-      activeSessionId: null,
-      activeMessageId: null,
-      activeEngine: null,
-      errorCode: null,
-      errorMessage: null,
-      lastPlan: prev.lastPlan,
-    });
-    return;
+  if (reason === "conversation_switch") {
+    speechQueue.recheck();
+  } else {
+    speechQueue.clear();
+    cancelSpeech();
   }
-  useManualReadAloudStore.setState(INITIAL_STATE);
+  settleActiveDone();
+  setInterruptedState(reason);
 }
 
 export function resetManualReadAloudForTests(): void {
@@ -182,6 +176,7 @@ export async function playMessageOnce({
   client,
   settings,
   getCurrentSettings,
+  getServerSpeechAccess,
   subscribeSettings,
   allowServerExcerpt = true,
   sessionId,
@@ -192,6 +187,7 @@ export async function playMessageOnce({
   client: Pick<CodeDenClient, "speechSummary"> & { voice: Pick<CodeDenClient["voice"], "tts"> };
   settings: Settings;
   getCurrentSettings?: () => Settings | undefined;
+  getServerSpeechAccess?: () => boolean;
   subscribeSettings?: (onChange: () => void) => () => void;
   allowServerExcerpt?: boolean;
   sessionId: string;
@@ -205,12 +201,16 @@ export async function playMessageOnce({
   const engine = settings.voice.readAloud.engine;
   const initialConsent = readAloudConsentKey(settings);
   const initialHost = connectionHostKey();
-  const consentStillCurrent = () => {
-    if (connectionHostKey() !== initialHost) return false;
+  const interruption = (): Interruption | null => {
+    if (connectionHostKey() !== initialHost) return "conversation_switch";
+    if (plan.usesServerExcerpt || plan.usesExternalSynthesis) {
+      if (useConnectionStore.getState().viewOnly) return "server_read_only";
+      if (getServerSpeechAccess?.() === false) return "server_unavailable";
+    }
     const latest = getCurrentSettings?.();
-    return latest === undefined || readAloudConsentKey(latest) === initialConsent;
+    return latest && readAloudConsentKey(latest) !== initialConsent ? "user" : null;
   };
-  const stopReason = () => (connectionHostKey() !== initialHost ? "conversation_switch" : "user");
+  const stopReason = () => interruption() ?? "user";
 
   generation += 1;
   const token = generation;
@@ -258,7 +258,7 @@ export async function playMessageOnce({
     return;
   }
 
-  if (!consentStillCurrent()) {
+  if (interruption()) {
     useManualReadAloudStore.setState({
       status: "stopped",
       activeSessionId: null,
@@ -273,7 +273,7 @@ export async function playMessageOnce({
 
   const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>();
   activeDone = resolveDone;
-  attachWatchers(sessionId, initialHost, consentStillCurrent, subscribeSettings);
+  attachWatchers(sessionId, interruption, subscribeSettings);
   useManualReadAloudStore.setState({
     status: "preparing",
     activeSessionId: sessionId,
@@ -288,7 +288,7 @@ export async function playMessageOnce({
     key: `manual:${sessionId}:${messageId}:${token}`,
     allowed: () => {
       if (token !== generation) return false;
-      if (!consentStillCurrent()) {
+      if (interruption()) {
         finishInterrupted(token, stopReason());
         return false;
       }
@@ -310,7 +310,7 @@ export async function playMessageOnce({
           finishInterrupted(token, stopReason());
           return;
         }
-        if (!consentStillCurrent()) {
+        if (interruption()) {
           stopManualReadAloud(stopReason());
           return;
         }
@@ -333,7 +333,7 @@ export async function playMessageOnce({
             : words;
         await speak(client, settings, spoken, {
           signal,
-          canStart: () => token === generation && !signal.aborted && consentStillCurrent(),
+          canStart: () => token === generation && !signal.aborted && !interruption(),
           onStart: () => {
             if (token !== generation || signal.aborted) return;
             useManualReadAloudStore.setState({ status: "playing" });
@@ -344,7 +344,7 @@ export async function playMessageOnce({
           finishInterrupted(token, stopReason());
           return;
         }
-        if (!consentStillCurrent()) {
+        if (interruption()) {
           stopManualReadAloud(stopReason());
           return;
         }

@@ -27,6 +27,8 @@ import { useConnectionStore } from "@/stores/connection";
 
 const ERROR_MESSAGE_KEYS: Record<ManualReadAloudFailureCode, MessageKey> = {
   unsupported: "answer.readAloud.errorUnsupported",
+  server_read_only: "answer.readAloud.serverReadOnly",
+  server_unavailable: "answer.readAloud.serverUnavailable",
   summary_failed: "answer.readAloud.errorSummary",
   synthesis_failed: "answer.readAloud.errorSynthesis",
   playback_failed: "answer.readAloud.errorPlayback",
@@ -85,6 +87,11 @@ export function AnswerReadAloudMenuSection({
       client,
       settings,
       getCurrentSettings: () => queryClient.getQueryData<Snapshot>(snapshotKey)?.settings,
+      getServerSpeechAccess: () =>
+        isCapabilityAvailable(
+          queryClient.getQueryData<Snapshot>(snapshotKey)?.capabilities,
+          "voice.speech",
+        ),
       subscribeSettings: (onChange) =>
         queryClient.getQueryCache().subscribe((event) => {
           if (event.query.queryKey[0] === snapshotKey[0]) onChange();

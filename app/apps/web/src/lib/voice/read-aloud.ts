@@ -9,6 +9,7 @@ import {
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import type { CodeDenClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
@@ -120,24 +121,15 @@ export async function readAloudText(
       await raceAbort(client.speechSummary(markdown, opts.signal), opts.signal)
     ).text.trim();
     if (opts.signal?.aborted) return "";
-    if (!summary) {
-      if (settings.voice.readAloud.engine === "elevenlabs") {
-        throw new ReadAloudError("summary_failed", "Empty speech summary.");
-      }
-      return short(plain);
-    }
+    if (!summary) throw new ReadAloudError("summary_failed", "Empty speech summary.");
     return short(summary);
   } catch (error) {
     if (isAbortLikeError(error, opts.signal)) return "";
-    if (settings.voice.readAloud.engine === "elevenlabs") {
-      if (error instanceof ReadAloudError) throw error;
-      throw new ReadAloudError(
-        "summary_failed",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    console.warn("read-aloud: no TL;DR, speaking the first sentences", error);
-    return short(plain);
+    if (error instanceof ReadAloudError) throw error;
+    throw new ReadAloudError(
+      "summary_failed",
+      error instanceof Error ? error.message : String(error),
+    );
   }
 }
 
@@ -151,6 +143,12 @@ export function startReadAloud(
   for (const s of seed?.sessions ?? []) statuses.set(s.id, s.status);
 
   const settings = () => queryClient.getQueryData<Snapshot>(snapshotKey)?.settings;
+  const canUseServerSpeech = () =>
+    !useConnectionStore.getState().viewOnly &&
+    isCapabilityAvailable(
+      queryClient.getQueryData<Snapshot>(snapshotKey)?.capabilities,
+      "voice.speech",
+    );
   const projectName = (projectId: string | null) =>
     projectId
       ? (queryClient.getQueryData<Snapshot>(snapshotKey)?.projects.find((p) => p.id === projectId)
@@ -163,6 +161,9 @@ export function startReadAloud(
       return false;
     }
     if (expectedHost !== undefined && connectionHostKey() !== expectedHost) {
+      return false;
+    }
+    if (s.voice.readAloud.engine === "elevenlabs" && !canUseServerSpeech()) {
       return false;
     }
     return shouldReadAloud(s, {
@@ -179,24 +180,33 @@ export function startReadAloud(
     const initialConsent = readAloudConsentKey(initialSettings);
     const initialHost = connectionHostKey();
     if (!allowed(sessionId, initialConsent, initialHost)) return;
+    const useServer = canUseServerSpeech();
     const state = transcriptFromSnapshot(
       await client.getSessionSnapshot(sessionId, { turns: 3, countEarlier: false }),
     );
     const turnId = latestCompletedRootTurn(state);
     const text = turnId ? finalAssistantText(state, turnId) : null;
     if (!turnId || !text || queue.has(turnId)) return;
-    if (!allowed(sessionId, initialConsent, initialHost)) return;
+    const requiresServer = describeReadAloudPlan(initialSettings, text, {
+      allowServerSpeech: useServer,
+    }).usesServerExcerpt;
+    const stillAllowed = () =>
+      allowed(sessionId, initialConsent, initialHost) && (!requiresServer || canUseServerSpeech());
+    if (!stillAllowed()) return;
     queue.enqueue({
       key: turnId,
-      allowed: () => allowed(sessionId, initialConsent, initialHost),
+      allowed: stillAllowed,
       play: async (signal) => {
         const nowBefore = settings();
-        if (!nowBefore || !allowed(sessionId, initialConsent, initialHost) || signal.aborted) {
+        if (!nowBefore || !stillAllowed() || signal.aborted) {
           return;
         }
         let words: string;
         try {
-          words = await readAloudText(client, nowBefore, text, { signal });
+          words = await readAloudText(client, nowBefore, text, {
+            signal,
+            allowServerExcerpt: useServer,
+          });
         } catch {
           return;
         }
@@ -204,7 +214,7 @@ export function startReadAloud(
         if (
           !words ||
           !nowAfter ||
-          !allowed(sessionId, initialConsent, initialHost) ||
+          !stillAllowed() ||
           signal.aborted
         ) {
           return;
@@ -215,7 +225,10 @@ export function startReadAloud(
             ? speakerName(session, projectName(session.projectId))
             : null;
         const spoken = speaker ? withSpeaker(speaker, words) : words;
-        await speak(client, nowAfter, spoken, { signal });
+        await speak(client, nowAfter, spoken, {
+          signal,
+          canStart: () => !signal.aborted && stillAllowed(),
+        });
       },
     });
   };

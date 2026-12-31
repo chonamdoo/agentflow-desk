@@ -91,7 +91,11 @@ export function cancelSpeech(): void {
   settleActive();
 }
 
-export const speechQueue = new SpeechQueue({ stopAudio: cancelSpeech });
+export const speechQueue = new SpeechQueue({
+  stopAudio: () => {
+    if (active || current) cancelSpeech();
+  },
+});
 
 export async function speak(
   client: { voice: Pick<CodeDenClient["voice"], "tts"> },
