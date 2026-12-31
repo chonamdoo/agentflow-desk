@@ -567,6 +567,7 @@ export const enShell = {
   "thread.forkConfirm.titleFailed": "Couldn't check fork conditions",
   "thread.forkConfirm.titleChanged": "Please re-check the updated conditions",
   "thread.forkConfirm.titleUnsupported": "Fork preview isn't supported",
+  "thread.forkConfirm.titleConfirmUnknown": "Couldn't confirm fork result",
   "thread.forkConfirm.loading": "Checking fork conditions…",
   "thread.forkConfirm.confirm": "Fork into new conversation",
   "thread.forkConfirm.confirming": "Forking…",
@@ -576,6 +577,8 @@ export const enShell = {
   "thread.forkConfirm.unknown": "Unknown",
   "thread.forkConfirm.caption":
     "Existing folders aren't moved and remotes aren't fetched automatically. Closing or canceling creates no new conversation, branch, or folder.",
+  "thread.forkConfirm.captionUnknown":
+    "Because the fork request was already sent, a new conversation, branch, or folder may still have been created. Check the conversation list first.",
   "thread.forkConfirm.noteRemoteDiffTitle": "Forking from the local commit",
   "thread.forkConfirm.noteRemoteDiffSub":
     "It differs from the locally recorded remote ref. No automatic fetch runs; the current local commit is used.",
@@ -600,6 +603,9 @@ export const enShell = {
   "thread.forkConfirm.noteChangedSub": "The previous preview wasn't reused. Please check again.",
   "thread.forkConfirm.noteExpiredTitle": "Preview expired",
   "thread.forkConfirm.noteExpiredSub": "Check again before forking.",
+  "thread.forkConfirm.noteConfirmUnknownTitle": "The response was lost; creation is unknown",
+  "thread.forkConfirm.noteConfirmUnknownSub":
+    "The fork may have continued on the server. It wasn't retried to avoid duplicates. Close this dialog and check the conversation list.",
   "thread.forkConfirm.noteUnsupportedTitle": "This server doesn't support fork preview",
   "thread.forkConfirm.noteUnsupportedSub":
     "For safety, legacy direct fork wasn't called automatically.",
@@ -643,6 +649,8 @@ export const enShell = {
     "Connection changed. The previous preview was discarded.",
   "thread.forkConfirm.error.stateChanged":
     "The preview expired or no longer matches the conversation. Check again before forking.",
+  "thread.forkConfirm.error.bootHold":
+    "The host is in boot-hold mode. Resume the host before checking again.",
   "thread.forkConfirm.error.archived": "Archived conversations or projects can't be forked.",
   "thread.forkConfirm.error.retiring": "The worktree is being cleaned up. Check again shortly.",
   "thread.forkConfirm.error.leaseTimeout":

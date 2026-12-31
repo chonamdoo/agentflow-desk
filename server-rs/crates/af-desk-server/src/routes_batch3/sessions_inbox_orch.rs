@@ -6416,6 +6416,7 @@ struct ForkPrecheck {
     resolved: Value,
     next_provider: String,
     next_plan_mode: bool,
+    last_turn_id: Option<String>,
     checkpoint_index: Option<i64>,
     checkpoint_commit: Option<String>,
 }
@@ -6457,6 +6458,10 @@ const FORK_CONFIRM_OPTION_FIELDS: &[&str] = &[
     "startMeta",
     "start_meta",
     "purpose",
+    "role",
+    "turn_id",
+    "accountId",
+    "account_id",
 ];
 
 fn parse_fork_turn_id(body: &Value) -> Result<Option<String>, (&'static str, &'static str)> {
@@ -6604,8 +6609,9 @@ async fn run_fork_precheck(
                 message: "Source worktree directory was replaced".to_string(),
             });
         }
+        let turns = db.list_turns(&sid_pre)?;
+        let last_turn_id = turns.last().map(|t| t.id.clone());
         let (checkpoint_index, checkpoint_commit) = if let Some(tid) = turn_id_owned.as_deref() {
-            let turns = db.list_turns(&sid_pre)?;
             if !turns.iter().any(|t| t.id == tid) {
                 return Err(DbError::InvalidInput {
                     code: "invalid_request",
@@ -6633,6 +6639,7 @@ async fn run_fork_precheck(
             resolved,
             next_provider,
             next_plan_mode,
+            last_turn_id,
             checkpoint_index,
             checkpoint_commit,
         })
@@ -6714,6 +6721,7 @@ fn fork_source_matches_preview(
         && pre.project.default_branch == entry.project_default_branch
         && pre.checkpoint_index == entry.checkpoint_index
         && pre.checkpoint_commit == entry.checkpoint_commit
+        && (entry.turn_id.is_some() || pre.last_turn_id == entry.source_last_turn_id)
 }
 
 struct ExecuteForkParams {
@@ -6758,6 +6766,7 @@ async fn execute_fork_detached(
         resolved,
         next_provider,
         next_plan_mode,
+        last_turn_id: _,
         checkpoint_index,
         checkpoint_commit,
     } = pre;
@@ -6854,6 +6863,17 @@ async fn execute_fork_detached(
                             message: "Source session changed since preview; preview again"
                                 .to_string(),
                         });
+                    }
+                    if entry.turn_id.is_none() {
+                        let latest_last_turn_id =
+                            db.list_turns(&sid_commit)?.last().map(|t| t.id.clone());
+                        if latest_last_turn_id != entry.source_last_turn_id {
+                            return Err(DbError::Conflict {
+                                code: "stale_observation",
+                                message: "Source conversation changed since preview; preview again"
+                                    .to_string(),
+                            });
+                        }
                     }
                 }
                 if db.worktree_was_replaced(&latest_source)? {
@@ -7286,6 +7306,7 @@ async fn handle_session_fork_preview(
         source_branch_record: pre.source.branch.clone(),
         source_cwd: pre.source.cwd.clone(),
         source_worktree_path: pre.source.worktree_path.clone(),
+        source_last_turn_id: pre.last_turn_id.clone(),
         project_default_branch: pre.project.default_branch.clone(),
         turn_id: requested_turn_id.clone(),
         checkpoint_index: pre.checkpoint_index,
@@ -7388,6 +7409,15 @@ async fn handle_session_fork_confirm(
                 StatusCode::CONFLICT,
                 "stale_observation",
                 "Fork options must be supplied to fork-preview, not overridden on confirm",
+            );
+        }
+    }
+    for key in obj.keys() {
+        if key != "previewToken" && key != "turnId" {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Unexpected field in fork-confirm request",
             );
         }
     }

@@ -722,7 +722,28 @@ const FORK_PREVIEW_HASH_MAX_FILES: usize = 2000;
 
 fn planned_derived_worktree_parent(data_dir: &Path) -> PathBuf {
     let derived_dir = sibling_workspace_root(data_dir).join("derived");
-    fs::canonicalize(&derived_dir).unwrap_or(derived_dir)
+    if let Ok(canon) = fs::canonicalize(&derived_dir) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = derived_dir.as_path();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return derived_dir;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return derived_dir;
+        };
+        cur = parent;
+    }
 }
 
 pub(super) fn format_fork_branch(source_id: &str, new_session_id: &str) -> String {
@@ -900,6 +921,7 @@ pub(super) struct ForkPreviewEntry {
     pub source_branch_record: Option<String>,
     pub source_cwd: String,
     pub source_worktree_path: Option<String>,
+    pub source_last_turn_id: Option<String>,
     pub project_default_branch: Option<String>,
     pub turn_id: Option<String>,
     pub checkpoint_index: Option<i64>,
@@ -1692,8 +1714,61 @@ fn walk_no_symlink_components(
     Ok(true)
 }
 
-async fn collect_submodule_paths(src_top: &Path) -> Result<Vec<String>, String> {
-    let out = run_fork_git_env(src_top, &["ls-files", "--stage", "-z"], &[], None).await?;
+async fn prepare_temp_fork_index(src_top: &Path) -> Result<(TempIndexDir, String), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let out = run_fork_git_env(
+        src_top,
+        &["rev-parse", "--git-path", "index"],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        None,
+    )
+    .await?;
+    if !out.status.success() {
+        return Err("Failed to resolve git index path".to_string());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("Invalid git index path".to_string());
+    }
+    let index_path = {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() { p } else { src_top.join(p) }
+    };
+    let tmp = TempIndexDir::create("fork-idx")?;
+    let dst_path = tmp.index_file();
+    match fs::symlink_metadata(&index_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((tmp, dst_path.to_string_lossy().into_owned()));
+        }
+        Err(_) => return Err("Failed to inspect git index".to_string()),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err("Git index path is not a regular file".to_string());
+        }
+        Ok(_) => {}
+    }
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let mut reader = src_opts
+        .open(&index_path)
+        .map_err(|_| "Failed to open git index".to_string())?;
+    let mut dst_opts = OpenOptions::new();
+    dst_opts
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW);
+    let mut writer = dst_opts
+        .open(&dst_path)
+        .map_err(|_| "Failed to create temp git index".to_string())?;
+    std::io::copy(&mut reader, &mut writer).map_err(|_| "Failed to copy git index".to_string())?;
+    let _ = writer.flush();
+    Ok((tmp, dst_path.to_string_lossy().into_owned()))
+}
+
+async fn collect_submodule_paths(
+    src_top: &Path,
+    envs: &[(&str, &str)],
+) -> Result<Vec<String>, String> {
+    let out = run_fork_git_env(src_top, &["ls-files", "--stage", "-z"], envs, None).await?;
     if !out.status.success() {
         return Err(format!(
             "git ls-files --stage failed: {}",
@@ -1723,6 +1798,7 @@ async fn collect_submodule_paths(src_top: &Path) -> Result<Vec<String>, String> 
 async fn filter_gitignored_paths(
     src_top: &Path,
     paths: &[String],
+    envs: &[(&str, &str)],
 ) -> Result<HashSet<String>, String> {
     if paths.is_empty() {
         return Ok(HashSet::new());
@@ -1735,7 +1811,7 @@ async fn filter_gitignored_paths(
     let out = run_fork_git_env(
         src_top,
         &["check-ignore", "--no-index", "-z", "--stdin"],
-        &[],
+        envs,
         Some(&stdin_buf),
     )
     .await?;
@@ -1919,7 +1995,12 @@ async fn collect_fork_worktree_changes(
     src_top: &Path,
     base_commit: &str,
 ) -> Result<ForkWorktreeChanges, String> {
-    let submodules = collect_submodule_paths(src_top).await?;
+    let (_temp_idx, idx_path) = prepare_temp_fork_index(src_top).await?;
+    let git_envs = [
+        ("GIT_INDEX_FILE", idx_path.as_str()),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+    ];
+    let submodules = collect_submodule_paths(src_top, &git_envs).await?;
     let diff_out = run_fork_git_env(
         src_top,
         &[
@@ -1932,7 +2013,7 @@ async fn collect_fork_worktree_changes(
             "--ignore-submodules=all",
             base_commit,
         ],
-        &[],
+        &git_envs,
         None,
     )
     .await?;
@@ -1953,7 +2034,7 @@ async fn collect_fork_worktree_changes(
             "--exclude-standard",
             "-z",
         ],
-        &[],
+        &git_envs,
         None,
     )
     .await?;
@@ -1976,7 +2057,7 @@ async fn collect_fork_worktree_changes(
         raw_entries.push((rel, true));
     }
     let all_copy_names: Vec<String> = raw_entries.iter().map(|(p, _)| p.clone()).collect();
-    let ignored_paths = filter_gitignored_paths(src_top, &all_copy_names).await?;
+    let ignored_paths = filter_gitignored_paths(src_top, &all_copy_names, &git_envs).await?;
 
     let mut seen_copy = HashSet::new();
     let mut copy_entries = Vec::new();
@@ -2017,14 +2098,37 @@ async fn collect_fork_worktree_changes(
     })
 }
 
+fn hash_source_file_metadata(hasher: &mut Sha256, meta: &fs::Metadata) {
+    hasher.update(meta.dev().to_le_bytes());
+    hasher.update(meta.ino().to_le_bytes());
+    hasher.update(meta.mode().to_le_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(meta.mtime().to_le_bytes());
+    hasher.update(meta.mtime_nsec().to_le_bytes());
+    hasher.update(meta.ctime().to_le_bytes());
+    hasher.update(meta.ctime_nsec().to_le_bytes());
+}
+
+fn source_file_metadata_matches(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.mode() == b.mode()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
 fn hash_regular_file_content_nofollow(
     path: &Path,
+    expected_meta: &fs::Metadata,
     hasher: &mut Sha256,
     remaining_bytes: &mut u64,
-    file_len: u64,
 ) -> Result<(), String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    let file_len = expected_meta.len();
     if file_len > FORK_PREVIEW_HASH_FILE_LIMIT || file_len > *remaining_bytes {
         hasher.update(b"budget_skip");
         return Ok(());
@@ -2037,9 +2141,8 @@ fn hash_regular_file_content_nofollow(
     let meta = file
         .metadata()
         .map_err(|_| "Failed to stat source file for fork preview".to_string())?;
-    if !meta.file_type().is_file() {
-        hasher.update(b"non_regular");
-        return Ok(());
+    if !meta.file_type().is_file() || !source_file_metadata_matches(&meta, expected_meta) {
+        return Err("Source file changed during fork inspection".to_string());
     }
     let mut buf = [0u8; 8192];
     let mut read_total = 0u64;
@@ -2052,12 +2155,152 @@ fn hash_regular_file_content_nofollow(
         }
         read_total = read_total.saturating_add(n as u64);
         if read_total > FORK_PREVIEW_HASH_FILE_LIMIT || read_total > *remaining_bytes {
-            hasher.update(b"budget_skip");
-            return Ok(());
+            return Err("Source file changed during fork inspection".to_string());
         }
         hasher.update(&buf[..n]);
     }
+    let post_fd_meta = file
+        .metadata()
+        .map_err(|_| "Failed to stat source file for fork preview".to_string())?;
+    let post_path_meta = fs::symlink_metadata(path)
+        .map_err(|_| "Failed to re-stat source file for fork preview".to_string())?;
+    if read_total != file_len
+        || !source_file_metadata_matches(&post_fd_meta, expected_meta)
+        || !post_path_meta.file_type().is_file()
+        || !source_file_metadata_matches(&post_path_meta, expected_meta)
+    {
+        return Err("Source file changed during fork inspection".to_string());
+    }
     *remaining_bytes = remaining_bytes.saturating_sub(read_total);
+    Ok(())
+}
+
+fn copy_regular_file_nofollow_digest(
+    src_file: &Path,
+    dst_file: &Path,
+    expected_meta: &fs::Metadata,
+    hasher: &mut Sha256,
+    remaining_bytes: &mut u64,
+    hash_content: bool,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let mut reader = src_opts.open(src_file).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            format!("Failed to open source file '{}': {e}", src_file.display()),
+        )
+    })?;
+    let meta = reader.metadata().map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            format!("Failed to stat source file '{}': {e}", src_file.display()),
+        )
+    })?;
+    if !meta.file_type().is_file() || !source_file_metadata_matches(&meta, expected_meta) {
+        return Err((
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Source file changed during fork copy; preview again".to_string(),
+        ));
+    }
+    remove_existing_non_dir(dst_file)
+        .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+    let mut dst_opts = OpenOptions::new();
+    dst_opts
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW);
+    let mut writer = dst_opts.open(dst_file).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            format!(
+                "Failed to create destination file '{}': {e}",
+                dst_file.display()
+            ),
+        )
+    })?;
+    let within_budget = hash_content
+        && meta.len() <= FORK_PREVIEW_HASH_FILE_LIMIT
+        && meta.len() <= *remaining_bytes;
+    if hash_content && !within_budget {
+        hasher.update(b"budget_skip");
+    }
+    let mut buf = [0u8; 8192];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Failed to read source file '{}': {e}", src_file.display()),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > meta.len() {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Source file changed during fork copy; preview again".to_string(),
+            ));
+        }
+        if within_budget {
+            hasher.update(&buf[..n]);
+        }
+        writer.write_all(&buf[..n]).map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Failed to copy file '{}': {e}", dst_file.display()),
+            )
+        })?;
+    }
+    let post_fd_meta = reader.metadata().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Source file changed during fork copy; preview again".to_string(),
+        )
+    })?;
+    let post_path_meta = fs::symlink_metadata(src_file).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Source file changed during fork copy; preview again".to_string(),
+        )
+    })?;
+    if copied != meta.len()
+        || !source_file_metadata_matches(&post_fd_meta, expected_meta)
+        || !post_path_meta.file_type().is_file()
+        || !source_file_metadata_matches(&post_path_meta, expected_meta)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Source file changed during fork copy; preview again".to_string(),
+        ));
+    }
+    if within_budget {
+        *remaining_bytes = remaining_bytes.saturating_sub(copied);
+    }
+    let _ = writer.flush();
+    fs::set_permissions(dst_file, fs::Permissions::from_mode(meta.mode() & 0o777)).map_err(
+        |e| {
+            (
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Failed to set permissions on '{}': {e}", dst_file.display()),
+            )
+        },
+    )?;
     Ok(())
 }
 
@@ -2147,19 +2390,14 @@ async fn inspect_fork_uncommitted(
         }
         hasher.update(rel.as_bytes());
         hasher.update([0]);
-        hasher.update(src_meta.dev().to_le_bytes());
-        hasher.update(src_meta.ino().to_le_bytes());
-        hasher.update(src_meta.mode().to_le_bytes());
-        hasher.update(src_meta.len().to_le_bytes());
-        hasher.update(src_meta.mtime().to_le_bytes());
-        hasher.update(src_meta.mtime_nsec().to_le_bytes());
+        hash_source_file_metadata(&mut hasher, &src_meta);
         if hashed_files < FORK_PREVIEW_HASH_MAX_FILES {
             hashed_files += 1;
             hash_regular_file_content_nofollow(
                 &src_file,
+                &src_meta,
                 &mut hasher,
                 &mut remaining_bytes,
-                src_meta.len(),
             )?;
         }
     }
@@ -2187,6 +2425,11 @@ async fn inspect_fork_uncommitted(
 }
 
 async fn inspect_fork_upstream(repo_top: &Path, base_commit: &str) -> ForkUpstreamSnapshot {
+    let git_envs = [
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("LC_ALL", "C"),
+        ("LANGUAGE", "C"),
+    ];
     let ref_out = match run_fork_git_env(
         repo_top,
         &[
@@ -2195,7 +2438,7 @@ async fn inspect_fork_upstream(repo_top: &Path, base_commit: &str) -> ForkUpstre
             "--symbolic-full-name",
             "@{upstream}",
         ],
-        &[],
+        &git_envs,
         None,
     )
     .await
@@ -2228,7 +2471,7 @@ async fn inspect_fork_upstream(repo_top: &Path, base_commit: &str) -> ForkUpstre
     let count_out = match run_fork_git_env(
         repo_top,
         &["rev-list", "--left-right", "--count", &range],
-        &[],
+        &git_envs,
         None,
     )
     .await
@@ -2255,21 +2498,42 @@ async fn inspect_fork_upstream(repo_top: &Path, base_commit: &str) -> ForkUpstre
     }
 }
 
-pub(super) async fn copy_working_tree_into_worktree(
+async fn copy_working_tree_into_worktree_verified(
     src_top: &Path,
     dst_top: &Path,
     base_commit: &str,
-) -> Result<(), String> {
-    let canon_src =
-        fs::canonicalize(src_top).map_err(|e| format!("Invalid source repo root: {e}"))?;
-    let canon_dst =
-        fs::canonicalize(dst_top).map_err(|e| format!("Invalid destination worktree root: {e}"))?;
+    expected_fingerprint: Option<&str>,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let canon_src = fs::canonicalize(src_top).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            format!("Invalid source repo root: {e}"),
+        )
+    })?;
+    let canon_dst = fs::canonicalize(dst_top).map_err(|e| {
+        (
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            format!("Invalid destination worktree root: {e}"),
+        )
+    })?;
     let ForkWorktreeChanges {
         submodules,
         ignored_paths,
-        copy_entries,
-        delete_paths,
-    } = collect_fork_worktree_changes(src_top, base_commit).await?;
+        mut copy_entries,
+        mut delete_paths,
+    } = collect_fork_worktree_changes(src_top, base_commit)
+        .await
+        .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+
+    if expected_fingerprint.is_some() {
+        copy_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        delete_paths.sort();
+    }
+    let mut hasher = Sha256::new();
+    let mut remaining_bytes = FORK_PREVIEW_HASH_TOTAL_LIMIT;
+    let mut hashed_files = 0usize;
 
     for rel in delete_paths {
         if !is_safe_repo_rel_path(&rel)
@@ -2278,10 +2542,16 @@ pub(super) async fn copy_working_tree_into_worktree(
         {
             continue;
         }
+        if expected_fingerprint.is_some() {
+            hasher.update(b"D\0");
+            hasher.update(rel.as_bytes());
+            hasher.update([0]);
+        }
         let rel_path = Path::new(&rel);
         if let Some(parent) = rel_path.parent()
             && !parent.as_os_str().is_empty()
-            && !walk_no_symlink_components(dst_top, &canon_dst, parent, false)?
+            && !walk_no_symlink_components(dst_top, &canon_dst, parent, false)
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
         {
             continue;
         }
@@ -2291,24 +2561,32 @@ pub(super) async fn copy_working_tree_into_worktree(
                 Ok(()) => prune_empty_parent_dirs(dst_top, &canon_dst, candidate.parent()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    return Err(format!(
-                        "Failed to remove deleted path '{}': {err}",
-                        candidate.display()
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "worktree_setup_failed",
+                        format!(
+                            "Failed to remove deleted path '{}': {err}",
+                            candidate.display()
+                        ),
                     ));
                 }
             },
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(format!(
-                    "Failed to inspect deleted path '{}': {err}",
-                    candidate.display()
+                return Err((
+                    StatusCode::CONFLICT,
+                    "worktree_setup_failed",
+                    format!(
+                        "Failed to inspect deleted path '{}': {err}",
+                        candidate.display()
+                    ),
                 ));
             }
         }
     }
 
-    for (rel, _) in copy_entries {
+    for (rel, is_untracked) in copy_entries {
         if !is_safe_repo_rel_path(&rel)
             || path_contains_dot_git(&rel)
             || is_under_any_prefix(&rel, &submodules)
@@ -2319,7 +2597,8 @@ pub(super) async fn copy_working_tree_into_worktree(
         let rel_path = Path::new(&rel);
         if let Some(parent) = rel_path.parent()
             && !parent.as_os_str().is_empty()
-            && !walk_no_symlink_components(src_top, &canon_src, parent, false)?
+            && !walk_no_symlink_components(src_top, &canon_src, parent, false)
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
         {
             continue;
         }
@@ -2328,9 +2607,13 @@ pub(super) async fn copy_working_tree_into_worktree(
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                return Err(format!(
-                    "Failed to inspect source path '{}': {err}",
-                    src_file.display()
+                return Err((
+                    StatusCode::CONFLICT,
+                    "worktree_setup_failed",
+                    format!(
+                        "Failed to inspect source path '{}': {err}",
+                        src_file.display()
+                    ),
                 ));
             }
         };
@@ -2338,21 +2621,40 @@ pub(super) async fn copy_working_tree_into_worktree(
             continue;
         }
         if src_meta.file_type().is_symlink() {
-            let target = fs::read_link(&src_file)
-                .map_err(|e| format!("Failed to read symlink '{}': {e}", src_file.display()))?;
+            let target = fs::read_link(&src_file).map_err(|e| {
+                (
+                    StatusCode::CONFLICT,
+                    "worktree_setup_failed",
+                    format!("Failed to read symlink '{}': {e}", src_file.display()),
+                )
+            })?;
             if !symlink_target_stays_within_root(rel_path, &target) {
                 continue;
             }
+            if expected_fingerprint.is_some() {
+                use std::os::unix::ffi::OsStrExt;
+                hasher.update(if is_untracked { b"SU\0" } else { b"SM\0" });
+                hasher.update(rel.as_bytes());
+                hasher.update([0]);
+                hasher.update(Sha256::digest(target.as_os_str().as_bytes()));
+            }
             if let Some(parent) = rel_path.parent()
                 && !parent.as_os_str().is_empty()
-                && !walk_no_symlink_components(dst_top, &canon_dst, parent, true)?
+                && !walk_no_symlink_components(dst_top, &canon_dst, parent, true)
+                    .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
             {
                 continue;
             }
             let dst_file = dst_top.join(rel_path);
-            remove_existing_non_dir(&dst_file)?;
-            std::os::unix::fs::symlink(&target, &dst_file)
-                .map_err(|e| format!("Failed to create symlink '{}': {e}", dst_file.display()))?;
+            remove_existing_non_dir(&dst_file)
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+            std::os::unix::fs::symlink(&target, &dst_file).map_err(|e| {
+                (
+                    StatusCode::CONFLICT,
+                    "worktree_setup_failed",
+                    format!("Failed to create symlink '{}': {e}", dst_file.display()),
+                )
+            })?;
             continue;
         }
         if !src_meta.file_type().is_file() {
@@ -2360,14 +2662,59 @@ pub(super) async fn copy_working_tree_into_worktree(
         }
         if let Some(parent) = rel_path.parent()
             && !parent.as_os_str().is_empty()
-            && !walk_no_symlink_components(dst_top, &canon_dst, parent, true)?
+            && !walk_no_symlink_components(dst_top, &canon_dst, parent, true)
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
         {
             continue;
         }
         let dst_file = dst_top.join(rel_path);
-        copy_regular_file_nofollow(&src_file, &dst_file, src_meta.mode())?;
+        if expected_fingerprint.is_some() {
+            hasher.update(if is_untracked { b"FU\0" } else { b"FM\0" });
+            hasher.update(rel.as_bytes());
+            hasher.update([0]);
+            hash_source_file_metadata(&mut hasher, &src_meta);
+            let hash_content = hashed_files < FORK_PREVIEW_HASH_MAX_FILES;
+            if hash_content {
+                hashed_files += 1;
+            }
+            copy_regular_file_nofollow_digest(
+                &src_file,
+                &dst_file,
+                &src_meta,
+                &mut hasher,
+                &mut remaining_bytes,
+                hash_content,
+            )?;
+        } else {
+            copy_regular_file_nofollow(&src_file, &dst_file, src_meta.mode())
+                .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+        }
+    }
+    if let Some(expected_fp) = expected_fingerprint {
+        let actual_fp: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual_fp != expected_fp {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Copied uncommitted changes did not match preview; preview again".to_string(),
+            ));
+        }
     }
     Ok(())
+}
+
+pub(super) async fn copy_working_tree_into_worktree(
+    src_top: &Path,
+    dst_top: &Path,
+    base_commit: &str,
+) -> Result<(), String> {
+    copy_working_tree_into_worktree_verified(src_top, dst_top, base_commit, None)
+        .await
+        .map_err(|(_, _, m)| m)
 }
 
 pub(super) async fn inspect_fork_plan_read_only(
@@ -2610,16 +2957,7 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Source repository changed since preview; preview again".to_string(),
         ));
     }
-    let wt_path = ensure_derived_worktree_parent(data_dir)
-        .map_err(|err| match err {
-            RouteErr::Json(status, code, msg) => (status, code, msg),
-            RouteErr::Raw(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "worktree_setup_failed",
-                "Failed to create derived worktree root".to_string(),
-            ),
-        })?
-        .join(new_session_id);
+    let wt_path = planned_derived_worktree_parent(data_dir).join(new_session_id);
     let new_branch = format_fork_branch(&source.id, new_session_id);
     if let Some(exp) = expected
         && (wt_path != exp.worktree_path || new_branch != exp.branch)
@@ -2646,7 +2984,8 @@ pub(super) async fn prepare_fork_worktree_detached(
     } else {
         None
     };
-    let _lease = if free_lease.is_some() || busy_head.is_some() {
+    let busy_head_used = busy_head.is_some();
+    let _lease = if free_lease.is_some() || busy_head_used {
         free_lease
     } else {
         Some(wait_for_fork_lease(&repo_top, shutdown_rx, lease_timeout).await?)
@@ -2728,6 +3067,47 @@ pub(super) async fn prepare_fork_worktree_detached(
                 ));
             }
         }
+    }
+    match fs::symlink_metadata(&wt_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            let code = if expected.is_some() {
+                "stale_observation"
+            } else {
+                "worktree_setup_failed"
+            };
+            return Err((
+                StatusCode::CONFLICT,
+                code,
+                "Fork worktree destination already exists".to_string(),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Cannot inspect fork worktree destination: {err}"),
+            ));
+        }
+    }
+    let wt_path = ensure_derived_worktree_parent(data_dir)
+        .map_err(|err| match err {
+            RouteErr::Json(status, code, msg) => (status, code, msg),
+            RouteErr::Raw(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_setup_failed",
+                "Failed to create derived worktree root".to_string(),
+            ),
+        })?
+        .join(new_session_id);
+    if let Some(exp) = expected
+        && wt_path != exp.worktree_path
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Fork target path changed since preview; preview again".to_string(),
+        ));
     }
     match fs::symlink_metadata(&wt_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2878,15 +3258,97 @@ pub(super) async fn prepare_fork_worktree_detached(
         ));
     };
     let transfer_res = match checkpoint_commit {
-        Some(commit) => restore_commit_into_workdir_for_fork(&wt_path, &source.id, commit).await,
-        None => copy_working_tree_into_worktree(&repo_top, &wt_path, &base_commit).await,
+        Some(commit) => restore_commit_into_workdir_for_fork(&wt_path, &source.id, commit)
+            .await
+            .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m)),
+        None => {
+            copy_working_tree_into_worktree_verified(
+                &repo_top,
+                &wt_path,
+                &base_commit,
+                expected.and_then(|exp| exp.uncommitted_fingerprint),
+            )
+            .await
+        }
     };
-    if let Err(m) = transfer_res {
-        return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
-    }
+    transfer_res?;
     let protected_git_ids = collect_protected_git_ids(&wt_path, &repo_top).await;
     if let Err(m) = validate_worktree_tree_safety(&wt_path, &protected_git_ids) {
         return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+    }
+    if let Some(exp) = expected {
+        let post_dir_id = match WorktreeIdentity::capture(&repo_top) {
+            WorktreeProbe::Present(id) => id.id(),
+            _ => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "stale_observation",
+                    "Source worktree changed during fork; preview again".to_string(),
+                ));
+            }
+        };
+        let (post_branch, post_commit) = if checkpoint_commit.is_some() && busy_head_used {
+            match run_fork_git_branch_head(&repo_top).await {
+                Some(pair) => pair,
+                None => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "stale_observation",
+                        "Source branch head changed during fork; preview again".to_string(),
+                    ));
+                }
+            }
+        } else {
+            let b = run_fork_git_current_branch_or_head(&repo_top)
+                .await
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "stale_observation",
+                        "Source branch changed during fork; preview again".to_string(),
+                    )
+                })?;
+            let c = run_fork_git_resolve_commit(&repo_top, "HEAD")
+                .await
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "stale_observation",
+                        "Source HEAD changed during fork; preview again".to_string(),
+                    )
+                })?;
+            (b, c)
+        };
+        if post_dir_id != exp.source_dir_id
+            || post_branch != exp.source_branch
+            || post_commit != exp.base_commit
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Source branch, commit, or folder changed during fork; preview again".to_string(),
+            ));
+        }
+        let post_upstream = inspect_fork_upstream(&repo_top, &post_commit).await;
+        if post_upstream.comparison_key() != exp.upstream_key {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Local upstream comparison changed during fork; preview again".to_string(),
+            ));
+        }
+        if checkpoint_commit.is_none() {
+            let post_uncommitted = inspect_fork_uncommitted(&repo_top, &post_commit, false)
+                .await
+                .map_err(|m| (StatusCode::CONFLICT, "stale_observation", m))?;
+            if post_uncommitted.fingerprint_sha256.as_deref() != exp.uncommitted_fingerprint {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "stale_observation",
+                    "Uncommitted changes changed during fork; preview again".to_string(),
+                ));
+            }
+        }
     }
     let wt_str = identity.path().to_string_lossy().into_owned();
     Ok(PreparedForkWorktree {

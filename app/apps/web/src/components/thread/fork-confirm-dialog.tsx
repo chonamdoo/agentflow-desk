@@ -23,7 +23,7 @@ type FailureKind =
   | "none"
   | "running"
   | "changed"
-  | "expired"
+  | "confirm_unknown"
   | "unsupported"
   | "forbidden"
   | "connection_changed"
@@ -54,6 +54,7 @@ const COMMIT_KIND_KEY: Record<ForkPreviewBaseCommitKind, MessageKey> = {
 
 const ERROR_MESSAGE_KEY: Record<string, MessageKey> = {
   stale_observation: "thread.forkConfirm.error.stateChanged",
+  host_boot_hold: "thread.forkConfirm.error.bootHold",
   session_archived: "thread.forkConfirm.error.archived",
   project_archived: "thread.forkConfirm.error.archived",
   worktree_retiring: "thread.forkConfirm.error.retiring",
@@ -86,9 +87,9 @@ const FAILURE_NOTE_KEY: Record<
     sub: "thread.forkConfirm.noteChangedSub",
     preferDetail: true,
   },
-  expired: {
-    title: "thread.forkConfirm.noteExpiredTitle",
-    sub: "thread.forkConfirm.noteExpiredSub",
+  confirm_unknown: {
+    title: "thread.forkConfirm.noteConfirmUnknownTitle",
+    sub: "thread.forkConfirm.noteConfirmUnknownSub",
   },
   connection_changed: {
     title: "thread.forkConfirm.error.connectionChanged",
@@ -100,6 +101,13 @@ const FAILURE_NOTE_KEY: Record<
     preferDetail: true,
   },
 };
+
+function isUncertainConfirmError(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return true;
+  if (error.status === 0 || error.code === "network") return true;
+  if (error.status === 501) return false;
+  return error.status >= 500;
+}
 
 function classifyFailure(error: unknown): FailureKind {
   if (!(error instanceof ApiRequestError)) return "lookup_failed";
@@ -175,8 +183,9 @@ function resolveNoteCopy(
 
 function resolveTitle(failureKind: FailureKind, turnId: string | null, t: Translate): string {
   if (failureKind === "unsupported") return t("thread.forkConfirm.titleUnsupported");
+  if (failureKind === "confirm_unknown") return t("thread.forkConfirm.titleConfirmUnknown");
   if (failureKind === "running") return t("thread.forkConfirm.titleBlocked");
-  if (failureKind === "changed" || failureKind === "expired" || failureKind === "connection_changed") {
+  if (failureKind === "changed" || failureKind === "connection_changed") {
     return t("thread.forkConfirm.titleChanged");
   }
   if (failureKind === "lookup_failed" || failureKind === "forbidden") {
@@ -189,11 +198,13 @@ function shortCommit(sha: string | null | undefined): string {
   return sha ? sha.slice(0, 7) : "";
 }
 
+function formatConnectionScopeKey(s: ReturnType<typeof useConnectionStore.getState>): string {
+  const scope = s.draftScope?.accountScope ?? s.accountScope ?? "";
+  return `${s.auth}|${s.connectionPeriod}|${s.draftScope?.origin ?? ""}|${s.draftScope?.hostEnvironmentId ?? ""}|${scope}|${s.hostInstanceId ?? ""}|${s.viewOnly ? "ro" : "rw"}|${s.disconnected ? "off" : "on"}`;
+}
+
 function useConnectionScopeKey(): string {
-  return useConnectionStore((s) => {
-    const scope = s.draftScope?.accountScope ?? s.accountScope ?? "";
-    return `${s.auth}|${s.connectionPeriod}|${s.draftScope?.origin ?? ""}|${s.draftScope?.hostEnvironmentId ?? ""}|${scope}|${s.hostInstanceId ?? ""}|${s.viewOnly ? "ro" : "rw"}|${s.disconnected ? "off" : "on"}`;
-  });
+  return useConnectionStore(formatConnectionScopeKey);
 }
 
 export function ForkConfirmDialog() {
@@ -264,12 +275,14 @@ function ForkConfirmAttempt({
   const navigate = useNavigate();
   const { t } = useI18n();
   const [initialScope] = useState(connectionScopeKey);
-  const [expired, setExpired] = useState(false);
+  const [connectionStale, setConnectionStale] = useState(false);
+  const [confirmSubmitted, setConfirmSubmitted] = useState(false);
+  const [confirmOutcome, setConfirmOutcome] = useState<"none" | "unknown" | "rejected">("none");
   const [submitError, setSubmitError] = useState<unknown>(null);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const disconnected = useConnectionStore((s) => s.disconnected);
   const queryKey = ["fork-preview", sessionId, turnId ?? "", initialScope, attempt] as const;
-  const connectionChanged = connectionScopeKey !== initialScope;
+  const connectionChanged = connectionStale || connectionScopeKey !== initialScope;
 
   const clearPreview = () => {
     void queryClient.cancelQueries({ queryKey });
@@ -280,7 +293,8 @@ function ForkConfirmAttempt({
     queryKey,
     queryFn: ({ signal }) =>
       client.previewFork(sessionId, turnId ? { turnId } : undefined, { signal }),
-    enabled: !connectionChanged && !viewOnly && !disconnected && !expired && !submitError,
+    enabled:
+      !connectionChanged && !viewOnly && !disconnected && !confirmSubmitted && !submitError,
     retry: false,
     gcTime: 0,
     staleTime: 0,
@@ -309,25 +323,27 @@ function ForkConfirmAttempt({
       if (context?.toastId !== undefined) toast.dismiss(context.toastId);
       clearPreview();
       confirmingRef.current = false;
+      setConfirmOutcome(isUncertainConfirmError(err) ? "unknown" : "rejected");
       setSubmitError(err);
     },
   });
 
-  const rawPreview =
-    !connectionChanged && !expired && !submitError && !previewQuery.isError
+  const confirmUnknown =
+    confirmOutcome === "unknown" ||
+    (confirmSubmitted && confirmOutcome !== "rejected" && connectionChanged);
+  const preview =
+    !connectionChanged && !confirmUnknown && !submitError && !previewQuery.isError
       ? previewQuery.data
       : undefined;
-  const previewExpired = Boolean(rawPreview && Date.parse(rawPreview.expiresAt) <= Date.now());
-  const preview = previewExpired ? undefined : rawPreview;
   const activeError =
     submitError ??
     previewQuery.error ??
     (viewOnly ? new ApiRequestError(403, "forbidden", VIEW_ONLY_CHANGE_REASON) : null) ??
     (disconnected ? new Error(offlineActionErrorMessage()) : null);
-  const failureKind: FailureKind = connectionChanged
-    ? "connection_changed"
-    : expired || previewExpired
-      ? "expired"
+  const failureKind: FailureKind = confirmUnknown
+    ? "confirm_unknown"
+    : connectionChanged
+      ? "connection_changed"
       : activeError
         ? classifyFailure(activeError)
         : "none";
@@ -340,13 +356,16 @@ function ForkConfirmAttempt({
     onClose();
   };
   const handleRecheck = () => {
-    if (confirmingRef.current) return;
+    if (confirmingRef.current || confirmUnknown) return;
     clearPreview();
     onRecheck();
   };
   const handleConfirm = () => {
-    if (confirmingRef.current || !preview || loading || failureKind !== "none") return;
-    if (useConnectionStore.getState().viewOnly) {
+    if (confirmingRef.current || confirmSubmitted || !preview || loading || failureKind !== "none") {
+      return;
+    }
+    const latestConnection = useConnectionStore.getState();
+    if (latestConnection.viewOnly) {
       clearPreview();
       setSubmitError(new ApiRequestError(403, "forbidden", VIEW_ONLY_CHANGE_REASON));
       return;
@@ -356,16 +375,13 @@ function ForkConfirmAttempt({
       setSubmitError(new Error(offlineActionErrorMessage()));
       return;
     }
-    if (connectionScopeKey !== initialScope) {
+    if (formatConnectionScopeKey(latestConnection) !== initialScope) {
       clearPreview();
-      return;
-    }
-    if (Date.parse(preview.expiresAt) <= Date.now()) {
-      clearPreview();
-      setExpired(true);
+      setConnectionStale(true);
       return;
     }
     confirmingRef.current = true;
+    setConfirmSubmitted(true);
     confirmMutation.mutate(preview.previewToken);
   };
 
@@ -376,10 +392,14 @@ function ForkConfirmAttempt({
     !loading &&
     !confirming &&
     failureKind !== "none" &&
+    failureKind !== "confirm_unknown" &&
     failureKind !== "unsupported" &&
     failureKind !== "forbidden";
   const secondaryLabel = t(
-    failureKind === "running" || failureKind === "unsupported" || failureKind === "forbidden"
+    failureKind === "running" ||
+      failureKind === "confirm_unknown" ||
+      failureKind === "unsupported" ||
+      failureKind === "forbidden"
       ? "thread.forkConfirm.close"
       : "thread.forkConfirm.cancel",
   );
@@ -430,7 +450,9 @@ function ForkConfirmAttempt({
             <Button type="button" data-testid="fork-recheck-btn" onClick={handleRecheck}>
               {t("thread.forkConfirm.recheck")}
             </Button>
-          ) : failureKind !== "unsupported" && failureKind !== "forbidden" ? (
+          ) : failureKind !== "confirm_unknown" &&
+            failureKind !== "unsupported" &&
+            failureKind !== "forbidden" ? (
             <Button
               type="button"
               disabled={!preview || loading || confirming || failureKind !== "none"}
@@ -568,7 +590,11 @@ function ForkConfirmAttempt({
         </dl>
       </div>
       <p className="text-[length:var(--t-xs)] leading-relaxed text-[var(--fg3)]">
-        {t("thread.forkConfirm.caption")}
+        {t(
+          failureKind === "confirm_unknown"
+            ? "thread.forkConfirm.captionUnknown"
+            : "thread.forkConfirm.caption",
+        )}
       </p>
     </ActionSheetDialog>
   );

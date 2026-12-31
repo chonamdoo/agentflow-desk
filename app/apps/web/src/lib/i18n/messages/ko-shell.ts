@@ -563,6 +563,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "thread.forkConfirm.titleFailed": "분기 조건을 확인하지 못했어요",
   "thread.forkConfirm.titleChanged": "바뀐 조건으로 다시 확인해 주세요",
   "thread.forkConfirm.titleUnsupported": "분기 사전 확인을 지원하지 않아요",
+  "thread.forkConfirm.titleConfirmUnknown": "분기 생성 여부를 확인하지 못했어요",
   "thread.forkConfirm.loading": "분기 조건을 확인하는 중이에요…",
   "thread.forkConfirm.confirm": "새 대화로 갈라내기",
   "thread.forkConfirm.confirming": "갈라내는 중…",
@@ -572,6 +573,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "thread.forkConfirm.unknown": "미확인",
   "thread.forkConfirm.caption":
     "기존 폴더를 옮기거나 원격을 자동으로 갱신하지 않아요. 닫거나 취소하면 새 대화·브랜치·폴더는 만들어지지 않아요.",
+  "thread.forkConfirm.captionUnknown":
+    "이미 분기 요청을 보냈기 때문에 닫아도 새 대화·브랜치·폴더가 만들어졌을 수 있어요. 먼저 대화 목록을 확인해 주세요.",
   "thread.forkConfirm.noteRemoteDiffTitle": "로컬 커밋으로 갈라내요",
   "thread.forkConfirm.noteRemoteDiffSub":
     "로컬에 저장된 원격 기준과 달라요. 원격을 자동으로 받지 않고 지금 로컬 커밋을 써요.",
@@ -596,6 +599,9 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "thread.forkConfirm.noteChangedSub": "이전 확인은 재사용하지 않고 멈췄어요. 다시 확인해 주세요.",
   "thread.forkConfirm.noteExpiredTitle": "미리보기 유효 시간이 지났어요",
   "thread.forkConfirm.noteExpiredSub": "안전을 위해 다시 확인한 뒤 갈라내 주세요.",
+  "thread.forkConfirm.noteConfirmUnknownTitle": "응답이 끊겨 생성 여부를 알 수 없어요",
+  "thread.forkConfirm.noteConfirmUnknownSub":
+    "서버에서 분기가 계속 진행됐을 수 있어요. 중복 생성을 막으려 다시 요청하지 않았어요. 창을 닫고 대화 목록에서 새 대화 여부를 확인해 주세요.",
   "thread.forkConfirm.noteUnsupportedTitle": "이 서버는 분기 사전 확인을 지원하지 않아요",
   "thread.forkConfirm.noteUnsupportedSub":
     "안전을 위해 예전 바로 분기 경로로 자동 실행하지 않았어요.",
@@ -638,6 +644,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "thread.forkConfirm.error.connectionChanged": "연결 상태가 바뀌었어요. 이전 미리보기는 버렸어요.",
   "thread.forkConfirm.error.stateChanged":
     "확인한 내용이 달라졌거나 미리보기가 만료됐어요. 다시 확인해 주세요.",
+  "thread.forkConfirm.error.bootHold":
+    "호스트가 보류(boot-hold) 상태예요. 호스트를 재개한 뒤 다시 확인해 주세요.",
   "thread.forkConfirm.error.archived": "보관된 대화나 프로젝트는 갈라낼 수 없어요.",
   "thread.forkConfirm.error.retiring": "작업 폴더를 정리하는 중이에요. 잠시 후 다시 확인해 주세요.",
   "thread.forkConfirm.error.leaseTimeout":
