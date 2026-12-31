@@ -4120,6 +4120,35 @@ public struct ProjectSessionView: View {
                     followupSuggestion: followupConfig,
                     textFieldIdentifier: "project-composer-field",
                     sendButtonIdentifier: "project-composer-send",
+                    compactionPhase: state.sessionId == sessionId ? state.compactionStatusBySessionId[sessionId]?.phase : nil,
+                    onCompactNow: { scope in
+                        let liveState = store.state
+                        let liveProfile = connectionStore?.state.activeProfile ?? usageSource?.profile
+                        guard let liveProfile,
+                              scope == ComposerUsageScope(profile: liveProfile, sessionID: sessionId),
+                              !scope.sessionID.isEmpty,
+                              scope.sessionID == sessionId,
+                              scope.sessionID == liveState.sessionId,
+                              !scope.sessionID.hasPrefix("bot:"),
+                              !scope.sessionID.hasPrefix("room:"),
+                              !isDisconnected(state: liveState),
+                              canCompose,
+                              !isReadonlyScope,
+                              !liveState.isDeleted,
+                              !liveState.accessState.isUnavailable,
+                              liveState.session?.isArchived != true,
+                              !liveState.isTurnInFlight,
+                              !liveState.isSendBusy else {
+                            return false
+                        }
+                        if case .busy = liveState.compactionStatusBySessionId[scope.sessionID]?.phase {
+                            return false
+                        }
+                        let beforeToken = liveState.nextSendToken
+                        store.send(.compactNow(sessionId: scope.sessionID))
+                        return store.state.nextSendToken > beforeToken
+                            && store.state.activeSendToken == store.state.nextSendToken
+                    },
                     onSubmit: {
                         guard canSend, !isVerifyingQuotes else { return }
                         composerFocused = false

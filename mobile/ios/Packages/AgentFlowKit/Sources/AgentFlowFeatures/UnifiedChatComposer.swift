@@ -334,6 +334,8 @@ struct UnifiedChatComposer: View {
     let textFieldIdentifier: String
     let sendButtonIdentifier: String
     let voiceButtonIdentifier: String
+    let compactionPhase: SessionCompactionPhase?
+    let onCompactNow: ((ComposerUsageScope) -> Bool)?
     let onSubmit: () -> Void
 
     init(
@@ -371,6 +373,8 @@ struct UnifiedChatComposer: View {
         textFieldIdentifier: String = "composer-field",
         sendButtonIdentifier: String = "composer-send",
         voiceButtonIdentifier: String = "composer-voice-mic",
+        compactionPhase: SessionCompactionPhase? = nil,
+        onCompactNow: ((ComposerUsageScope) -> Bool)? = nil,
         onSubmit: @escaping () -> Void
     ) {
         self._text = text
@@ -407,6 +411,8 @@ struct UnifiedChatComposer: View {
         self.textFieldIdentifier = textFieldIdentifier
         self.sendButtonIdentifier = sendButtonIdentifier
         self.voiceButtonIdentifier = voiceButtonIdentifier
+        self.compactionPhase = compactionPhase
+        self.onCompactNow = onCompactNow
         self.onSubmit = onSubmit
     }
 
@@ -1131,7 +1137,9 @@ struct UnifiedChatComposer: View {
                         busy: isRunning || isSending,
                         state: $usageState,
                         canMutate: effectiveCanMutate,
-                        mutationDisabledReason: effectiveDisabledReason
+                        mutationDisabledReason: effectiveDisabledReason,
+                        compactionPhase: compactionPhase,
+                        onCompactNow: onCompactNow
                     )
                     .id(scope)
                     .padding(.horizontal, AgentFlowSpace.u3)

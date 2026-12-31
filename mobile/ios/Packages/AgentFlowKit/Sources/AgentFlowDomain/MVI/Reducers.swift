@@ -3633,6 +3633,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case compactSucceeded(sessionId: String, sendToken: Int)
     case compactFailed(sessionId: String, message: String, sendToken: Int)
+    case compactNow(sessionId: String)
     case retryCompaction
     case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
@@ -4738,11 +4739,32 @@ public struct ProjectSessionReducer: MviReducer {
             next.sendingAttachmentCount = 0
             return ReduceResult(state: next)
 
+        case .compactNow(let targetSessionId):
+            guard !targetSessionId.isEmpty,
+                  next.sessionId == targetSessionId,
+                  !targetSessionId.hasPrefix("bot:"),
+                  !targetSessionId.hasPrefix("room:"),
+                  !next.isOffline,
+                  !next.isDeleted,
+                  !next.accessState.isUnavailable,
+                  next.session?.isArchived != true,
+                  !next.isSendBusy,
+                  !next.isTurnInFlight else {
+                return ReduceResult(state: next)
+            }
+            if case .busy = next.compactionStatusBySessionId[targetSessionId]?.phase {
+                return ReduceResult(state: next)
+            }
+            return Self.startCompaction(focus: nil, pendingText: nil, state: next)
+
         case .retryCompaction:
             guard !next.sessionId.isEmpty,
                   !next.isOffline,
+                  !next.isDeleted,
                   !next.accessState.isUnavailable,
-                  !next.isSendBusy else {
+                  next.session?.isArchived != true,
+                  !next.isSendBusy,
+                  !next.isTurnInFlight else {
                 return ReduceResult(state: next)
             }
             let current = next.compactionStatusBySessionId[next.sessionId]
@@ -4752,26 +4774,7 @@ public struct ProjectSessionReducer: MviReducer {
             default:
                 return ReduceResult(state: next)
             }
-            next.nextSendToken += 1
-            let token = next.nextSendToken
-            next.activeSendToken = token
-            next.activeSendIsChoice = false
-            next.activeSendDefaultReset = false
-            next.activeSendModel = nil
-            next.isSending = true
-            next.sendingAttachmentCount = 0
-            next.errorMessage = nil
-            let anchor = Self.currentCompactionAnchor(in: next, sessionId: next.sessionId)
-            next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
-                phase: .busy(sendToken: token),
-                focus: current?.focus,
-                anchorMessageId: anchor.messageId,
-                anchorCaptured: anchor.captured
-            )
-            return ReduceResult(
-                state: next,
-                effects: [.compactSession(sessionId: next.sessionId, focus: current?.focus, sendToken: token)]
-            )
+            return Self.startCompaction(focus: current?.focus, pendingText: nil, state: next)
 
         case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
@@ -5113,38 +5116,55 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = "/compact에는 첨부·자료·인용을 함께 보낼 수 없습니다."
         } else if next.isTurnInFlight {
             next.errorMessage = "답변이 진행 중일 때는 문맥 압축을 실행할 수 없습니다."
+        } else if case .busy = next.compactionStatusBySessionId[next.sessionId]?.phase {
+            next.errorMessage = "이미 대화 문맥 압축을 요청하고 있습니다."
         } else if command.exceedsFocusLimit {
             next.errorMessage = "/compact 뒤에 적는 내용은 \(SessionCompactCommand.maxFocusBytes)바이트까지 쓸 수 있습니다."
         } else {
-            next.nextSendToken += 1
-            let token = next.nextSendToken
-            next.activeSendToken = token
-            next.activeSendIsChoice = false
-            next.activeSendDefaultReset = false
-            next.activeSendModel = nil
-            next.isSending = true
-            next.sendingAttachmentCount = 0
-            next.errorMessage = nil
+            return startCompaction(focus: command.focus, pendingText: text, state: next)
+        }
+        return ReduceResult(state: next)
+    }
+
+    private static func startCompaction(
+        focus: String?,
+        pendingText: String?,
+        state: ProjectSessionState
+    ) -> ReduceResult<ProjectSessionState, ProjectSessionEffect> {
+        var next = state
+        next.nextSendToken += 1
+        let token = next.nextSendToken
+        next.activeSendToken = token
+        next.activeSendIsChoice = false
+        next.activeSendDefaultReset = false
+        next.activeSendModel = nil
+        next.isSending = true
+        next.sendingAttachmentCount = 0
+        next.errorMessage = nil
+        next.compactedSessionId = nil
+        if let pendingText {
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
                 PendingComposerSubmission(
                     sendToken: token,
-                    text: text,
+                    text: pendingText,
                     attachmentIds: [],
                     materialRef: nil,
                     sentDefaultReset: false,
                     sentModel: nil
                 )
             )
-            let anchor = Self.currentCompactionAnchor(in: next, sessionId: next.sessionId)
-            next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
-                phase: .busy(sendToken: token),
-                focus: command.focus,
-                anchorMessageId: anchor.messageId,
-                anchorCaptured: anchor.captured
-            )
-            return ReduceResult(state: next, effects: [.compactSession(sessionId: next.sessionId, focus: command.focus, sendToken: token)])
         }
-        return ReduceResult(state: next)
+        let anchor = Self.currentCompactionAnchor(in: next, sessionId: next.sessionId)
+        next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
+            phase: .busy(sendToken: token),
+            focus: focus,
+            anchorMessageId: anchor.messageId,
+            anchorCaptured: anchor.captured
+        )
+        return ReduceResult(
+            state: next,
+            effects: [.compactSession(sessionId: next.sessionId, focus: focus, sendToken: token)]
+        )
     }
 
     private static func currentCompactionAnchor(
