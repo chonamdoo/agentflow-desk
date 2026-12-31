@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUpdateNoticeDot
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -61,6 +62,7 @@ internal fun NaraResponsiveNavPane(
     onNewChat: (() -> Unit)? = null,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
+    updateNoticeLabel: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
@@ -292,6 +294,14 @@ internal fun NaraResponsiveNavPane(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
                 leading = { Icon(DsIcons.Settings, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                trailingContent = updateNoticeLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                    {
+                        NaraUpdateNoticeDot(
+                            label = label,
+                            testTag = "nav-pane-settings-update-dot",
+                        )
+                    }
+                },
                 onClick = {
                     onOpenDestination(AppDestination.Settings())
                     onCloseDrawer()

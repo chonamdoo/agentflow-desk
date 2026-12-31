@@ -286,6 +286,7 @@ fun NaraRow(
     selected: Boolean = false,
     state: NaraLoadState = NaraLoadState.READY,
     leading: (@Composable () -> Unit)? = null,
+    trailingContent: (@Composable () -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -380,6 +381,7 @@ fun NaraRow(
                 maxLines = 1,
             )
         }
+        if (trailingContent != null) trailingContent()
     }
 }
 
