@@ -5405,6 +5405,10 @@ impl TurnSkillObservationTracker {
         });
     }
 
+    fn any_prompt_dispatched(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.prompt_dispatched)
+    }
+
     fn finalize(mut self, attempt_outcome: &'static str, prompt_dispatched: bool) -> Value {
         if self.current.recorded
             && let Some(last) = self.attempts.last()
@@ -13809,7 +13813,9 @@ pub fn spawn_session_turn_with_provenance(
                 },
                 error_code: cancel_error_code,
                 model_requested: model_requested.as_deref(),
-                model_executed: model_executed.as_deref(),
+                model_executed: model_executed
+                    .as_deref()
+                    .filter(|_| skill_obs_tracker.any_prompt_dispatched()),
                 model_observed: None,
                 downgraded: false,
                 limit_scope: None,
@@ -15721,15 +15727,18 @@ pub fn spawn_session_turn_with_provenance(
                     state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
+                let dispatched = final_prompt_dispatched || skill_obs_tracker.any_prompt_dispatched();
                 let mut telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),
                     status: "failed",
                     error_code: Some(final_error_code),
                     model_requested: model_requested.as_deref(),
-                    model_executed: model_executed.as_deref(),
-                    model_observed: observed_for_telemetry.as_deref(),
-                    downgraded: attempted_models.len() > 1 && model_executed != model_requested,
+                    model_executed: model_executed.as_deref().filter(|_| dispatched),
+                    model_observed: observed_for_telemetry.as_deref().filter(|_| dispatched),
+                    downgraded: dispatched
+                        && attempted_models.len() > 1
+                        && model_executed != model_requested,
                     limit_scope: terminal_limit_scope.as_ref(),
                     attempted_models: &attempted_models,
                     invocation_id: Some(&trace.invocation_id),
