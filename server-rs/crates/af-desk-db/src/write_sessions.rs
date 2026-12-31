@@ -42,6 +42,21 @@ fn pm_delegation_isolation_flag_key(session_id: &str) -> String {
     format!("{PM_DELEGATION_ISOLATED_FLAG_PREFIX}{session_id}")
 }
 
+fn clear_resume_bindings_on_tx(tx: &Connection, sid: &str) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3) OR (key = ?4 AND value NOT IN (?5, ?6))",
+        params![
+            format!("session_resume_anchor:{sid}"),
+            format!("session_resume_account:{sid}"),
+            format!("agy_session_identity:{sid}"),
+            pm_delegation_isolation_flag_key(sid),
+            PM_DELEGATION_RESEED_PENDING,
+            PM_DELEGATION_RESEED_OFFERED
+        ],
+    )?;
+    Ok(())
+}
+
 fn pm_delegation_isolation_token_digest(token: &str) -> String {
     sha256_lower_hex(token.trim().as_bytes())
 }
@@ -6541,21 +6556,7 @@ impl DeskDb {
                     params![sid, now, clear_resume, i64::from(has_runnable_queued)],
                 )?;
                 if clear_resume != 0 {
-                    let anchor_key = format!("session_resume_anchor:{sid}");
-                    let account_key = format!("session_resume_account:{sid}");
-                    let agy_identity_key = format!("agy_session_identity:{sid}");
-                    let pm_iso_key = pm_delegation_isolation_flag_key(&sid);
-                    tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3) OR (key = ?4 AND value NOT IN (?5, ?6))",
-                        params![
-                            anchor_key,
-                            account_key,
-                            agy_identity_key,
-                            pm_iso_key,
-                            PM_DELEGATION_RESEED_PENDING,
-                            PM_DELEGATION_RESEED_OFFERED
-                        ],
-                    )?;
+                    clear_resume_bindings_on_tx(tx, &sid)?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 if code == USAGE_LIMIT_CODE {
@@ -6649,24 +6650,13 @@ impl DeskDb {
                      WHERE id = ?1 AND resume_token IS NOT NULL",
                     params![sid, now],
                 )?;
-                let anchor_key = format!("session_resume_anchor:{sid}");
-                let account_key = format!("session_resume_account:{sid}");
-                let agy_identity_key = format!("agy_session_identity:{sid}");
-                let pm_iso_key = pm_delegation_isolation_flag_key(&sid);
-                if mark_pm_reseed_offered {
-                    tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
-                        params![anchor_key, account_key, agy_identity_key],
-                    )?;
+                clear_resume_bindings_on_tx(tx, &sid)?;
+                if mark_pm_reseed_offered && changed > 0 {
+                    let pm_iso_key = pm_delegation_isolation_flag_key(&sid);
                     tx.execute(
                         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
                          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                         params![pm_iso_key, PM_DELEGATION_RESEED_OFFERED, now],
-                    )?;
-                } else {
-                    tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3, ?4)",
-                        params![anchor_key, account_key, agy_identity_key, pm_iso_key],
                     )?;
                 }
                 if changed > 0 {
