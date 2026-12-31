@@ -22,7 +22,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -64,6 +63,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraBackHandler
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
@@ -410,7 +410,7 @@ internal fun NextSessionApprovedMemoriesCard(
     val pendingRevoke = recall.pendingRevokeMemory
     if (pendingRevoke != null) {
         val isRevoking = recall.revokingMemoryId != null
-        AlertDialog(
+        NaraAlert(
             onDismissRequest = { if (!isRevoking) actions.onDismissRevokeMemoryDialog() },
             modifier = Modifier.testTag("recall-session-revoke-dialog"),
             title = { Text("승인한 기억 철회") },
@@ -878,7 +878,7 @@ private fun ApprovePersistentMemoryDialog(
     onConfirm: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    AlertDialog(
+    NaraAlert(
         onDismissRequest = { if (!isApproving) onDismiss() },
         modifier = Modifier.testTag("recall-approve-dialog"),
         title = { Text("다음 대화에서도 사용 승인") },
@@ -1225,7 +1225,7 @@ internal fun ApprovedMemoriesScreen(
 
     val pendingRevoke = state.pendingRevokeMemory
     if (pendingRevoke != null) {
-        AlertDialog(
+        NaraAlert(
             onDismissRequest = actions.onDismissRevokeDialog,
             modifier = Modifier.testTag("approved-memories-revoke-dialog"),
             title = { Text("승인한 기억 철회") },

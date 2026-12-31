@@ -23,7 +23,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -169,7 +168,7 @@ fun BotParitySection(
         if (state.selectedPageBundle != null) {
             val bundle = state.selectedPageBundle
             OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage, bundle.deadline)
-            AlertDialog(
+            NaraAlert(
                 onDismissRequest = onClosePage,
                 title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },
                 text = {
@@ -1110,7 +1109,7 @@ private fun BotMemoryEditorDialog(
     onDismiss: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    AlertDialog(
+    NaraAlert(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
         text = {

@@ -20,7 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -779,12 +778,9 @@ fun RoutinePreRunNoticeDialog(
     val promptPreview = routine.promptMd?.trim()?.takeIf { it.isNotBlank() }?.let { raw ->
         if (raw.length > 140) raw.take(140) + "…" else raw
     }
-    AlertDialog(
+    NaraAlert(
         onDismissRequest = onDismiss,
         modifier = Modifier.testTag("routine-prerun-notice-dialog"),
-        containerColor = tokens.s2,
-        titleContentColor = tokens.fg,
-        textContentColor = tokens.fg2,
         title = { Text("예약 스케줄 지금 실행") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
