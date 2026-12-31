@@ -18,12 +18,12 @@ export function isForbiddenError(error: unknown): boolean {
 export function useSkillSwitches(projectId: string | null) {
   const client = useClient();
   const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
-  const { unauthorized: authUnauthorized, authScope } = useAgentConfigAuthScope();
+  const { unauthorized: authUnauthorized, authScope, checking } = useAgentConfigAuthScope();
   const queryKey = ["agent-config-skills", projectId, authScope];
   const list = useQuery({
     queryKey,
     queryFn: () => client.agentConfig.listSkills(projectId),
-    enabled: !authUnauthorized,
+    enabled: !authUnauthorized && !checking,
   });
 
   const unauthorized = authUnauthorized || isUnauthorizedError(list.error ?? list.failureReason);

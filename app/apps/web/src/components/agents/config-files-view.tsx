@@ -45,10 +45,15 @@ export function useAgentConfigAuthScope() {
   const epoch = useComposerDraftAuthEpoch();
   const auth = useConnectionStore((s) => s.auth);
   const host = useConnectionStore((s) => s.hostInstanceId);
-  const accountScope = useConnectionStore((s) => s.accountScope ?? s.draftScope?.accountScope);
+  const account = useConnectionStore((s) => s.accountScope);
+  const verified = useConnectionStore((s) => s.draftScope);
+  const checking = useConnectionStore((s) => s.checkingDrafts);
+  const identity = JSON.stringify([epoch, account, verified]);
   return {
     unauthorized: auth === "unauthorized",
-    authScope: JSON.stringify([epoch, host, accountScope]),
+    checking,
+    identity,
+    authScope: JSON.stringify([identity, host, checking]),
   };
 }
 
@@ -59,13 +64,15 @@ export function agentConfigFilesQueryKey(projectId: string | null, authScope: st
 /** The agent-config file list for a project (or the user's home only), shared by the tabs. */
 export function useAgentConfigFiles(projectId: string | null) {
   const client = useClient();
-  const { unauthorized, authScope } = useAgentConfigAuthScope();
+  const { unauthorized, authScope, checking, identity } = useAgentConfigAuthScope();
+  const [editorScope, setEditorScope] = useState(identity);
+  if (!checking && identity !== editorScope) setEditorScope(identity);
   const files = useQuery({
     queryKey: agentConfigFilesQueryKey(projectId, authScope),
     queryFn: () => client.agentConfig.list({ projectId: projectId ?? undefined }),
-    enabled: !unauthorized,
+    enabled: !unauthorized && !checking,
   });
-  return { files, authScope };
+  return { files, authScope, editorScope, checking };
 }
 
 /**
@@ -77,7 +84,7 @@ export function useAgentConfigFiles(projectId: string | null) {
  */
 export function ConfigFilesView(props: ConfigFilesProps) {
   const query = useAgentConfigFiles(props.projectId);
-  return <ConfigFilesPanel key={query.authScope} {...props} {...query} />;
+  return <ConfigFilesPanel key={query.editorScope} {...props} {...query} />;
 }
 
 interface ConfigFilesProps {
@@ -97,6 +104,7 @@ interface ConfigFilesProps {
 export function ConfigFilesPanel({
   files,
   authScope,
+  checking,
   projectId,
   kinds,
   create,
@@ -158,6 +166,7 @@ export function ConfigFilesPanel({
   const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
   const unifiedKeys = new Set(unifiedGroup.map(fileKey));
   const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
+  if (checking) return <Skeleton className="min-h-0 flex-1" />;
   const providerIds = [
     ...new Set([
       ...(providers.length > 0 ? providers.map((p) => p.id) : Object.keys(agentConfigFeatures)),

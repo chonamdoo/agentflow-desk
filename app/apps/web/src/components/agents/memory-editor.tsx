@@ -30,7 +30,8 @@ const SKILL_SWITCH_STAGES = [
 export function SkillsView({ projectId }: { projectId: string | null }) {
   const queryClient = useQueryClient();
   const switches = useSkillSwitches(projectId);
-  const { files, authScope } = useAgentConfigFiles(projectId);
+  const query = useAgentConfigFiles(projectId);
+  const { files } = query;
   const { t } = useI18n();
   const unauthorized =
     switches.unauthorized || isUnauthorizedError(files.error ?? files.failureReason);
@@ -55,19 +56,17 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
   const filesFailed = listQueryFailed(files);
   const filesHasData = files.data !== undefined;
   const showAlert = switches.failed || filesFailed || switches.trustUnavailable;
-  const alertTitle = switches.failed
-    ? t("skills.loadError")
-    : filesFailed
-      ? t("skills.filesLoadError")
+  const showFilesError = filesFailed && (!filesHasData || !switches.failed);
+  const alertTitle = showFilesError
+    ? t("skills.filesLoadError")
+    : switches.failed
+      ? t("skills.loadError")
       : t("skills.trustError");
-  const alertHint =
-    switches.failed && switches.hasData
-      ? t("skills.lastKnown")
-      : filesFailed && filesHasData
-        ? t("skills.filesLastKnown")
-        : switches.failed || filesFailed
-          ? t("skills.checkAgain")
-          : t("skills.trustHint");
+  const alertHint = showFilesError
+    ? t(filesHasData ? "skills.filesLastKnown" : "skills.checkAgain")
+    : switches.failed
+      ? t(switches.hasData ? "skills.lastKnown" : "skills.checkAgain")
+      : t("skills.trustHint");
   const handleRetry = () => {
     if (useConnectionStore.getState().auth === "unauthorized") return;
     if (switches.failed || switches.trustUnavailable) void switches.refetch();
@@ -93,9 +92,8 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
         />
       )}
       <ConfigFilesPanel
-        key={authScope}
-        authScope={authScope}
-        files={files}
+        key={query.editorScope}
+        {...query}
         projectId={projectId}
         kinds={["skill"]}
         create="skill"
