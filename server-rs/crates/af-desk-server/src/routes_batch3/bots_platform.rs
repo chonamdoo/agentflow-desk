@@ -6951,6 +6951,7 @@ async fn handle_bot_subroute(
             if let Some((status, code, msg)) = gate_err {
                 return Some(ctx.err(status, code, &msg));
             }
+            let requester_scope = crate::routes_batch3::request_read_scope(ctx);
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =
                     prepare_direct_chat_turn(db, &bot_id, &body, uploads, actor_grant)?;
@@ -6961,6 +6962,9 @@ async fn handle_bot_subroute(
                     attachment_context,
                     None,
                 );
+                if let Some(t) = turn.as_mut() {
+                    t.set_requester_project_scope(requester_scope);
+                }
                 Ok((payload, turn))
             })
             .await;

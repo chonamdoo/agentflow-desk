@@ -649,11 +649,13 @@ pub async fn handle_genui_approval_outcome(
     }
     let delivery_bot_id = delivery.bot_id;
     let delivery_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let requester_scope = crate::routes_batch3::request_read_scope(ctx);
     let (_payload, maybe_turn) = run_db(ctx.db, move |db| {
         let (p, mut t) = prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)?;
         if let Some(turn) = t.as_mut() {
             turn.elevation_grant = delivery_grant;
             turn.initiator_kind = af_desk_db::UsageInitiatorKind::from_grant(delivery_grant);
+            turn.set_requester_project_scope(requester_scope);
         }
         Ok((p, t))
     })
@@ -1156,6 +1158,7 @@ pub async fn handle_pinned_release_skill_turn(
         let effort_override = input.effort_override;
         let attachment_context = input.attachment_context;
         let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+        let requester_scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let (mut payload, mut turn) =
                 prepare_direct_chat_turn(db, &bid_turn, &body_owned, uploads, actor_grant)?;
@@ -1168,6 +1171,7 @@ pub async fn handle_pinned_release_skill_turn(
             );
             if let Some(t) = turn.as_mut() {
                 t.set_improvement_phase(improvement_phase);
+                t.set_requester_project_scope(requester_scope);
             }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));
