@@ -235,6 +235,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.sessions.legacyNotice":
     "이 서버는 일시 오류 재시도와 사용 한도 후 자동 재개를 하나의 스위치로 함께 제어합니다. 분리 선택(직접 계속 · 알림만 · 자동으로 계속)은 분리 계약을 지원하는 서버에서만 열립니다.",
   "settings.sessions.legacyBadge": "구형 서버 · 결합 스위치",
+  "settings.sessions.unconfirmedNotice":
+    "서버에서 지원하는 기능을 확인할 때까지 재시도와 한도 해제 후 동작을 바꿀 수 없습니다.",
+  "settings.sessions.unconfirmedBadge": "서버 확인 전 · 결합 스위치",
   "settings.sessions.limitModeLabel": "사용 한도 도달 후 동작",
   "settings.sessions.limitModeHelp":
     "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 고급 설정에서 따로 바꿉니다.",

@@ -284,11 +284,11 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("usage limit card", () => {
-  it("promises to continue only when the server scheduled it", () => {
+  it("keeps a local retry estimate separate from a confirmed schedule", () => {
     useSessionLimitsStore.getState().record(reached(inHours(2)), { autoRetry: true, turnId: "t1" });
     show();
     expect(screen.getByText("Claude · 계정 1의 5시간 한도가 찼어요")).toBeTruthy();
-    expect(outlook()).toContain("Nara를 켜 두면 보통 한도가 풀린 뒤 이 대화를 이어서 해요");
+    expect(outlook()).toContain("에 다시 쓸 수 있어요. 그때 대화가 이어지지 않으면 직접 다시 보내 주세요.");
     expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
     expect(screen.queryByText(/기다리기/)).toBeNull();
   });

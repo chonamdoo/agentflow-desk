@@ -1592,8 +1592,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.switched": "이 대화의 계정을 바꿨어요",
   "limit.switchedOutlook":
     "이 대화의 계정을 바꿨어요: {account}. 멈춘 요청은 직접 다시 보내 주세요.",
-  "limit.switchedResumes":
-    "이 대화의 계정을 바꿨어요: {account}. 지금 이어 가려면 직접 다시 보내 주세요. 보내지 않으면 보통 한도가 풀린 뒤 바꾼 계정으로 이어서 해요.",
   "limit.unconfirmed": "계정이 바뀌었는지 확인하지 못했어요. 입력창 위에서 다시 확인해 주세요.",
   "limit.switchError": "계정을 바꾸지 못했어요",
   "setup.fix.upgrade": "업그레이드",

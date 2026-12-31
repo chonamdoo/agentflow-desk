@@ -2813,6 +2813,10 @@ impl SettingsPane {
         }
     }
 
+    fn limit_server_confirmed(&self) -> bool {
+        self.server_connected && !self.server_switched_unverified
+    }
+
     pub fn supports_limit_resume_split(&self) -> bool {
         limit_resume_split_ui_enabled(self.capabilities.as_ref(), &self.settings)
     }
@@ -2822,7 +2826,8 @@ impl SettingsPane {
         mode: LimitResumeMode,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.supports_limit_resume_split()
+        if !self.limit_server_confirmed()
+            || !self.supports_limit_resume_split()
             || self.pending_patch_kinds.has_limit_resume_mode()
             || self.pending_patch_kinds.has_transient_auto_retry()
             || self.settings.sessions.limit_resume_mode == Some(mode)
@@ -2840,7 +2845,8 @@ impl SettingsPane {
     }
 
     pub fn toggle_sessions_auto_retry(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.pending_patch_kinds.has_limit_resume_mode()
+        if !self.limit_server_confirmed()
+            || self.pending_patch_kinds.has_limit_resume_mode()
             || self.pending_patch_kinds.has_transient_auto_retry()
         {
             return false;
@@ -5036,8 +5042,10 @@ this.spawn_computer_action(cx, async move {
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
         let split_limit_policy = self.supports_limit_resume_split();
+        let server_confirmed = self.limit_server_confirmed();
         let limit_resume_mode = self.settings.sessions.limit_resume_mode;
-        let limit_retry_saving = self.pending_patch_kinds.has_limit_resume_mode()
+        let limit_retry_disabled = !server_confirmed
+            || self.pending_patch_kinds.has_limit_resume_mode()
             || self.pending_patch_kinds.has_transient_auto_retry();
         let advanced_retry_open = self.limit_retry_advanced_open;
         let mut behavior = Self::render_section_card(
@@ -5247,7 +5255,7 @@ this.spawn_computer_action(cx, async move {
                                 .text_color(rgb(palette.fg3))
                                 .child(desc),
                         );
-                    let interactive_card = if limit_retry_saving {
+                    let interactive_card = if limit_retry_disabled {
                         card.opacity(opacity::MUTED)
                     } else {
                         card.hover(|s| s.bg(rgb(palette.s3)))
@@ -5392,7 +5400,7 @@ this.spawn_computer_action(cx, async move {
                                         "settings-sessions-auto-retry",
                                         auto_retry,
                                         (on_lbl, off_lbl),
-                                        limit_retry_saving,
+                                        limit_retry_disabled,
                                         palette,
                                         |this, _, cx| {
                                             let _ = this.toggle_sessions_auto_retry(cx);
@@ -5489,10 +5497,17 @@ this.spawn_computer_action(cx, async move {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg))
-                            .child(ui_lang.text(
-                                "구형 서버 안내: 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택('직접 계속 · 알림만 · 자동으로 계속')은 연결 서버가 지원할 때만 열립니다.",
-                                "Legacy server notice: This switch controls both short transient retries and automatic resume after a usage limit resets. Split choices (Continue manually, Notify only, Auto-continue) open only when the connected server supports them.",
-                            )),
+                            .child(if server_confirmed {
+                                ui_lang.text(
+                                    "구형 서버 안내: 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택('직접 계속 · 알림만 · 자동으로 계속')은 연결 서버가 지원할 때만 열립니다.",
+                                    "Legacy server notice: This switch controls both short transient retries and automatic resume after a usage limit resets. Split choices (Continue manually, Notify only, Auto-continue) open only when the connected server supports them.",
+                                )
+                            } else {
+                                ui_lang.text(
+                                    "서버에서 지원하는 기능을 확인할 때까지 재시도와 한도 해제 후 동작을 바꿀 수 없습니다.",
+                                    "Retry and post-limit settings stay locked until the server confirms which options it supports.",
+                                )
+                            }),
                     )
                     .child(Self::render_setting_row(
                         palette,
@@ -5503,8 +5518,8 @@ this.spawn_computer_action(cx, async move {
                         Some(
                             ui_lang
                                 .text(
-                                    "켜면 API 과부하·연결 끊김 시 20초, 90초, 5분 뒤에 다시 시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다. 끄면 두 동작이 모두 꺼집니다.",
-                                    "When on, retries transient API overload or disconnects at 20s, 90s, and 5m, and automatically resumes with the selected account after a usage limit resets while Nara stays open. When off, both stop.",
+                                    "켬: API 과부하·연결 끊김은 20초, 90초, 5분 뒤에 다시 시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 요청과 사용량·비용 발생 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
+                                    "On: retries transient API overload or disconnects at 20s, 90s, and 5m, and automatically resumes with the selected account after a usage limit resets while Nara stays open (additional model requests and usage/cost may apply). Off: turns off both short transient retries and post-limit auto-resume.",
                                 )
                                 .to_string(),
                         ),
@@ -5512,7 +5527,7 @@ this.spawn_computer_action(cx, async move {
                             "settings-sessions-auto-retry",
                             auto_retry,
                             (on_lbl, off_lbl),
-                            limit_retry_saving,
+                            limit_retry_disabled,
                             palette,
                             |this, _, cx| {
                                 let _ = this.toggle_sessions_auto_retry(cx);

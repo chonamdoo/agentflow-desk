@@ -20273,8 +20273,8 @@ pub(crate) fn format_limit_resume_card(
         } else {
             Some((
                 lang.text(
-                    "구형 서버 안내: 이 서버는 '이번 예약만 취소' 분리 조작을 지원하지 않습니다.",
-                    "Legacy server notice: This server does not support cancelling a single reservation.",
+                    "비용 주의: 자동 실행 시 추가 모델 요청과 사용량·비용이 발생할 수 있습니다. 구형 서버는 '이번 예약만 취소' 분리 조작을 지원하지 않습니다.",
+                    "Cost notice: Auto-continue can trigger additional model requests and usage. This legacy server does not support cancelling a single reservation.",
                 )
                 .to_string(),
                 false,
