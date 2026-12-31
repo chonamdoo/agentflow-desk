@@ -1,4 +1,15 @@
 export const enPages = {
+  "skills.loadError": "Couldn’t load skill settings",
+  "skills.filesLoadError": "Couldn’t load skill files",
+  "skills.trustError": "Couldn’t verify project skill approvals",
+  "skills.lastKnown": "Showing the last known settings. Try again to see recent changes.",
+  "skills.filesLastKnown": "Showing the last known list. Try again to see recent changes.",
+  "skills.checkAgain": "Try again to check the current settings.",
+  "skills.trustHint": "Check the skill folder status and project approval, then try again.",
+  "skills.forbiddenTitle": "You don’t have permission to view skill settings",
+  "skills.forbiddenHint":
+    "This session can’t access skill files or settings. Open this page on the host machine.",
+  "skills.retry": "Try again",
   "account.unavailable":
     "The account this chat used isn't available. Pick an account and send again.",
   "account.pick": "Pick account",
