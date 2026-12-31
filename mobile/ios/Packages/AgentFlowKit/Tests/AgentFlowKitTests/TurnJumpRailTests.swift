@@ -395,4 +395,13 @@ final class TurnJumpRailTests: XCTestCase {
         XCTAssertTrue(RoomDetailView.turnJumpRailItems(room: staleRoom, roomId: "room-b", botById: [:]).isEmpty)
         XCTAssertEqual(RoomDetailView.turnJumpRailItems(room: staleRoom, roomId: "room-a", botById: [:]).map(\.id), ["rm-1"])
     }
+
+    func testTurnJumpRailVisibilityRespectsTouchAndSizeBoundaries() {
+        XCTAssertFalse(TurnJumpRail.shouldShow(isTouchOnly: true, bodySize: CGSize(width: 1440, height: 900), turnCount: 5))
+        XCTAssertFalse(TurnJumpRail.shouldShow(isTouchOnly: false, bodySize: CGSize(width: 791, height: 122), turnCount: 2))
+        XCTAssertFalse(TurnJumpRail.shouldShow(isTouchOnly: false, bodySize: CGSize(width: 792, height: 121), turnCount: 2))
+        XCTAssertFalse(TurnJumpRail.shouldShow(isTouchOnly: false, bodySize: CGSize(width: 792, height: 122), turnCount: 1))
+        XCTAssertTrue(TurnJumpRail.shouldShow(isTouchOnly: false, bodySize: CGSize(width: 792, height: 122), turnCount: 2))
+        XCTAssertTrue(TurnJumpRail.shouldShow(isTouchOnly: false, bodySize: CGSize(width: 1440, height: 900), turnCount: 4))
+    }
 }

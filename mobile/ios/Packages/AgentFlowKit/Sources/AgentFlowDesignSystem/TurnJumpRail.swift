@@ -479,6 +479,19 @@ public final class TurnJumpBookmarkStore {
 
 public struct TurnJumpRail: View {
     public static let minimumTurnCount = 2
+    public static let minimumBodyWidth: CGFloat = 792
+    public static let minimumBodyHeight: CGFloat = 122
+
+    public static func shouldShow(
+        isTouchOnly: Bool,
+        bodySize: CGSize,
+        turnCount: Int
+    ) -> Bool {
+        !isTouchOnly
+            && bodySize.width >= minimumBodyWidth
+            && bodySize.height >= minimumBodyHeight
+            && turnCount >= minimumTurnCount
+    }
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraLayoutTier) private var layoutTier
@@ -492,6 +505,8 @@ public struct TurnJumpRail: View {
     private let bookmarkStore: TurnJumpBookmarkStore
     private let isAuthRevoked: Bool
     private let isScopeRevoked: Bool
+    private let bodySize: CGSize
+    private let isTouchOnly: Bool
     private let onJump: (TurnJumpRailItem) -> Void
 
     @State private var activeId: String?
@@ -505,6 +520,8 @@ public struct TurnJumpRail: View {
         bookmarkStore: TurnJumpBookmarkStore = .shared,
         isAuthRevoked: Bool = false,
         isScopeRevoked: Bool = false,
+        bodySize: CGSize = .zero,
+        isTouchOnly: Bool = TurnJumpRail.defaultIsTouchOnly,
         onJump: @escaping (TurnJumpRailItem) -> Void
     ) {
         self.scope = scope
@@ -512,7 +529,17 @@ public struct TurnJumpRail: View {
         self.bookmarkStore = bookmarkStore
         self.isAuthRevoked = isAuthRevoked
         self.isScopeRevoked = isScopeRevoked
+        self.bodySize = bodySize
+        self.isTouchOnly = isTouchOnly
         self.onJump = onJump
+    }
+
+    public static var defaultIsTouchOnly: Bool {
+        #if os(iOS)
+        true
+        #else
+        false
+        #endif
     }
 
     private var usesPopover: Bool {
@@ -532,7 +559,13 @@ public struct TurnJumpRail: View {
     }
 
     private var isVisible: Bool {
-        !isAuthRevoked && !isScopeRevoked && rawItems.count >= Self.minimumTurnCount
+        !isAuthRevoked
+            && !isScopeRevoked
+            && Self.shouldShow(
+                isTouchOnly: isTouchOnly,
+                bodySize: bodySize,
+                turnCount: rawItems.count
+            )
     }
 
     public var body: some View {
@@ -544,13 +577,13 @@ public struct TurnJumpRail: View {
         Group {
             if isVisible {
                 HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                    railColumn(items: items, currentId: currentId, palette: palette)
                     if let previewItem {
                         previewCard(for: previewItem, totalCount: items.count, palette: palette)
                             .transition(.opacity)
                     }
-                    railColumn(items: items, currentId: currentId, palette: palette)
                 }
-                .padding(.trailing, AgentFlowSpace.u1)
+                .padding(.leading, AgentFlowSpace.u1)
                 .animation(reduceMotion ? nil : .easeOut(duration: AgentFlowDuration.d1), value: draggingItemId)
                 .accessibilityIdentifier("turn-jump-rail")
             }
@@ -605,7 +638,7 @@ public struct TurnJumpRail: View {
         return VStack(spacing: AgentFlowSpace.u1_5) {
             if usesPopover {
                 railButton
-                    .popover(isPresented: $isPanelPresented, arrowEdge: .trailing) {
+                    .popover(isPresented: $isPanelPresented, arrowEdge: .leading) {
                         panelContent(items: items, currentId: currentId, palette: palette)
                             .frame(minWidth: 280, idealWidth: 320, maxWidth: 340, minHeight: 280, maxHeight: 440)
                     }

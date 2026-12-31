@@ -653,8 +653,17 @@ public struct RootView: View {
         let sidebarWidth = tier.sidebarWidth(containerWidth: containerSize.width)
         let hidesTabsForCompactQuestion = isCompactLandscape && isOnChat && hasExpandedQuestionDock
         let showsTabs = visibility == .tabs && tier == .phone && !hidesTabsForCompactQuestion
-        let showsAdaptiveStrip = tier != .phone
         let rightPanelId = layoutState.effectiveRightPanelId
+        let showsAdaptiveStrip = Self.showsAdaptiveControlStrip(
+            tier: tier,
+            isOnChat: isOnChat,
+            hidesTabsForCompactQuestion: hidesTabsForCompactQuestion,
+            rightPanelOpen: rightPanelId != nil
+        )
+        let showsPhoneRightPanel = Self.showsPhoneRightPanel(
+            tier: tier,
+            rightPanelOpen: rightPanelId != nil
+        )
 
         return ZStack(alignment: .leading) {
             HStack(spacing: 0) {
@@ -670,22 +679,36 @@ public struct RootView: View {
                     if showsAdaptiveStrip {
                         adaptiveControlStrip(tier: tier, rightPanelOpen: rightPanelId != nil, palette: palette)
                     }
-                    topShellBanner
-                    tabContent(layout: layout, visibility: visibility)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if showsTabs {
-                        AgentFlowTabBar(
-                            selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
-                            layout: layout,
-                            confirmationsBadgeCount: stores.board.state.titleCount
-                        ) { tab in
-                            if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
-                               !stores.orchestrator.state.isSending {
-                                stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                    ZStack {
+                        VStack(spacing: 0) {
+                            topShellBanner
+                            tabContent(layout: layout, visibility: visibility)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if showsTabs {
+                                AgentFlowTabBar(
+                                    selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
+                                    layout: layout,
+                                    confirmationsBadgeCount: stores.board.state.titleCount
+                                ) { tab in
+                                    if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
+                                       !stores.orchestrator.state.isSending {
+                                        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                                    }
+                                    router.selectedTab = tab
+                                }
                             }
-                            router.selectedTab = tab
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(showsPhoneRightPanel)
+
+                        if showsPhoneRightPanel, let panelId = rightPanelId {
+                            adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.move(edge: .trailing))
+                                .zIndex(1)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -2308,6 +2331,22 @@ public struct RootView: View {
                 refresh()
             }
         }
+    }
+
+    static func showsAdaptiveControlStrip(
+        tier: NaraLayoutTier,
+        isOnChat: Bool,
+        hidesTabsForCompactQuestion: Bool,
+        rightPanelOpen: Bool
+    ) -> Bool {
+        tier != .phone || (isOnChat && (!hidesTabsForCompactQuestion || rightPanelOpen))
+    }
+
+    static func showsPhoneRightPanel(
+        tier: NaraLayoutTier,
+        rightPanelOpen: Bool
+    ) -> Bool {
+        tier == .phone && rightPanelOpen
     }
 
     static func handleHostResourcesEvent(

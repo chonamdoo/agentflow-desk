@@ -409,6 +409,11 @@ public enum McpFailureSource: String, Sendable, Equatable {
     case toggle
 }
 
+fileprivate struct PendingQuotedBotDraft: Sendable, Equatable {
+    let originalDraft: String
+    let quoteBlock: String
+}
+
 public struct BotsState: Sendable, Equatable {
     public var bots: [BotSummary]
     public var rooms: [RoomSummary]
@@ -471,6 +476,7 @@ public struct BotsState: Sendable, Equatable {
     public var handoffDraftsByBotId: [String: String]
     public var draftsByBotId: [String: ComposerDraftSnapshot]
     public var pendingSubmissionsByBotId: [String: PendingComposerSubmission]
+    fileprivate var pendingQuotedDraftsByBotId: [String: PendingQuotedBotDraft] = [:]
     public var attachedMaterialByBotId: [String: AttachedMaterialDraft]
     public var materialRefusalByBotId: [String: MaterialSendRefusalKind]
     public var resultChecklistsByKey: [String: BotResultChecklistSnapshot]
@@ -893,6 +899,14 @@ public struct BotsReducer: MviReducer {
                 attachmentIds: Set(attachments.map(\.id)),
                 materialRef: effectiveMaterialRef
             )
+            if let quoted = Self.quotedBotDraft(
+                prompt: prompt,
+                originalDraft: next.draftsByBotId[botId]?.text ?? ""
+            ) {
+                next.pendingQuotedDraftsByBotId[botId] = quoted
+            } else {
+                next.pendingQuotedDraftsByBotId.removeValue(forKey: botId)
+            }
             let activeConv = BotMessageMergePolicy.normalizedId(next.chatConversationIdByBotId[botId])
             if let effectiveMaterialRef {
                 return ReduceResult(
@@ -981,6 +995,7 @@ public struct BotsReducer: MviReducer {
         case .promptFailed(let botId, let message, let refusal):
             next.sendingPromptBotIds.remove(botId)
             next.pendingSubmissionsByBotId.removeValue(forKey: botId)
+            Self.restoreFailedQuotedBotDraft(in: &next, botId: botId)
             next.promptErrors[botId] = message
             if let refusal {
                 next.materialRefusalByBotId[botId] = refusal
@@ -1515,6 +1530,7 @@ public struct BotsReducer: MviReducer {
             next.chatMessagesErrorByBotId[botId] = nil
             next.draftsByBotId[botId] = nil
             next.pendingSubmissionsByBotId[botId] = nil
+            next.pendingQuotedDraftsByBotId.removeValue(forKey: botId)
             next.liveStopTargets[botId] = nil
             next.conversationStops = next.conversationStops.filter {
                 !Self.matchesIdentifier($0.key.target.botId, botId)
@@ -1782,7 +1798,51 @@ public struct BotsReducer: MviReducer {
         }
     }
 
+    private static func quotedBotDraft(
+        prompt: String,
+        originalDraft: String
+    ) -> PendingQuotedBotDraft? {
+        let trimmedOriginal = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateBlock: String
+        if trimmedOriginal.isEmpty {
+            candidateBlock = prompt
+        } else {
+            let suffix = "\n\n\(trimmedOriginal)"
+            guard prompt.hasSuffix(suffix) else { return nil }
+            candidateBlock = String(prompt.dropLast(suffix.count))
+        }
+        guard !candidateBlock.isEmpty else { return nil }
+        let lines = candidateBlock.split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.allSatisfy({ $0.hasPrefix("> ") }) else { return nil }
+        return PendingQuotedBotDraft(originalDraft: originalDraft, quoteBlock: candidateBlock)
+    }
+
+    private static func restoreFailedQuotedBotDraft(in state: inout BotsState, botId: String) {
+        guard let quoted = state.pendingQuotedDraftsByBotId.removeValue(forKey: botId) else {
+            return
+        }
+        var cached = state.draftsByBotId[botId] ?? .empty
+        let currentText = cached.text
+        let trimmedCurrent = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOriginal = quoted.originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentText == quoted.originalDraft || (!trimmedOriginal.isEmpty && trimmedCurrent == trimmedOriginal) {
+            cached.text = trimmedOriginal.isEmpty ? quoted.quoteBlock : "\(quoted.quoteBlock)\n\n\(trimmedOriginal)"
+        } else if trimmedCurrent.isEmpty {
+            cached.text = quoted.quoteBlock
+        } else if !currentText.contains(quoted.quoteBlock) {
+            cached.text = "\(quoted.quoteBlock)\n\n\(currentText)"
+        } else {
+            return
+        }
+        if cached.hasDraftState {
+            state.draftsByBotId[botId] = cached
+        } else {
+            state.draftsByBotId.removeValue(forKey: botId)
+        }
+    }
+
     private static func reconcileSubmittedBotDraft(in state: inout BotsState, botId: String) {
+        let quoted = state.pendingQuotedDraftsByBotId.removeValue(forKey: botId)
         guard let pending = state.pendingSubmissionsByBotId.removeValue(forKey: botId) else {
             return
         }
@@ -1793,7 +1853,15 @@ public struct BotsReducer: MviReducer {
         guard let cached = state.draftsByBotId[botId] else {
             return
         }
-        let reconciled = pending.reconciling(cached)
+        var reconciled = pending.reconciling(cached)
+        if let quoted, reconciled.text == cached.text {
+            let trimmedCurrent = cached.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedOriginal = quoted.originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cached.text == quoted.originalDraft
+                || (!trimmedOriginal.isEmpty && trimmedCurrent == trimmedOriginal) {
+                reconciled.text = ""
+            }
+        }
         if reconciled.hasDraftState {
             state.draftsByBotId[botId] = reconciled
         } else {
