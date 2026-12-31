@@ -54,7 +54,7 @@ async function expectNoHorizontalScroll(page: Page, label: string) {
 }
 
 const MESSAGE = /^(Message|메시지)$/;
-const TOGGLE_PANEL = /^(Toggle right panel|오른쪽 패널 토글)$/;
+const MORE = /^(More|더보기)$/;
 
 const WIDE = { width: 1280, height: 800 };
 const PHONE = { width: 390, height: 844 };
@@ -100,11 +100,23 @@ test.beforeAll(async ({ browser }) => {
   });
   expect(started.status).toBe("started");
   sessionId = started.sessionId;
+  await expect
+    .poll(async () => {
+      const current = await api<{ session: { status: string } }>(page, "GET", `/sessions/${sessionId}`);
+      return current.session.status;
+    })
+    .not.toBe("running");
+  const { previewToken } = await api<{ previewToken: string }>(
+    page,
+    "POST",
+    `/sessions/${sessionId}/fork-preview`,
+    {},
+  );
   const fork = await api<{ session: { id: string } }>(
     page,
     "POST",
-    `/sessions/${sessionId}/fork`,
-    {},
+    `/sessions/${sessionId}/fork-confirm`,
+    { previewToken },
   );
   forkId = fork.session.id;
   expect(forkId).not.toBe(sessionId);
@@ -182,27 +194,6 @@ test("back navigation keeps a read-only device read-only with no side effects (#
     context = opened.context;
     const { page } = opened;
     const base = `http://${device.boundHost}`;
-    const attemptCreate = async (label: string) => {
-      await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
-      const sheet = page.getByTestId("right-sheet");
-      await sheet.getByRole("tab", { name: /^(할 일|To-do)$/ }).tap();
-      await sheet.getByTestId("work-item-title-input").fill(label);
-      const [res] = await Promise.all([
-        page.waitForResponse(
-          (r) =>
-            r.url().endsWith(`/sessions/${sessionId}/work-items`) &&
-            r.request().method() === "POST",
-        ),
-        sheet.getByTestId("work-item-create-btn").tap(),
-      ]);
-      expect(res.status(), label).toBe(403);
-      await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
-      await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
-      await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
-      await sheet.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).tap();
-      await expect(sheet).toBeHidden();
-    };
-
     let createRequests = 0;
     page.on("request", (r) => {
       if (r.method() === "POST" && r.url().endsWith(`/sessions/${sessionId}/work-items`)) {
@@ -210,20 +201,25 @@ test("back navigation keeps a read-only device read-only with no side effects (#
       }
     });
     const expectStillReadOnly = async (label: string) => {
-      await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+      await page.getByRole("button", { name: MORE }).first().tap();
+      await page.getByRole("menuitem", { name: /세션 세부 정보|Session details/ }).tap();
       const sheet = page.getByTestId("right-sheet");
       await sheet.getByRole("tab", { name: /^(할 일|To-do)$/ }).tap();
       await expect(sheet.getByTestId("work-items-readonly-banner"), label).toBeVisible();
       await expect(sheet.getByTestId("work-item-title-input"), label).toBeDisabled();
       await expect(sheet.getByTestId("work-item-create-btn"), label).toBeDisabled();
       await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
-      await sheet.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).tap();
+      await sheet.getByRole("button", { name: /^(Back|뒤로)$/ }).tap();
       await expect(sheet).toBeHidden();
     };
 
     await page.goto(`${base}/sessions/${sessionId}`);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
-    await attemptCreate("c46 readonly first");
+    await expectStillReadOnly("c46 readonly first");
+    const denied = await page.request.post(`${base}/api/sessions/${sessionId}/work-items`, {
+      data: { title: "c46 readonly first" },
+    });
+    expect(denied.status()).toBe(403);
 
     await page.getByTestId("mobile-nav-button").tap();
     await page.getByTestId("mobile-nav").locator('a[href="/inbox"]').first().tap();
@@ -239,7 +235,7 @@ test("back navigation keeps a read-only device read-only with no side effects (#
     await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
     await expectStillReadOnly("c46 readonly after back at 360");
 
-    expect(createRequests).toBe(1);
+    expect(createRequests).toBe(0);
     expect(await workItems()).toBe(before);
   } finally {
     await context?.close();

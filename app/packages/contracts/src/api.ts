@@ -382,6 +382,98 @@ export type ForkSessionRequest = z.infer<typeof ForkSessionRequest>;
 export const ForkSessionResponse = z.object({ sessionId: Id });
 export type ForkSessionResponse = z.infer<typeof ForkSessionResponse>;
 
+export const ForkPreviewRequest = ForkSessionRequest;
+export type ForkPreviewRequest = z.infer<typeof ForkPreviewRequest>;
+
+export const ForkPreviewIngress = z.enum([
+  "local",
+  "ssh-attach",
+  "tailscale-remote",
+  "encrypted-remote",
+]);
+export type ForkPreviewIngress = z.infer<typeof ForkPreviewIngress>;
+
+export const ForkPreviewBusyRule = z.enum([
+  "wait_for_lease",
+  "skip_lease_branch_head",
+  "wait_for_lease_detached_or_unavailable",
+]);
+export type ForkPreviewBusyRule = z.infer<typeof ForkPreviewBusyRule>;
+
+export const ForkPreviewBaseCommitKind = z.enum([
+  "head",
+  "busy_branch_head",
+  "checkpoint_restore_on_head",
+  "checkpoint_restore_on_busy_branch_head",
+]);
+export type ForkPreviewBaseCommitKind = z.infer<typeof ForkPreviewBaseCommitKind>;
+
+export const ForkPreviewUncommittedStatus = z.enum([
+  "included",
+  "excluded_checkpoint_restore",
+  "none",
+  "unknown",
+]);
+export type ForkPreviewUncommittedStatus = z.infer<typeof ForkPreviewUncommittedStatus>;
+
+export const ForkPreviewUpstreamStatus = z.enum(["compared", "no_upstream", "unknown"]);
+export type ForkPreviewUpstreamStatus = z.infer<typeof ForkPreviewUpstreamStatus>;
+
+export const ForkPreviewResponse = z.object({
+  previewToken: z.string().trim().min(1),
+  expiresAt: z.string().min(1),
+  server: z.object({
+    environmentId: z.string().min(1),
+    ingress: ForkPreviewIngress,
+  }),
+  source: z.object({
+    sessionId: Id,
+    worktreePath: z.string(),
+    branch: z.string(),
+    headCommit: z.string().nullable(),
+    turnId: Id.nullable(),
+    checkpointIndex: z.number().int().nullable(),
+    checkpointCommit: z.string().nullable(),
+    busy: z.boolean(),
+    busyRule: ForkPreviewBusyRule,
+  }),
+  target: z.object({
+    sessionId: Id,
+    worktreePath: z.string(),
+    branch: z.string(),
+    baseBranch: z.string(),
+    baseCommit: z.string(),
+    baseCommitKind: ForkPreviewBaseCommitKind,
+    destinationExists: z.boolean(),
+  }),
+  uncommitted: z.object({
+    included: z.boolean(),
+    status: ForkPreviewUncommittedStatus,
+    modifiedCount: z.number().int().nonnegative().nullable(),
+    untrackedCount: z.number().int().nonnegative().nullable(),
+    deletedCount: z.number().int().nonnegative().nullable(),
+    totalCount: z.number().int().nonnegative().nullable(),
+    excludesGitignoredAndSubmodules: z.boolean(),
+    fingerprintSha256: z.string().nullable(),
+  }),
+  upstream: z.object({
+    status: ForkPreviewUpstreamStatus,
+    refName: z.string().nullable(),
+    commit: z.string().nullable(),
+    ahead: z.number().int().nonnegative().nullable(),
+    behind: z.number().int().nonnegative().nullable(),
+    differs: z.boolean().nullable(),
+    autoFetch: z.boolean(),
+  }),
+});
+export type ForkPreviewResponse = z.infer<typeof ForkPreviewResponse>;
+
+export const ForkConfirmRequest = z.object({
+  previewToken: z.string().trim().min(1),
+  turnId: Id.optional(),
+});
+export type ForkConfirmRequest = z.infer<typeof ForkConfirmRequest>;
+
 /** Longest initial question for a side chat (`POST /api/sessions/:id/side-chat`). */
 export const SIDE_CHAT_QUESTION_MAX = 16_000;
 

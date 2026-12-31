@@ -714,6 +714,272 @@ fn is_session_archived(session: &SessionRecord) -> bool {
 const FORK_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FORK_GIT_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
 const MAX_SYMLINK_HOPS: usize = 40;
+const FORK_PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_FORK_PREVIEWS: usize = 64;
+const FORK_PREVIEW_HASH_FILE_LIMIT: u64 = 256 * 1024;
+const FORK_PREVIEW_HASH_TOTAL_LIMIT: u64 = 16 * 1024 * 1024;
+const FORK_PREVIEW_HASH_MAX_FILES: usize = 2000;
+
+fn planned_derived_worktree_parent(data_dir: &Path) -> PathBuf {
+    let derived_dir = sibling_workspace_root(data_dir).join("derived");
+    fs::canonicalize(&derived_dir).unwrap_or(derived_dir)
+}
+
+pub(super) fn format_fork_branch(source_id: &str, new_session_id: &str) -> String {
+    format!(
+        "codeden/fork/{}-{}",
+        ref_component(source_id).chars().take(8).collect::<String>(),
+        new_session_id.chars().take(8).collect::<String>(),
+    )
+}
+
+fn resolve_fork_base_branch(
+    source: &SessionRecord,
+    project_default_branch: Option<&str>,
+    source_branch: &str,
+) -> String {
+    source
+        .base_branch
+        .clone()
+        .or_else(|| project_default_branch.map(ToString::to_string))
+        .or_else(|| source.branch.clone())
+        .unwrap_or_else(|| source_branch.to_string())
+}
+
+pub(super) fn fork_ingress_label(ingress_mode: &IngressMode) -> &'static str {
+    match ingress_mode {
+        IngressMode::Local => "local",
+        IngressMode::SshAttach { .. } => "ssh-attach",
+        IngressMode::TailscaleServe { .. } => "tailscale-remote",
+        IngressMode::EncryptedRemote { .. } => "encrypted-remote",
+    }
+}
+
+pub(super) fn fork_caller_binding(
+    actor: &str,
+    bearer_token: Option<&str>,
+    ingress_mode: &IngressMode,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(actor.as_bytes());
+    hasher.update([0]);
+    hasher.update(fork_ingress_label(ingress_mode).as_bytes());
+    hasher.update([0]);
+    if let Some(tok) = bearer_token {
+        hasher.update(tok.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+pub(super) fn sanitize_fork_error_message(raw: &str, install_token: &str) -> String {
+    sanitize_redacted_text(raw, install_token)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ForkUncommittedSnapshot {
+    pub included: bool,
+    pub status: &'static str,
+    pub modified_count: Option<usize>,
+    pub untracked_count: Option<usize>,
+    pub deleted_count: Option<usize>,
+    pub total_count: Option<usize>,
+    pub fingerprint_sha256: Option<String>,
+}
+
+impl ForkUncommittedSnapshot {
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "included": self.included,
+            "status": self.status,
+            "modifiedCount": self.modified_count,
+            "untrackedCount": self.untracked_count,
+            "deletedCount": self.deleted_count,
+            "totalCount": self.total_count,
+            "excludesGitignoredAndSubmodules": true,
+            "fingerprintSha256": self.fingerprint_sha256,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ForkUpstreamSnapshot {
+    pub status: &'static str,
+    pub ref_name: Option<String>,
+    pub commit: Option<String>,
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+    pub differs: Option<bool>,
+}
+
+impl ForkUpstreamSnapshot {
+    fn unknown() -> Self {
+        Self {
+            status: "unknown",
+            ref_name: None,
+            commit: None,
+            ahead: None,
+            behind: None,
+            differs: None,
+        }
+    }
+
+    fn no_upstream() -> Self {
+        Self {
+            status: "no_upstream",
+            ref_name: None,
+            commit: None,
+            ahead: None,
+            behind: None,
+            differs: None,
+        }
+    }
+
+    pub(super) fn comparison_key(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{:?}\0{:?}\0{:?}",
+            self.status,
+            self.ref_name.as_deref().unwrap_or(""),
+            self.commit.as_deref().unwrap_or(""),
+            self.ahead,
+            self.behind,
+            self.differs,
+        )
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "status": self.status,
+            "refName": self.ref_name,
+            "commit": self.commit,
+            "ahead": self.ahead,
+            "behind": self.behind,
+            "differs": self.differs,
+            "autoFetch": false,
+        })
+    }
+}
+
+pub(super) struct ForkPlanPreview {
+    pub repo_top: PathBuf,
+    pub source_dir_id: crate::worktree_identity::DirectoryId,
+    pub source_branch: String,
+    pub head_commit: Option<String>,
+    pub base_branch: String,
+    pub base_commit: String,
+    pub base_commit_kind: &'static str,
+    pub busy: bool,
+    pub busy_rule: &'static str,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    pub uncommitted: ForkUncommittedSnapshot,
+    pub upstream: ForkUpstreamSnapshot,
+}
+
+pub(super) struct ForkExpectedState<'a> {
+    pub repo_top: &'a Path,
+    pub source_dir_id: crate::worktree_identity::DirectoryId,
+    pub source_branch: &'a str,
+    pub base_branch: &'a str,
+    pub base_commit: &'a str,
+    pub worktree_path: &'a Path,
+    pub branch: &'a str,
+    pub uncommitted_fingerprint: Option<&'a str>,
+    pub upstream_key: &'a str,
+}
+
+#[derive(Clone)]
+pub(super) struct ForkPreviewEntry {
+    pub caller_binding: [u8; 32],
+    pub source_session_id: String,
+    pub environment_id: String,
+    pub ingress: &'static str,
+    pub source_project_id: String,
+    pub source_provider: String,
+    pub source_model: Option<String>,
+    pub source_role: String,
+    pub source_branch_record: Option<String>,
+    pub source_cwd: String,
+    pub source_worktree_path: Option<String>,
+    pub project_default_branch: Option<String>,
+    pub turn_id: Option<String>,
+    pub checkpoint_index: Option<i64>,
+    pub checkpoint_commit: Option<String>,
+    pub repo_top: PathBuf,
+    pub source_dir_id: crate::worktree_identity::DirectoryId,
+    pub source_branch: String,
+    pub base_branch: String,
+    pub base_commit: String,
+    pub new_session_id: String,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    pub uncommitted_fingerprint: Option<String>,
+    pub upstream_key: String,
+    pub resolved_body: Value,
+    pub body_has_effort: bool,
+    pub req_effort: Value,
+    pub raw_service_tier: Option<Value>,
+    pub top_blackbox_fork: bool,
+    pub expires_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ForkPreviewStoreInner {
+    entries: std::collections::HashMap<String, ForkPreviewEntry>,
+    order: std::collections::VecDeque<String>,
+}
+
+#[derive(Default)]
+pub struct ForkPreviewStore {
+    inner: std::sync::Mutex<ForkPreviewStoreInner>,
+}
+
+impl ForkPreviewStoreInner {
+    fn prune(&mut self, now: std::time::Instant) {
+        self.entries.retain(|_, v| v.expires_at > now);
+        self.order.retain(|id| self.entries.contains_key(id));
+    }
+}
+
+impl ForkPreviewStore {
+    pub(super) fn issue(&self, mut entry: ForkPreviewEntry) -> (String, String) {
+        let now = std::time::Instant::now();
+        entry.expires_at = now + FORK_PREVIEW_TTL;
+        let token = format!("fpv_{}", uuid::Uuid::new_v4());
+        let expires_at_iso = (Utc::now()
+            + chrono::Duration::seconds(FORK_PREVIEW_TTL.as_secs() as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prune(now);
+        while guard.entries.len() >= MAX_FORK_PREVIEWS {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(token.clone());
+        guard.entries.insert(token.clone(), entry);
+        (token, expires_at_iso)
+    }
+
+    pub(super) fn claim(
+        &self,
+        token: &str,
+        caller_binding: &[u8; 32],
+        source_session_id: &str,
+    ) -> Option<ForkPreviewEntry> {
+        let now = std::time::Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prune(now);
+        let entry = guard.entries.get(token)?;
+        if &entry.caller_binding != caller_binding || entry.source_session_id != source_session_id {
+            return None;
+        }
+        let taken = guard.entries.remove(token)?;
+        guard.order.retain(|id| id != token);
+        Some(taken)
+    }
+}
 
 pub(super) struct ForkWorktreeCleanup {
     pub repo_top: PathBuf,
@@ -1642,15 +1908,17 @@ async fn restore_commit_into_workdir_for_fork(
     Ok(())
 }
 
-pub(super) async fn copy_working_tree_into_worktree(
+struct ForkWorktreeChanges {
+    submodules: Vec<String>,
+    ignored_paths: HashSet<String>,
+    copy_entries: Vec<(String, bool)>,
+    delete_paths: Vec<String>,
+}
+
+async fn collect_fork_worktree_changes(
     src_top: &Path,
-    dst_top: &Path,
     base_commit: &str,
-) -> Result<(), String> {
-    let canon_src =
-        fs::canonicalize(src_top).map_err(|e| format!("Invalid source repo root: {e}"))?;
-    let canon_dst =
-        fs::canonicalize(dst_top).map_err(|e| format!("Invalid destination worktree root: {e}"))?;
+) -> Result<ForkWorktreeChanges, String> {
     let submodules = collect_submodule_paths(src_top).await?;
     let diff_out = run_fork_git_env(
         src_top,
@@ -1674,7 +1942,7 @@ pub(super) async fn copy_working_tree_into_worktree(
             String::from_utf8_lossy(&diff_out.stderr).trim()
         ));
     }
-    let (mut copy_paths, delete_paths) = parse_z_name_status(&diff_out.stdout);
+    let (tracked_copy, raw_delete) = parse_z_name_status(&diff_out.stdout);
     let untracked_out = run_fork_git_env(
         src_top,
         &[
@@ -1695,6 +1963,8 @@ pub(super) async fn copy_working_tree_into_worktree(
             String::from_utf8_lossy(&untracked_out.stderr).trim()
         ));
     }
+    let mut raw_entries: Vec<(String, bool)> =
+        tracked_copy.into_iter().map(|p| (p, false)).collect();
     for raw in untracked_out.stdout.split(|b| *b == 0) {
         if raw.is_empty() {
             continue;
@@ -1703,9 +1973,303 @@ pub(super) async fn copy_working_tree_into_worktree(
         if rel.ends_with('/') {
             continue;
         }
-        copy_paths.push(rel);
+        raw_entries.push((rel, true));
     }
-    let ignored_paths = filter_gitignored_paths(src_top, &copy_paths).await?;
+    let all_copy_names: Vec<String> = raw_entries.iter().map(|(p, _)| p.clone()).collect();
+    let ignored_paths = filter_gitignored_paths(src_top, &all_copy_names).await?;
+
+    let mut seen_copy = HashSet::new();
+    let mut copy_entries = Vec::new();
+    for (rel, is_untracked) in raw_entries {
+        if !seen_copy.insert(rel.clone()) {
+            continue;
+        }
+        if !is_safe_repo_rel_path(&rel)
+            || path_contains_dot_git(&rel)
+            || is_under_any_prefix(&rel, &submodules)
+            || ignored_paths.contains(&rel)
+        {
+            continue;
+        }
+        copy_entries.push((rel, is_untracked));
+    }
+
+    let mut seen_delete = HashSet::new();
+    let mut delete_paths = Vec::new();
+    for rel in raw_delete {
+        if !seen_delete.insert(rel.clone()) {
+            continue;
+        }
+        if !is_safe_repo_rel_path(&rel)
+            || path_contains_dot_git(&rel)
+            || is_under_any_prefix(&rel, &submodules)
+        {
+            continue;
+        }
+        delete_paths.push(rel);
+    }
+
+    Ok(ForkWorktreeChanges {
+        submodules,
+        ignored_paths,
+        copy_entries,
+        delete_paths,
+    })
+}
+
+fn hash_regular_file_content_nofollow(
+    path: &Path,
+    hasher: &mut Sha256,
+    remaining_bytes: &mut u64,
+    file_len: u64,
+) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if file_len > FORK_PREVIEW_HASH_FILE_LIMIT || file_len > *remaining_bytes {
+        hasher.update(b"budget_skip");
+        return Ok(());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts
+        .open(path)
+        .map_err(|_| "Failed to inspect source file for fork preview".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Failed to stat source file for fork preview".to_string())?;
+    if !meta.file_type().is_file() {
+        hasher.update(b"non_regular");
+        return Ok(());
+    }
+    let mut buf = [0u8; 8192];
+    let mut read_total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "Failed to read source file for fork preview".to_string())?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > FORK_PREVIEW_HASH_FILE_LIMIT || read_total > *remaining_bytes {
+            hasher.update(b"budget_skip");
+            return Ok(());
+        }
+        hasher.update(&buf[..n]);
+    }
+    *remaining_bytes = remaining_bytes.saturating_sub(read_total);
+    Ok(())
+}
+
+async fn inspect_fork_uncommitted(
+    src_top: &Path,
+    base_commit: &str,
+    checkpoint_restore: bool,
+) -> Result<ForkUncommittedSnapshot, String> {
+    if checkpoint_restore {
+        return Ok(ForkUncommittedSnapshot {
+            included: false,
+            status: "excluded_checkpoint_restore",
+            modified_count: None,
+            untracked_count: None,
+            deleted_count: None,
+            total_count: None,
+            fingerprint_sha256: None,
+        });
+    }
+    let canon_src =
+        fs::canonicalize(src_top).map_err(|_| "Invalid source repository root".to_string())?;
+    let mut changes = collect_fork_worktree_changes(src_top, base_commit).await?;
+    changes.copy_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    changes.delete_paths.sort();
+
+    let mut hasher = Sha256::new();
+    let mut remaining_bytes = FORK_PREVIEW_HASH_TOTAL_LIMIT;
+    let mut hashed_files = 0usize;
+    let mut modified_count = 0usize;
+    let mut untracked_count = 0usize;
+    let mut deleted_count = 0usize;
+
+    for rel in &changes.delete_paths {
+        deleted_count += 1;
+        hasher.update(b"D\0");
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+    }
+
+    for (rel, is_untracked) in &changes.copy_entries {
+        let rel_path = Path::new(rel);
+        if let Some(parent) = rel_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !walk_no_symlink_components(src_top, &canon_src, parent, false)?
+        {
+            continue;
+        }
+        let src_file = src_top.join(rel_path);
+        let src_meta = match fs::symlink_metadata(&src_file) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err("Failed to inspect source entry for fork preview".to_string());
+            }
+        };
+        if src_meta.file_type().is_dir() {
+            continue;
+        }
+        if src_meta.file_type().is_symlink() {
+            use std::os::unix::ffi::OsStrExt;
+            let target = fs::read_link(&src_file)
+                .map_err(|_| "Failed to inspect source link for fork preview".to_string())?;
+            if !symlink_target_stays_within_root(rel_path, &target) {
+                continue;
+            }
+            if *is_untracked {
+                untracked_count += 1;
+                hasher.update(b"SU\0");
+            } else {
+                modified_count += 1;
+                hasher.update(b"SM\0");
+            }
+            hasher.update(rel.as_bytes());
+            hasher.update([0]);
+            hasher.update(Sha256::digest(target.as_os_str().as_bytes()));
+            continue;
+        }
+        if !src_meta.file_type().is_file() {
+            continue;
+        }
+        if *is_untracked {
+            untracked_count += 1;
+            hasher.update(b"FU\0");
+        } else {
+            modified_count += 1;
+            hasher.update(b"FM\0");
+        }
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(src_meta.dev().to_le_bytes());
+        hasher.update(src_meta.ino().to_le_bytes());
+        hasher.update(src_meta.mode().to_le_bytes());
+        hasher.update(src_meta.len().to_le_bytes());
+        hasher.update(src_meta.mtime().to_le_bytes());
+        hasher.update(src_meta.mtime_nsec().to_le_bytes());
+        if hashed_files < FORK_PREVIEW_HASH_MAX_FILES {
+            hashed_files += 1;
+            hash_regular_file_content_nofollow(
+                &src_file,
+                &mut hasher,
+                &mut remaining_bytes,
+                src_meta.len(),
+            )?;
+        }
+    }
+
+    let total_count = modified_count + untracked_count + deleted_count;
+    let fingerprint: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (included, status) = if total_count > 0 {
+        (true, "included")
+    } else {
+        (false, "none")
+    };
+    Ok(ForkUncommittedSnapshot {
+        included,
+        status,
+        modified_count: Some(modified_count),
+        untracked_count: Some(untracked_count),
+        deleted_count: Some(deleted_count),
+        total_count: Some(total_count),
+        fingerprint_sha256: Some(fingerprint),
+    })
+}
+
+async fn inspect_fork_upstream(repo_top: &Path, base_commit: &str) -> ForkUpstreamSnapshot {
+    let ref_out = match run_fork_git_env(
+        repo_top,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        &[],
+        None,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(_) => return ForkUpstreamSnapshot::unknown(),
+    };
+    if !ref_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ref_out.stderr).to_ascii_lowercase();
+        if stderr.contains("no upstream")
+            || stderr.contains("does not point to a branch")
+            || stderr.contains("no such branch")
+        {
+            return ForkUpstreamSnapshot::no_upstream();
+        }
+        return ForkUpstreamSnapshot::unknown();
+    }
+    let ref_name = String::from_utf8_lossy(&ref_out.stdout).trim().to_string();
+    if ref_name.is_empty()
+        || ref_name.starts_with('-')
+        || ref_name.contains('\0')
+        || !is_safe_git_ref(&ref_name)
+    {
+        return ForkUpstreamSnapshot::unknown();
+    }
+    let Some(upstream_commit) = run_fork_git_resolve_commit(repo_top, &ref_name).await else {
+        return ForkUpstreamSnapshot::unknown();
+    };
+    let range = format!("{upstream_commit}...{base_commit}");
+    let count_out = match run_fork_git_env(
+        repo_top,
+        &["rev-list", "--left-right", "--count", &range],
+        &[],
+        None,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return ForkUpstreamSnapshot::unknown(),
+    };
+    let text = String::from_utf8_lossy(&count_out.stdout);
+    let mut parts = text.split_whitespace();
+    let (Some(behind_raw), Some(ahead_raw)) = (parts.next(), parts.next()) else {
+        return ForkUpstreamSnapshot::unknown();
+    };
+    let (Ok(behind), Ok(ahead)) = (behind_raw.parse::<u64>(), ahead_raw.parse::<u64>()) else {
+        return ForkUpstreamSnapshot::unknown();
+    };
+    let differs = ahead > 0 || behind > 0 || upstream_commit != base_commit;
+    ForkUpstreamSnapshot {
+        status: "compared",
+        ref_name: Some(ref_name),
+        commit: Some(upstream_commit),
+        ahead: Some(ahead),
+        behind: Some(behind),
+        differs: Some(differs),
+    }
+}
+
+pub(super) async fn copy_working_tree_into_worktree(
+    src_top: &Path,
+    dst_top: &Path,
+    base_commit: &str,
+) -> Result<(), String> {
+    let canon_src =
+        fs::canonicalize(src_top).map_err(|e| format!("Invalid source repo root: {e}"))?;
+    let canon_dst =
+        fs::canonicalize(dst_top).map_err(|e| format!("Invalid destination worktree root: {e}"))?;
+    let ForkWorktreeChanges {
+        submodules,
+        ignored_paths,
+        copy_entries,
+        delete_paths,
+    } = collect_fork_worktree_changes(src_top, base_commit).await?;
 
     for rel in delete_paths {
         if !is_safe_repo_rel_path(&rel)
@@ -1744,11 +2308,7 @@ pub(super) async fn copy_working_tree_into_worktree(
         }
     }
 
-    let mut seen = HashSet::new();
-    for rel in copy_paths {
-        if !seen.insert(rel.clone()) {
-            continue;
-        }
+    for (rel, _) in copy_entries {
         if !is_safe_repo_rel_path(&rel)
             || path_contains_dot_git(&rel)
             || is_under_any_prefix(&rel, &submodules)
@@ -1810,6 +2370,143 @@ pub(super) async fn copy_working_tree_into_worktree(
     Ok(())
 }
 
+pub(super) async fn inspect_fork_plan_read_only(
+    data_dir: &Path,
+    source: &SessionRecord,
+    project_default_branch: Option<&str>,
+    new_session_id: &str,
+    checkpoint_commit: Option<&str>,
+) -> Result<ForkPlanPreview, (StatusCode, &'static str, String)> {
+    let source_workdir = session_workdir(source);
+    let repo_top = run_fork_git_top_level(&source_workdir).await.map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Only sessions on a git repository support fork".to_string(),
+        )
+    })?;
+    let source_identity = match WorktreeIdentity::capture(&repo_top) {
+        WorktreeProbe::Present(identity) => identity,
+        WorktreeProbe::Missing => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_identity_mismatch",
+                "Source worktree directory does not exist".to_string(),
+            ));
+        }
+        WorktreeProbe::Inaccessible(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                "Source worktree directory could not be inspected".to_string(),
+            ));
+        }
+    };
+    let wt_path = planned_derived_worktree_parent(data_dir).join(new_session_id);
+    let new_branch = format_fork_branch(&source.id, new_session_id);
+    let may_skip_lease = checkpoint_commit.is_some() && source.worktree_removed_at.is_none();
+    let (busy, busy_head) = {
+        let probe_lease = crate::workspace_isolation::try_acquire_workspace_write_lease(&repo_top);
+        let is_busy = probe_lease.is_none();
+        drop(probe_lease);
+        let bh = if may_skip_lease && is_busy {
+            run_fork_git_branch_head(&repo_top).await
+        } else {
+            None
+        };
+        (is_busy, bh)
+    };
+    let busy_rule = if may_skip_lease && busy {
+        if busy_head.is_some() {
+            "skip_lease_branch_head"
+        } else {
+            "wait_for_lease_detached_or_unavailable"
+        }
+    } else {
+        "wait_for_lease"
+    };
+    let used_busy_head = busy_head.is_some();
+    let (busy_branch, busy_commit) = busy_head.unzip();
+    let source_branch = match busy_branch {
+        Some(branch) => Some(branch),
+        None => run_fork_git_current_branch_or_head(&repo_top).await,
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits or branch yet".to_string(),
+        )
+    })?;
+    if !is_safe_git_ref(&source_branch) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Source branch name is invalid".to_string(),
+        ));
+    }
+    let head_commit = run_fork_git_resolve_commit(&repo_top, "HEAD").await;
+    let base_commit = match busy_commit {
+        Some(commit) => Some(commit),
+        None => head_commit.clone(),
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits yet".to_string(),
+        )
+    })?;
+    let base_branch = resolve_fork_base_branch(source, project_default_branch, &source_branch);
+    let workdir_str = repo_top.to_string_lossy().into_owned();
+    if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
+        return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+    }
+    match fs::symlink_metadata(&wt_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                "Fork worktree destination already exists".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                "Cannot inspect fork worktree destination".to_string(),
+            ));
+        }
+    }
+    let uncommitted =
+        inspect_fork_uncommitted(&repo_top, &base_commit, checkpoint_commit.is_some())
+            .await
+            .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+    let upstream = inspect_fork_upstream(&repo_top, &base_commit).await;
+    let base_commit_kind = match (checkpoint_commit.is_some(), used_busy_head) {
+        (true, true) => "checkpoint_restore_on_busy_branch_head",
+        (true, false) => "checkpoint_restore_on_head",
+        (false, true) => "busy_branch_head",
+        (false, false) => "head",
+    };
+    Ok(ForkPlanPreview {
+        repo_top,
+        source_dir_id: source_identity.id(),
+        source_branch,
+        head_commit,
+        base_branch,
+        base_commit,
+        base_commit_kind,
+        busy,
+        busy_rule,
+        worktree_path: wt_path,
+        branch: new_branch,
+        uncommitted,
+        upstream,
+    })
+}
+
 pub(super) struct PrepareForkWorktreeParams<'a> {
     pub data_dir: &'a Path,
     pub shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
@@ -1818,6 +2515,7 @@ pub(super) struct PrepareForkWorktreeParams<'a> {
     pub project_default_branch: Option<&'a str>,
     pub new_session_id: &'a str,
     pub checkpoint_commit: Option<&'a str>,
+    pub expected: Option<&'a ForkExpectedState<'a>>,
     pub cleanup_slot: &'a Arc<std::sync::Mutex<Option<ForkWorktreeCleanup>>>,
 }
 
@@ -1892,6 +2590,7 @@ pub(super) async fn prepare_fork_worktree_detached(
         project_default_branch,
         new_session_id,
         checkpoint_commit,
+        expected,
         cleanup_slot,
     } = params;
     let source_workdir = session_workdir(source);
@@ -1902,6 +2601,15 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Only sessions on a git repository support fork".to_string(),
         )
     })?;
+    if let Some(exp) = expected
+        && repo_top != exp.repo_top
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Source repository changed since preview; preview again".to_string(),
+        ));
+    }
     let wt_path = ensure_derived_worktree_parent(data_dir)
         .map_err(|err| match err {
             RouteErr::Json(status, code, msg) => (status, code, msg),
@@ -1912,14 +2620,16 @@ pub(super) async fn prepare_fork_worktree_detached(
             ),
         })?
         .join(new_session_id);
-    let new_branch = format!(
-        "codeden/fork/{}-{}",
-        ref_component(&source.id)
-            .chars()
-            .take(8)
-            .collect::<String>(),
-        new_session_id.chars().take(8).collect::<String>(),
-    );
+    let new_branch = format_fork_branch(&source.id, new_session_id);
+    if let Some(exp) = expected
+        && (wt_path != exp.worktree_path || new_branch != exp.branch)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "stale_observation",
+            "Fork target path or branch changed since preview; preview again".to_string(),
+        ));
+    }
     if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1971,22 +2681,65 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Source repository has no commits yet".to_string(),
         )
     })?;
-    let base_branch = source
-        .base_branch
-        .clone()
-        .or_else(|| project_default_branch.map(ToString::to_string))
-        .or_else(|| source.branch.clone())
-        .unwrap_or_else(|| source_branch.clone());
+    let base_branch = resolve_fork_base_branch(source, project_default_branch, &source_branch);
     let workdir_str = repo_top.to_string_lossy().into_owned();
     if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
         return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
     }
+    if let Some(exp) = expected {
+        let current_dir_id = match WorktreeIdentity::capture(&repo_top) {
+            WorktreeProbe::Present(identity) => identity.id(),
+            _ => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "stale_observation",
+                    "Source worktree changed since preview; preview again".to_string(),
+                ));
+            }
+        };
+        if current_dir_id != exp.source_dir_id
+            || source_branch != exp.source_branch
+            || base_branch != exp.base_branch
+            || base_commit != exp.base_commit
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Source branch, commit, or folder changed since preview; preview again".to_string(),
+            ));
+        }
+        let current_upstream = inspect_fork_upstream(&repo_top, &base_commit).await;
+        if current_upstream.comparison_key() != exp.upstream_key {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_observation",
+                "Local upstream comparison changed since preview; preview again".to_string(),
+            ));
+        }
+        if checkpoint_commit.is_none() {
+            let current_uncommitted = inspect_fork_uncommitted(&repo_top, &base_commit, false)
+                .await
+                .map_err(|m| (StatusCode::CONFLICT, "stale_observation", m))?;
+            if current_uncommitted.fingerprint_sha256.as_deref() != exp.uncommitted_fingerprint {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "stale_observation",
+                    "Uncommitted changes changed since preview; preview again".to_string(),
+                ));
+            }
+        }
+    }
     match fs::symlink_metadata(&wt_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) => {
+            let code = if expected.is_some() {
+                "stale_observation"
+            } else {
+                "worktree_setup_failed"
+            };
             return Err((
                 StatusCode::CONFLICT,
-                "worktree_setup_failed",
+                code,
                 "Fork worktree destination already exists".to_string(),
             ));
         }

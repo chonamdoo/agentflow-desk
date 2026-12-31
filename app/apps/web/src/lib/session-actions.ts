@@ -110,17 +110,6 @@ export const sessionLink = (sessionId: string, origin = window.location.origin) 
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-const FORK_ERROR_KEYS = {
-  worktree_identity_mismatch: "thread.forkError.identity",
-  worktree_setup_failed: "thread.forkError.setup",
-  checkpoint_not_found: "thread.forkError.checkpoint",
-} as const;
-
-const forkErrorMessage = (error: unknown) =>
-  error instanceof ApiRequestError && Object.hasOwn(FORK_ERROR_KEYS, error.code)
-    ? t(FORK_ERROR_KEYS[error.code as keyof typeof FORK_ERROR_KEYS])
-    : message(error);
-
 const brief = (text: string | null) =>
   text && text.length > 160 ? `${text.slice(0, 159).trimEnd()}…` : (text ?? undefined);
 
@@ -550,38 +539,43 @@ export function announceArchive(
  * why it can't right now (null when it can), `notARepo` that it never can in this project.
  */
 export function useForkSession(session: Session) {
-  const client = useClient();
-  const navigate = useNavigate();
-  // Copying the conversation can take a moment (a provider may start a process for it).
-  const fork = useMutation({
-    mutationFn: (turnId: string | undefined) =>
-      turnId ? client.forkSession(session.id, { turnId }) : client.forkSession(session.id),
-    onMutate: () => ({ toastId: toast.loading(t("thread.forking")) }),
-    onSuccess: ({ sessionId }, turnId, context) => {
-      toast.success(t("thread.forked"), {
-        id: context?.toastId,
-        description: t(turnId ? "thread.forkedFromTurn" : "thread.forkedNow"),
-      });
-      void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
-    },
-    onError: (error, _vars, context) =>
-      toast.error(forkErrorMessage(error), { id: context?.toastId }),
-  });
+  const setForkConfirm = useUiStore((s) => s.setForkConfirm);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
     undefined,
   );
   const project = useProject(session.projectId);
   const canFork = forkSupported(session, provider);
+  const blocked = canFork
+    ? viewOnly
+      ? VIEW_ONLY_CHANGE_REASON
+      : disconnected
+        ? offlineActionErrorMessage()
+        : forkBlocked(session, project)
+    : null;
   return {
     canFork,
-    blocked: canFork ? (fork.isPending ? "Forking…" : forkBlocked(session, project)) : null,
-    /** The project folder isn't a git repository, so no fork can be made there (§9). */
+    blocked,
     notARepo: notARepoReason(project) !== null,
-    /** A fork is under way (its "Forking the session…" toast is showing). */
-    pending: fork.isPending,
-    /** Fork at the latest moment, or through the end of `turnId`. */
-    fork: (turnId?: string) => fork.mutate(turnId),
+    pending: false,
+    fork: (turnId?: string) => {
+      if (!canFork) return;
+      if (useConnectionStore.getState().viewOnly) {
+        toast.error(VIEW_ONLY_CHANGE_REASON, { id: `fork-blocked:${session.id}` });
+        return;
+      }
+      if (isClientDisconnected()) {
+        toast.error(offlineActionErrorMessage(), { id: `fork-blocked:${session.id}` });
+        return;
+      }
+      if (blocked !== null) {
+        toast(blocked, { id: `fork-blocked:${session.id}` });
+        return;
+      }
+      setForkConfirm({ sessionId: session.id, turnId: turnId ?? null });
+    },
   };
 }
 
