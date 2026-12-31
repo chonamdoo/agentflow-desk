@@ -6732,8 +6732,8 @@ this.spawn_computer_action(cx, async move {
             palette,
             lang.text("알림 받을 항목", "Notify me about"),
             Some(lang.text(
-                "웹과 모바일에 함께 쓰이는 분류예요. 항목이나 채널을 꺼도 승인 대기와 확인함은 그대로 남아요.",
-                "Shared by web and mobile. Turning off a category or channel keeps pending approvals and the inbox.",
+                "웹과 모바일에 함께 쓰이는 분류예요. 승인·질문은 분류를 꺼도 확인 대기로 남아요. 실제 알림 전달은 전달 권한과 기기 채널에 따라 달라져요.",
+                "Shared by web and mobile. Approvals and questions stay pending even if you turn off a category. Delivery depends on notification permissions and device channels.",
             )),
         );
         for category in NotificationCategoryKey::ALL {

@@ -177,7 +177,7 @@ define_ui_copy_keys!(
     SettingsThemeLight => ("settings.theme.light", "라이트", "Light"),
     SettingsThemeToggle => ("settings.theme.toggle", "테마 전환", "Switch theme"),
     SettingsLanguageRow => ("settings.language.row", "표시 언어", "Display language"),
-    SettingsLanguageDesc => ("settings.language.desc", "같은 서버를 쓰는 화면의 메뉴와 안내에 적용돼요. 받아쓰기와 AI 응답 언어는 바꾸지 않아요.", "Applies to menus and notices on screens using this server. Does not change dictation or AI response language."),
+    SettingsLanguageDesc => ("settings.language.desc", "같은 서버의 Mac·웹 메뉴와 봇·그룹방의 기본 답변에 적용돼요. 받아쓰기 언어는 그대로예요.", "Applies to Mac and web menus on this server and default replies in bots and group rooms. Dictation language stays the same."),
     SettingsLanguageKo => ("settings.language.ko", "한국어", "한국어"),
     SettingsLanguageEn => ("settings.language.en", "English", "English"),
     SettingsLoadingRetry => ("settings.loading_retry", "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.", "Loading settings. Please try again shortly."),

@@ -207,7 +207,7 @@ export const enSettings = {
   "settings.general.themeSystem": "System",
   "settings.general.language": "Display language",
   "settings.general.languageHelp":
-    "Applies to menus and notices on screens using this server. Does not change dictation or AI response language.",
+    "Applies to Mac and web menus on this server and default replies in bots and group rooms. Dictation language stays the same.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "Follow-up prompts",
@@ -488,7 +488,7 @@ export const enSettings = {
     "Shows in-app notifications for new inbox items in the categories below. Several at once are grouped into one.",
   "settings.notifications.notifyAbout": "Notify me about",
   "settings.notifications.notifyAboutHelp":
-    "Shared by web and mobile. Turning off a category or channel keeps pending approvals and the inbox.",
+    "Shared by web and mobile. Approvals and questions stay pending even if you turn off a category. Delivery depends on notification permissions and device channels.",
   "settings.notifications.catNeedsYou": "Needs you",
   "settings.notifications.catNeedsYouHelp":
     "PRs to merge, decisions that need review, conflicts, and items held at budget.",

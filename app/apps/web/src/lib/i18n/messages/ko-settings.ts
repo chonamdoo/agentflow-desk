@@ -202,7 +202,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.themeSystem": "시스템",
   "settings.general.language": "표시 언어",
   "settings.general.languageHelp":
-    "같은 서버를 쓰는 화면의 메뉴와 안내에 적용돼요. 받아쓰기와 AI 응답 언어는 바꾸지 않아요.",
+    "같은 서버의 Mac·웹 메뉴와 봇·그룹방의 기본 답변에 적용돼요. 받아쓰기 언어는 그대로예요.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "후속 프롬프트",
@@ -477,7 +477,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "아래 항목에 맞는 새 확인함 소식을 웹 화면 안에서 알려요. 동시에 여러 개가 오면 하나로 묶어요.",
   "settings.notifications.notifyAbout": "알림 받을 항목",
   "settings.notifications.notifyAboutHelp":
-    "웹과 모바일에 함께 쓰이는 분류예요. 항목이나 채널을 꺼도 승인 대기와 확인함은 그대로 남아요.",
+    "웹과 모바일에 함께 쓰이는 분류예요. 승인·질문은 분류를 꺼도 확인 대기로 남아요. 실제 알림 전달은 전달 권한과 기기 채널에 따라 달라져요.",
   "settings.notifications.catNeedsYou": "확인 필요",
   "settings.notifications.catNeedsYouHelp":
     "병합해야 하는 PR, 확인이 필요한 결정, 충돌, 예산 보류 항목이에요.",
