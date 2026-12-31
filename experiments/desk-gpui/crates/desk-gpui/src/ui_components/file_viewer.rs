@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -16,16 +18,22 @@ use desk_protocol::{
     extract_inline_report_entries,
 };
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, ScrollHandle, SharedString, Styled, StyledImage, div, img, px,
-    relative, rgb, rgba,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, UTF16Selection, Window, div, img, prelude::*, px, relative, rgb, rgba, size,
 };
 use serde_json::Value;
 
+use crate::composer::{
+    ComposerBuffer, SingleLineInputContent, SingleLineInputStyle, paint_single_line_input,
+    request_single_line_input_layout, shape_single_line_input,
+};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemePalette, border, component_size, danger_pill_colors, dim, radius, space,
-    type_scale,
+    MONO_FONT_FAMILY, ThemePalette, border, component_size, danger_pill_colors, dim,
+    is_primary_shortcut_modifier, radius, space, type_scale,
 };
 use crate::ui_components::{
     nara::NaraDisplayLang, render_block_scroll_viewport, render_sunk_toggle_group,
@@ -689,6 +697,22 @@ pub fn split_code_lines(input: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn find_line_matches(text: &str, query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    content
+        .split('\n')
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            trimmed.to_lowercase().contains(&needle).then_some(idx + 1)
+        })
+        .collect()
+}
+
 pub fn format_hex_dump(bytes: &[u8], max_bytes: usize) -> String {
     let slice = &bytes[..bytes.len().min(max_bytes)];
     let mut out = String::new();
@@ -788,6 +812,9 @@ pub struct FileViewerState {
     pub expanded: bool,
     pub table_page: usize,
     pub code_page: usize,
+    pub find_query: String,
+    pub find_match_idx: usize,
+    pub find_epoch: u64,
     pub raw_bytes: Option<Vec<u8>>,
     pub raw_bytes_is_complete: bool,
     pub text_content: Option<String>,
@@ -827,6 +854,9 @@ impl FileViewerState {
             expanded: false,
             table_page: 0,
             code_page: 0,
+            find_query: String::new(),
+            find_match_idx: 0,
+            find_epoch: 0,
             raw_bytes: None,
             raw_bytes_is_complete: false,
             text_content: None,
@@ -888,6 +918,7 @@ impl FileViewerState {
         self.error_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
         self.load_state = FileViewerLoadState::LoadingMeta;
         self.active_tab = FileViewerTab::Preview;
         self.expanded = false;
@@ -1142,6 +1173,7 @@ impl FileViewerState {
                 self.active_tab = default_tab_for_kind(meta.viewer_kind);
                 self.table_page = 0;
                 self.code_page = 0;
+                self.reset_find();
                 self.status_message = None;
                 self.meta = Some(meta.clone());
                 self.error_message = None;
@@ -1191,6 +1223,7 @@ impl FileViewerState {
             }
             Err(err) => {
                 self.source_raw_in_flight = false;
+                self.reset_find();
                 self.load_state = FileViewerLoadState::Failed(err.to_string());
                 self.error_message = Some(err.to_string());
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1310,6 +1343,7 @@ impl FileViewerState {
                             self.text_content = None;
                             self.raw_bytes = None;
                             self.raw_bytes_is_complete = false;
+                            self.reset_find();
                             self.load_state = FileViewerLoadState::Failed(err.to_string());
                             self.error_message = Some(err.to_string());
                         }
@@ -1330,6 +1364,7 @@ impl FileViewerState {
                             self.decoded_image = None;
                             self.raw_bytes = None;
                             self.raw_bytes_is_complete = false;
+                            self.reset_find();
                             self.load_state = FileViewerLoadState::Failed(msg.clone());
                             self.error_message = Some(msg);
                         }
@@ -1364,6 +1399,7 @@ impl FileViewerState {
                         let msg = "파일 크기가 미리보기 제한을 넘었어요".to_string();
                         self.pending_action = None;
                         self.status_message = None;
+                        self.reset_find();
                         self.load_state = FileViewerLoadState::Failed(msg.clone());
                         self.error_message = Some(msg);
                         return (RevocationAction::None, VersionConflictAction::None);
@@ -1389,6 +1425,7 @@ impl FileViewerState {
                             self.active_tab = FileViewerTab::Preview;
                         }
                         self.text_content = Some(text);
+                        self.reset_find();
                         if !matches!(meta.viewer_kind, ViewerKind::Html | ViewerKind::Svg) {
                             self.raw_bytes_is_complete = complete;
                             self.raw_bytes = Some(bytes);
@@ -1397,6 +1434,7 @@ impl FileViewerState {
                         self.load_state = FileViewerLoadState::Ready;
                     } else {
                         let msg = "UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string();
+                        self.reset_find();
                         self.load_state = FileViewerLoadState::Failed(msg.clone());
                         self.error_message = Some(msg);
                     }
@@ -1431,6 +1469,7 @@ impl FileViewerState {
                 self.source_raw_in_flight = false;
                 self.pending_action = None;
                 self.status_message = None;
+                self.reset_find();
                 self.load_state = FileViewerLoadState::Failed(err.to_string());
                 self.error_message = Some(err.to_string());
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1483,6 +1522,7 @@ impl FileViewerState {
                     self.load_state = FileViewerLoadState::Ready;
                     self.error_message = Some(err.to_string());
                 } else {
+                    self.reset_find();
                     self.load_state = FileViewerLoadState::Failed(err.to_string());
                     self.error_message = Some(err.to_string());
                 }
@@ -1544,6 +1584,7 @@ impl FileViewerState {
         self.pending_action = None;
         self.temp_files.cleanup_all();
         self.expanded = false;
+        self.reset_find();
         self.load_state = FileViewerLoadState::Conflict;
         if self.conflict_retry_count < MAX_CONFLICT_AUTO_RETRIES
             && let (Some(project_id), Some(path)) = (self.project_id.clone(), self.path.clone())
@@ -1581,6 +1622,7 @@ impl FileViewerState {
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
         self.expanded = false;
         self.load_state = FileViewerLoadState::Revoked;
         self.error_message = Some("이 파일을 볼 권한이 없어요".to_string());
@@ -1609,9 +1651,120 @@ impl FileViewerState {
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.reset_find();
         self.expanded = false;
         self.error_message = None;
         self.load_state = FileViewerLoadState::Idle;
+    }
+
+    pub fn reset_find(&mut self) {
+        self.find_query.clear();
+        self.find_match_idx = 0;
+        self.find_epoch = self.find_epoch.wrapping_add(1);
+    }
+
+    pub fn searchable_source_text(&self) -> Option<Cow<'_, str>> {
+        if self.load_state != FileViewerLoadState::Ready {
+            return None;
+        }
+        let meta = self.meta.as_ref()?;
+        if !meta.previewable && !is_executable_file(meta) && meta.viewer_kind != ViewerKind::Binary
+        {
+            return None;
+        }
+        match meta.viewer_kind {
+            ViewerKind::Image
+            | ViewerKind::Pdf
+            | ViewerKind::Audio
+            | ViewerKind::Video
+            | ViewerKind::Binary => None,
+            ViewerKind::Csv | ViewerKind::Markdown => {
+                if self.active_tab == FileViewerTab::Source {
+                    self.text_content.as_deref().map(Cow::Borrowed)
+                } else {
+                    None
+                }
+            }
+            ViewerKind::Json => {
+                let text = self.text_content.as_deref()?;
+                if self.active_tab == FileViewerTab::Preview
+                    && (is_notebook_meta_and_text(meta, text)
+                        || parse_chart_preview(text).is_some())
+                {
+                    return None;
+                }
+                if self.active_tab == FileViewerTab::Table && parse_json_table(text).is_some() {
+                    return None;
+                }
+                Some(Cow::Owned(
+                    format_json_pretty(text).unwrap_or_else(|_| text.to_string()),
+                ))
+            }
+            ViewerKind::Html | ViewerKind::Svg => {
+                if self.active_tab == FileViewerTab::Preview {
+                    if meta.viewer_kind == ViewerKind::Svg && self.decoded_image.is_some() {
+                        return None;
+                    }
+                    self.sanitized_preview
+                        .as_deref()
+                        .or(self.text_content.as_deref())
+                        .map(Cow::Borrowed)
+                } else {
+                    self.text_content.as_deref().map(Cow::Borrowed)
+                }
+            }
+            ViewerKind::Code | ViewerKind::Executable => {
+                self.text_content.as_deref().map(Cow::Borrowed)
+            }
+        }
+    }
+
+    pub fn active_find_matches(&self) -> Vec<usize> {
+        let Some(text) = self.searchable_source_text() else {
+            return Vec::new();
+        };
+        find_line_matches(text.as_ref(), &self.find_query)
+    }
+
+    pub fn sync_page_for_active_find_match(&mut self) -> Option<usize> {
+        let matches = self.active_find_matches();
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return None;
+        }
+        let idx = self.find_match_idx % matches.len();
+        self.find_match_idx = idx;
+        let zero_based = matches[idx].saturating_sub(1);
+        self.code_page = zero_based / VISIBLE_CODE_LINES_PER_PAGE;
+        Some(zero_based % VISIBLE_CODE_LINES_PER_PAGE)
+    }
+
+    pub fn apply_find_query(&mut self, epoch: u64, query: String) -> (bool, Option<usize>) {
+        if epoch != self.find_epoch || self.find_query == query {
+            return (false, None);
+        }
+        self.find_query = query;
+        self.find_match_idx = 0;
+        let row = self.sync_page_for_active_find_match();
+        (true, row)
+    }
+
+    pub fn step_find_match(&mut self, epoch: u64, delta: isize) -> Option<usize> {
+        if epoch != self.find_epoch {
+            return None;
+        }
+        let matches = self.active_find_matches();
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            return None;
+        }
+        let len = matches.len() as isize;
+        let current = (self.find_match_idx % matches.len()) as isize;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.find_match_idx = next;
+        let zero_based = matches[next].saturating_sub(1);
+        self.code_page = zero_based / VISIBLE_CODE_LINES_PER_PAGE;
+        Some(zero_based % VISIBLE_CODE_LINES_PER_PAGE)
     }
 
     pub fn stage_quicklook_temp_copy(&self) -> Result<PathBuf, TempFileError> {
@@ -1683,6 +1836,7 @@ pub struct FileViewerCallbacks {
     pub on_quicklook: Arc<dyn Fn() + Send + Sync>,
     pub on_page_table: Arc<dyn Fn(usize) + Send + Sync>,
     pub on_page_code: Arc<dyn Fn(usize) + Send + Sync>,
+    pub on_find_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
     pub on_retry: Arc<dyn Fn() + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -1699,9 +1853,467 @@ impl Default for FileViewerCallbacks {
             on_quicklook: Arc::new(|| {}),
             on_page_table: Arc::new(|_| {}),
             on_page_code: Arc::new(|_| {}),
+            on_find_step: Arc::new(|_, _| {}),
             on_retry: Arc::new(|| {}),
             on_close: Arc::new(|| {}),
         }
+    }
+}
+
+pub struct FileViewerFindInput {
+    pub focus_handle: FocusHandle,
+    composer: ComposerBuffer,
+    display_lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    bounds: Option<Bounds<Pixels>>,
+    caret_x: Option<Pixels>,
+    synced_epoch: u64,
+    on_change: Arc<dyn Fn(u64, String) + Send + Sync>,
+    on_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
+}
+
+impl FileViewerFindInput {
+    pub fn new(palette: &'static ThemePalette, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            composer: ComposerBuffer::new(),
+            display_lang: NaraDisplayLang::Ko,
+            palette,
+            bounds: None,
+            caret_x: None,
+            synced_epoch: 0,
+            on_change: Arc::new(|_, _| {}),
+            on_step: Arc::new(|_, _| {}),
+        }
+    }
+
+    pub fn sync_state(
+        &mut self,
+        epoch: u64,
+        query: &str,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        on_change: Arc<dyn Fn(u64, String) + Send + Sync>,
+        on_step: Arc<dyn Fn(u64, isize) + Send + Sync>,
+    ) {
+        self.palette = palette;
+        self.display_lang = lang;
+        self.on_change = on_change;
+        self.on_step = on_step;
+        if self.synced_epoch != epoch {
+            self.synced_epoch = epoch;
+            self.composer = ComposerBuffer::new();
+            if !query.is_empty() {
+                self.composer.replace_text_in_range(None, query);
+            }
+        }
+    }
+
+    fn emit_change(&self) {
+        (self.on_change)(self.synced_epoch, self.composer.text().to_string());
+    }
+
+    fn emit_step(&self, delta: isize) {
+        (self.on_step)(self.synced_epoch, delta);
+    }
+
+    fn clear_and_emit(&mut self, cx: &mut Context<Self>) {
+        self.composer = ComposerBuffer::new();
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if is_primary_shortcut_modifier(mods) {
+            if key.eq_ignore_ascii_case("v") {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single = text.replace(['\r', '\n'], "");
+                    self.composer.replace_text_in_range(None, &single);
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("a") {
+                self.composer.select_all();
+                cx.notify();
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("c") {
+                let text = self
+                    .composer
+                    .selected_text()
+                    .unwrap_or_else(|| self.composer.text().to_string());
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.stop_propagation();
+            } else if key.eq_ignore_ascii_case("x")
+                && let Some(cut) = self.composer.cut_selected()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                self.emit_change();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.composer.is_composing() {
+            return;
+        }
+        match key {
+            "enter" if !mods.control && !mods.alt && !mods.platform => {
+                self.emit_step(if mods.shift { -1 } else { 1 });
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if !self.composer.text().is_empty() {
+                    self.clear_and_emit(cx);
+                    cx.stop_propagation();
+                } else {
+                    window.blur();
+                }
+            }
+            "backspace" => {
+                if self.composer.backspace() {
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if self.composer.delete() {
+                    self.emit_change();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.composer.move_left();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.composer.move_right();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.composer.move_home();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.composer.move_end();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && !ch.chars().all(char::is_control)
+                {
+                    let clean = ch.replace(['\r', '\n'], "");
+                    self.composer.replace_text_in_range(None, &clean);
+                    self.emit_change();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+}
+
+impl Focusable for FileViewerFindInput {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for FileViewerFindInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.composer.text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composer.selected_text_range_utf16(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.composer.marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer.replace_text_in_range(range_utf16, &single);
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let single = new_text.replace(['\r', '\n'], "");
+        self.composer.replace_and_mark_text_in_range(
+            range_utf16,
+            &single,
+            new_selected_range_utf16,
+        );
+        self.emit_change();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let base = self.bounds.unwrap_or(element_bounds);
+        let x = self.caret_x.unwrap_or_else(|| base.left());
+        Some(Bounds::new(
+            Point::new(x, base.top() + px(space::S1U)),
+            size(px(space::S0_5U), px(type_scale::LH_UI)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct FileViewerFindElement {
+    entity: Entity<FileViewerFindInput>,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_focused: bool,
+}
+
+impl IntoElement for FileViewerFindElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl FileViewerFindElement {
+    fn style() -> SingleLineInputStyle {
+        SingleLineInputStyle {
+            height: component_size::CONTROL_SM,
+            font_size: type_scale::UI,
+            line_height: type_scale::LH_UI,
+            pad_x: 0.0,
+            pad_y: space::S1U,
+            caret_height: type_scale::LH_UI,
+        }
+    }
+}
+
+impl Element for FileViewerFindElement {
+    type RequestLayoutState = ();
+    type PrepaintState = (ShapedLine, Pixels);
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (
+            request_single_line_input_layout(component_size::CONTROL_SM, window, cx),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (shaped, caret_x) = shape_single_line_input(
+            bounds,
+            SingleLineInputContent {
+                palette: self.palette,
+                placeholder: self.placeholder,
+                text: &self.text,
+                masked: false,
+                selected: &self.selected,
+                marked: self.marked.as_ref(),
+            },
+            Self::style(),
+            window,
+        );
+        self.entity.update(cx, |input, _| {
+            input.bounds = Some(bounds);
+            input.caret_x = Some(caret_x);
+        });
+        (shaped, caret_x)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.entity.read(cx).focus_handle.clone();
+        if self.is_focused {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.entity.clone()),
+                cx,
+            );
+        }
+        paint_single_line_input(
+            bounds,
+            prepaint.0.clone(),
+            &self.text,
+            false,
+            self.selected.end,
+            self.is_focused,
+            self.palette,
+            Self::style(),
+            window,
+            cx,
+        );
+    }
+}
+
+impl Render for FileViewerFindInput {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let is_focused = self.focus_handle.is_focused(window);
+        let has_text = !self.composer.text().is_empty();
+        let placeholder = self.display_lang.text("파일 안에서 찾기", "Find in file");
+        let element = FileViewerFindElement {
+            entity: cx.entity(),
+            palette,
+            placeholder,
+            text: self.composer.text().to_string(),
+            selected: self.composer.selected_range(),
+            marked: self.composer.marked_range(),
+            is_focused,
+        };
+
+        div()
+            .id("fv-find-input")
+            .w_full()
+            .min_w_0()
+            .whitespace_nowrap()
+            .h(px(component_size::CONTROL_SM))
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .px(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(palette.field_border(is_focused))
+            .cursor_text()
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_handle.focus(window);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(icon_svg(
+                IconName::Search,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(div().flex_1().min_w_0().child(element))
+            .when(has_text, |row| {
+                row.child(
+                    div()
+                        .id("fv-find-clear")
+                        .size(px(component_size::ICON_LG))
+                        .flex_shrink_0()
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.clear_and_emit(cx);
+                            this.focus_handle.focus(window);
+                        }))
+                        .child(icon_svg(
+                            IconName::Close,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
+                )
+            })
     }
 }
 
@@ -1710,6 +2322,7 @@ pub fn render_file_viewer(
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
     callbacks: FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
     render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
@@ -1866,6 +2479,7 @@ pub fn render_file_viewer(
             palette,
             lang,
             scroll,
+            find_input,
             &callbacks,
             fallback_body,
             render_markdown_preview,
@@ -2259,6 +2873,7 @@ fn render_ready_body(
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
     callbacks: &FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
     render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
@@ -2308,15 +2923,8 @@ fn render_ready_body(
         ViewerKind::Csv => {
             let text = state.text_content.as_deref().unwrap_or("");
             if state.active_tab == FileViewerTab::Source {
-                render_code_lines(
-                    text,
-                    state.code_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                )
-                .into_any_element()
+                render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                    .into_any_element()
             } else {
                 let delimiter = if meta.mime_type == "text/tab-separated-values"
                     || meta.path.to_ascii_lowercase().ends_with(".tsv")
@@ -2377,13 +2985,14 @@ fn render_ready_body(
                 .into_any_element();
             }
             let formatted = format_json_pretty(text).unwrap_or_else(|_| text.to_string());
-            render_code_lines(
+            render_source_with_find(
                 &formatted,
-                state.code_page,
+                state,
                 palette,
                 lang,
                 scroll,
-                &callbacks.on_page_code,
+                find_input,
+                callbacks,
             )
             .into_any_element()
         }
@@ -2461,13 +3070,8 @@ fn render_ready_body(
                         .into_any_element();
                 }
             }
-            wrap.child(render_code_lines(
-                content,
-                state.code_page,
-                palette,
-                lang,
-                scroll,
-                &callbacks.on_page_code,
+            wrap.child(render_source_with_find(
+                content, state, palette, lang, scroll, find_input, callbacks,
             ))
             .into_any_element()
         }
@@ -2491,15 +3095,8 @@ fn render_ready_body(
                     .child(render_markdown_preview(text, palette, scroll))
                     .into_any_element()
             } else {
-                render_code_lines(
-                    text,
-                    state.code_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                )
-                .into_any_element()
+                render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                    .into_any_element()
             }
         }
         ViewerKind::Binary => {
@@ -2545,15 +3142,8 @@ fn render_ready_body(
                 return code_body;
             }
             let text = state.text_content.as_deref().unwrap_or("");
-            render_code_lines(
-                text,
-                state.code_page,
-                palette,
-                lang,
-                scroll,
-                &callbacks.on_page_code,
-            )
-            .into_any_element()
+            render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
+                .into_any_element()
         }
     }
 }
@@ -4252,6 +4842,168 @@ fn render_pagination_bar(
     bar
 }
 
+fn render_find_bar(
+    find_input: AnyElement,
+    find_query: &str,
+    match_count: usize,
+    active_match_idx: usize,
+    find_epoch: u64,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    on_step: &Arc<dyn Fn(u64, isize) + Send + Sync>,
+) -> Div {
+    let has_query = !find_query.trim().is_empty();
+    let mut bar = div()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(div().flex_1().min_w_0().child(find_input));
+
+    if has_query {
+        let count_text = if match_count > 0 {
+            format!("{} / {}", (active_match_idx % match_count) + 1, match_count)
+        } else {
+            lang.text("일치 없음", "No matches").to_string()
+        };
+        let can_step = match_count > 0;
+        let on_prev = Arc::clone(on_step);
+        let on_next = Arc::clone(on_step);
+        bar = bar.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .id("fv-find-count")
+                        .flex_shrink_0()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(count_text),
+                )
+                .child(render_find_step_button(
+                    "fv-find-prev",
+                    "↑",
+                    can_step,
+                    palette,
+                    move || {
+                        if can_step {
+                            on_prev(find_epoch, -1);
+                        }
+                    },
+                ))
+                .child(render_find_step_button(
+                    "fv-find-next",
+                    "↓",
+                    can_step,
+                    palette,
+                    move || {
+                        if can_step {
+                            on_next(find_epoch, 1);
+                        }
+                    },
+                )),
+        );
+    }
+    bar
+}
+
+fn render_find_step_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> impl IntoElement {
+    let mut btn = div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(component_size::CONTROL_SM))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .border(px(border::HAIRLINE))
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if enabled {
+            rgb(palette.fg2)
+        } else {
+            rgb(palette.fg4)
+        })
+        .child(label);
+    if enabled {
+        btn = btn
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                on_click();
+            });
+    }
+    btn
+}
+
+struct CodeLinesFindView<'a> {
+    bar: Option<Div>,
+    matches: &'a [usize],
+    active_line: Option<usize>,
+}
+
+fn render_source_with_find(
+    text: &str,
+    state: &FileViewerState,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+    find_input: Option<AnyElement>,
+    callbacks: &FileViewerCallbacks,
+) -> Div {
+    let matches = find_line_matches(text, &state.find_query);
+    let active_line = if matches.is_empty() {
+        None
+    } else {
+        Some(matches[state.find_match_idx % matches.len()])
+    };
+    let find_bar = find_input.map(|input| {
+        render_find_bar(
+            input,
+            &state.find_query,
+            matches.len(),
+            state.find_match_idx,
+            state.find_epoch,
+            palette,
+            lang,
+            &callbacks.on_find_step,
+        )
+    });
+    render_code_lines_with_find(
+        text,
+        state.code_page,
+        palette,
+        lang,
+        scroll,
+        &callbacks.on_page_code,
+        CodeLinesFindView {
+            bar: find_bar,
+            matches: &matches,
+            active_line,
+        },
+    )
+}
+
 fn render_code_lines(
     text: &str,
     page: usize,
@@ -4260,50 +5012,97 @@ fn render_code_lines(
     scroll: &ScrollHandle,
     on_page: &Arc<dyn Fn(usize) + Send + Sync>,
 ) -> Div {
+    render_code_lines_with_find(
+        text,
+        page,
+        palette,
+        lang,
+        scroll,
+        on_page,
+        CodeLinesFindView {
+            bar: None,
+            matches: &[],
+            active_line: None,
+        },
+    )
+}
+
+fn render_code_lines_with_find(
+    text: &str,
+    page: usize,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+    on_page: &Arc<dyn Fn(usize) + Send + Sync>,
+    find: CodeLinesFindView<'_>,
+) -> Div {
     let lines = split_code_lines(text);
     let total_pages = lines.len().div_ceil(VISIBLE_CODE_LINES_PER_PAGE).max(1);
     let clamped_page = page.min(total_pages - 1);
     let start = clamped_page * VISIBLE_CODE_LINES_PER_PAGE;
     let end = (start + VISIBLE_CODE_LINES_PER_PAGE).min(lines.len());
-    let mut col = div()
+    let mut scroll_col = div()
+        .id("fv-code-scroll")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
         .w_full()
         .flex()
         .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
         .p(px(space::S3U))
         .gap(px(space::S0_5U));
     for (offset, line) in lines[start..end].iter().enumerate() {
         let line_no = start + offset + 1;
-        col = col.child(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(px(space::S3U))
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::XS2))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(space::S8U))
-                        .text_color(rgb(palette.fg4))
-                        .child(format!("{line_no}")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(palette.fg))
-                        .child(SharedString::from(line.clone())),
-                ),
+        let is_active = find.active_line == Some(line_no);
+        let is_match = !is_active && find.matches.binary_search(&line_no).is_ok();
+        let mut row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_start()
+            .gap(px(space::S3U))
+            .px(px(space::S1U))
+            .rounded(px(radius::XS))
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS2));
+        if is_active {
+            row = row
+                .bg(palette.tint_bg(palette.needs))
+                .border_l(px(border::FOCUS))
+                .border_color(palette.tint_border(palette.needs));
+        } else if is_match {
+            row = row.bg(rgb(palette.s2));
+        }
+        scroll_col = scroll_col.child(
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(space::S8U))
+                    .text_color(if is_active {
+                        rgb(palette.needs)
+                    } else if is_match {
+                        rgb(palette.fg2)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .child(format!("{line_no}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(palette.fg))
+                    .child(SharedString::from(line.clone())),
+            ),
         );
     }
-    let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col().child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(render_block_scroll_viewport("fv-code-scroll", scroll, col)),
-    );
+    let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col();
+    if let Some(bar) = find.bar {
+        wrap = wrap.child(bar);
+    }
+    wrap = wrap.child(scroll_col);
     if total_pages > 1 {
         wrap = wrap.child(render_pagination_bar(
             "code",
@@ -5474,5 +6273,149 @@ mod tests {
 
         let with_unknown_entity = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&secret;</text></svg>"#;
         assert!(validate_and_sanitize_svg_for_render(with_unknown_entity).is_err());
+    }
+
+    #[test]
+    fn find_line_matches_handles_bom_crlf_unicode_and_whitespace() {
+        let text = "\u{feff}Header\r\nAlpha Item\r\n한글 검색 줄\r\nalpha two\n";
+        assert_eq!(find_line_matches(text, ""), Vec::<usize>::new());
+        assert_eq!(find_line_matches(text, "   "), Vec::<usize>::new());
+        assert_eq!(find_line_matches(text, " alpha "), vec![2, 4]);
+        assert_eq!(find_line_matches(text, "검색"), vec![3]);
+        assert_eq!(find_line_matches(text, "missing"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn file_viewer_find_steps_across_pages_and_respects_read_only_and_kind_gates() {
+        let mut state = FileViewerState::new(false);
+        let etag = "\"eeeeeeeeeeeeeeee\"";
+        let g = state.begin_open("p1".to_string(), "notes/out.md".to_string());
+        let mut md = sample_meta(ViewerKind::Markdown, false, etag);
+        md.path = "notes/out.md".to_string();
+        md.previewable = true;
+        let _ = state.apply_meta_result(g, Ok(md));
+        let mut lines = vec!["first".to_string(); VISIBLE_CODE_LINES_PER_PAGE + 5];
+        lines[1] = "target zero".to_string();
+        lines[VISIBLE_CODE_LINES_PER_PAGE] = "Target page2".to_string();
+        let body = lines.join("\n");
+        let _ = state.apply_raw_result(g, etag, Ok((etag.to_string(), body.into_bytes())));
+
+        assert!(!can_export_file(
+            state.meta.as_ref().expect("meta"),
+            state.allow_export
+        ));
+        assert!(state.searchable_source_text().is_none());
+        let _ = state.select_tab_source_request(FileViewerTab::Source);
+        assert!(state.searchable_source_text().is_some());
+
+        let epoch = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(epoch, "target".to_string()),
+            (true, Some(1))
+        );
+        assert_eq!(state.code_page, 0);
+        assert_eq!(state.step_find_match(epoch, 1), Some(0));
+        assert_eq!(state.code_page, 1);
+        assert_eq!(state.find_match_idx, 1);
+        assert_eq!(state.step_find_match(epoch, -1), Some(1));
+        assert_eq!(state.code_page, 0);
+        assert_eq!(state.find_match_idx, 0);
+        assert_eq!(state.step_find_match(epoch, -1), Some(0));
+        assert_eq!(state.code_page, 1);
+        assert_eq!(state.find_match_idx, 1);
+
+        let svg_g = state.begin_open("p1".to_string(), "art.svg".to_string());
+        assert_ne!(state.find_epoch, epoch);
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_eq!(
+            state.apply_find_query(epoch, "stale".to_string()),
+            (false, None)
+        );
+        assert_eq!(state.step_find_match(epoch, 1), None);
+
+        let mut svg = sample_meta(ViewerKind::Svg, false, etag);
+        svg.path = "art.svg".to_string();
+        svg.previewable = true;
+        let _ = state.apply_meta_result(svg_g, Ok(svg));
+        let _ = state.apply_raw_result(
+            svg_g,
+            etag,
+            Ok((etag.to_string(), b"<svg><text>poster</text></svg>".to_vec())),
+        );
+        assert!(state.searchable_source_text().is_some());
+        state.decoded_image = Some(Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )])));
+        assert!(state.searchable_source_text().is_none());
+        let _ = state.select_tab_source_request(FileViewerTab::Source);
+        assert!(state.searchable_source_text().is_some());
+
+        let img_g = state.begin_open("p1".to_string(), "photo.png".to_string());
+        let mut img = sample_meta(ViewerKind::Image, false, etag);
+        img.path = "photo.png".to_string();
+        img.previewable = true;
+        let _ = state.apply_meta_result(img_g, Ok(img));
+        state.load_state = FileViewerLoadState::Ready;
+        assert!(state.searchable_source_text().is_none());
+    }
+
+    #[test]
+    fn file_viewer_find_clears_on_file_conflict_revocation_and_close() {
+        let mut state = FileViewerState::new(false);
+        let etag = "\"ffffffffffffffff\"";
+        let g = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let mut meta = sample_meta(ViewerKind::Code, false, etag);
+        meta.path = "a.txt".to_string();
+        meta.previewable = true;
+        let _ = state.apply_meta_result(g, Ok(meta.clone()));
+        let _ = state.apply_raw_result(g, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e1 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e1, "secret".to_string()),
+            (true, Some(0))
+        );
+
+        let _ = state.apply_raw_result(
+            g,
+            etag,
+            Err(FileViewerClientError::VersionConflict {
+                status: 412,
+                message: "conflict".to_string(),
+            }),
+        );
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e1);
+        assert_eq!(
+            state.apply_find_query(e1, "secret".to_string()),
+            (false, None)
+        );
+
+        let g2 = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let _ = state.apply_meta_result(g2, Ok(meta.clone()));
+        let _ = state.apply_raw_result(g2, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e2 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e2, "secret".to_string()),
+            (true, Some(0))
+        );
+        state.wipe_on_revocation();
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e2);
+
+        let g3 = state.begin_open("p1".to_string(), "a.txt".to_string());
+        let _ = state.apply_meta_result(g3, Ok(meta));
+        let _ = state.apply_raw_result(g3, etag, Ok((etag.to_string(), b"secret token".to_vec())));
+        let e3 = state.find_epoch;
+        assert_eq!(
+            state.apply_find_query(e3, "secret".to_string()),
+            (true, Some(0))
+        );
+        state.close();
+        assert!(state.find_query.is_empty());
+        assert_eq!(state.find_match_idx, 0);
+        assert_ne!(state.find_epoch, e3);
     }
 }

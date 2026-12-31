@@ -454,6 +454,17 @@ fn is_strict_preview_param(raw: &str) -> bool {
     !raw.is_empty() && raw.trim() == raw && !raw.contains('\0')
 }
 
+pub fn is_valid_artifact_id(raw: &str) -> bool {
+    is_strict_preview_param(raw)
+        && raw != "."
+        && !raw.contains("..")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('?')
+        && !raw.contains('#')
+        && !raw.chars().any(char::is_control)
+}
+
 fn normalize_artifact_mime_type(raw: &str) -> String {
     raw.split(';')
         .next()
@@ -1672,6 +1683,99 @@ impl DeskClient {
             ));
         }
         Ok(parsed)
+    }
+
+    fn build_artifact_url(
+        &self,
+        artifact_id: &str,
+        meta: bool,
+    ) -> Result<Url, crate::file_viewer::FileViewerClientError> {
+        if !is_valid_artifact_id(artifact_id) {
+            return Err(crate::file_viewer::FileViewerClientError::InvalidPath {
+                message: "invalid artifact id".to_owned(),
+            });
+        }
+        let mut url = self.config().base_url().clone();
+        {
+            let mut segs = url.path_segments_mut().map_err(|_| {
+                crate::file_viewer::FileViewerClientError::InvalidPath {
+                    message: "base url cannot accept path segments".to_owned(),
+                }
+            })?;
+            segs.pop_if_empty();
+            segs.push("api");
+            segs.push("artifacts");
+            segs.push(artifact_id);
+            if meta {
+                segs.push("meta");
+            }
+        }
+        url.set_query(None);
+        Ok(url)
+    }
+
+    pub async fn get_artifact_meta(
+        &self,
+        artifact_id: &str,
+    ) -> Result<SessionArtifactRecord, crate::file_viewer::FileViewerClientError> {
+        let url = self.build_artifact_url(artifact_id, true)?;
+        let resp = self
+            .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
+            .send()
+            .await
+            .map_err(|err| crate::file_viewer::FileViewerClientError::Transport {
+                message: err.to_string(),
+            })?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(crate::file_viewer::FileViewerClientError::RedirectBlocked);
+        }
+        if !status.is_success() {
+            return Err(crate::file_viewer::map_error_status(self, status, resp).await);
+        }
+        let body = crate::file_viewer::read_capped_bytes(
+            resp,
+            crate::file_viewer::MAX_TEXT_PREVIEW_BYTES,
+        )
+        .await?;
+        let parsed: SessionArtifactRecord = serde_json::from_slice(&body).map_err(|err| {
+            crate::file_viewer::FileViewerClientError::Protocol {
+                message: err.to_string(),
+            }
+        })?;
+        if parsed.id != artifact_id {
+            return Err(crate::file_viewer::FileViewerClientError::Protocol {
+                message: "artifact_identity_mismatch".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    pub async fn get_artifact_bytes(
+        &self,
+        artifact_id: &str,
+        max_bytes: u64,
+    ) -> Result<(Option<String>, Vec<u8>), crate::file_viewer::FileViewerClientError> {
+        let url = self.build_artifact_url(artifact_id, false)?;
+        let resp = self
+            .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
+            .send()
+            .await
+            .map_err(|err| crate::file_viewer::FileViewerClientError::Transport {
+                message: err.to_string(),
+            })?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(crate::file_viewer::FileViewerClientError::RedirectBlocked);
+        }
+        if !status.is_success() {
+            return Err(crate::file_viewer::map_error_status(self, status, resp).await);
+        }
+        let content_type = crate::file_viewer::header_str(&resp, http::header::CONTENT_TYPE);
+        let bytes = crate::file_viewer::read_capped_bytes(resp, max_bytes).await?;
+        Ok((content_type, bytes))
     }
 
     pub async fn get_session_github(

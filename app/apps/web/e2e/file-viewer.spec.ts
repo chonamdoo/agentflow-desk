@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { type BrowserContext, expect, type Locator, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 const TINY_PNG = Buffer.from(
@@ -273,6 +273,127 @@ const ACCEPTANCE_MD = [
 const ACCEPTANCE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" onload="window.__xss_svg_on=1"><script>window.__xss_svg=1</script><image href="https://example.invalid/svg-track.png"/><rect width="240" height="160" fill="#F6F3EC"/><circle cx="120" cy="80" r="42" fill="#56DBCA"/></svg>';
 
+const ACCEPTANCE_PLAIN_CONFIG_JSON = JSON.stringify(
+  { theme: "dark", retries: 3, notifications: false },
+  null,
+  2,
+);
+
+const ACCEPTANCE_DAMAGED_CHART_JSON = '{"schema":"nara.report.v1","title":"broken"';
+
+const ACCEPTANCE_DAMAGED_NOTEBOOK_JSON = '{"nbformat":4,"cells":"not-an-array"}';
+
+const EXPECTED_RESULT_NAMES = [
+  "poster-analysis.ipynb",
+  "poster-apply.html",
+  "poster-channel-chart.json",
+  "poster-launch-brief.md",
+  "poster-registrations.csv",
+  "poster-shot.png",
+  "poster-v2.svg",
+] as const;
+
+const EXCLUDED_RESULT_NAMES = [
+  "poster-settings.json",
+  "damaged-chart.json",
+  "damaged-notebook.ipynb",
+] as const;
+
+async function assertNoXssGlobals(page: Page) {
+  const xssGlobals = await page.evaluate(() => ({
+    html: (window as unknown as Record<string, unknown>).__xss_html,
+    md: (window as unknown as Record<string, unknown>).__xss_md,
+    nbMd: (window as unknown as Record<string, unknown>).__xss_nb_md,
+    nbOut: (window as unknown as Record<string, unknown>).__xss_nb_out,
+    nbJs: (window as unknown as Record<string, unknown>).__xss_nb_js,
+    nbSvg: (window as unknown as Record<string, unknown>).__xss_nb_svg,
+    svg: (window as unknown as Record<string, unknown>).__xss_svg,
+    svgOn: (window as unknown as Record<string, unknown>).__xss_svg_on,
+  }));
+  expect(Object.values(xssGlobals).every((v) => v === undefined)).toBe(true);
+}
+
+async function openResultsPanel(scope: Page | Locator): Promise<Locator> {
+  const resultsTab = scope.getByRole("tab", { name: /^결과/ }).first();
+  await expect(resultsTab).toBeVisible({ timeout: 10_000 });
+  await resultsTab.click();
+  const artifactsPanel = scope.getByTestId("artifacts-panel");
+  await expect(artifactsPanel).toBeVisible({ timeout: 10_000 });
+  return artifactsPanel;
+}
+
+async function verifyAllSessionResultsInPanel(artifactsPanel: Locator, ctx: BrowserContext) {
+  const backBtn = artifactsPanel.getByTestId("artifacts-back-to-list");
+  if (await backBtn.isVisible()) {
+    await backBtn.click();
+  }
+
+  const listCards = artifactsPanel.locator('[data-part="out"] > button');
+  await expect(listCards).toHaveCount(EXPECTED_RESULT_NAMES.length, { timeout: 10_000 });
+  for (const name of EXPECTED_RESULT_NAMES) {
+    await expect(artifactsPanel.getByText(name, { exact: true })).toBeVisible({
+      timeout: 10_000,
+    });
+  }
+  for (const excludedName of EXCLUDED_RESULT_NAMES) {
+    await expect(artifactsPanel.getByText(excludedName, { exact: true })).toHaveCount(0);
+  }
+
+  await artifactsPanel.getByRole("button", { name: /poster-apply\.html/ }).click();
+  await expect(artifactsPanel.getByTestId("file-viewer-html-structured")).toBeVisible({
+    timeout: 10_000,
+  });
+  expect(await artifactsPanel.locator("iframe").count()).toBe(0);
+  expect(ctx.pages()).toHaveLength(1);
+
+  const stripButtons = artifactsPanel.locator('ul button[data-testid^="artifact-strip-"]');
+  await expect(stripButtons).toHaveCount(EXPECTED_RESULT_NAMES.length, { timeout: 10_000 });
+  const stripNames = (await stripButtons.allTextContents()).map((s) => s.trim()).sort();
+  expect(stripNames).toEqual([...EXPECTED_RESULT_NAMES]);
+
+  await artifactsPanel
+    .getByRole("button", { name: "poster-channel-chart.json", exact: true })
+    .click();
+  await expect(artifactsPanel.getByTestId("file-viewer-chart")).toBeVisible({ timeout: 10_000 });
+  await artifactsPanel.getByRole("button", { name: /뉴스레터 링크/ }).click();
+  await expect(artifactsPanel.getByTestId("file-viewer-chart-note")).toContainText("뉴스레터 링크");
+
+  await artifactsPanel
+    .getByRole("button", { name: "poster-registrations.csv", exact: true })
+    .click();
+  await expect(artifactsPanel.getByTestId("file-viewer-csv")).toBeVisible({ timeout: 10_000 });
+  await expect(artifactsPanel.getByText("=SUM(C2:C3)")).toBeVisible({ timeout: 10_000 });
+
+  await artifactsPanel.getByRole("button", { name: "poster-launch-brief.md", exact: true }).click();
+  await expect(artifactsPanel.getByTestId("file-viewer-markdown")).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(artifactsPanel.getByTestId("md-blocked-image")).toBeVisible({ timeout: 10_000 });
+
+  await artifactsPanel.getByRole("button", { name: "poster-analysis.ipynb", exact: true }).click();
+  await expect(artifactsPanel.getByTestId("file-viewer-notebook")).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(artifactsPanel.getByTestId("notebook-stripped-output-notice")).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(artifactsPanel.getByText(/품목 합계 218부 · 잔여 82부/)).toBeVisible({
+    timeout: 10_000,
+  });
+
+  await artifactsPanel.getByRole("button", { name: "poster-v2.svg", exact: true }).click();
+  const artSvgImg = artifactsPanel.getByTestId("file-viewer-svg-img");
+  await expect(artSvgImg).toBeVisible({ timeout: 10_000 });
+  expect((await artSvgImg.getAttribute("src")) ?? "").not.toMatch(
+    /script|onload|example\.invalid/i,
+  );
+
+  await artifactsPanel.getByRole("button", { name: "poster-shot.png", exact: true }).click();
+  await expect(artifactsPanel.getByTestId("file-viewer-image")).toBeVisible({ timeout: 10_000 });
+  await expect(artifactsPanel.getByTestId("file-viewer-mode-source")).toHaveCount(0);
+  await expect(artifactsPanel.getByTestId("file-viewer-copy")).toHaveCount(0);
+}
+
 function writePreviewProviderBin(base: string): string {
   const scriptPath = join(base, "preview-acceptance-provider.mjs");
   const script = `
@@ -287,6 +408,9 @@ writeFileSync(join(cwd, "poster-launch-brief.md"), ${JSON.stringify(ACCEPTANCE_M
 writeFileSync(join(cwd, "poster-analysis.ipynb"), ${JSON.stringify(ACCEPTANCE_NOTEBOOK_JSON)}, "utf8");
 writeFileSync(join(cwd, "poster-v2.svg"), ${JSON.stringify(ACCEPTANCE_SVG)}, "utf8");
 writeFileSync(join(cwd, "poster-shot.png"), Buffer.from(${JSON.stringify(TINY_PNG_B64)}, "base64"));
+writeFileSync(join(cwd, "poster-settings.json"), ${JSON.stringify(ACCEPTANCE_PLAIN_CONFIG_JSON)}, "utf8");
+writeFileSync(join(cwd, "damaged-chart.json"), ${JSON.stringify(ACCEPTANCE_DAMAGED_CHART_JSON)}, "utf8");
+writeFileSync(join(cwd, "damaged-notebook.ipynb"), ${JSON.stringify(ACCEPTANCE_DAMAGED_NOTEBOOK_JSON)}, "utf8");
 
 const args = process.argv.slice(2);
 const reply = "포스터전 결과 파일 6종을 정리했습니다.";
@@ -382,13 +506,13 @@ test("#4378 desktop result preview acceptance: 6 formats, project files + result
             `${server.url}/api/artifacts?sessionId=${encodeURIComponent(sessionId)}&origin=turn`,
             { headers: authHeaders },
           );
-          if (!res.ok) return 0;
+          if (!res.ok) return [];
           const items = (await res.json()) as Array<{ name: string }>;
-          return items.length;
+          return items.map((item) => item.name).sort();
         },
         { timeout: 30_000 },
       )
-      .toBeGreaterThanOrEqual(5);
+      .toEqual([...EXPECTED_RESULT_NAMES]);
 
     const ctx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
@@ -507,40 +631,8 @@ test("#4378 desktop result preview acceptance: 6 formats, project files + result
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("media-lightbox")).toHaveCount(0);
 
-    const resultsTab = page.getByRole("tab", { name: /^결과/ }).first();
-    await expect(resultsTab).toBeVisible({ timeout: 10_000 });
-    await resultsTab.click();
-    const artifactsPanel = page.getByTestId("artifacts-panel");
-    await expect(artifactsPanel).toBeVisible({ timeout: 10_000 });
-
-    await artifactsPanel.getByRole("button", { name: /poster-apply\.html/ }).click();
-    await expect(artifactsPanel.getByTestId("file-viewer-html-structured")).toBeVisible({
-      timeout: 10_000,
-    });
-    expect(await artifactsPanel.locator("iframe").count()).toBe(0);
-    expect(ctx.pages()).toHaveLength(1);
-
-    await artifactsPanel.getByRole("button", { name: "poster-registrations.csv" }).click();
-    await expect(artifactsPanel.getByTestId("file-viewer-csv")).toBeVisible({ timeout: 10_000 });
-    await expect(artifactsPanel.getByText("=SUM(C2:C3)")).toBeVisible({ timeout: 10_000 });
-
-    await artifactsPanel.getByRole("button", { name: "poster-launch-brief.md" }).click();
-    await expect(artifactsPanel.getByTestId("file-viewer-markdown")).toBeVisible({
-      timeout: 10_000,
-    });
-    await expect(artifactsPanel.getByTestId("md-blocked-image")).toBeVisible({ timeout: 10_000 });
-
-    await artifactsPanel.getByRole("button", { name: "poster-v2.svg" }).click();
-    const artSvgImg = artifactsPanel.getByTestId("file-viewer-svg-img");
-    await expect(artSvgImg).toBeVisible({ timeout: 10_000 });
-    expect((await artSvgImg.getAttribute("src")) ?? "").not.toMatch(
-      /script|onload|example\.invalid/i,
-    );
-
-    await artifactsPanel.getByRole("button", { name: "poster-shot.png" }).click();
-    await expect(artifactsPanel.getByTestId("file-viewer-image")).toBeVisible({ timeout: 10_000 });
-    await expect(artifactsPanel.getByTestId("file-viewer-mode-source")).toHaveCount(0);
-    await expect(artifactsPanel.getByTestId("file-viewer-copy")).toHaveCount(0);
+    const artifactsPanel = await openResultsPanel(page);
+    await verifyAllSessionResultsInPanel(artifactsPanel, ctx);
 
     const wideOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
@@ -560,11 +652,14 @@ test("#4378 desktop result preview acceptance: 6 formats, project files + result
     await expect(rightSheet).toBeVisible({ timeout: 10_000 });
     const sheetBox = await rightSheet.boundingBox();
     expect(sheetBox?.width ?? 0).toBeGreaterThanOrEqual(638);
+    const narrowDarkArtifactsPanel = await openResultsPanel(rightSheet);
+    await verifyAllSessionResultsInPanel(narrowDarkArtifactsPanel, ctx);
     const backBtn = page.getByTestId("nara-dock-back");
     await expect(backBtn).toBeVisible({ timeout: 10_000 });
     await backBtn.click();
     await expect(rightSheet).toHaveCount(0);
     await expect(composer).toContainText(draftText);
+    await assertNoXssGlobals(page);
 
     expect(
       (
@@ -591,17 +686,30 @@ test("#4378 desktop result preview acceptance: 6 formats, project files + result
     await expect(lightIframe).toBeVisible({ timeout: 10_000 });
     expect((await lightIframe.getAttribute("srcdoc")) ?? "").toContain("color-scheme:light");
 
-    const xssGlobals = await page.evaluate(() => ({
-      html: (window as unknown as Record<string, unknown>).__xss_html,
-      md: (window as unknown as Record<string, unknown>).__xss_md,
-      nbMd: (window as unknown as Record<string, unknown>).__xss_nb_md,
-      nbOut: (window as unknown as Record<string, unknown>).__xss_nb_out,
-      nbJs: (window as unknown as Record<string, unknown>).__xss_nb_js,
-      nbSvg: (window as unknown as Record<string, unknown>).__xss_nb_svg,
-      svg: (window as unknown as Record<string, unknown>).__xss_svg,
-      svgOn: (window as unknown as Record<string, unknown>).__xss_svg_on,
-    }));
-    expect(Object.values(xssGlobals).every((v) => v === undefined)).toBe(true);
+    const lightArtifactsPanel = await openResultsPanel(page);
+    await verifyAllSessionResultsInPanel(lightArtifactsPanel, ctx);
+    const lightWideOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(lightWideOverflow).toBeLessThanOrEqual(1);
+
+    await page.setViewportSize({ width: 640, height: 720 });
+    const lightTogglePanelBtn = page.getByRole("button", { name: "오른쪽 패널 토글" }).first();
+    await expect(lightTogglePanelBtn).toBeVisible({ timeout: 10_000 });
+    await lightTogglePanelBtn.click();
+
+    const lightRightSheet = page.getByTestId("right-sheet");
+    await expect(lightRightSheet).toBeVisible({ timeout: 10_000 });
+    const lightSheetBox = await lightRightSheet.boundingBox();
+    expect(lightSheetBox?.width ?? 0).toBeGreaterThanOrEqual(638);
+    const narrowLightArtifactsPanel = await openResultsPanel(lightRightSheet);
+    await verifyAllSessionResultsInPanel(narrowLightArtifactsPanel, ctx);
+    const lightBackBtn = page.getByTestId("nara-dock-back");
+    await expect(lightBackBtn).toBeVisible({ timeout: 10_000 });
+    await lightBackBtn.click();
+    await expect(lightRightSheet).toHaveCount(0);
+
+    await assertNoXssGlobals(page);
     expect(externalRequests).toEqual([]);
     expect(messagePostCount).toBe(0);
 

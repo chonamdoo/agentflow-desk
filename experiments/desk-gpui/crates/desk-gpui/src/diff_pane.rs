@@ -330,6 +330,7 @@ pub struct DiffPane {
     pub file_error: Option<String>,
     pub file_viewer_state: crate::ui_components::file_viewer::FileViewerState,
     pub file_viewer_scroll: ScrollHandle,
+    file_viewer_find_input: Entity<crate::ui_components::file_viewer::FileViewerFindInput>,
     tracked_viewer_image: Option<Arc<gpui::RenderImage>>,
     retired_viewer_images: Vec<Arc<gpui::RenderImage>>,
     pub md_preview: bool,
@@ -496,6 +497,12 @@ impl DiffPane {
                 },
             )
         });
+        let file_viewer_find_input = cx.new(|cx| {
+            crate::ui_components::file_viewer::FileViewerFindInput::new(
+                ThemePalette::for_mode(ThemeMode::Dark),
+                cx,
+            )
+        });
         let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -534,6 +541,7 @@ impl DiffPane {
             file_error: None,
             file_viewer_state: crate::ui_components::file_viewer::FileViewerState::new(true),
             file_viewer_scroll: ScrollHandle::new(),
+            file_viewer_find_input,
             tracked_viewer_image: None,
             retired_viewer_images: Vec::new(),
             md_preview: true,
@@ -5174,8 +5182,31 @@ impl DiffPane {
         let fv_ql = fv_tx.clone();
         let fv_page_tbl = fv_tx.clone();
         let fv_page_code = fv_tx.clone();
+        let fv_find_change = fv_tx.clone();
+        let fv_find_step = fv_tx.clone();
+        let fv_find_step_bar = fv_tx.clone();
         let fv_retry = fv_tx.clone();
         let fv_close = fv_tx.clone();
+        let fv_epoch = self.file_viewer_state.find_epoch;
+        let fv_query = self.file_viewer_state.find_query.clone();
+        self.file_viewer_find_input.update(cx, |input, _| {
+            input.sync_state(
+                fv_epoch,
+                &fv_query,
+                palette,
+                self.display_lang,
+                Arc::new(move |epoch, query| {
+                    if let Some(cb) = &fv_find_change {
+                        cb(crate::backend::BackendMsg::FileViewerFindChanged { epoch, query });
+                    }
+                }),
+                Arc::new(move |epoch, delta| {
+                    if let Some(cb) = &fv_find_step {
+                        cb(crate::backend::BackendMsg::FileViewerFindStep { epoch, delta });
+                    }
+                }),
+            );
+        });
         let fallback_body = match &self.file_viewer_state.load_state {
             crate::ui_components::file_viewer::FileViewerLoadState::Idle => {
                 Some(viewer_body.into_any_element())
@@ -5202,6 +5233,7 @@ impl DiffPane {
             palette,
             self.display_lang,
             &self.file_viewer_scroll,
+            Some(self.file_viewer_find_input.clone().into_any_element()),
             crate::ui_components::file_viewer::FileViewerCallbacks {
                 on_select_tab: Arc::new(move |tab| {
                     if let Some(cb) = &fv_tab {
@@ -5250,6 +5282,11 @@ impl DiffPane {
                 on_page_code: Arc::new(move |page| {
                     if let Some(cb) = &fv_page_code {
                         cb(crate::backend::BackendMsg::FileViewerPageCode(page));
+                    }
+                }),
+                on_find_step: Arc::new(move |epoch, delta| {
+                    if let Some(cb) = &fv_find_step_bar {
+                        cb(crate::backend::BackendMsg::FileViewerFindStep { epoch, delta });
                     }
                 }),
                 on_retry: Arc::new(move || {

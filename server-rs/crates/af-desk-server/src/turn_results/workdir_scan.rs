@@ -17,6 +17,7 @@ use af_protocol::policy::{
 };
 use sha2::{Digest, Sha256};
 
+use super::content_filter::{max_validated_bytes_for_name, requires_content_validation};
 use crate::artifact_security::{
     PinnedDir, file_dev_ino, is_eloop_error, is_forbidden_secret_filename, is_nlink_single,
     is_single_safe_component, open_child_dir_nofollow, open_child_file_readonly_nofollow,
@@ -40,8 +41,8 @@ const MAX_WALK_ENTRIES: usize = 100_000;
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg"];
 
 pub const TARGET_EXTENSIONS: &[&str] = &[
-    "md", "txt", "pdf", "html", "docx", "pptx", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp",
-    "gif", "svg", "mp3", "wav", "m4a", "mp4", "mov", "webm",
+    "md", "txt", "pdf", "html", "docx", "pptx", "csv", "tsv", "xlsx", "json", "ipynb", "png",
+    "jpg", "jpeg", "webp", "gif", "svg", "mp3", "wav", "m4a", "mp4", "mov", "webm",
 ];
 
 fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
@@ -96,6 +97,8 @@ pub fn media_type_for_name(rel_path: &str) -> String {
         Some("xlsx") => {
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()
         }
+        Some("json") => "application/json".to_string(),
+        Some("ipynb") => "application/x-ipynb+json".to_string(),
         Some("png") => "image/png".to_string(),
         Some("jpg" | "jpeg") => "image/jpeg".to_string(),
         Some("webp") => "image/webp".to_string(),
@@ -757,6 +760,9 @@ fn collect_from_git_paths(
         if st.is_symlink || !st.is_file || st.nlink > 1 {
             continue;
         }
+        if max_validated_bytes_for_name(&rel).is_some_and(|max_bytes| st.len > max_bytes) {
+            continue;
+        }
         if !root_dir.matches_live_path() {
             return Err(SnapshotError::InvalidWorkdir(
                 "workdir replaced during turn".to_string(),
@@ -869,6 +875,7 @@ fn collect_by_walk(
             } else if st.is_file
                 && st.nlink <= 1
                 && is_target_extension(&rel)
+                && max_validated_bytes_for_name(&rel).is_none_or(|max_bytes| st.len <= max_bytes)
                 && !guard.is_excluded_relative_path(Path::new(&rel))
             {
                 if !root_dir.matches_live_path() {
@@ -914,7 +921,9 @@ fn prehash_smallest_entries(
 ) {
     let mut ordered: Vec<(u64, String)> = entries
         .iter()
-        .filter(|(_, entry)| entry.size <= MAX_PREHASH_FILE_BYTES)
+        .filter(|(name, entry)| {
+            !requires_content_validation(name) && entry.size <= MAX_PREHASH_FILE_BYTES
+        })
         .map(|(name, entry)| (entry.size, name.clone()))
         .collect();
     ordered.sort();
@@ -1124,6 +1133,43 @@ mod tests {
             .expect("walk should skip bad filename");
         assert!(entries.contains_key("good.md"));
         assert!(!entries.contains_key("bad\\name.md"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prehash_skips_content_validated_json_and_ipynb_and_walk_skips_oversized() {
+        let base = temp_dir("skip-prehash-json");
+        let workdir = base.join("wt");
+        let data = base.join("data");
+        fs::create_dir_all(&workdir).expect("mkdir wt");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(workdir.join("settings.json"), br#"{"a":1}"#).expect("write json");
+        fs::write(
+            workdir.join("notes.ipynb"),
+            br#"{"nbformat":4,"cells":[{"cell_type":"raw","source":"x"}]}"#,
+        )
+        .expect("write ipynb");
+        fs::write(workdir.join("doc.md"), b"ok").expect("write md");
+        let big = File::create(workdir.join("big.json")).expect("create big json");
+        big.set_len(super::super::content_filter::MAX_CHART_FILE_BYTES + 1)
+            .expect("len big json");
+        let root = Arc::new(open_pinned_dir(&workdir).expect("pin"));
+        let guard = ExclusionGuard::new(&data, None);
+        let mut entries =
+            collect_by_walk(&root, &guard, Instant::now() + Duration::from_secs(2)).expect("walk");
+        assert!(entries.contains_key("settings.json"));
+        assert!(entries.contains_key("notes.ipynb"));
+        assert!(entries.contains_key("doc.md"));
+        assert!(!entries.contains_key("big.json"));
+        prehash_smallest_entries(
+            &root,
+            &mut entries,
+            &guard,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(entries["doc.md"].sha256.is_some());
+        assert!(entries["settings.json"].sha256.is_none());
+        assert!(entries["notes.ipynb"].sha256.is_none());
         let _ = fs::remove_dir_all(&base);
     }
 }
