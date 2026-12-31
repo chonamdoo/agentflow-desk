@@ -642,6 +642,38 @@ impl ProviderAdapter for CodexAdapter {
         (rec.code, rec.message)
     }
 
+    fn apply_pm_delegation_isolation(&self, mut transport: TurnTransport) -> TurnTransport {
+        if let TurnTransport::OneShotCli { spawn, .. } = &mut transport {
+            let has_agents_off = spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["-c", "agents.enabled=false"]);
+            let has_v2_off = spawn
+                .args
+                .windows(2)
+                .any(|w| w == ["--disable", "multi_agent_v2"]);
+            let mut extra = Vec::new();
+            if !has_agents_off {
+                extra.push("-c".to_string());
+                extra.push("agents.enabled=false".to_string());
+            }
+            if !has_v2_off {
+                extra.push("--disable".to_string());
+                extra.push("multi_agent_v2".to_string());
+            }
+            if !extra.is_empty() {
+                let insert_at = CODEX_SESSION_ISOLATION_ARGS
+                    .last()
+                    .and_then(|last| spawn.args.iter().position(|a| a == last))
+                    .map(|idx| idx + 1)
+                    .or_else(|| spawn.args.iter().position(|a| a == "-" || a == "--"))
+                    .unwrap_or(spawn.args.len());
+                spawn.args.splice(insert_at..insert_at, extra);
+            }
+        }
+        transport
+    }
+
     fn format_headless_worker_args(
         &self,
         args: &mut Vec<String>,
@@ -1200,12 +1232,6 @@ impl TurnLauncher for CodexAdapter {
             IsolationScope::Session | IsolationScope::Bot => CODEX_SESSION_ISOLATION_ARGS,
         };
         args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
-        if matches!(request.isolation, IsolationScope::Session) && request.readonly_mcp.is_some() {
-            args.push("-c".to_string());
-            args.push("agents.enabled=false".to_string());
-            args.push("--disable".to_string());
-            args.push("multi_agent_v2".to_string());
-        }
         if let Some(m) = clean_model {
             args.push("-m".to_string());
             args.push(m.to_string());

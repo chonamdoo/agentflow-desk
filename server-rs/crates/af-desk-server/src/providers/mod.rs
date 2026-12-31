@@ -199,6 +199,14 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn apply_pm_delegation_isolation(self, transport: TurnTransport) -> TurnTransport {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.apply_pm_delegation_isolation(transport)
+                    }),+
+                }
+            }
+
             pub fn resolve_manual_home_env(
                 self,
                 data_dir: &Path,
@@ -2259,6 +2267,10 @@ pub trait ProviderAdapter:
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
     const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn apply_pm_delegation_isolation(&self, transport: TurnTransport) -> TurnTransport {
+        transport
+    }
 
     fn format_headless_worker_args(
         &self,
