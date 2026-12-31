@@ -384,10 +384,16 @@ fn plan_ref_loads<'a>(pins: &[&'a Pin], budget: u64) -> Option<Vec<(&'a Pin, Vec
     Some(planned)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SkippedPin {
+    pub(super) name: String,
+    pub(super) reason_code: &'static str,
+}
+
 async fn load(
     active: &ActiveSkillMcpSession,
     plan: &[(&Pin, Vec<&PinFile>)],
-) -> Option<Vec<Option<LoadedSkill>>> {
+) -> Result<Vec<Result<LoadedSkill, &'static str>>, &'static str> {
     let mut child = Command::new(&active.attachment.command)
         .args(&active.attachment.args)
         .env_clear()
@@ -402,28 +408,34 @@ async fn load(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|_| "transport_spawn_failed")?;
     let mut client = Client {
-        input: child.stdin.take()?,
-        output: BufReader::new(child.stdout.take()?),
+        input: child.stdin.take().ok_or("transport_io_failed")?,
+        output: BufReader::new(child.stdout.take().ok_or("transport_io_failed")?),
         id: 0,
         modern: true,
         server_kind: None,
     };
-    let native = client.discover().await?;
+    let native = client.discover().await.ok_or("transport_discover_failed")?;
     let mut bodies = Vec::with_capacity(plan.len());
     for (pin, refs) in plan {
         match client.read_skill(pin, refs, native).await {
-            Ok(loaded) => bodies.push(Some(loaded)),
-            Err(ClientError::Skill) => bodies.push(None),
+            Ok(loaded) => bodies.push(Ok(loaded)),
+            Err(ClientError::Skill) => bodies.push(Err("skill_read_failed")),
             Err(ClientError::Transport) => {
-                bodies.resize_with(plan.len(), || None);
-                break;
+                drop(client);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err("transport_failed");
             }
         }
     }
     drop(client);
-    child.wait().await.ok()?.success().then_some(bodies)
+    if child.wait().await.ok().is_some_and(|s| s.success()) {
+        Ok(bodies)
+    } else {
+        Err("transport_failed")
+    }
 }
 
 #[derive(Default)]
@@ -438,6 +450,10 @@ impl BotSkillContext {
         self.native
             .as_ref()
             .map(|session| session.attachment.clone())
+    }
+
+    pub fn detach_native(&mut self) {
+        self.native = None;
     }
 
     pub fn instructions(&self, base: &TurnInstructions) -> TurnInstructions {
@@ -512,8 +528,25 @@ impl BotSkillContext {
     }
 
     pub async fn resolve(&mut self, active: &ActiveSkillMcpSession, text: &str) {
-        let pins = selected_pins(text, &active.pins, &active.reviewed);
+        let requested_skipped: Vec<&SkippedPin> = active
+            .skipped_pins
+            .iter()
+            .filter(|pin| named_request(text, &pin.name))
+            .collect();
+        let pins =
+            selected_pins_with_skipped(text, &active.pins, &active.reviewed, &active.skipped_pins);
+        let prompt = &self.prompt;
         if pins.is_empty() {
+            if !requested_skipped.is_empty() {
+                let summary = requested_skipped
+                    .iter()
+                    .map(|pin| format!("{} ({})", pin.name, pin.reason_code))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.prompt = format!(
+                    "Nara could not verify the requested skill ({summary}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}"
+                );
+            }
             return;
         }
         let bodies = if let Some(plan) = plan_ref_loads(
@@ -522,36 +555,61 @@ impl BotSkillContext {
         ) {
             tokio::time::timeout(super::PROBE_TIMEOUT, load(active, &plan))
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or(Err("transport_timeout"))
         } else {
-            None
+            Err("budget_exceeded")
         };
-        let prompt = &self.prompt;
-        let Some(bodies) = bodies else {
-            self.prompt = format!(
-                "Nara could not verify the requested skill. Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}"
-            );
-            return;
+        let bodies = match bodies {
+            Ok(bodies) => bodies,
+            Err(reason) => {
+                eprintln!("bot_skill_load_aborted reason={reason}");
+                let mut failed_summary: Vec<String> = pins
+                    .iter()
+                    .map(|pin| format!("{} ({reason})", pin.name))
+                    .collect();
+                for skipped in &requested_skipped {
+                    failed_summary.push(format!("{} ({})", skipped.name, skipped.reason_code));
+                }
+                self.prompt = format!(
+                    "Nara could not verify the requested skill ({}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}",
+                    failed_summary.join(", ")
+                );
+                return;
+            }
         };
         let mut verified = Vec::with_capacity(bodies.len());
         let mut failed = Vec::new();
-        for (&pin, maybe_loaded) in pins.iter().zip(bodies) {
-            let Some(loaded) = maybe_loaded.filter(|item| {
-                !contains_skill_tag(&item.body)
-                    && item
-                        .references
-                        .iter()
-                        .all(|(_, ref_text)| !contains_skill_tag(ref_text))
-            }) else {
-                failed.push(pin.name.as_str());
-                continue;
-            };
-            verified.push((pin, loaded));
+        for (&pin, result) in pins.iter().zip(bodies) {
+            match result {
+                Ok(loaded)
+                    if !contains_skill_tag(&loaded.body)
+                        && loaded
+                            .references
+                            .iter()
+                            .all(|(_, ref_text)| !contains_skill_tag(ref_text)) =>
+                {
+                    verified.push((pin, loaded));
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "bot_skill_load_failed skill={} reason=skill_tag_rejected",
+                        pin.name
+                    );
+                    failed.push(format!("{} (skill_tag_rejected)", pin.name));
+                }
+                Err(reason) => {
+                    eprintln!("bot_skill_load_failed skill={} reason={reason}", pin.name);
+                    failed.push(format!("{} ({reason})", pin.name));
+                }
+            }
+        }
+        for skipped in &requested_skipped {
+            failed.push(format!("{} ({})", skipped.name, skipped.reason_code));
         }
         if verified.is_empty() {
             self.prompt = format!(
-                "Nara could not verify the requested skill. Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}"
+                "Nara could not verify the requested skill ({}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}",
+                failed.join(", ")
             );
             return;
         }
@@ -681,9 +739,20 @@ fn skill_name_part(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
+#[cfg(test)]
 fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'a Pin> {
-    let explicit =
-        text.starts_with("/skill ") || pins.iter().any(|pin| named_request(text, &pin.name));
+    selected_pins_with_skipped(text, pins, reviewed, &[])
+}
+
+fn selected_pins_with_skipped<'a>(
+    text: &str,
+    pins: &'a [Pin],
+    reviewed: &[String],
+    skipped: &[SkippedPin],
+) -> Vec<&'a Pin> {
+    let explicit = text.starts_with("/skill ")
+        || pins.iter().any(|pin| named_request(text, &pin.name))
+        || skipped.iter().any(|pin| named_request(text, &pin.name));
     pins.iter()
         .filter(|pin| pin.source == "reviewed" && reviewed.contains(&pin.name))
         .filter(|pin| {

@@ -4167,6 +4167,7 @@ impl BotCliTurn {
         ) {
             Ok(false) => {}
             Ok(true) => {
+                skill_context.detach_native();
                 drop(_external_mcp_session.take());
                 drop(staged_ro_attachments.take());
                 let mut fallback_extra_dirs = Vec::new();

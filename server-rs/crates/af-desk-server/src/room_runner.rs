@@ -2844,6 +2844,7 @@ async fn run_room_cli_pass(
     ) {
         Ok(false) => {}
         Ok(true) => {
+            skill_context.detach_native();
             drop(external_mcp_session.take());
             drop(staged_ro_attachments.take());
             let rebuilt_prompt = if effective_permission.allows_skill_mcp(IsolationScope::Bot) {

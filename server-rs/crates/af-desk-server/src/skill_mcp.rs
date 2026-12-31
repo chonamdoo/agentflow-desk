@@ -954,6 +954,7 @@ pub struct ActiveSkillMcpSession {
     transport: SkillTransport,
     pins: Vec<bot_skill_host::Pin>,
     reviewed: Vec<String>,
+    skipped_pins: Vec<bot_skill_host::SkippedPin>,
     project_skills_dropped: bool,
     product_catalog: Option<Arc<ProductSkillCatalogState>>,
     product_catalog_host: Option<ProductSkillCatalogHost>,
@@ -1478,6 +1479,7 @@ fn materialize_manifest_session(
                     bot_skill_host::Pin::from_manifest(skill, source, version)
                 })
                 .collect(),
+            skipped_pins: Vec::new(),
             project_skills_dropped: false,
             product_catalog: None,
             product_catalog_host: None,
@@ -3705,6 +3707,7 @@ fn prepare_product_catalog_skill_mcp_inner(
             transport,
             pins,
             reviewed,
+            skipped_pins: Vec::new(),
             project_skills_dropped: project_invalid,
             product_catalog: Some(catalog_state),
             product_catalog_host: Some(catalog_host),
@@ -3904,6 +3907,16 @@ pub fn is_revoked_reviewed_pin(
     })
 }
 
+fn bot_skill_db_error_code(err: &af_desk_db::DbError) -> &'static str {
+    match err {
+        af_desk_db::DbError::Conflict { code, .. }
+        | af_desk_db::DbError::Forbidden { code, .. }
+        | af_desk_db::DbError::InvalidInput { code, .. }
+        | af_desk_db::DbError::NotFound { code, .. } => code,
+        _ => "skill_resolve_failed",
+    }
+}
+
 async fn prepare_pins(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -3919,10 +3932,11 @@ async fn prepare_pins(
         return None;
     }
     let bots_root = data_dir.join("bots");
-    let resolved_inputs = run_db(&db, move |conn_db| {
+    let (resolved_inputs, skipped_pins) = run_db(&db, move |conn_db| {
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
-        let entries: Vec<(&str, Option<&str>)> = listed
+        let mut skipped = Vec::new();
+        let entries: Vec<(&str, Option<&str>, Option<&str>)> = listed
             .iter()
             .filter_map(|item| {
                 let name = item
@@ -3932,14 +3946,19 @@ async fn prepare_pins(
                     .map(str::trim)
                     .filter(|s| is_valid_skill_mcp_name(s))?;
                 let skill_id = item.get("skillId").and_then(|v| v.as_str()).map(str::trim);
-                Some((name, skill_id))
+                let catalog_description = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                Some((name, skill_id, catalog_description))
             })
             .collect();
-        let names: Vec<&str> = entries.iter().map(|(name, _)| *name).collect();
+        let names: Vec<&str> = entries.iter().map(|(name, _, _)| *name).collect();
         if bot_skill_host::opted_out(&query, &names) {
-            return Ok(out);
+            return Ok((out, skipped));
         }
-        for (name, listed_skill_id) in entries {
+        for (name, listed_skill_id, catalog_description) in entries {
             if bot_skill_host::declines_named_skill(&query, name) {
                 continue;
             }
@@ -3951,9 +3970,17 @@ async fn prepare_pins(
             if is_gardener && gardener_filter.is_some_and(|filter| filter.block_skill) {
                 continue;
             }
-            let Ok(resolved) = conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name)
-            else {
-                continue;
+            let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    let reason_code = bot_skill_db_error_code(&err);
+                    eprintln!("bot_skill_skipped reason={reason_code}");
+                    skipped.push(bot_skill_host::SkippedPin {
+                        name: name.to_string(),
+                        reason_code,
+                    });
+                    continue;
+                }
             };
             if is_revoked_reviewed_pin(
                 &resolved.skill_id,
@@ -3962,6 +3989,11 @@ async fn prepare_pins(
                 &resolved.raw_skill_md,
                 &resolved.instructions_md,
             ) {
+                eprintln!("bot_skill_skipped reason=skill_revoked");
+                skipped.push(bot_skill_host::SkippedPin {
+                    name: name.to_string(),
+                    reason_code: "skill_revoked",
+                });
                 continue;
             }
             is_gardener = is_gardener
@@ -4016,14 +4048,25 @@ async fn prepare_pins(
                             .ok()
                             .map(|parsed| sanitize_mcp_description(&parsed.description))
                             .filter(|text| !text.is_empty())
+                            .or_else(|| {
+                                catalog_description
+                                    .map(sanitize_mcp_description)
+                                    .filter(|text| !text.is_empty())
+                            })
                             .unwrap_or_else(|| format!("Pinned bot skill {}", resolved.name));
+                    let version = resolved
+                        .version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string);
                     let raw = format!(
                         "---\nname: {}\ndescription: {}\n---\n\n{}\n",
                         resolved.name,
                         Value::String(description.clone()),
                         resolved.instructions_md
                     );
-                    (raw.into_bytes(), description, Vec::new(), false, None)
+                    (raw.into_bytes(), description, Vec::new(), false, version)
                 };
             out.push(MaterializedSkillInput {
                 reviewed,
@@ -4035,7 +4078,7 @@ async fn prepare_pins(
                 companion_files,
             });
         }
-        Ok(out)
+        Ok((out, skipped))
     })
     .await
     .ok()?;
@@ -4043,7 +4086,7 @@ async fn prepare_pins(
     if resolved_inputs.is_empty() {
         return None;
     }
-    tokio::task::spawn_blocking(move || {
+    let mut session = tokio::task::spawn_blocking(move || {
         if !probe_af_supports_skill_mcp(&af_bin) {
             return None;
         }
@@ -4052,7 +4095,9 @@ async fn prepare_pins(
     })
     .await
     .ok()
-    .flatten()
+    .flatten()?;
+    session.skipped_pins = skipped_pins;
+    Some(session)
 }
 
 async fn prepare_bot_catalog(
