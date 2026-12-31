@@ -905,10 +905,25 @@ fn collect_workspace_input_digest_hex(diff: &WorkspaceDiffCollection) -> Result<
         return Err("untracked source scan incomplete".to_string());
     }
     let digest = sha256_lower_hex(diff.diff_text.as_bytes());
-    let material = format!(
+    let mut material = format!(
         "head:{}\nbase:{}\ndiff:{digest}\n",
         diff.head_oid, diff.base_oid
     );
+    if !diff.untracked_digests.is_empty() {
+        material.push_str(&format!(
+            "untracked_count:{}\n",
+            diff.untracked_digests.len()
+        ));
+        for entry in &diff.untracked_digests {
+            material.push_str(&format!(
+                "untracked:{}:{}:{}:{}\n",
+                entry.byte_len,
+                entry.sha256,
+                entry.path.len(),
+                entry.path
+            ));
+        }
+    }
     Ok(sha256_lower_hex(material.as_bytes()))
 }
 
@@ -1528,8 +1543,15 @@ pub fn validate_git_base_ref(raw: &str) -> Result<&str, SkillBundleError> {
     Ok(trimmed)
 }
 
+struct UntrackedSourceDigest {
+    path: String,
+    byte_len: usize,
+    sha256: String,
+}
+
 struct UntrackedDiffCollection {
     synthetic_diff: String,
+    untracked_digests: Vec<UntrackedSourceDigest>,
     skipped_evidence: Vec<String>,
 }
 
@@ -1569,6 +1591,7 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffColl
             skipped_evidence.push(format!("git ls-files --others failed: {err}"));
             return UntrackedDiffCollection {
                 synthetic_diff: String::new(),
+                untracked_digests: Vec::new(),
                 skipped_evidence,
             };
         }
@@ -1578,6 +1601,7 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffColl
         skipped_evidence.push(format!("git ls-files --others exited non-zero: {stderr}"));
         return UntrackedDiffCollection {
             synthetic_diff: String::new(),
+            untracked_digests: Vec::new(),
             skipped_evidence,
         };
     }
@@ -1610,6 +1634,7 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffColl
     }
 
     let mut synthetic_diff = String::new();
+    let mut untracked_digests = Vec::new();
     for rel in source_paths.into_iter().take(MAX_UNTRACKED_FILES) {
         let bytes =
             match read_regular_file_no_follow(workspace_root, &rel, MAX_UNTRACKED_FILE_BYTES) {
@@ -1634,18 +1659,23 @@ fn collect_untracked_workspace_diffs(workspace_root: &Path) -> UntrackedDiffColl
             continue;
         };
         let line_count = text.lines().count();
-        if line_count == 0 {
-            continue;
+        if line_count > 0 {
+            synthetic_diff.push_str(&format!("+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"));
+            for line in text.lines() {
+                synthetic_diff.push('+');
+                synthetic_diff.push_str(line);
+                synthetic_diff.push('\n');
+            }
         }
-        synthetic_diff.push_str(&format!("+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"));
-        for line in text.lines() {
-            synthetic_diff.push('+');
-            synthetic_diff.push_str(line);
-            synthetic_diff.push('\n');
-        }
+        untracked_digests.push(UntrackedSourceDigest {
+            path: rel,
+            byte_len: bytes.len(),
+            sha256: sha256_lower_hex(&bytes),
+        });
     }
     UntrackedDiffCollection {
         synthetic_diff,
+        untracked_digests,
         skipped_evidence,
     }
 }
@@ -1654,6 +1684,7 @@ struct WorkspaceDiffCollection {
     diff_text: String,
     head_oid: String,
     base_oid: String,
+    untracked_digests: Vec<UntrackedSourceDigest>,
     untracked_skipped: Vec<String>,
 }
 
@@ -1887,6 +1918,7 @@ fn collect_workspace_git_diff(
         diff_text: tracked_diff,
         head_oid,
         base_oid,
+        untracked_digests: untracked.untracked_digests,
         untracked_skipped: untracked.skipped_evidence,
     })
 }
