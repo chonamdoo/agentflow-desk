@@ -216,15 +216,21 @@ export const enSettings = {
   "settings.general.followupsAutoHelp":
     "Setup needed: Only created when you pick a utility model. Choosing one calls that model once more after each reply. Auto makes 0 extra helper calls, sends no reply, and does not switch to the main model.",
   "settings.general.followupsOffBothHelp":
-    "Off: both showing follow-up chips and the utility job are off. New suggestion calls: 0. No reply is sent.",
+    "Off: both showing follow-up chips and the utility job are off. New suggestion calls: 0. No reply is sent for suggestions.",
   "settings.general.followupsOffShowHelp":
-    "Off: showing follow-up chips is off, so even with the utility job on, new suggestion calls: 0. No reply is sent.",
+    "Off: showing follow-up chips is off, so even with the utility job on, new suggestion calls: 0. No reply is sent for suggestions.",
   "settings.general.followupsOffJobHelp":
-    "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent.",
+    "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent for suggestions.",
+  "settings.general.followupsOffProviderHelp":
+    "Off: the utility model is off, so new suggestion calls are 0 and no reply is sent.",
+  "settings.general.followupsOffDisabledProviderHelp":
+    "Off: the selected provider is disabled, so new suggestion calls are 0, no reply is sent for suggestions, and it does not switch to the main model.",
   "settings.general.followupsReadyHelp":
-    "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. Suggestion count does not show request count or cost.",
+    "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
   "settings.general.followupsUnsupportedHelp":
-    "Setup needed: the selected provider does not support one-shot text calls or is unavailable. New suggestion calls: 0, and it does not switch to the main model.",
+    "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+  "settings.general.followupsUnconfirmedHelp":
+    "Setup needed: the selected provider could not be confirmed from this list. If the server allows it as a one-shot text provider and model, an extra request with the reply may run; otherwise no call is made and it does not switch to the main model.",
   "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
@@ -1253,10 +1259,11 @@ export const enSettings = {
   "settings.utility.oneShotUnavailableError":
     "The selected provider does not support one-shot text calls and cannot be saved as the utility model. Pick another provider or Auto.",
   "settings.utility.job.followups.label": "Follow-up suggestions",
-  "settings.utility.job.followups.help": "When the agent didn't suggest any itself.",
+  "settings.utility.job.followups.help":
+    "Whether follow-ups already exist is checked only when saving. When the conditions below are met, an extra request may run after each reply.",
   "settings.utility.job.sessionTitles.label": "Session titles",
   "settings.utility.job.sessionTitles.help":
-    "Short titles from the first reply, for sessions without one.",
+    "After the first reply, creates a short title if empty or auto-created from the first message. Does not overwrite edited titles or mix instructions into the main reply. On auto, no external utility call is made.",
   "settings.utility.job.noticeSummaries.label": "Notice summaries",
   "settings.utility.job.noticeSummaries.help": "Short summaries on long inbox notices.",
   "settings.utility.job.handoffSummaries.label": "Handoff summaries",
