@@ -1129,8 +1129,37 @@ impl DeskDb {
         writer: crate::settings::SettingsWriter,
         reply_style_enabled: bool,
     ) -> Result<Value, DbError> {
+        self.patch_settings_json_for_server_with_project_skill_pins(
+            data_dir,
+            patch,
+            writer,
+            reply_style_enabled,
+            None,
+        )
+    }
+
+    pub fn patch_settings_json_for_server_with_project_skill_pins(
+        &self,
+        data_dir: &Path,
+        patch: &Value,
+        writer: crate::settings::SettingsWriter,
+        reply_style_enabled: bool,
+        project_skill_pins: Option<&std::collections::BTreeMap<String, Value>>,
+    ) -> Result<Value, DbError> {
         let is_owner = writer != crate::settings::SettingsWriter::Other;
+        if project_skill_pins.is_some() && !is_owner {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the owner can approve project skills.".into(),
+            });
+        }
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
+            if project_skill_pins.is_some() {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Change reply style separately.".into(),
+                });
+            }
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     let prev_persisted = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
@@ -1210,6 +1239,7 @@ impl DeskDb {
                     patch,
                     is_owner,
                     reply_style_enabled,
+                    project_skill_pins,
                 )
             })
         })
@@ -1521,6 +1551,7 @@ impl DeskDb {
                     &json!({ "providers": { "disabled": disabled } }),
                     is_owner,
                     false,
+                    None,
                 )?;
                 let _ = append_providers_updated_on_conn(
                     tx,
@@ -7005,13 +7036,44 @@ fn merge_settings_patch_with_project_approvals(
     tx: &rusqlite::Connection,
     base: &mut Value,
     patch: &Value,
+    project_skill_pins: Option<&std::collections::BTreeMap<String, Value>>,
 ) -> Result<(), DbError> {
     let skill_approval_versions =
         crate::settings::validate_project_skill_approval_patch_against_base(base, patch)?;
+    if let Some(pins_map) = project_skill_pins
+        && let Some(patch_projects) = patch.get("projects").and_then(Value::as_object)
+    {
+        for (pid, next_version) in &skill_approval_versions {
+            let Some(list) = patch_projects
+                .get(pid)
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get(crate::settings::PROJECT_APPROVED_SKILLS_KEY))
+            else {
+                continue;
+            };
+            if list.as_array().is_some_and(|items| !items.is_empty()) {
+                let pin_value = pins_map.get(pid).ok_or_else(|| DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Refresh the project skills and approve the current files.".to_owned(),
+                })?;
+                crate::settings::validate_project_skill_pin_update(
+                    pid,
+                    *next_version,
+                    list,
+                    pin_value,
+                )?;
+            }
+        }
+    }
     validate_project_skill_approval_targets_on_conn(tx, patch, &skill_approval_versions)?;
     crate::idle_compaction::settle_idle_compaction_fields(base, patch);
     merge_settings_value(base, patch);
     crate::settings::apply_project_skill_approval_versions(base, &skill_approval_versions);
+    crate::settings::apply_project_skill_approval_pins(
+        base,
+        &skill_approval_versions,
+        project_skill_pins,
+    );
     Ok(())
 }
 
@@ -7021,6 +7083,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
     patch: &Value,
     auto_allowlist_for_owner: bool,
     reply_style_enabled: bool,
+    project_skill_pins: Option<&std::collections::BTreeMap<String, Value>>,
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
@@ -7052,7 +7115,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
-    merge_settings_patch_with_project_approvals(tx, &mut base, patch)?;
+    merge_settings_patch_with_project_approvals(tx, &mut base, patch, project_skill_pins)?;
     let (effect, _) = af_desk_db_base::write::settle_sessions_limit_resume_patch_on_tx(
         tx,
         &prev_persisted,
@@ -7169,7 +7232,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
-    merge_settings_patch_with_project_approvals(tx, &mut base, patch)?;
+    merge_settings_patch_with_project_approvals(tx, &mut base, patch, None)?;
     crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;

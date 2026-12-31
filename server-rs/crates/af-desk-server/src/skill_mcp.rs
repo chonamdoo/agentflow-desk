@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
@@ -22,6 +23,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::af_exec::resolve_af_executable;
+use crate::agent_instructions::project_skill_trust::{
+    Approval as ProjectSkillApproval, ApprovedProjectSkillPin, PROJECT_APPROVED_CATALOG_SOURCE,
+    ProjectSkillApprovalBinding, ProjectSkillVerifyError, catalog_origin_for_source,
+    verify_and_read_project_skill_file, verify_project_approval_for_list,
+};
 use crate::agent_instructions::{
     AutoSkillsInjection, SkillDeliveryChannel, WorkerSkillCatalogSnapshot,
     append_bounded_skill_notes, format_skill_pin_diagnostic_notes,
@@ -154,6 +160,7 @@ struct CatalogItemPlan {
     skill_md_sha256: String,
     skill_md_bytes: u64,
     files: BTreeMap<String, CatalogFilePlan>,
+    project_pin: Option<ApprovedProjectSkillPin>,
 }
 
 #[derive(Debug, Default)]
@@ -187,6 +194,8 @@ struct ProductSkillCatalogState {
     temp_dir: PathBuf,
     entries: Vec<SkillCatalogEntry>,
     items_by_id: BTreeMap<String, CatalogItemPlan>,
+    project_binding: Option<ProjectSkillApprovalBinding>,
+    project_pinned_approvals: Vec<ProjectSkillApproval>,
     shutdown: Arc<AtomicBool>,
     socket_paths: Option<HostSocketPaths>,
     read_state: Mutex<ProductSkillReadState>,
@@ -1391,7 +1400,22 @@ impl ProductSkillCatalogState {
         {
             return false;
         }
-        true
+        if let Some(binding) = self.project_binding.as_ref()
+            && verify_project_approval_for_list(binding, &self.project_pinned_approvals).is_err()
+        {
+            if let Ok(mut state) = self.read_state.lock() {
+                state.revoked = true;
+                state.pending_reads.clear();
+            }
+            return false;
+        }
+        if self.is_shutdown() {
+            return false;
+        }
+        let Ok(state) = self.read_state.lock() else {
+            return false;
+        };
+        !state.revoked
     }
 
     fn safe_known_skill_id(&self, id: &str) -> Option<String> {
@@ -1481,6 +1505,14 @@ impl ProductSkillCatalogState {
                     &self.manifest_sha256,
                 ) =>
             {
+                if let Some(binding) = self.project_binding.as_ref()
+                    && verify_project_approval_for_list(binding, &self.project_pinned_approvals)
+                        .is_err()
+                {
+                    state.revoked = true;
+                    state.pending_reads.clear();
+                    return Err(ProductSkillCatalogError::Revoked);
+                }
                 Ok(())
             }
             _ => {
@@ -1598,13 +1630,11 @@ impl ProductSkillCatalogState {
             );
             return Err(ProductSkillCatalogError::Revoked);
         }
-        match self.read_file_inner(
-            &self.scope_key,
-            EMBEDDED_REVIEWED_CATALOG_SOURCE,
-            id,
-            rel_path,
-            Some(grant),
-        ) {
+        let Some(item) = self.items_by_id.get(id) else {
+            self.record_denied(ProductSkillCatalogOpKind::Read, None, None, "unknown_skill");
+            return Err(ProductSkillCatalogError::UnknownSkill);
+        };
+        match self.read_file_inner(&self.scope_key, &item.source, id, rel_path, Some(grant)) {
             Ok((_, Some(reservation_id))) => Ok(reservation_id),
             Ok((_, None)) => Err(ProductSkillCatalogError::Revoked),
             Err(err) => {
@@ -1631,7 +1661,7 @@ impl ProductSkillCatalogState {
         rel_path: &str,
         host_grant: Option<&str>,
     ) -> Result<(ProductSkillReadResult, Option<u64>), ProductSkillCatalogError> {
-        if source != EMBEDDED_REVIEWED_CATALOG_SOURCE {
+        if source != EMBEDDED_REVIEWED_CATALOG_SOURCE && source != PROJECT_APPROVED_CATALOG_SOURCE {
             return Err(ProductSkillCatalogError::DisallowedSource);
         }
         if !is_valid_skill_mcp_name(id) {
@@ -1694,27 +1724,53 @@ impl ProductSkillCatalogState {
         if !target_path.starts_with(self.temp_dir.join("skills")) {
             return Err(ProductSkillCatalogError::UnknownFile);
         }
-        let release = find_reviewed_release(&item.id, &item.version)
-            .ok()
-            .flatten()
-            .ok_or(ProductSkillCatalogError::IntegrityMismatch)?;
-        if release.release.revoked
-            || release.release.purged
-            || release.release.tree.sha256 != item.tree_sha256
-        {
-            return Err(ProductSkillCatalogError::IntegrityMismatch);
-        }
-        let raw_bytes: &[u8] = if rel_path == "SKILL.md" {
-            release.raw_skill_md
+        let raw_bytes: Cow<'_, [u8]> = if item.source == EMBEDDED_REVIEWED_CATALOG_SOURCE {
+            let release = find_reviewed_release(&item.id, &item.version)
+                .ok()
+                .flatten()
+                .ok_or(ProductSkillCatalogError::IntegrityMismatch)?;
+            if release.release.revoked
+                || release.release.purged
+                || release.release.tree.sha256 != item.tree_sha256
+            {
+                return Err(ProductSkillCatalogError::IntegrityMismatch);
+            }
+            let slice: &[u8] = if rel_path == "SKILL.md" {
+                release.raw_skill_md
+            } else {
+                release
+                    .files
+                    .iter()
+                    .find(|(rel, _)| *rel == rel_path)
+                    .map(|(_, bytes)| *bytes)
+                    .ok_or(ProductSkillCatalogError::UnknownFile)?
+            };
+            Cow::Borrowed(slice)
         } else {
-            release
-                .files
-                .iter()
-                .find(|(rel, _)| *rel == rel_path)
-                .map(|(_, bytes)| *bytes)
-                .ok_or(ProductSkillCatalogError::UnknownFile)?
+            let binding = self.project_binding.as_ref().ok_or_else(|| {
+                state.revoked = true;
+                state.pending_reads.clear();
+                ProductSkillCatalogError::Revoked
+            })?;
+            let pin = item
+                .project_pin
+                .as_ref()
+                .ok_or(ProductSkillCatalogError::IntegrityMismatch)?;
+            let bytes = match verify_and_read_project_skill_file(binding, pin, rel_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.revokes_session() => {
+                    state.revoked = true;
+                    state.pending_reads.clear();
+                    return Err(ProductSkillCatalogError::Revoked);
+                }
+                Err(ProjectSkillVerifyError::UnknownFile) => {
+                    return Err(ProductSkillCatalogError::UnknownFile);
+                }
+                Err(_) => return Err(ProductSkillCatalogError::IntegrityMismatch),
+            };
+            Cow::Owned(bytes)
         };
-        if raw_bytes.len() as u64 != target_bytes || sha256_lower_hex(raw_bytes) != target_sha256 {
+        if raw_bytes.len() as u64 != target_bytes || sha256_lower_hex(&raw_bytes) != target_sha256 {
             return Err(ProductSkillCatalogError::IntegrityMismatch);
         }
         let (verified_bytes, wrote_new_file) = match fs::symlink_metadata(target_path) {
@@ -1732,9 +1788,9 @@ impl ProductSkillCatalogState {
                 (on_disk, false)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_private_file_no_follow(&self.temp_dir, target_path, raw_bytes)
+                write_private_file_no_follow(&self.temp_dir, target_path, &raw_bytes)
                     .map_err(ProductSkillCatalogError::Io)?;
-                (raw_bytes.to_vec(), true)
+                (raw_bytes.into_owned(), true)
             }
             Err(e) => return Err(ProductSkillCatalogError::Io(e.to_string())),
         };
@@ -2082,6 +2138,99 @@ impl ProductSkillCatalogState {
             });
             return Err(err);
         }
+        if item.source == PROJECT_APPROVED_CATALOG_SOURCE {
+            let Some(binding) = self.project_binding.as_ref() else {
+                state.revoked = true;
+                state.pending_reads.clear();
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            };
+            let (expected_sha, expected_bytes) = if rel_path == "SKILL.md" {
+                (item.skill_md_sha256.as_str(), item.skill_md_bytes)
+            } else {
+                let Some(file_plan) = item.files.get(rel_path) else {
+                    if let Some(entry) = state.pending_reads.get_mut(&key) {
+                        entry.reservations.pop_front();
+                        if entry.reservations.is_empty() {
+                            state.pending_reads.remove(&key);
+                        }
+                    }
+                    state.push_event(ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::Delivered,
+                        outcome: ProductSkillCatalogOutcome::Denied,
+                        skill_id: Some(item.id.clone()),
+                        file_kind,
+                        source: Some(source),
+                        version: Some(version),
+                        bytes: Some(bytes),
+                        truncated: false,
+                        unobservable: false,
+                        reason: Some("unknown_file"),
+                    });
+                    return Err(ProductSkillCatalogError::UnknownFile);
+                };
+                (file_plan.sha256.as_str(), file_plan.bytes)
+            };
+            let check = item
+                .project_pin
+                .as_ref()
+                .ok_or(ProjectSkillVerifyError::IntegrityMismatch)
+                .and_then(|pin| verify_and_read_project_skill_file(binding, pin, rel_path));
+            match check {
+                Ok(verified)
+                    if verified.len() as u64 == expected_bytes
+                        && sha256_lower_hex(&verified) == expected_sha => {}
+                Err(err) if err.revokes_session() => {
+                    state.revoked = true;
+                    state.pending_reads.clear();
+                    state.push_event(ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::Delivered,
+                        outcome: ProductSkillCatalogOutcome::Denied,
+                        skill_id: Some(item.id.clone()),
+                        file_kind,
+                        source: None,
+                        version: None,
+                        bytes: None,
+                        truncated: false,
+                        unobservable: false,
+                        reason: Some("revoked"),
+                    });
+                    return Err(ProductSkillCatalogError::Revoked);
+                }
+                _ => {
+                    if let Some(entry) = state.pending_reads.get_mut(&key) {
+                        entry.reservations.pop_front();
+                        if entry.reservations.is_empty() {
+                            state.pending_reads.remove(&key);
+                        }
+                    }
+                    state.push_event(ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::Delivered,
+                        outcome: ProductSkillCatalogOutcome::Denied,
+                        skill_id: Some(item.id.clone()),
+                        file_kind,
+                        source: Some(source),
+                        version: Some(version),
+                        bytes: Some(bytes),
+                        truncated: false,
+                        unobservable: false,
+                        reason: Some("integrity_mismatch"),
+                    });
+                    return Err(ProductSkillCatalogError::IntegrityMismatch);
+                }
+            }
+        }
         if let Some(entry) = state.pending_reads.get_mut(&key) {
             entry.reservations.pop_front();
             if entry.reservations.is_empty() {
@@ -2227,6 +2376,11 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
     if expected_snapshot_sha256 != snapshot.snapshot_sha256 {
         return None;
     }
+    if let Some(proj) = snapshot.project_catalog.as_ref()
+        && verify_project_approval_for_list(&proj.binding, &proj.pinned_approvals).is_err()
+    {
+        return None;
+    }
     if !probe_af_supports_skill_mcp_v2(af_bin) {
         return None;
     }
@@ -2251,9 +2405,6 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
         let skills_root = session_dir.join("skills");
 
         for entry in &snapshot.entries {
-            if entry.source != EMBEDDED_REVIEWED_CATALOG_SOURCE {
-                return Err(format!("disallowed catalog source {:?}", entry.source));
-            }
             if !catalog_host::validate_catalog_source(&entry.source)
                 || !catalog_host::validate_catalog_version(&entry.version)
             {
@@ -2266,86 +2417,154 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             if description.is_empty() {
                 return Err(format!("empty description for skill {:?}", entry.id));
             }
-            let release = find_reviewed_release(&entry.id, &entry.version)
-                .ok()
-                .flatten()
-                .ok_or_else(|| format!("missing release {}@{}", entry.id, entry.version))?;
-            if release.release.revoked
-                || release.release.purged
-                || release.release.tree.sha256 != entry.sha256
-            {
-                return Err(format!("inactive or mismatched release {:?}", entry.id));
-            }
-            let skill_md_meta = release
-                .release
-                .files
-                .iter()
-                .find(|f| f.rel_path == "SKILL.md")
-                .ok_or_else(|| format!("missing SKILL.md lock entry for {:?}", entry.id))?;
-            if !is_lower_hex(&skill_md_meta.sha256, 64) {
-                return Err(format!("invalid SKILL.md sha256 for {:?}", entry.id));
-            }
-            let mandatory = mandatory_ids.iter().any(|m| m == &entry.id);
-            if mandatory {
-                mandatory_count += 1;
-            }
             let skill_dir = skills_root.join(&entry.id);
             let skill_md_path = skill_dir.join("SKILL.md");
-
             let mut manifest_files = Vec::new();
             let mut file_plans = BTreeMap::new();
-            for locked in &release.release.files {
-                if locked.rel_path == "SKILL.md" {
-                    continue;
-                }
-                if !is_safe_skill_rel_path(&locked.rel_path) || !is_lower_hex(&locked.sha256, 64) {
-                    return Err(format!(
-                        "unsafe or invalid companion metadata for {}/{}",
-                        entry.id, locked.rel_path
-                    ));
-                }
-                let file_path = skill_dir.join(&locked.rel_path);
-                manifest_files.push(PinManifestFile {
-                    rel: locked.rel_path.clone(),
-                    path: file_path.display().to_string(),
-                    sha256: locked.sha256.clone(),
-                    bytes: locked.bytes,
-                });
-                file_plans.insert(
-                    locked.rel_path.clone(),
-                    CatalogFilePlan {
-                        path: file_path,
-                        sha256: locked.sha256.clone(),
-                        bytes: locked.bytes,
-                    },
-                );
-            }
+            let (skill_md_sha256, skill_md_bytes, mandatory, pin_source, project_pin) =
+                if entry.source == EMBEDDED_REVIEWED_CATALOG_SOURCE {
+                    let release = find_reviewed_release(&entry.id, &entry.version)
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| format!("missing release {}@{}", entry.id, entry.version))?;
+                    if release.release.revoked
+                        || release.release.purged
+                        || release.release.tree.sha256 != entry.sha256
+                    {
+                        return Err(format!("inactive or mismatched release {:?}", entry.id));
+                    }
+                    let skill_md_meta = release
+                        .release
+                        .files
+                        .iter()
+                        .find(|f| f.rel_path == "SKILL.md")
+                        .ok_or_else(|| format!("missing SKILL.md lock entry for {:?}", entry.id))?;
+                    if !is_lower_hex(&skill_md_meta.sha256, 64) {
+                        return Err(format!("invalid SKILL.md sha256 for {:?}", entry.id));
+                    }
+                    for locked in &release.release.files {
+                        if locked.rel_path == "SKILL.md" {
+                            continue;
+                        }
+                        if !is_safe_skill_rel_path(&locked.rel_path)
+                            || !is_lower_hex(&locked.sha256, 64)
+                        {
+                            return Err(format!(
+                                "unsafe or invalid companion metadata for {}/{}",
+                                entry.id, locked.rel_path
+                            ));
+                        }
+                        let file_path = skill_dir.join(&locked.rel_path);
+                        manifest_files.push(PinManifestFile {
+                            rel: locked.rel_path.clone(),
+                            path: file_path.display().to_string(),
+                            sha256: locked.sha256.clone(),
+                            bytes: locked.bytes,
+                        });
+                        file_plans.insert(
+                            locked.rel_path.clone(),
+                            CatalogFilePlan {
+                                path: file_path,
+                                sha256: locked.sha256.clone(),
+                                bytes: locked.bytes,
+                            },
+                        );
+                    }
+                    let is_mandatory = mandatory_ids.iter().any(|m| m == &entry.id);
+                    if is_mandatory {
+                        mandatory_count += 1;
+                    }
+                    reviewed.push(entry.id.clone());
+                    (
+                        skill_md_meta.sha256.clone(),
+                        skill_md_meta.bytes,
+                        is_mandatory,
+                        "reviewed",
+                        None,
+                    )
+                } else if entry.source == PROJECT_APPROVED_CATALOG_SOURCE {
+                    let proj_snapshot = snapshot
+                        .project_catalog
+                        .as_ref()
+                        .ok_or_else(|| format!("missing project catalog for {:?}", entry.id))?;
+                    let pin = proj_snapshot
+                        .pins
+                        .iter()
+                        .find(|p| p.approval.slug == entry.id)
+                        .ok_or_else(|| format!("missing project pin for {:?}", entry.id))?;
+                    if pin.version != entry.version
+                        || pin.tree_sha256 != entry.sha256
+                        || entry.origin.as_deref()
+                            != catalog_origin_for_source(&pin.approval.source)
+                        || entry.body_bytes != Some(pin.skill_md_bytes)
+                        || entry.reference_count != Some(pin.files.len())
+                        || !is_lower_hex(&pin.skill_md_sha256, 64)
+                    {
+                        return Err(format!(
+                            "mismatched project pin metadata for {:?}",
+                            entry.id
+                        ));
+                    }
+                    for locked in &pin.files {
+                        if !is_safe_skill_rel_path(&locked.rel_path)
+                            || !is_lower_hex(&locked.sha256, 64)
+                        {
+                            return Err(format!(
+                                "unsafe or invalid companion metadata for {}/{}",
+                                entry.id, locked.rel_path
+                            ));
+                        }
+                        let file_path = skill_dir.join(&locked.rel_path);
+                        manifest_files.push(PinManifestFile {
+                            rel: locked.rel_path.clone(),
+                            path: file_path.display().to_string(),
+                            sha256: locked.sha256.clone(),
+                            bytes: locked.bytes,
+                        });
+                        file_plans.insert(
+                            locked.rel_path.clone(),
+                            CatalogFilePlan {
+                                path: file_path,
+                                sha256: locked.sha256.clone(),
+                                bytes: locked.bytes,
+                            },
+                        );
+                    }
+                    (
+                        pin.skill_md_sha256.clone(),
+                        pin.skill_md_bytes,
+                        false,
+                        "project_approved",
+                        Some(pin.clone()),
+                    )
+                } else {
+                    return Err(format!("disallowed catalog source {:?}", entry.source));
+                };
             manifest_files.sort_by(|a, b| a.rel.cmp(&b.rel));
 
             let manifest_skill_v1 = PinManifestSkill {
                 name: entry.id.clone(),
                 description: description.clone(),
-                sha256: skill_md_meta.sha256.clone(),
+                sha256: skill_md_sha256.clone(),
                 path: skill_md_path.display().to_string(),
                 mandatory,
-                bytes: skill_md_meta.bytes,
+                bytes: skill_md_bytes,
                 files: manifest_files.clone(),
             };
             pins.push(bot_skill_host::Pin::from_manifest(
                 manifest_skill_v1,
-                "reviewed",
+                pin_source,
                 Some(entry.version.clone()),
             ));
-            reviewed.push(entry.id.clone());
             manifest_skills.push(PinManifestSkillV3 {
                 name: entry.id.clone(),
                 source: entry.source.clone(),
                 version: entry.version.clone(),
                 description,
-                sha256: skill_md_meta.sha256.clone(),
+                sha256: skill_md_sha256.clone(),
                 path: skill_md_path.display().to_string(),
                 mandatory,
-                bytes: skill_md_meta.bytes,
+                bytes: skill_md_bytes,
                 files: manifest_files,
             });
             items_by_id.insert(
@@ -2356,16 +2575,17 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
                     version: entry.version.clone(),
                     tree_sha256: entry.sha256.clone(),
                     skill_md_path,
-                    skill_md_sha256: skill_md_meta.sha256.clone(),
-                    skill_md_bytes: skill_md_meta.bytes,
+                    skill_md_sha256,
+                    skill_md_bytes,
                     files: file_plans,
+                    project_pin,
                 },
             );
         }
 
-        manifest_skills.sort_by(|a, b| a.name.cmp(&b.name));
+        manifest_skills.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.name.cmp(&b.name)));
         let mut sorted_entries = snapshot.entries.clone();
-        sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
+        sorted_entries.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.id.cmp(&b.id)));
 
         let manifest = PinManifestV3 {
             schema: SKILL_MCP_PIN_MANIFEST_SCHEMA_V3,
@@ -2400,6 +2620,11 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
         #[cfg(unix)]
         let shutdown = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
+        let (project_binding, project_pinned_approvals) = match snapshot.project_catalog.as_ref() {
+            Some(proj) => (Some(proj.binding.clone()), proj.pinned_approvals.clone()),
+            None => (None, Vec::new()),
+        };
+        #[cfg(unix)]
         let catalog_state = Arc::new(ProductSkillCatalogState {
             scope_key: snapshot.scope_key.clone(),
             snapshot_sha256: snapshot.snapshot_sha256.clone(),
@@ -2409,6 +2634,8 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             temp_dir: session_dir.clone(),
             entries: sorted_entries,
             items_by_id,
+            project_binding,
+            project_pinned_approvals,
             shutdown: Arc::clone(&shutdown),
             socket_paths: Some(socket_paths.clone()),
             read_state: Mutex::new(ProductSkillReadState::default()),

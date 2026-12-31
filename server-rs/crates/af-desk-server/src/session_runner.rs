@@ -35,14 +35,15 @@ pub use crate::account_selection::{
     account_matches_enabled_provider, select_active_account_for_provider,
 };
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryChannel,
-    SkillDeliveryMode, SkillPinDiagnostic, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
-    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
-    has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
-    project_instructions_path, read_persisted_session_skill_fingerprint,
-    reset_session_skill_receipts, resolve_local_slash_command_for_provider,
-    resolve_required_skills_injection_for_provider, resolve_worker_product_skill_catalog,
-    skill_receipt_set_fingerprint, worker_skill_catalog_scope_key,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
+    RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
+    WorkerSkillCatalogSnapshot, append_bounded_skill_notes, format_resumed_turn_skill_reminder,
+    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
+    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
+    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
+    resolve_local_slash_command_for_provider, resolve_required_skills_injection_for_provider,
+    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
+    worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -5367,14 +5368,41 @@ async fn prepare_session_turn_context_with_options(
             product_catalog_block_reason(official, &options, turn_policy.enabled);
         let allows_worker_skill_catalog = catalog_block_reason.is_none();
         let catalog_af_override = options.skill_mcp_af_bin_override.clone();
+        let project_skill_context =
+            if !is_everyday_session_record(session) && !session.is_af_bound() {
+                session
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .zip(project_meta.project_path.as_deref())
+                    .and_then(|(pid, root)| {
+                        let normalized_cwd = normalize_non_traversing_path(cwd)?;
+                        let cwd_in_project = verify_dir_within_allowed_root(&normalized_cwd, root);
+                        let cwd_in_worktree = session
+                            .worktree_path
+                            .as_deref()
+                            .and_then(normalize_non_traversing_path)
+                            .filter(|wt| verify_dir_no_symlinks_from_root(wt))
+                            .is_some_and(|wt| verify_dir_within_allowed_root(&normalized_cwd, &wt));
+                        (cwd_in_project || cwd_in_worktree).then(|| ProjectSkillCatalogContext {
+                            data_dir: data_dir_owned.clone(),
+                            project_id: pid.to_string(),
+                            project_root: root.to_path_buf(),
+                        })
+                    })
+            } else {
+                None
+            };
         let (injection, worker_skill_catalog, catalog_v2_ready, unavailable_reason) =
             tokio::task::spawn_blocking(move || {
                 let worker_skill_catalog = if allows_worker_skill_catalog {
-                    resolve_worker_product_skill_catalog(
+                    resolve_worker_product_skill_catalog_for_project(
                         &catalog_scope_key,
                         Some(official),
                         &turn_policy,
                         catalog_class_b_off,
+                        project_skill_context.as_ref(),
                     )
                 } else {
                     None
@@ -5697,11 +5725,22 @@ async fn prepare_session_turn_context_with_options(
     let resumed_instruction_prefix =
         (!resumed_instruction_prefix.is_empty()).then(|| resumed_instruction_prefix.join("\n\n"));
 
+    let project_catalog_active = match worker_skill_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.project_catalog.as_ref())
+        .map(|proj| proj.binding.project_id.clone())
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid))
+            .await
+            .is_ok_and(|proj| proj.archived_at.is_none()),
+        None => true,
+    };
     let project_path = project_meta.project_path;
     let Some(mut injection) = auto_injection else {
-        let (skill_mcp, worker_skill_catalog, skill_prefix) = if catalog_v2_ready
-            && let Some(catalog_for_mcp) = worker_skill_catalog.clone()
-        {
+        let (skill_mcp, worker_skill_catalog, skill_prefix) = if !project_catalog_active {
+            catalog_unavailable_reason = Some("project_unavailable");
+            (None, None, None)
+        } else if catalog_v2_ready && let Some(catalog_for_mcp) = worker_skill_catalog.clone() {
             let data_dir_for_mcp = data_dir.to_path_buf();
             let af_override = options.skill_mcp_af_bin_override.clone();
             let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
@@ -5787,7 +5826,10 @@ async fn prepare_session_turn_context_with_options(
     {
         let data_dir_for_mcp = data_dir.to_path_buf();
         let af_override = options.skill_mcp_af_bin_override.clone();
-        let catalog_for_mcp = catalog_v2_ready
+        if !project_catalog_active {
+            catalog_unavailable_reason = Some("project_unavailable");
+        }
+        let catalog_for_mcp = (catalog_v2_ready && project_catalog_active)
             .then(|| worker_skill_catalog.clone())
             .flatten();
         let mandatory_ids: Vec<String> = injection

@@ -12,9 +12,10 @@ use af_desk_db::settings::{
 };
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
-    MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill, SkillCandidate,
-    SkillCatalogEntry, detect_workspace_stacks, is_mandatory_skill_for_task,
-    registered_embedded_skill_catalog, resolve_auto_skills_from_candidates,
+    MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, RegisteredSkillCatalog,
+    ResolvedAutoSkill, SkillCandidate, SkillCatalogEntry, detect_workspace_stacks,
+    is_mandatory_skill_for_task, registered_embedded_skill_catalog,
+    resolve_auto_skills_from_candidates,
 };
 use af_skill_bundle::fs_no_follow::{
     append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
@@ -233,11 +234,19 @@ pub struct SkillPinDiagnostic {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSkillCatalogContext {
+    pub data_dir: PathBuf,
+    pub project_id: String,
+    pub project_root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerSkillCatalogSnapshot {
     pub scope_key: String,
     pub snapshot_sha256: String,
     pub total_count: usize,
     pub entries: Vec<SkillCatalogEntry>,
+    pub project_catalog: Option<project_skill_trust::ProjectSkillCatalogSnapshot>,
 }
 
 fn encode_catalog_scope_segment(raw: Option<&str>) -> String {
@@ -276,21 +285,88 @@ pub fn resolve_worker_product_skill_catalog(
     policy: &AutoSkillsPolicy,
     class_b_off: bool,
 ) -> Option<WorkerSkillCatalogSnapshot> {
+    resolve_worker_product_skill_catalog_for_project(scope_key, provider, policy, class_b_off, None)
+}
+
+pub fn resolve_worker_product_skill_catalog_for_project(
+    scope_key: &str,
+    provider: Option<SupportedProvider>,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+    project_context: Option<&ProjectSkillCatalogContext>,
+) -> Option<WorkerSkillCatalogSnapshot> {
     if class_b_off
         || !policy.enabled
         || provider.is_some_and(|p| p.skill_transport() == SkillTransport::Host)
     {
         return None;
     }
-    let page = registered_embedded_skill_catalog()
-        .ok()?
-        .list_all(scope_key)
-        .ok()?;
+    let embedded = registered_embedded_skill_catalog().ok()?;
+    let (catalog, project_catalog) = match project_context {
+        Some(ctx) => match project_skill_trust::allowed_catalog_snapshot(
+            &ctx.data_dir,
+            &ctx.project_id,
+            &ctx.project_root,
+        ) {
+            Ok(mut snapshot) => {
+                let embedded_ids: BTreeSet<String> = embedded
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.id.to_ascii_lowercase())
+                    .collect();
+                let mut project_entries = Vec::with_capacity(snapshot.pins.len());
+                let mut kept_pins = Vec::with_capacity(snapshot.pins.len());
+                let mut kept_approvals = Vec::with_capacity(snapshot.pins.len());
+                for pin in snapshot.pins {
+                    if embedded_ids.contains(&pin.approval.slug.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let Some(origin) =
+                        project_skill_trust::catalog_origin_for_source(&pin.approval.source)
+                    else {
+                        continue;
+                    };
+                    let entry = SkillCatalogEntry {
+                        source: project_skill_trust::PROJECT_APPROVED_CATALOG_SOURCE.to_string(),
+                        id: pin.approval.slug.clone(),
+                        version: pin.version.clone(),
+                        name: pin.name.clone(),
+                        description: pin.description.clone(),
+                        sha256: pin.tree_sha256.clone(),
+                        origin: Some(origin.to_string()),
+                        body_bytes: Some(pin.skill_md_bytes),
+                        reference_count: Some(pin.files.len()),
+                    };
+                    kept_approvals.push(pin.approval.clone());
+                    kept_pins.push(pin);
+                    project_entries.push(entry);
+                }
+                snapshot.pins = kept_pins;
+                snapshot.pinned_approvals = kept_approvals;
+                if project_entries.is_empty() {
+                    (embedded.clone(), Some(snapshot))
+                } else if let Ok(project_catalog) =
+                    RegisteredSkillCatalog::from_entries(project_entries)
+                    && let Ok(merged) = embedded.merge(&project_catalog)
+                {
+                    (merged, Some(snapshot))
+                } else {
+                    snapshot.pins.clear();
+                    snapshot.pinned_approvals.clear();
+                    (embedded.clone(), Some(snapshot))
+                }
+            }
+            Err(_) => (embedded.clone(), None),
+        },
+        None => (embedded.clone(), None),
+    };
+    let page = catalog.list_all(scope_key).ok()?;
     Some(WorkerSkillCatalogSnapshot {
         scope_key: page.scope_key,
         snapshot_sha256: page.snapshot_sha256,
         total_count: page.total_count,
         entries: page.entries,
+        project_catalog,
     })
 }
 

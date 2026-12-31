@@ -795,6 +795,7 @@ impl OptInSettingsPatchTouch {
 
 pub const PROJECT_APPROVED_SKILLS_KEY: &str = "approvedSkills";
 pub const PROJECT_APPROVED_SKILLS_VERSION_KEY: &str = "approvedSkillsVersion";
+pub const PROJECT_APPROVED_SKILLS_PINS_KEY: &str = "approvedSkillsPins";
 pub const PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE: &str =
     "project_skill_approval_version_conflict";
 
@@ -808,6 +809,7 @@ fn has_project_skill_approval_state(entry: &Value) -> bool {
     entry.as_object().is_some_and(|obj| {
         obj.contains_key(PROJECT_APPROVED_SKILLS_KEY)
             || obj.contains_key(PROJECT_APPROVED_SKILLS_VERSION_KEY)
+            || obj.contains_key(PROJECT_APPROVED_SKILLS_PINS_KEY)
     })
 }
 
@@ -834,6 +836,7 @@ pub fn touches_project_skill_approvals(patch: &Value) -> bool {
             map.values().any(|entry| {
                 entry.get(PROJECT_APPROVED_SKILLS_KEY).is_some()
                     || entry.get(PROJECT_APPROVED_SKILLS_VERSION_KEY).is_some()
+                    || entry.get(PROJECT_APPROVED_SKILLS_PINS_KEY).is_some()
             })
         })
 }
@@ -871,6 +874,11 @@ pub fn validate_project_skill_approval_entry_against_base(
     let Some(obj) = entry.as_object() else {
         return Ok(None);
     };
+    if obj.contains_key(PROJECT_APPROVED_SKILLS_PINS_KEY) {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_PINS_KEY} is managed by the server"
+        )));
+    }
     let list = obj.get(PROJECT_APPROVED_SKILLS_KEY);
     let version = obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY);
     if list.is_none() && version.is_none() {
@@ -947,6 +955,11 @@ fn validate_project_skill_approval_static_patch(patch: &Value) -> Result<(), DbE
         let Some(obj) = entry.as_object() else {
             continue;
         };
+        if obj.contains_key(PROJECT_APPROVED_SKILLS_PINS_KEY) {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{PROJECT_APPROVED_SKILLS_PINS_KEY} is managed by the server"
+            )));
+        }
         let list = obj.get(PROJECT_APPROVED_SKILLS_KEY);
         let version = obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY);
         if list.is_none() && version.is_some() {
@@ -1029,6 +1042,104 @@ pub fn apply_project_skill_approval_versions(settings: &mut Value, updates: &[(S
             *entry = json!({});
         }
         entry[PROJECT_APPROVED_SKILLS_VERSION_KEY] = json!(*next);
+    }
+}
+
+pub fn validate_project_skill_pin_update(
+    pid: &str,
+    expected_version: u64,
+    patch_list: &Value,
+    pin_value: &Value,
+) -> Result<(), DbError> {
+    let Some(expected_items) = patch_list.as_array() else {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_KEY} must be an array"
+        )));
+    };
+    let Some(pin_obj) = pin_value.as_object() else {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_PINS_KEY} must be an object"
+        )));
+    };
+    if pin_obj.get("approvalVersion").and_then(Value::as_u64) != Some(expected_version) {
+        return Err(DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            message: format!(
+                "Project skills approval for '{pid}' changed before saving metadata. Refresh and retry."
+            ),
+        });
+    }
+    let Some(pins) = pin_obj.get("pins").and_then(Value::as_array) else {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_PINS_KEY} is invalid"
+        )));
+    };
+    if pins.len() != expected_items.len() {
+        return Err(DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            message: format!(
+                "Project skills approval metadata for '{pid}' did not match the requested approvals."
+            ),
+        });
+    }
+    for (idx, item) in expected_items.iter().enumerate() {
+        if expected_items[..idx].iter().any(|prev| prev == item) {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{PROJECT_APPROVED_SKILLS_KEY} contains duplicate entries"
+            )));
+        }
+        if !pins.iter().any(|pin| pin.get("approval") == Some(item)) {
+            return Err(DbError::Conflict {
+                code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+                message: format!(
+                    "Project skills approval metadata for '{pid}' did not match the requested approvals."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_project_skill_approval_pins(
+    settings: &mut Value,
+    updates: &[(String, u64)],
+    pins_by_project: Option<&BTreeMap<String, Value>>,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    let Some(projects_map) = root.get_mut("projects").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (pid, _) in updates {
+        let Some(entry) = projects_map.get_mut(pid).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match pins_by_project.and_then(|map| map.get(pid)) {
+            Some(pin_value) if !pin_value.is_null() => {
+                entry.insert(
+                    PROJECT_APPROVED_SKILLS_PINS_KEY.to_string(),
+                    pin_value.clone(),
+                );
+            }
+            _ => {
+                entry.remove(PROJECT_APPROVED_SKILLS_PINS_KEY);
+            }
+        }
+    }
+}
+
+fn strip_private_project_skill_pins_in_place(settings: &mut Value) {
+    let Some(projects) = settings.get_mut("projects").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for entry in projects.values_mut() {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.remove(PROJECT_APPROVED_SKILLS_PINS_KEY);
+        }
     }
 }
 
@@ -2743,6 +2854,11 @@ fn validate_project_override_entry(
             )));
         }
     }
+    if is_patch && obj.contains_key(PROJECT_APPROVED_SKILLS_PINS_KEY) {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_PINS_KEY} is managed by the server"
+        )));
+    }
     if is_patch
         && obj
             .get(PROJECT_APPROVED_SKILLS_VERSION_KEY)
@@ -4165,6 +4281,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     normalize_af_attach_in_place(&mut view);
     normalize_account_failover_in_place(&mut view);
     normalize_projects_in_place(&mut view);
+    strip_private_project_skill_pins_in_place(&mut view);
     af_desk_db_core::normalize_idle_compaction_fields(&mut view);
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
