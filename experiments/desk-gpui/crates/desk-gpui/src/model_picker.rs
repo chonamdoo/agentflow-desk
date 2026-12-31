@@ -1029,14 +1029,16 @@ pub(crate) fn render_provider_mark_with_badge(
     is_unknown: bool,
     palette: &ThemePalette,
 ) -> AnyElement {
-    let base = crate::icons::provider_mark_with_ring(provider_id, size, palette);
     if badge.is_empty() {
-        return base;
+        return crate::icons::provider_mark_with_ring(provider_id, size, palette);
     }
+    let size = component_size::ICON_LG;
+    let base = crate::icons::provider_mark_with_ring(provider_id, size, palette);
     div()
         .relative()
         .flex_shrink_0()
         .size(px(size + space::S1U))
+        .mr(px(space::S1U))
         .flex()
         .items_center()
         .justify_center()
@@ -1044,9 +1046,10 @@ pub(crate) fn render_provider_mark_with_badge(
         .child(
             div()
                 .absolute()
-                .right(px(-space::S1U))
-                .bottom(px(-space::S0_5U))
+                .right(px(-space::S1_5U))
+                .bottom(px(-space::legacy::PX3))
                 .min_w(px(space::legacy::PX15))
+                .h(px(type_scale::legacy::LH_16 - space::S0_5U))
                 .px(px(space::legacy::PX3))
                 .rounded(px(radius::XS))
                 .bg(rgb(if is_unknown {
@@ -1057,7 +1060,8 @@ pub(crate) fn render_provider_mark_with_badge(
                 .border_1()
                 .border_color(rgb(palette.surface_card))
                 .text_size(px(type_scale::legacy::T9_5))
-                .line_height(px(type_scale::legacy::LH_16 - space::S0_5U))
+                .line_height(px(space::S3U))
+                .whitespace_nowrap()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(if is_unknown {
                     palette.amb
