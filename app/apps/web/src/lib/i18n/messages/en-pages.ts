@@ -160,6 +160,8 @@ export const enPages = {
   "turnRail.valueText": "{index} of {total} loaded turns",
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "Turns {start} to {end} of {total}",
+  "turnRail.filterBookmarked": "Bookmarked only",
+  "turnRail.filterEmpty": "No bookmarked turns yet.",
   "turnRail.speakers": "Speakers",
   "role.projectPmTitle": "{project} · Chat",
   "role.projectFallback": "Project",

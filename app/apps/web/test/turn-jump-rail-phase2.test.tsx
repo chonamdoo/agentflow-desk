@@ -664,9 +664,9 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
 
 describe("TurnJumpRail touch and narrow panes", () => {
   it("keeps the rail hidden on a touch screen", () => {
-    setViewportMode({ width: 390, coarse: true });
+    setViewportMode({ width: 1400, coarse: true });
     const items = makeRoomItems();
-    const box = makeMockBox(390, 844);
+    const box = makeMockBox(1400, 844);
     const onJump = vi.fn();
 
     render(

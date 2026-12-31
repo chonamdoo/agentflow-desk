@@ -158,6 +158,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "turnRail.valueText": "불러온 {total}턴 중 {index}번째",
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "불러온 {total}턴 중 {start}–{end}번째",
+  "turnRail.filterBookmarked": "책갈피만",
+  "turnRail.filterEmpty": "책갈피한 턴이 아직 없어요.",
   "turnRail.speakers": "응답 봇",
   "role.projectPmTitle": "{project} · 대화",
   "role.projectFallback": "프로젝트",
