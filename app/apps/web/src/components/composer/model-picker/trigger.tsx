@@ -13,6 +13,7 @@ import { ComposerEffortKeycap } from "@/components/ui/composer-inline-chip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
+  type AccountBadgeState,
   clampServiceTier,
   DEFAULT_MODEL_ID,
   localizeModelLabel,
@@ -22,12 +23,38 @@ import {
   triggerText,
 } from "./logic";
 
+export function AccountCornerBadge({
+  badge,
+  surface = "card",
+}: {
+  badge: AccountBadgeState;
+  surface?: "card" | "s1";
+}) {
+  return (
+    <span
+      data-account-corner-badge=""
+      data-badge-kind={badge.kind}
+      aria-hidden
+      className={cn(
+        "pointer-events-none absolute -right-1.5 -bottom-0.5 min-w-[15px] rounded-[var(--r-xs)] px-[var(--s1u)] text-center text-[length:var(--t-3xs)] leading-tight font-semibold tracking-normal",
+        surface === "s1" ? "shadow-[0_0_0_1.5px_var(--s1)]" : "shadow-[0_0_0_1.5px_var(--card)]",
+        badge.kind === "unknown"
+          ? "bg-[var(--ambs)] text-[var(--amb)]"
+          : "bg-[var(--s3)] text-[var(--fg)]",
+      )}
+    >
+      {badge.text}
+    </span>
+  );
+}
+
 export const TRIGGER_CLASS =
   "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
 
 export function PickerTrigger({
   providerId,
   accountLabel,
+  accountBadge,
   provider,
   resolved,
   modelId,
@@ -47,6 +74,7 @@ export function PickerTrigger({
   permission?: AutonomyLevel;
   providerId: string | null;
   accountLabel?: string | null;
+  accountBadge?: AccountBadgeState | null;
   provider: ProviderInfo | undefined;
   resolved: ResolvedModel;
   modelId: string | null;
@@ -100,6 +128,7 @@ export function PickerTrigger({
   return (
     <Button
       data-composer-picker="model"
+      data-has-account-badge={accountBadge ? accountBadge.kind : undefined}
       variant={triggerVariant}
       size={field ? "default" : "sm"}
       aria-label={t("composer.modelLabel", { name: title })}
@@ -109,12 +138,20 @@ export function PickerTrigger({
     >
       {!field && <SlidersHorizontal className="model-compact-icon" aria-hidden />}
       {providerId ? (
-        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
+        <span
+          data-model-meta={ready && !accountBadge ? "" : undefined}
+          data-account-badge-wrap={accountBadge ? "" : undefined}
+          className={cn("relative flex shrink-0", accountBadge && "mr-1")}
+        >
           <ProviderMark provider={providerId} className="size-4" />
+          {accountBadge && <AccountCornerBadge badge={accountBadge} />}
           {!ready && (
             <span
               aria-hidden
-              className="absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full bg-status-waiting ring-1 ring-background"
+              className={cn(
+                "absolute -right-0.5 size-1.5 rounded-full bg-status-waiting ring-1 ring-background",
+                accountBadge ? "-top-0.5" : "-bottom-0.5",
+              )}
             />
           )}
         </span>
@@ -128,9 +165,15 @@ export function PickerTrigger({
       {accountLabel && (
         <span
           data-model-meta=""
-          className="shrink-0 rounded bg-muted px-[var(--s1_5u)] py-[var(--box-stroke)] font-mono text-[length:var(--t-3xs)] text-muted-foreground"
+          data-account-trigger-label=""
+          className={cn(
+            accountBadge
+              ? "min-w-0 max-w-28 truncate text-[length:var(--t-ui)] text-[var(--fg3)]"
+              : "shrink-0 rounded bg-muted px-[var(--s1_5u)] py-[var(--box-stroke)] font-mono text-[length:var(--t-3xs)] text-muted-foreground",
+            accountBadge?.kind === "unknown" && "text-[var(--amb)]",
+          )}
         >
-          {accountLabel}
+          {accountBadge ? `· ${accountLabel}` : accountLabel}
         </span>
       )}
       {effort && effortName && (
