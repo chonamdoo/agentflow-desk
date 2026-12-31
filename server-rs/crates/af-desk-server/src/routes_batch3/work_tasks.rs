@@ -153,11 +153,15 @@ pub(crate) async fn handle_work_tasks(
             if let Some(refusal) = snapshot.provider_refusals.get(&task.slice.slice_id) {
                 return Some(ctx.err(StatusCode::CONFLICT, &refusal.code, &refusal.message));
             }
-            if snapshot.is_mcp_unsupported(task) {
+            if snapshot.is_mcp_unsupported(task)
+                || (task.failure_code.is_some()
+                    && !task.outbox.is_empty()
+                    && snapshot.lacks_session_mcp(task))
+            {
                 return Some(ctx.err(
                     StatusCode::CONFLICT,
-                    "provider_mcp_unsupported",
-                    "This task's provider does not support MCP tools to submit results",
+                    crate::orchestration::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                    crate::orchestration::pm_work::PROVIDER_MCP_UNSUPPORTED_MESSAGE,
                 ));
             }
             if snapshot.estop {
@@ -269,6 +273,7 @@ pub(crate) async fn change_pause(
             message: "The work task is already complete".to_string(),
         });
     }
+    let data_dir = ctx.data_dir.to_path_buf();
     let current = run_db(ctx.db, move |db| {
         let current = db
             .get_pm_work_task(&task_id)?
@@ -278,6 +283,19 @@ pub(crate) async fn change_pause(
             })?;
         if !pause {
             db.check_pm_work_task_resumable(&task_id)?;
+            let session_provider = if current.runs_in_session() && current.session_id.is_some() {
+                db.pm_work_session_provider(&task_id)?
+            } else {
+                None
+            };
+            let settings = af_desk_db::read_settings_json(&data_dir);
+            crate::orchestration::pm_work::check_task_provider(
+                &data_dir,
+                &current,
+                session_provider.as_deref(),
+                &settings,
+            )
+            .map_err(crate::orchestration::pm_work::TaskProviderError::into_conflict)?;
         } else if current.is_accepted() {
             return Err(DbError::Conflict {
                 code: "task_already_done",

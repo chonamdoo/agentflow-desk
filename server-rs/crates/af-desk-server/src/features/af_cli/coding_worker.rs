@@ -42,7 +42,7 @@ pub fn select_enabled_provider(
             provider: None,
             code: PROVIDER_NOT_SELECTED.to_string(),
             missing: None,
-            message: "코딩 작업자를 골라 주세요.".to_string(),
+            message: "작업자를 골라 주세요.".to_string(),
         });
     };
     let Ok(provider) = SupportedProvider::from_id(raw) else {

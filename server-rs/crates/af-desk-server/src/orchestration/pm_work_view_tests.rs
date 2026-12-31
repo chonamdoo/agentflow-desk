@@ -95,6 +95,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         notes: HashMap::new(),
         session_providers: HashMap::new(),
         provider_refusals: HashMap::new(),
+        read_only_blocked_providers: HashSet::new(),
         runs: HashMap::new(),
         answers: PmAnswerSummary::default(),
         estop: false,

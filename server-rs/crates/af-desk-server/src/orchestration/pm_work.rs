@@ -32,8 +32,82 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const SETTLE_DELAY: Duration = Duration::from_millis(150);
 const BOARD_MAX_AGE: Duration = Duration::from_secs(3);
 pub const READ_BOARD_MAX_AGE: Duration = Duration::from_secs(20);
+pub const PROVIDER_MCP_UNSUPPORTED_MESSAGE: &str =
+    "This task's provider does not support MCP tools to submit results";
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 const MAX_EARLIER_RESULT_CHARS: usize = 20_000;
+
+pub enum TaskProviderError {
+    Refused(af_protocol::FactoryWorkerRefusal),
+    McpUnsupported,
+}
+
+fn refusal_conflict_code(code: &str) -> &'static str {
+    match code {
+        "provider_not_selected" => "provider_not_selected",
+        "unknown_provider" => "unknown_provider",
+        "provider_disabled" => "provider_disabled",
+        "unsupported_af_coding_provider" => "unsupported_af_coding_provider",
+        _ => "work_task_not_resumable",
+    }
+}
+
+impl TaskProviderError {
+    pub fn into_conflict(self) -> DbError {
+        match self {
+            Self::Refused(refusal) => DbError::Conflict {
+                code: refusal_conflict_code(&refusal.code),
+                message: refusal.message,
+            },
+            Self::McpUnsupported => DbError::Conflict {
+                code: super::pm_work_view::PROVIDER_MCP_UNSUPPORTED,
+                message: PROVIDER_MCP_UNSUPPORTED_MESSAGE.to_string(),
+            },
+        }
+    }
+}
+
+pub fn check_task_provider(
+    data_dir: &Path,
+    task: &PmWorkTask,
+    session_provider: Option<&str>,
+    settings: &Value,
+) -> Result<crate::providers::SupportedProvider, TaskProviderError> {
+    let uses_checks = !task.runs_in_session();
+    let effective_provider = if uses_checks {
+        task.slice.pinned_provider.as_str()
+    } else {
+        session_provider.unwrap_or(task.slice.pinned_provider.as_str())
+    };
+    let resolved_id =
+        super::pm_mcp::require_provider_for_slice(effective_provider, uses_checks, settings)
+            .map_err(|err| {
+                TaskProviderError::Refused(af_protocol::FactoryWorkerRefusal {
+                    provider: (err.code != "provider_not_selected")
+                        .then(|| effective_provider.to_string()),
+                    code: err.code,
+                    missing: err.missing,
+                    message: err.message,
+                })
+            })?;
+    let provider = crate::providers::SupportedProvider::from_id(&resolved_id).map_err(|_| {
+        TaskProviderError::Refused(af_protocol::FactoryWorkerRefusal {
+            provider: Some(resolved_id.clone()),
+            code: "unknown_provider".to_string(),
+            missing: None,
+            message: format!(
+                "등록되지 않은 프로바이더예요: {resolved_id}. 다른 프로바이더를 골라 주세요."
+            ),
+        })
+    })?;
+    if !uses_checks
+        && (!provider.supports_session_work_tools_mcp()
+            || !crate::providers::read_only_supported(Some(data_dir), provider))
+    {
+        return Err(TaskProviderError::McpUnsupported);
+    }
+    Ok(provider)
+}
 
 pub type WorkSendFuture<'a> = Pin<Box<dyn Future<Output = WorkSendOutcome> + Send + 'a>>;
 
@@ -249,6 +323,7 @@ impl WorkTasks {
                 notes,
                 session_providers,
                 provider_refusals: HashMap::new(),
+                read_only_blocked_providers: HashSet::new(),
                 runs: HashMap::new(),
                 answers: db.pm_answer_summary(&parent)?,
                 estop,
@@ -261,23 +336,42 @@ impl WorkTasks {
             return Ok(None);
         };
         let settings = af_desk_db::read_settings_json(data_dir);
+        if !snapshot.tasks.is_empty() {
+            for provider in crate::providers::SupportedProvider::ALL {
+                if provider.supports_session_work_tools_mcp()
+                    && !crate::providers::read_only_supported(Some(data_dir), provider)
+                {
+                    snapshot
+                        .read_only_blocked_providers
+                        .insert(provider.id().to_string());
+                }
+            }
+        }
         for task in &snapshot.tasks {
-            if task.slice.state == SliceState::Approved
-                && let Err(err) = super::pm_mcp::require_provider_for_slice(
-                    &task.slice.pinned_provider,
-                    !task.runs_in_session(),
-                    &settings,
-                )
+            let needs_check = task.plan_approved
+                && !task.is_accepted()
+                && task.slice.state != SliceState::Withdrawn
+                && !task.has_active_turn()
+                && !task
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.phase != WorkRequestPhase::Open)
+                && task.open_request().is_none()
+                && (task.slice.state == SliceState::Approved
+                    || (task.runs_in_session() && task.session_id.is_some()));
+            if !needs_check {
+                continue;
+            }
+            let session_provider = snapshot
+                .session_providers
+                .get(&task.slice.slice_id)
+                .map(String::as_str);
+            if let Err(TaskProviderError::Refused(refusal)) =
+                check_task_provider(data_dir, task, session_provider, &settings)
             {
-                snapshot.provider_refusals.insert(
-                    task.slice.slice_id.clone(),
-                    af_protocol::FactoryWorkerRefusal {
-                        provider: Some(task.slice.pinned_provider.clone()),
-                        code: err.code,
-                        missing: err.missing,
-                        message: err.message,
-                    },
-                );
+                snapshot
+                    .provider_refusals
+                    .insert(task.slice.slice_id.clone(), refusal);
             }
         }
         snapshot.runs = self.runs(db, data_dir, &snapshot.tasks, max_age).await;
@@ -594,27 +688,21 @@ impl WorkSupervisor {
             return false;
         };
         let settings = af_desk_db::read_settings_json(&self.data_dir);
-        let Ok(resolved_provider) = super::pm_mcp::require_provider_for_slice(
-            &task.slice.pinned_provider,
-            false,
-            &settings,
-        ) else {
-            slot.release().await;
-            return false;
-        };
-        let effective_id = match snapshot.session_providers.get(&task.slice.slice_id) {
-            Some(provider) if provider != &resolved_provider => {
-                let Ok(id) = super::pm_mcp::require_provider_for_slice(provider, false, &settings)
-                else {
-                    slot.release().await;
-                    return false;
-                };
-                id
-            }
-            _ => resolved_provider,
-        };
-        if !crate::providers::SupportedProvider::from_id(&effective_id)
-            .is_ok_and(crate::providers::SupportedProvider::supports_session_work_tools_mcp)
+        let task_id_check = task.slice.slice_id.clone();
+        let session_provider = run_db(&self.db, move |db| {
+            db.pm_work_session_provider(&task_id_check)
+        })
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| {
+            snapshot
+                .session_providers
+                .get(&task.slice.slice_id)
+                .cloned()
+        });
+        if check_task_provider(&self.data_dir, task, session_provider.as_deref(), &settings)
+            .is_err()
         {
             slot.release().await;
             return false;
@@ -654,17 +742,48 @@ impl WorkSupervisor {
             return false;
         };
         let task_id = task.slice.slice_id.clone();
-        let resumable = run_db(&self.db, move |db| {
-            db.check_pm_work_task_resumable(&task_id)
+        let checked = run_db(&self.db, move |db| {
+            db.check_pm_work_task_resumable(&task_id)?;
+            let current = db.get_pm_work_task(&task_id)?;
+            let session_provider = db.pm_work_session_provider(&task_id)?;
+            Ok((current, session_provider))
         })
         .await;
-        if resumable.is_err() {
-            return false;
-        }
-        let backend = self.backend(&task.slice.project_id);
-        let Some(slot) = backend.admit_work_session(&task.slice).await else {
+        let Ok((Some(current), session_provider)) = checked else {
             return false;
         };
+        let settings = af_desk_db::read_settings_json(&self.data_dir);
+        if check_task_provider(
+            &self.data_dir,
+            &current,
+            session_provider.as_deref(),
+            &settings,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let backend = self.backend(&current.slice.project_id);
+        let Some(slot) = backend.admit_work_session(&current.slice).await else {
+            return false;
+        };
+        let task_id_recheck = current.slice.slice_id.clone();
+        let rechecked = run_db(&self.db, move |db| {
+            let latest = db.get_pm_work_task(&task_id_recheck)?;
+            let provider = db.pm_work_session_provider(&task_id_recheck)?;
+            Ok((latest, provider))
+        })
+        .await;
+        let settings = af_desk_db::read_settings_json(&self.data_dir);
+        match rechecked {
+            Ok((Some(latest), provider))
+                if check_task_provider(&self.data_dir, &latest, provider.as_deref(), &settings)
+                    .is_ok() => {}
+            _ => {
+                slot.release().await;
+                return false;
+            }
+        }
         let delivered = self
             .actions
             .deliver_work_message(
