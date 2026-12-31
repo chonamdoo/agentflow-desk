@@ -18,6 +18,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -248,7 +250,12 @@ fun SessionToolApprovalsSection(
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         NaraAlert(
             onDismissRequest = { pendingDecision = null },
-            title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
+            title = {
+                Text(
+                    if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
             text = {
                 Column(
                     modifier = Modifier
@@ -381,7 +388,12 @@ fun GlobalToolApprovalsSection(
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         NaraAlert(
             onDismissRequest = { pendingDecision = null },
-            title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },
+            title = {
+                Text(
+                    if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?",
+                    modifier = Modifier.semantics { heading() },
+                )
+            },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),

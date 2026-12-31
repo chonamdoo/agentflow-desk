@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -413,11 +414,13 @@ internal fun NextSessionApprovedMemoriesCard(
         NaraAlert(
             onDismissRequest = { if (!isRevoking) actions.onDismissRevokeMemoryDialog() },
             modifier = Modifier.testTag("recall-session-revoke-dialog"),
-            title = { Text("승인한 기억 철회") },
+            title = { Text("승인한 기억 철회", modifier = Modifier.semantics { heading() }) },
             text = {
-                Text(
-                    "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -881,7 +884,7 @@ private fun ApprovePersistentMemoryDialog(
     NaraAlert(
         onDismissRequest = { if (!isApproving) onDismiss() },
         modifier = Modifier.testTag("recall-approve-dialog"),
-        title = { Text("다음 대화에서도 사용 승인") },
+        title = { Text("다음 대화에서도 사용 승인", modifier = Modifier.semantics { heading() }) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1228,11 +1231,13 @@ internal fun ApprovedMemoriesScreen(
         NaraAlert(
             onDismissRequest = actions.onDismissRevokeDialog,
             modifier = Modifier.testTag("approved-memories-revoke-dialog"),
-            title = { Text("승인한 기억 철회") },
+            title = { Text("승인한 기억 철회", modifier = Modifier.semantics { heading() }) },
             text = {
-                Text(
-                    "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
+                    )
+                }
             },
             confirmButton = {
                 TextButton(

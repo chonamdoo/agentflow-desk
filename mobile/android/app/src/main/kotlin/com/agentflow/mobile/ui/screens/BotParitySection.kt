@@ -41,6 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -170,7 +172,12 @@ fun BotParitySection(
             OpenBotPageGuard(bundle.page, onPageExpired, onRecheckPage, bundle.deadline)
             NaraAlert(
                 onDismissRequest = onClosePage,
-                title = { Text(bundle.page.title.ifBlank { bundle.page.pageId }) },
+                title = {
+                    Text(
+                        bundle.page.title.ifBlank { bundle.page.pageId },
+                        modifier = Modifier.semantics { heading() },
+                    )
+                },
                 text = {
                     Column(
                         modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1111,7 +1118,12 @@ private fun BotMemoryEditorDialog(
     val tokens = AgentFlowTokens.colors
     NaraAlert(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(if (draft.noteId == null) "기억 추가" else "기억 수정") },
+        title = {
+            Text(
+                if (draft.noteId == null) "기억 추가" else "기억 수정",
+                modifier = Modifier.semantics { heading() },
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),

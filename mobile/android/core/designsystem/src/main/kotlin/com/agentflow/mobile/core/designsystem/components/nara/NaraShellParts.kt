@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -458,10 +460,16 @@ fun NaraAlert(
         onDismissRequest = onDismiss,
         modifier = modifier.testTag("nara-part-alert"),
         title = {
-            Text(spec.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+            Text(
+                spec.title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.semantics { heading() },
+            )
         },
         text = {
-            Text(spec.body, style = MaterialTheme.typography.bodyMedium)
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(spec.body, style = MaterialTheme.typography.bodyMedium)
+            }
         },
         confirmButton = {
             PrimaryActionButton(label = spec.confirmLabel, onClick = onConfirm)
