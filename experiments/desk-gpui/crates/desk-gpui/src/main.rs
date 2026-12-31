@@ -3455,6 +3455,7 @@ pub struct DeskApp {
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
     saved_fold_overview_override: Option<(CenterMode, bool)>,
+    overview_side_after_mirror_close: bool,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -7434,6 +7435,7 @@ impl DeskApp {
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
             saved_fold_overview_override: None,
+            overview_side_after_mirror_close: false,
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -18446,17 +18448,28 @@ impl DeskApp {
                         self.last_viewport_width,
                         self.last_viewport_height,
                     );
+                let has_matching_override = matches!(
+                    self.overview_override,
+                    Some((mode, _))
+                        if overview_rail::overview_override_matches_mode(mode, self.center_mode)
+                );
+                let overview_was_open =
+                    self.overview_open(self.last_viewport_width, self.last_viewport_height);
                 let keep_default_open = in_medium_side
-                    && self.overview_override.is_none()
+                    && !has_matching_override
                     && self.active_right_panel() == ActiveRightPanel::LiveSurface
-                    && self.overview_open(self.last_viewport_width, self.last_viewport_height);
+                    && overview_was_open;
+                let keep_side_after_close = in_medium_side
+                    && self.active_right_panel() == ActiveRightPanel::LiveSurface
+                    && overview_was_open;
                 if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
                     self.restore_saved_fold_overview_override();
                 }
                 self.right_panel.close_live_surface();
-                if keep_default_open && self.overview_override.is_none() {
+                if keep_default_open {
                     self.overview_override = Some((self.center_mode, true));
                 }
+                self.overview_side_after_mirror_close = keep_side_after_close;
                 self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
             }
@@ -26846,6 +26859,7 @@ impl DeskApp {
         self.saved_fold_image_preview = None;
         self.saved_fold_workflow_drawer = None;
         self.saved_fold_overview_override = None;
+        self.overview_side_after_mirror_close = false;
     }
 
     fn current_foldable_right_panel(
@@ -27034,6 +27048,11 @@ impl DeskApp {
                 .observe_viewport(viewport_width, viewport_height, active_panel);
         self.last_viewport_width = viewport_width;
         self.last_viewport_height = viewport_height;
+        if self.nara_fold.tier() != ui_components::nara::NaraDesktopTier::Medium
+            || !next_live_surface_side
+        {
+            self.overview_side_after_mirror_close = false;
+        }
         if active_panel == Some(FoldableRightPanel::LiveSurface) {
             if prev_live_surface_side && next_live_surface_side {
                 self.narrow_start_rail_expanded = false;
@@ -27219,6 +27238,8 @@ impl DeskApp {
             && self.live_surface_uses_side_layout(viewport_width, viewport_height);
         let side_for_explicit_thread = self.active_right_panel() == ActiveRightPanel::None
             && !self.is_workflow_drawer_visible()
+            && self.overview_side_after_mirror_close
+            && overview_rail::holds_conversation(self.center_mode)
             && matches!(
                 self.overview_override,
                 Some((mode, true))
