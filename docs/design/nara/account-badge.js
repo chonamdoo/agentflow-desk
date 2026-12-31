@@ -149,7 +149,8 @@
     }
     const pick = byId("pick");
     pick.hidden = !single || !handheld;
-    pick.setAttribute("aria-label", "모델 선택 · " + summary(active));
+    pick.title = "모델 선택 · " + summary(active);
+    pick.setAttribute("aria-label", pick.title);
     pick.setAttribute("aria-haspopup","dialog");
     pick.setAttribute("aria-expanded",String(!!root && !newAccount));
     controls.querySelector("select").value = scenario;
