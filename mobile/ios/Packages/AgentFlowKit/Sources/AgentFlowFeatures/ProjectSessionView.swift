@@ -290,10 +290,26 @@ public struct ProjectSessionView: View {
         return view
     }
 
+    private struct A2UiChoiceOutcome: Equatable {
+        let messageId: String
+        let submittedText: String
+        let clientMessageId: String?
+        let isUncertain: Bool
+        let checkState: SessionQuestionCheckState
+        let message: String
+        let isFailure: Bool
+    }
+
     var openMovedSession: ((String) -> Void)?
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var pendingChoiceDockKey: NaraQuestionDockKey?
+    @State private var pendingChoiceSendToken: Int?
+    @State private var pendingChoiceText: String?
+    @State private var pendingChoiceClientMessageId: String?
+    @State private var choiceOutcomesByDockKey: [NaraQuestionDockKey: A2UiChoiceOutcome] = [:]
+    @State private var choiceCheckGeneration: UInt64 = 0
+    @State private var respondCheckGeneration: UInt64 = 0
     @State private var questionDockStates: [NaraQuestionDockKey: NaraQuestionDockState] = [:]
     @State private var lastActiveDockKey: NaraQuestionDockKey?
     @State private var sessionViewportHeight: CGFloat = 0
@@ -1446,6 +1462,7 @@ public struct ProjectSessionView: View {
                         viewportHeight: dockViewportHeight,
                         isStopping: state.isInterrupting,
                         onStop: dockStopAction,
+                        onCheckOutcome: { checkRespondQuestionOutcome(item: dockedRespond) },
                         send: { store.send($0) }
                     )
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
@@ -1468,6 +1485,10 @@ public struct ProjectSessionView: View {
                         || isTurnInFlight
                         || state.isDeleted
                         || state.isSendBusy
+                    let a2uiOutcome = choiceOutcomesByDockKey[a2uiKey]
+                    let isChoiceUncertain = a2uiOutcome?.isUncertain == true
+                    let isChoiceChecking = a2uiOutcome?.checkState == .checking
+                    let isChoicePendingHere = state.isSending && pendingChoiceDockKey == a2uiKey
                     let a2uiBlockedReason = SessionQuestionCard.blockedReason(
                         sessionScope: a2uiScope,
                         isConnected: !disconnected,
@@ -1478,18 +1499,31 @@ public struct ProjectSessionView: View {
                     NaraQuestionDock(
                         payload: dockedA2Ui.payload,
                         state: questionDockBinding(for: a2uiKey),
-                        isLocked: a2uiEditLocked,
-                        isSendLocked: a2uiSendLocked,
-                        isSending: state.isSendBusy,
+                        isLocked: a2uiEditLocked || isChoiceUncertain,
+                        isSendLocked: a2uiSendLocked || isChoiceUncertain,
+                        isSending: isChoicePendingHere,
                         isStopping: state.isInterrupting,
+                        isFailed: a2uiOutcome.map { !$0.isUncertain && $0.isFailure } ?? false,
+                        phaseNotice: a2uiOutcome?.message,
+                        phaseIsFailure: a2uiOutcome?.isFailure ?? false,
                         blockedReason: a2uiBlockedReason,
+                        isOutcomeUncertain: isChoiceUncertain,
+                        isCheckingOutcome: isChoiceChecking,
                         isCompactLandscape: isCompactLandscape,
                         viewportHeight: dockViewportHeight,
                         onSubmit: { result in
-                            guard case .submitMessages(let text) = result, !a2uiSendLocked, !a2uiEditLocked else { return }
-                            pendingChoiceDockKey = a2uiKey
-                            pendingChoiceBlockId = dockedA2Ui.messageId
-                            store.send(.submitChoice(text))
+                            guard case .submitMessages(let text) = result,
+                                  !a2uiSendLocked,
+                                  !a2uiEditLocked,
+                                  !isChoiceUncertain else { return }
+                            submitA2UiChoice(text: text, messageId: dockedA2Ui.messageId, dockKey: a2uiKey)
+                        },
+                        onCheckOutcome: {
+                            checkA2UiChoiceOutcome(
+                                dockKey: a2uiKey,
+                                messageId: dockedA2Ui.messageId,
+                                payload: dockedA2Ui.payload
+                            )
                         },
                         onStop: dockStopAction
                     )
@@ -1652,17 +1686,39 @@ public struct ProjectSessionView: View {
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
             if let pendingKey = pendingChoiceDockKey {
+                choiceOutcomesByDockKey.removeValue(forKey: pendingKey)
                 restoreComposerDraft(for: pendingKey)
-                pendingChoiceDockKey = nil
             }
-            pendingChoiceBlockId = nil
+            clearPendingChoiceTracking()
+        }
+        .onChange(of: state.lastChoiceSendFailure) { _, failure in
+            guard let failure, failure.sendToken == pendingChoiceSendToken else { return }
+            let resolvedKey = pendingChoiceDockKey
+                ?? pendingChoiceBlockId.map { NaraQuestionDockKey.a2ui(messageId: $0, blockId: $0) }
+            let resolvedMessageId = pendingChoiceBlockId ?? ""
+            let resolvedText = pendingChoiceText ?? ""
+            let resolvedClientId = pendingChoiceClientMessageId
+            clearPendingChoiceTracking()
+            if let resolvedKey {
+                choiceOutcomesByDockKey[resolvedKey] = A2UiChoiceOutcome(
+                    messageId: resolvedMessageId,
+                    submittedText: resolvedText,
+                    clientMessageId: resolvedClientId,
+                    isUncertain: failure.isUncertainOutcome,
+                    checkState: .idle,
+                    message: failure.isUncertainOutcome
+                        ? SessionQuestionOutcomeCopy.uncertainNotice
+                        : failure.message,
+                    isFailure: true
+                )
+            }
         }
         .onChange(of: state.questionPhases) { _, phases in
             for (requestId, phase) in phases {
                 switch phase {
                 case .sent, .closed:
                     restoreComposerDraft(for: .respond(requestId: requestId))
-                case .sending, .failed:
+                case .sending, .failed, .uncertain:
                     break
                 }
             }
@@ -1687,6 +1743,7 @@ public struct ProjectSessionView: View {
             pmWorkTasksModel.resetContext()
             dismissStopConfirmation()
             invalidateAnswerSideActions()
+            resetQuestionOutcomeState()
             isVerifyingQuotes = false
             loadedFollowupsSettings = nil
             store.send(.clearSubagentControls)
@@ -1708,6 +1765,7 @@ public struct ProjectSessionView: View {
                     PmWorkTasksAnswerSeenStore.shared.reset()
                 }
                 invalidateAnswerSideActions()
+                resetQuestionOutcomeState()
             }
         }
         .onChange(of: choosingMaterial) { _, presented in
@@ -1781,7 +1839,7 @@ public struct ProjectSessionView: View {
             workItemsViewModel.clearDrafts()
             questionDockStates.removeAll()
             lastActiveDockKey = nil
-            pendingChoiceDockKey = nil
+            resetQuestionOutcomeState()
             activeSelectionByMessageId.removeAll()
             keyboardAnswerMenuMessageId = nil
             closeSideChatSheet(force: true)
@@ -1803,7 +1861,12 @@ public struct ProjectSessionView: View {
             pendingSentQuotesBySessionId.removeAll()
             activeSelectionByMessageId.removeAll()
             keyboardAnswerMenuMessageId = nil
+            resetQuestionOutcomeState()
             closeSideChatSheet(force: true)
+        }
+        .onChange(of: disconnected) { _, nowDisconnected in
+            guard nowDisconnected else { return }
+            recoverCheckingQuestionOutcomesOnDisconnect()
         }
         .onChange(of: store.state.activeSendToken) { _, _ in
             resolvePendingSentQuotes(state: store.state)
@@ -2341,6 +2404,309 @@ public struct ProjectSessionView: View {
         }
     }
 
+    private func clearPendingChoiceTracking() {
+        pendingChoiceDockKey = nil
+        pendingChoiceBlockId = nil
+        pendingChoiceSendToken = nil
+        pendingChoiceText = nil
+        pendingChoiceClientMessageId = nil
+    }
+
+    private func resetQuestionOutcomeState() {
+        clearPendingChoiceTracking()
+        choiceOutcomesByDockKey.removeAll()
+        choiceCheckGeneration &+= 1
+        respondCheckGeneration &+= 1
+    }
+
+    private func recoverCheckingQuestionOutcomesOnDisconnect() {
+        let checkingRequestIds = store.state.questionPhases.compactMap { requestId, phase in
+            phase.isCheckingOutcome ? requestId : nil
+        }
+        if !checkingRequestIds.isEmpty {
+            respondCheckGeneration &+= 1
+            for requestId in checkingRequestIds {
+                store.send(.questionOutcomeChecked(
+                    sessionId: currentEffectiveSessionId,
+                    requestId: requestId,
+                    result: .error(SessionQuestionOutcomeCopy.checkFailedNotice)
+                ))
+            }
+        }
+        let checkingDockKeys = choiceOutcomesByDockKey.compactMap { key, outcome in
+            outcome.isUncertain && outcome.checkState == .checking ? key : nil
+        }
+        if !checkingDockKeys.isEmpty {
+            choiceCheckGeneration &+= 1
+            for dockKey in checkingDockKeys {
+                guard let existing = choiceOutcomesByDockKey[dockKey] else { continue }
+                choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                    messageId: existing.messageId,
+                    submittedText: existing.submittedText,
+                    clientMessageId: existing.clientMessageId,
+                    isUncertain: true,
+                    checkState: .error,
+                    message: SessionQuestionOutcomeCopy.checkFailedNotice,
+                    isFailure: true
+                )
+            }
+        }
+    }
+
+    private func submitA2UiChoice(text: String, messageId: String, dockKey: NaraQuestionDockKey) {
+        let previousDockKey = pendingChoiceDockKey
+        let previousBlockId = pendingChoiceBlockId
+        let previousToken = pendingChoiceSendToken
+        let previousText = pendingChoiceText
+        let previousClientId = pendingChoiceClientMessageId
+        let expectedToken = store.state.nextSendToken + 1
+        pendingChoiceDockKey = dockKey
+        pendingChoiceBlockId = messageId
+        pendingChoiceSendToken = expectedToken
+        pendingChoiceText = text
+        pendingChoiceClientMessageId = nil
+        choiceOutcomesByDockKey.removeValue(forKey: dockKey)
+        store.send(.submitChoice(text))
+        if store.state.nextSendToken == expectedToken {
+            if let issuedId = store.state.clientMessageIdsBySendToken[expectedToken] {
+                pendingChoiceClientMessageId = issuedId
+            }
+        } else {
+            pendingChoiceDockKey = previousDockKey
+            pendingChoiceBlockId = previousBlockId
+            pendingChoiceSendToken = previousToken
+            pendingChoiceText = previousText
+            pendingChoiceClientMessageId = previousClientId
+        }
+    }
+
+    private func checkRespondQuestionOutcome(item: SessionUserQuestion) {
+        guard case .uncertain(let checkState, _)? = store.state.questionPhases[item.requestId],
+              checkState != .checking else {
+            return
+        }
+        guard !isDisconnected(state: store.state), connectionStore?.state.requiresRepair != true else {
+            store.send(.questionOutcomeChecked(
+                sessionId: currentEffectiveSessionId,
+                requestId: item.requestId,
+                result: .error(SessionQuestionOutcomeCopy.checkFailedNotice)
+            ))
+            return
+        }
+        guard let projectRepository else {
+            store.send(.questionOutcomeChecked(
+                sessionId: currentEffectiveSessionId,
+                requestId: item.requestId,
+                result: .error(SessionQuestionOutcomeCopy.checkFailedNotice)
+            ))
+            return
+        }
+        store.send(.beginQuestionOutcomeCheck(requestId: item.requestId))
+        respondCheckGeneration &+= 1
+        let requestContext = SideActionRequestContext(
+            generation: respondCheckGeneration,
+            sessionId: currentEffectiveSessionId,
+            hostId: currentEffectiveHostId,
+            authContextKey: currentEffectiveAuthContextKey,
+            targetId: nil
+        )
+        Task {
+            do {
+                let detail = try await projectRepository.fetchSessionDetail(sessionId: requestContext.sessionId)
+                guard requestContext.matches(
+                    currentGeneration: respondCheckGeneration,
+                    currentSessionId: currentEffectiveSessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                    currentTargetId: nil,
+                    isDisconnected: false,
+                    requiresRepair: connectionStore?.state.requiresRepair == true
+                ) else { return }
+                if isDisconnected(state: store.state) {
+                    store.send(.questionOutcomeChecked(
+                        sessionId: requestContext.sessionId,
+                        requestId: item.requestId,
+                        result: .error(SessionQuestionOutcomeCopy.checkFailedNotice)
+                    ))
+                    return
+                }
+                let outcome = SessionQuestionPhase.evaluateRespondOutcome(
+                    in: detail.userQuestions,
+                    requestId: item.requestId,
+                    itemId: item.id
+                )
+                store.send(.questionOutcomeChecked(
+                    sessionId: requestContext.sessionId,
+                    requestId: item.requestId,
+                    result: outcome
+                ))
+            } catch {
+                guard requestContext.matches(
+                    currentGeneration: respondCheckGeneration,
+                    currentSessionId: currentEffectiveSessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                    currentTargetId: nil,
+                    isDisconnected: false,
+                    requiresRepair: connectionStore?.state.requiresRepair == true
+                ) else { return }
+                store.send(.questionOutcomeChecked(
+                    sessionId: requestContext.sessionId,
+                    requestId: item.requestId,
+                    result: .error(SessionQuestionOutcomeCopy.checkFailedNotice)
+                ))
+            }
+        }
+    }
+
+    private func checkA2UiChoiceOutcome(
+        dockKey: NaraQuestionDockKey,
+        messageId: String,
+        payload: NaraQuestionDockPayload?
+    ) {
+        guard let existing = choiceOutcomesByDockKey[dockKey],
+              existing.isUncertain,
+              existing.checkState != .checking else {
+            return
+        }
+        guard !isDisconnected(state: store.state),
+              connectionStore?.state.requiresRepair != true,
+              let projectRepository else {
+            choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                messageId: existing.messageId,
+                submittedText: existing.submittedText,
+                clientMessageId: existing.clientMessageId,
+                isUncertain: true,
+                checkState: .error,
+                message: SessionQuestionOutcomeCopy.checkFailedNotice,
+                isFailure: true
+            )
+            return
+        }
+        choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+            messageId: existing.messageId,
+            submittedText: existing.submittedText,
+            clientMessageId: existing.clientMessageId,
+            isUncertain: true,
+            checkState: .checking,
+            message: SessionQuestionOutcomeCopy.checkingNotice,
+            isFailure: false
+        )
+        choiceCheckGeneration &+= 1
+        let requestContext = SideActionRequestContext(
+            generation: choiceCheckGeneration,
+            sessionId: currentEffectiveSessionId,
+            hostId: currentEffectiveHostId,
+            authContextKey: currentEffectiveAuthContextKey,
+            targetId: nil
+        )
+        Task {
+            do {
+                let detail = try await projectRepository.fetchSessionDetail(sessionId: requestContext.sessionId)
+                guard requestContext.matches(
+                    currentGeneration: choiceCheckGeneration,
+                    currentSessionId: currentEffectiveSessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                    currentTargetId: nil,
+                    isDisconnected: false,
+                    requiresRepair: connectionStore?.state.requiresRepair == true
+                ) else { return }
+                if isDisconnected(state: store.state) {
+                    choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                        messageId: existing.messageId,
+                        submittedText: existing.submittedText,
+                        clientMessageId: existing.clientMessageId,
+                        isUncertain: true,
+                        checkState: .error,
+                        message: SessionQuestionOutcomeCopy.checkFailedNotice,
+                        isFailure: true
+                    )
+                    return
+                }
+                let verdict: NaraExpressReplyCheckResult = {
+                    if let payload {
+                        return payload.evaluateExpressReply(
+                            in: detail.messages,
+                            messageId: messageId,
+                            submittedText: existing.submittedText,
+                            clientMessageId: existing.clientMessageId
+                        )
+                    }
+                    if let cleanClientId = existing.clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !cleanClientId.isEmpty,
+                       detail.messages.contains(where: { $0.role == .user && $0.clientMessageId == cleanClientId }) {
+                        return .settled
+                    }
+                    guard let cardIndex = detail.messages.firstIndex(where: { $0.id == messageId }) else {
+                        return .missing
+                    }
+                    let normalizedSubmitted = existing.submittedText
+                        .replacingOccurrences(of: "\r\n", with: "\n")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    for message in detail.messages.dropFirst(cardIndex + 1) where message.role == .user {
+                        let raw = message.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? message.content
+                            : message.rawText
+                        let candidate = raw
+                            .replacingOccurrences(of: "\r\n", with: "\n")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !normalizedSubmitted.isEmpty && candidate == normalizedSubmitted {
+                            return .settled
+                        }
+                    }
+                    return .open
+                }()
+                switch verdict {
+                case .settled:
+                    submittedChoiceBlockIds.insert(messageId)
+                    choiceOutcomesByDockKey.removeValue(forKey: dockKey)
+                    restoreComposerDraft(for: dockKey)
+                    store.send(.forceRefresh)
+                case .open:
+                    choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                        messageId: existing.messageId,
+                        submittedText: existing.submittedText,
+                        clientMessageId: existing.clientMessageId,
+                        isUncertain: false,
+                        checkState: .idle,
+                        message: SessionQuestionOutcomeCopy.stillOpenNotice,
+                        isFailure: false
+                    )
+                case .missing:
+                    choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                        messageId: existing.messageId,
+                        submittedText: existing.submittedText,
+                        clientMessageId: existing.clientMessageId,
+                        isUncertain: true,
+                        checkState: .error,
+                        message: SessionQuestionOutcomeCopy.missingCardNotice,
+                        isFailure: true
+                    )
+                }
+            } catch {
+                guard requestContext.matches(
+                    currentGeneration: choiceCheckGeneration,
+                    currentSessionId: currentEffectiveSessionId,
+                    currentHostId: currentEffectiveHostId,
+                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                    currentTargetId: nil,
+                    isDisconnected: false,
+                    requiresRepair: connectionStore?.state.requiresRepair == true
+                ) else { return }
+                choiceOutcomesByDockKey[dockKey] = A2UiChoiceOutcome(
+                    messageId: existing.messageId,
+                    submittedText: existing.submittedText,
+                    clientMessageId: existing.clientMessageId,
+                    isUncertain: true,
+                    checkState: .error,
+                    message: SessionQuestionOutcomeCopy.checkFailedNotice,
+                    isFailure: true
+                )
+            }
+        }
+    }
+
     private func activeRespondQuestion(state: ProjectSessionState) -> SessionUserQuestion? {
         state.userQuestions.last { item in
             guard item.status == .pending else { return false }
@@ -2392,6 +2758,7 @@ public struct ProjectSessionView: View {
                     isArchived: respondArchived
                 ),
                 dockState: questionDockBinding(for: .respond(requestId: item.requestId)),
+                onCheckOutcome: { checkRespondQuestionOutcome(item: item) },
                 send: { store.send($0) }
             )
             .hidesScrollToEndPill(id: "question-\(item.requestId)", while: state.acceptsQuestionInput(item))
@@ -3459,7 +3826,10 @@ public struct ProjectSessionView: View {
            docked.payload.id == core.block.id {
             EmptyView()
         } else {
-            let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
+            let inlineKey = NaraQuestionDockKey.a2ui(messageId: messageId, blockId: core.block.id)
+            let inlineOutcome = choiceOutcomesByDockKey[inlineKey]
+            let isInlineUncertain = inlineOutcome?.isUncertain == true
+            let active = canChoose && !submittedChoiceBlockIds.contains(messageId) && !isInlineUncertain
             let enabled = active && (core.isSelectable || core.canSubmitForm || core.canSubmitCard)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 GenUiFrameView(
@@ -3467,22 +3837,38 @@ public struct ProjectSessionView: View {
                     isSubmitted: !enabled,
                     onSubmitForReview: { values in
                         guard active, let text = core.formMessage(values: values) else { return }
-                        pendingChoiceBlockId = messageId
-                        store.send(.submitChoice(text))
+                        submitA2UiChoice(text: text, messageId: messageId, dockKey: inlineKey)
                     },
                     onSelectChoice: core.isSelectable && active ? { optionId in
                         guard let option = core.selectableOption(id: optionId) else { return }
-                        pendingChoiceBlockId = messageId
-                        store.send(.submitChoice(option.title))
+                        submitA2UiChoice(text: option.title, messageId: messageId, dockKey: inlineKey)
                     } : nil,
                     onCardReply: core.canSubmitCard && active ? { text in
-                        pendingChoiceBlockId = messageId
-                        store.send(.submitChoice(text))
+                        submitA2UiChoice(text: text, messageId: messageId, dockKey: inlineKey)
                     } : nil,
                     sessionInput: !core.block.isSubmitted
                 )
                 .id(messageId + ":" + core.block.id)
                 .hidesScrollToEndPill(id: "decision-\(messageId)-\(core.block.id)", while: enabled)
+                if let inlineOutcome, !inlineOutcome.message.isEmpty {
+                    let inlinePayload = core.block.card.flatMap {
+                        NaraQuestionDockPayload.from(surface: $0, blockId: core.block.id)
+                    }
+                    NaraNote(
+                        message: inlineOutcome.message,
+                        tone: inlineOutcome.isFailure ? .failed : .neutral,
+                        actionTitle: inlineOutcome.isUncertain
+                            ? (inlineOutcome.checkState == .checking
+                                ? SessionQuestionOutcomeCopy.checkingAction
+                                : SessionQuestionOutcomeCopy.checkAction)
+                            : nil,
+                        actionIdentifier: inlineOutcome.isUncertain ? "session-question-check" : nil,
+                        onAction: inlineOutcome.isUncertain && inlineOutcome.checkState != .checking
+                            ? { checkA2UiChoiceOutcome(dockKey: inlineKey, messageId: messageId, payload: inlinePayload) }
+                            : nil
+                    )
+                    .accessibilityIdentifier("nara-inline-choice-notice")
+                }
             }
         }
     }
@@ -3883,7 +4269,8 @@ public struct ProjectSessionView: View {
         let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty == false
-        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
+        let isComposerSending = state.isSending || isVerifyingQuotes || isCreatingSideChat
+        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && !isCreatingSideChat && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
 
         if !canCompose {
             let session = state.session ?? cachedSession
@@ -4080,7 +4467,7 @@ public struct ProjectSessionView: View {
                     voiceContext: [sessionId, state.sessionId, projectId, hostId],
                     placeholder: Self.composerPlaceholder(projectId: sessionProjectId),
                     compactPlaceholder: "메시지 입력",
-                    isSending: state.isSending || isVerifyingQuotes,
+                    isSending: isComposerSending,
                     canSend: canSend && !isVerifyingQuotes,
                     isSessionArchived: session?.isArchived == true,
                     isDisconnected: disconnected,
@@ -4114,7 +4501,7 @@ public struct ProjectSessionView: View {
                                 get: { store.state.selectedModel },
                                 set: { store.send(.selectModel($0)) }
                             ),
-                            isDisabled: state.isSending || isVerifyingQuotes
+                            isDisabled: isComposerSending
                         )
                     },
                     followupSuggestion: followupConfig,
@@ -4190,6 +4577,7 @@ public struct ProjectSessionView: View {
                                 return
                             }
                             guard !isCreatingSideChat else { return }
+                            let sentFollowUpDraft = state.composerText
                             let stepIndex = activeDockKey.map { questionDockStates[$0]?.clampedStepIndex(in: activeDockPayload) ?? 0 } ?? 0
                             let prompt = activeDockPayload.formatSideChatFollowUp(questionIndex: stepIndex, followUpText: trimmedFollowUp)
                             sideChatRequestGeneration &+= 1
@@ -4223,7 +4611,9 @@ public struct ProjectSessionView: View {
                                         isDisconnected: isDisconnected(state: store.state),
                                         requiresRepair: connectionStore?.state.requiresRepair == true
                                     ) else { return }
-                                    store.send(.updateComposer(""))
+                                    if store.state.composerText == sentFollowUpDraft {
+                                        store.send(.updateComposer(""))
+                                    }
                                     onOpenSideChat?(created)
                                 } catch {
                                     guard requestContext.matches(

@@ -3310,6 +3310,18 @@ public struct SessionCompactionStatus: Sendable, Equatable {
     }
 }
 
+public struct SessionChoiceSendFailure: Sendable, Equatable {
+    public let sendToken: Int
+    public let message: String
+    public let isUncertainOutcome: Bool
+
+    public init(sendToken: Int, message: String, isUncertainOutcome: Bool) {
+        self.sendToken = sendToken
+        self.message = message
+        self.isUncertainOutcome = isUncertainOutcome
+    }
+}
+
 public struct ProjectSessionState: Sendable, Equatable {
     public static let maxAwaitingReplyIdlePolls = 4
 
@@ -3377,6 +3389,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendDefaultReset: Bool
     public var sessionsSendingElsewhere: Set<String> = []
     public var confirmedChoiceCount: Int
+    public var lastChoiceSendFailure: SessionChoiceSendFailure? = nil
     public var errorMessage: String?
     public var loads = 0
     public var movedSession: MovedSession?
@@ -3648,7 +3661,8 @@ public enum ProjectSessionIntent: Sendable, Equatable {
         sendToken: Int,
         refusal: MaterialSendRefusalKind? = nil,
         recallRefusal: ConversationRecallBlockReason? = nil,
-        preserveClientMessageId: Bool = true
+        preserveClientMessageId: Bool = true,
+        isUncertainOutcome: Bool = false
     )
     case interruptSession
     case sessionInterrupted(sessionId: String)
@@ -3678,7 +3692,9 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case answerQuestion(requestId: String)
     case dismissQuestion(requestId: String)
     case questionSettled(sessionId: String, requestId: String, cancelled: Bool = false)
-    case questionFailed(sessionId: String, requestId: String, code: String?, message: String)
+    case questionFailed(sessionId: String, requestId: String, code: String?, message: String, isUncertainOutcome: Bool = false)
+    case beginQuestionOutcomeCheck(requestId: String)
+    case questionOutcomeChecked(sessionId: String, requestId: String, result: SessionQuestionOutcomeCheckResult)
     case realtimeProgress(turnId: String? = nil, label: String?)
     case realtimeTerminal(turnId: String? = nil)
     case realtimeDeleted(sessionId: String)
@@ -3824,6 +3840,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.activeSendToken = nil
                 next.activeSendIsChoice = false
                 next.activeSendDefaultReset = false
+                next.lastChoiceSendFailure = nil
                 next.isSending = false
                 next.isInterrupting = false
                 next.isAwaitingReply = false
@@ -4566,6 +4583,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.clientMessageIdsBySendToken[token] = clientMessageId
             next.activeSendToken = token
             next.activeSendIsChoice = true
+            next.lastChoiceSendFailure = nil
             next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
             next.activeSendModel = next.selectedModel
             next.isSending = true
@@ -4674,11 +4692,14 @@ public struct ProjectSessionReducer: MviReducer {
             next.liveProgressLabel = nil
             next.hasPendingResync = false
             next.sendingAttachmentCount = 0
-            next.attachedQuotes = []
-            next.recallSendRefusal = nil
+            if !next.activeSendIsChoice {
+                next.attachedQuotes = []
+                next.recallSendRefusal = nil
+            }
             next.errorMessage = nil
             if next.activeSendIsChoice {
                 next.confirmedChoiceCount += 1
+                next.lastChoiceSendFailure = nil
             } else if !reconciledFromPending {
                 if next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
                     next.composerText = ""
@@ -4779,7 +4800,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             return Self.startCompaction(focus: current?.focus, pendingText: nil, state: next)
 
-        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId):
+        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId, let isUncertainOutcome):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
             if let sentClientMessageId = next.clientMessageIdsBySendToken.removeValue(forKey: sendToken),
                !preserveClientMessageId {
@@ -4788,6 +4809,7 @@ public struct ProjectSessionReducer: MviReducer {
             guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
+            let wasChoice = next.activeSendIsChoice
             next.activeSendToken = nil
             next.activeSendIsChoice = false
             next.activeSendDefaultReset = false
@@ -4797,6 +4819,13 @@ public struct ProjectSessionReducer: MviReducer {
             next.materialSendRefusal = refusal
             next.recallSendRefusal = recallRefusal
             next.errorMessage = message
+            if wasChoice {
+                next.lastChoiceSendFailure = SessionChoiceSendFailure(
+                    sendToken: sendToken,
+                    message: message,
+                    isUncertainOutcome: isUncertainOutcome
+                )
+            }
             return ReduceResult(state: next)
 
         case .interruptSession:
@@ -4912,7 +4941,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
 
         case .toggleQuestionOption, .updateQuestionText, .answerQuestion, .dismissQuestion,
-             .questionSettled, .questionFailed:
+             .questionSettled, .questionFailed, .beginQuestionOutcomeCheck, .questionOutcomeChecked:
             return Self.reduceQuestion(intent, in: next)
 
         case .realtimeSubagentUpdated(let eventSessionId, let incoming):

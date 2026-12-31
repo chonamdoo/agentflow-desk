@@ -188,15 +188,111 @@ public enum SessionQuestionResponse: Sendable, Equatable {
     case cancel
 }
 
+public enum SessionQuestionCheckState: Sendable, Equatable, Hashable {
+    case idle
+    case checking
+    case error
+}
+
+public enum SessionQuestionOutcomeCopy {
+    public static let uncertainNotice = "답이 전달됐는지 확인하지 못했어요. 다시 보내지 말고 먼저 확인해 주세요."
+    public static let checkingNotice = "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요."
+    public static let stillOpenNotice = "확인했어요. 아직 답이 반영되지 않았어요. 내용을 확인한 뒤 다시 보내 주세요."
+    public static let checkFailedNotice = "처리 결과를 확인하지 못했어요. 다시 확인해 주세요."
+    public static let missingNotice = "서버에서 이 질문을 찾을 수 없습니다."
+    public static let missingQuestionNotice = "불러온 대화 범위에서 이 질문을 확인하지 못했어요. 다시 보내지 말고 다시 확인해 주세요."
+    public static let missingCardNotice = "대화 기록에서 이 질문 카드를 확인하지 못했어요. 다시 보내지 말고 새로고침해 확인해 주세요."
+    public static let checkAction = "먼저 확인"
+    public static let checkingAction = "확인 중…"
+}
+
+public enum SessionQuestionOutcomeCheckResult: Sendable, Equatable, Hashable {
+    case settled(SessionQuestionStatus)
+    case stillOpen
+    case missing
+    case error(String)
+}
+
 public enum SessionQuestionPhase: Sendable, Equatable, Hashable {
     case sending
     case sent
+    case uncertain(SessionQuestionCheckState, String)
     case failed(String)
     case closed(String)
 
     public var acceptsInput: Bool {
         if case .failed = self { return true }
         return false
+    }
+
+    public var isUncertainOutcome: Bool {
+        if case .uncertain = self { return true }
+        return false
+    }
+
+    public var isCheckingOutcome: Bool {
+        if case .uncertain(.checking, _) = self { return true }
+        return false
+    }
+
+    public static func isUncertainOutcome(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let recallError = error as? ConversationRecallApiError {
+            return recallError.statusCode == 0 || recallError.statusCode == 408 || recallError.statusCode >= 500
+        }
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .transportFailure(let kind, _):
+                return !kind.requestNeverLeftDevice
+            case .networkFailure(let raw):
+                if let status = parseHttpStatus(from: raw) {
+                    return status == 0 || status == 408 || status >= 500
+                }
+                return true
+            case .serverRefused(let code, _):
+                let clean = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if clean == "af_timeout" || clean == "timeout" || clean == "network" || clean == "http_408" {
+                    return true
+                }
+                if clean.range(of: #"^http_5[0-9]{2}$"#, options: .regularExpression) != nil {
+                    return true
+                }
+                return false
+            case .unauthorized,
+                 .noActiveProfile,
+                 .keychainLocked,
+                 .biometricRequired,
+                 .biometricFailed,
+                 .actionForbiddenOnMobile,
+                 .approvalExpired,
+                 .invalidInput:
+                return false
+            }
+        }
+        return true
+    }
+
+    public static func evaluateRespondOutcome(
+        in questions: [SessionUserQuestion],
+        requestId: String,
+        itemId: String? = nil
+    ) -> SessionQuestionOutcomeCheckResult {
+        guard let matched = questions.first(where: { $0.requestId == requestId || (itemId != nil && $0.id == itemId) }) else {
+            return .missing
+        }
+        if matched.status == .pending {
+            return .stillOpen
+        }
+        return .settled(matched.status)
+    }
+
+    private static func parseHttpStatus(from raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("HTTP ") else { return nil }
+        let suffix = trimmed.dropFirst(5).prefix { $0.isNumber }
+        return suffix.isEmpty ? nil : Int(suffix)
     }
 
     public static func refusal(code: String?, message: String) -> SessionQuestionPhase {
