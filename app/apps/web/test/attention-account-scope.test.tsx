@@ -577,4 +577,58 @@ describe("useAttention account scope and auth transitions", () => {
       },
     });
   });
+
+  it("avoids in-app toast overlap when unfocused system notification succeeds and falls back when denied", async () => {
+    const focusSpy = vi.spyOn(platform, "isFocused").mockReturnValue(false);
+    const notifySpy = vi.spyOn(platform, "notify").mockReturnValue(true);
+    const chimeSpy = vi.spyOn(chime, "play");
+    const transport = createPendingApprovalsTransport();
+    const realtime = createRealtimeFixture(
+      snapshot(10, [], { toasts: true, browser: true, sound: true }),
+    );
+
+    transport.resolveScope("acct-a", []);
+    useConnectionStore.setState({
+      ...INITIAL_CONNECTION_STATE,
+      socket: "open",
+      auth: "ok",
+      hostInstanceId: "host-1",
+      accountScope: "acct-a",
+    });
+
+    const { queryClient, unmount } = renderWithClient(<AttentionHarness />, realtime.client, {
+      withRouter: true,
+    });
+    const stopRealtime = startRealtime(realtime.client, queryClient);
+
+    try {
+      await screen.findByTestId("attention-mounted");
+      await realtime.subscribedReady;
+      await waitFor(() => expect(transport.requestsFor("acct-a")).toHaveLength(1));
+
+      const first = toolApprovalRecord("apr-bg-sys", { sessionId: "s-bg-1" });
+      act(() => {
+        realtime.push({ type: "events", events: [approvalRequested(11, first)] });
+      });
+
+      await waitFor(() => expect(notifySpy).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId("attention-toast")).toBeNull();
+      expect(chimeSpy).toHaveBeenCalledTimes(1);
+
+      notifySpy.mockReturnValue(false);
+      const second = toolApprovalRecord("apr-bg-fallback", { sessionId: "s-bg-2" });
+      act(() => {
+        realtime.push({ type: "events", events: [approvalRequested(12, second)] });
+      });
+
+      const toastEl = await screen.findByTestId("attention-toast");
+      expect(toastEl.dataset.itemId).toBe(toolApprovalInboxId(second.approvalId));
+      expect(notifySpy).toHaveBeenCalledTimes(2);
+      expect(focusSpy).toHaveBeenCalled();
+    } finally {
+      stopRealtime();
+      unmount();
+      queryClient.clear();
+    }
+  });
 });

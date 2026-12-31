@@ -131,6 +131,7 @@ define_capability_ids!(
     LiveChrome => "live.chrome",
     LiveRemoteControl => "live.remote_control",
     RemoteEncrypted => "remote.encrypted",
+    NotificationsTurnCompletedCategory => "notifications.turn_completed_category",
 );
 
 impl CapabilityId {

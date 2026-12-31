@@ -31,33 +31,82 @@ export function toolApprovalInboxId(approvalId: string): string {
   return `tool-approval:${approvalId}`;
 }
 
+export function isToolApprovalInboxId(itemId: string): boolean {
+  return itemId.startsWith("tool-approval:");
+}
+
+export function attentionEventKey(
+  item: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+): string {
+  if ((item.kind === "approval" || item.kind === "question") && item.sessionId && item.requestId) {
+    return `${item.kind}::${item.sessionId}::${item.requestId}`;
+  }
+  return `id::${item.id}`;
+}
+
+function pickPreferredItem(existing: InboxItem, incoming: InboxItem): InboxItem {
+  const existingOpen = existing.status === "open";
+  const incomingOpen = incoming.status === "open";
+  if (
+    (incomingOpen && !existingOpen) ||
+    (incomingOpen === existingOpen && incoming.updatedAt > existing.updatedAt)
+  ) {
+    return incoming;
+  }
+  return existing;
+}
+
 export function mergeAttentionInboxItems(
   inbox: readonly InboxItem[],
   toolApprovals: readonly InboxItem[],
 ): InboxItem[] {
-  const seen = new Map<string, InboxItem>();
-  const order: string[] = [];
-  for (const item of [...inbox, ...toolApprovals]) {
-    const key =
-      item.kind === "approval" && item.sessionId && item.requestId
-        ? `approval::${item.sessionId}::${item.requestId}`
-        : `id::${item.id}`;
-    const existing = seen.get(key);
-    if (!existing) {
-      seen.set(key, item);
-      order.push(key);
+  const merged: InboxItem[] = [];
+  const inboxIndexByKey = new Map<string, number>();
+  const approvalIndexById = new Map<string, number>();
+  const unmatchedInboxIndexByKey = new Map<string, number>();
+
+  for (const item of inbox) {
+    const key = attentionEventKey(item);
+    const existingIndex = inboxIndexByKey.get(key);
+    if (existingIndex === undefined) {
+      const idx = merged.length;
+      merged.push(item);
+      inboxIndexByKey.set(key, idx);
+      unmatchedInboxIndexByKey.set(key, idx);
       continue;
     }
-    const existingOpen = existing.status === "open";
-    const incomingOpen = item.status === "open";
-    if (
-      (incomingOpen && !existingOpen) ||
-      (incomingOpen === existingOpen && item.updatedAt > existing.updatedAt)
-    ) {
-      seen.set(key, item);
+    const existing = merged[existingIndex];
+    if (existing) {
+      merged[existingIndex] = pickPreferredItem(existing, item);
     }
   }
-  return order.map((key) => seen.get(key)).filter((item): item is InboxItem => item !== undefined);
+
+  for (const item of toolApprovals) {
+    const existingApprovalIndex = approvalIndexById.get(item.id);
+    if (existingApprovalIndex !== undefined) {
+      const existing = merged[existingApprovalIndex];
+      if (existing) {
+        merged[existingApprovalIndex] = pickPreferredItem(existing, item);
+      }
+      continue;
+    }
+    const corrKey = attentionEventKey(item);
+    const unmatchedInboxIndex = unmatchedInboxIndexByKey.get(corrKey);
+    if (unmatchedInboxIndex !== undefined) {
+      const existing = merged[unmatchedInboxIndex];
+      if (existing) {
+        merged[unmatchedInboxIndex] = pickPreferredItem(existing, item);
+      }
+      unmatchedInboxIndexByKey.delete(corrKey);
+      approvalIndexById.set(item.id, unmatchedInboxIndex);
+      continue;
+    }
+    const idx = merged.length;
+    merged.push(item);
+    approvalIndexById.set(item.id, idx);
+  }
+
+  return merged;
 }
 
 export function nativeNotificationContent(item: Pick<InboxItem, "kind" | "title">): {

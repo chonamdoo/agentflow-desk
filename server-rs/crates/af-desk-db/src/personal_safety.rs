@@ -23,7 +23,7 @@ fn append_guarded_personal_reply_style_event_on_conn(
         settings: &'a serde_json::Value,
     }
     let origin = crate::write::ensure_limit_resume_settings_write_allowed_on_conn(tx)?;
-    let mut current = crate::settings::try_read_persisted_settings_json(data_dir)?;
+    let mut current = crate::write::try_read_persisted_settings_json_on_conn(tx, data_dir)?;
     crate::write::merge_settings_value(
         &mut current,
         &serde_json::json!({ "personalAssist": { "replyStyleEnabled": enabled } }),

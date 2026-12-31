@@ -2566,3 +2566,516 @@ async fn assert_project_limit_reset(
     }
     expected_id
 }
+
+#[tokio::test]
+async fn mobile_push_turn_completed_category_persistence_migration_and_delivery() {
+    let h = TestHarness::start("push-turn-completed").await;
+    let captured = capture_pushes(&h).await;
+
+    let (st, snap) = send_http(h.port(), "GET", "/api/snapshot", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["notifications.turn_completed_category"],
+        json!({ "state": "available" }),
+        "{snap}"
+    );
+    assert_eq!(
+        snap["settings"]["notifications"]["categories"]["turn_completed"],
+        json!(false),
+        "{snap}"
+    );
+
+    let (st, initial_settings) =
+        send_http(h.port(), "GET", "/api/settings", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "{initial_settings}");
+    assert_eq!(
+        initial_settings["notifications"]["categories"]["turn_completed"],
+        json!(false),
+        "{initial_settings}"
+    );
+
+    let repo_allowed = h.root().join("repo-allowed");
+    let repo_other = h.root().join("repo-other");
+    fs::create_dir_all(repo_allowed.join(".git")).expect("mkdir allowed repo");
+    fs::create_dir_all(repo_other.join(".git")).expect("mkdir other repo");
+
+    let (st, proj_allowed_resp) = send_http(
+        h.port(),
+        "POST",
+        "/api/projects",
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "Allowed", "path": repo_allowed.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_allowed_resp}");
+    let proj_allowed = proj_allowed_resp["project"]["id"]
+        .as_str()
+        .expect("allowed project id")
+        .to_string();
+
+    let (st, proj_other_resp) = send_http(
+        h.port(),
+        "POST",
+        "/api/projects",
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "Other", "path": repo_other.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_other_resp}");
+    let proj_other = proj_other_resp["project"]["id"]
+        .as_str()
+        .expect("other project id")
+        .to_string();
+
+    let now_utc = chrono::Utc::now();
+    let quiet_active = json!({
+        "enabled": true,
+        "start": (now_utc - chrono::Duration::hours(2)).format("%H:%M").to_string(),
+        "end": (now_utc + chrono::Duration::hours(2)).format("%H:%M").to_string(),
+        "timezone": "UTC",
+    });
+
+    for (device, projects, token, quiet_hours) in [
+        (
+            "dev-allowed-loud",
+            vec![proj_allowed.clone()],
+            "apns-allowed-loud",
+            None,
+        ),
+        (
+            "dev-allowed-quiet",
+            vec![proj_allowed.clone()],
+            "apns-allowed-quiet",
+            Some(quiet_active),
+        ),
+        (
+            "dev-other-scope",
+            vec![proj_other.clone()],
+            "apns-other-scope",
+            None,
+        ),
+    ] {
+        let (st, issued) = send_http(
+            h.port(),
+            "POST",
+            "/api/network/mobile-pair",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "allowLoopback": true,
+                "scope": "mobile:standard",
+                "projectIds": projects
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{issued}");
+        let (st, exchanged) = send_http(
+            h.port(),
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            Some(&json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device,
+                "deviceName": device,
+                "platform": "ios"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        let mut reg_body = json!({ "platform": "apns", "token": token });
+        if let Some(qh) = quiet_hours {
+            reg_body["quietHours"] = qh;
+        }
+        let (st, reg) = send_http(
+            h.port(),
+            "POST",
+            "/api/mobile/push-token",
+            exchanged["sessionToken"].as_str(),
+            Some(&reg_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{reg}");
+    }
+
+    let db = DeskDb::open(
+        &h.root().join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let provider_id = KNOWN_PROVIDER_IDS[0];
+    let (general_session, _) = db
+        .create_session(
+            &json!({
+                "provider": provider_id,
+                "cwd": repo_allowed.to_string_lossy(),
+                "projectId": proj_allowed,
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+        )
+        .expect("general session");
+    let (automation_session, _) = db
+        .create_session(
+            &json!({
+                "provider": provider_id,
+                "cwd": repo_allowed.to_string_lossy(),
+                "projectId": proj_allowed,
+                "startedBy": { "kind": "automation" }
+            }),
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+        )
+        .expect("automation session");
+
+    let flush_events = |port: u16| async move {
+        let (st, body) = send_http(
+            port,
+            "PATCH",
+            "/api/settings",
+            Some(TEST_TOKEN),
+            Some(&json!({ "notifications": { "sound": true } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    };
+
+    let wait_pushes = |pushes: &Pushes, want: usize| {
+        let pushes = Arc::clone(pushes);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while pushes.lock().expect("cap").len() < want {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {want} pushes: {:?}",
+                    pushes.lock().expect("cap")
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::mem::take(&mut *pushes.lock().expect("cap"))
+        }
+    };
+
+    db.append_event(
+        Some(&general_session.id),
+        "agent.turn.completed",
+        &json!({ "turnId": "turn-fresh-off" }),
+    )
+    .expect("append general done");
+    db.append_event(
+        Some(&general_session.id),
+        "session.tool_approval.requested",
+        &json!({ "approvalId": "apr-fresh-1" }),
+    )
+    .expect("append approval");
+    db.append_event(
+        None,
+        "inbox.created",
+        &json!({
+            "item": {
+                "id": "q-fresh-1",
+                "kind": "question",
+                "notify": "needs_you",
+                "projectId": proj_allowed,
+                "sessionId": general_session.id
+            }
+        }),
+    )
+    .expect("append question");
+    db.append_event(
+        Some(&general_session.id),
+        "agent.turn.failed",
+        &json!({ "turnId": "turn-fail-fresh-1" }),
+    )
+    .expect("append failure");
+    db.append_event(
+        Some(&automation_session.id),
+        "agent.turn.completed",
+        &json!({ "turnId": "turn-auto-fresh-1" }),
+    )
+    .expect("append automation done");
+    flush_events(h.port()).await;
+
+    let round_fresh = wait_pushes(&captured, 8).await;
+    assert_eq!(round_fresh.len(), 8, "{round_fresh:?}");
+    assert!(
+        round_fresh
+            .iter()
+            .all(|(p, _)| p != "/3/device/apns-other-scope"),
+        "out-of-scope phone must not receive allowed project pushes: {round_fresh:?}"
+    );
+    let loud_fresh_bodies: Vec<&str> = round_fresh
+        .iter()
+        .filter(|(p, _)| p == "/3/device/apns-allowed-loud")
+        .map(|(_, body)| body["aps"]["alert"]["body"].as_str().expect("body"))
+        .collect();
+    assert_eq!(
+        loud_fresh_bodies
+            .iter()
+            .filter(|b| **b == "Allowed: 승인을 기다려요")
+            .count(),
+        1,
+        "{loud_fresh_bodies:?}"
+    );
+    assert_eq!(
+        loud_fresh_bodies
+            .iter()
+            .filter(|b| **b == "Allowed: 답을 기다리는 질문이 있어요")
+            .count(),
+        1,
+        "{loud_fresh_bodies:?}"
+    );
+    assert_eq!(
+        loud_fresh_bodies
+            .iter()
+            .filter(|b| **b == "Allowed: 대화가 실패했어요")
+            .count(),
+        1,
+        "{loud_fresh_bodies:?}"
+    );
+    assert_eq!(
+        loud_fresh_bodies
+            .iter()
+            .filter(|b| **b == "Allowed: 대화가 끝났어요")
+            .count(),
+        1,
+        "only automation completion should deliver when fresh turn_completed is off: {loud_fresh_bodies:?}"
+    );
+
+    let (st, enabled_resp) = send_http(
+        h.port(),
+        "PATCH",
+        "/api/settings",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "notifications": {
+                "categories": {
+                    "turn_completed": true,
+                    "needs_you": false
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{enabled_resp}");
+    assert_eq!(
+        enabled_resp["notifications"]["categories"]["turn_completed"],
+        json!(true)
+    );
+    assert_eq!(
+        enabled_resp["notifications"]["categories"]["needs_you"],
+        json!(false)
+    );
+
+    db.append_event(
+        Some(&general_session.id),
+        "agent.turn.completed",
+        &json!({ "turnId": "turn-general-on" }),
+    )
+    .expect("append general done on");
+    db.append_event(
+        None,
+        "inbox.created",
+        &json!({
+            "item": {
+                "id": "msg-suppressed-1",
+                "kind": "message",
+                "notify": "needs_you",
+                "projectId": proj_allowed
+            }
+        }),
+    )
+    .expect("append suppressed needs_you msg");
+    flush_events(h.port()).await;
+
+    let round_on = wait_pushes(&captured, 2).await;
+    assert_eq!(round_on.len(), 2, "{round_on:?}");
+    let loud_on = round_on
+        .iter()
+        .find(|(p, _)| p == "/3/device/apns-allowed-loud")
+        .expect("loud phone");
+    let quiet_on = round_on
+        .iter()
+        .find(|(p, _)| p == "/3/device/apns-allowed-quiet")
+        .expect("quiet phone");
+    assert_eq!(
+        loud_on.1["aps"]["alert"]["body"],
+        "Allowed: 대화가 끝났어요"
+    );
+    assert_eq!(loud_on.1["aps"]["sound"], "default");
+    assert_eq!(
+        quiet_on.1["aps"]["alert"]["body"],
+        "Allowed: 대화가 끝났어요"
+    );
+    assert!(quiet_on.1["aps"].get("sound").is_none());
+
+    let (st, disabled_resp) = send_http(
+        h.port(),
+        "PATCH",
+        "/api/settings",
+        Some(TEST_TOKEN),
+        Some(&json!({ "notifications": { "categories": { "turn_completed": false } } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{disabled_resp}");
+    assert_eq!(
+        disabled_resp["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+
+    let (st, legacy_patch_resp) = send_http(
+        h.port(),
+        "PATCH",
+        "/api/settings",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "notifications": {
+                "categories": {
+                    "needs_you": true,
+                    "failure": true,
+                    "factory": false,
+                    "automation": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_patch_resp}");
+    assert_eq!(
+        legacy_patch_resp["notifications"]["categories"]["turn_completed"],
+        json!(false),
+        "legacy 4-key client write must preserve explicit turn_completed=false"
+    );
+
+    drop(db);
+    let restarted = h.restart().await;
+    let captured_after = capture_pushes(&restarted).await;
+    let (st, after_restart_settings) = send_http(
+        restarted.port(),
+        "GET",
+        "/api/settings",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_restart_settings}");
+    assert_eq!(
+        after_restart_settings["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    let db_after = DeskDb::open(
+        &restarted.root().join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("reopen db");
+    db_after
+        .append_event(
+            Some(&general_session.id),
+            "agent.turn.completed",
+            &json!({ "turnId": "turn-after-restart-off" }),
+        )
+        .expect("append general done after restart");
+    db_after
+        .append_event(
+            None,
+            "inbox.created",
+            &json!({
+                "item": {
+                    "id": "msg-after-restart-on",
+                    "kind": "message",
+                    "notify": "needs_you",
+                    "projectId": proj_allowed
+                }
+            }),
+        )
+        .expect("append needs_you after restart");
+    flush_events(restarted.port()).await;
+    let round_restart = wait_pushes(&captured_after, 2).await;
+    assert_eq!(round_restart.len(), 2, "{round_restart:?}");
+    assert!(
+        round_restart
+            .iter()
+            .all(|(_, body)| body["aps"]["alert"]["body"] == "Allowed: 확인할 일이 있어요"),
+        "{round_restart:?}"
+    );
+    drop(db_after);
+    restarted.stop().await;
+
+    let legacy_root = std::env::temp_dir().join(format!(
+        "af-mobile-parity-e2e-legacy-turn-completed-{}-{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let legacy_data = legacy_root.join("data");
+    fs::create_dir_all(&legacy_data).expect("mkdir legacy data");
+    fs::write(
+        legacy_data.join("settings.json"),
+        json!({
+            "version": 1,
+            "notifications": {
+                "categories": {
+                    "needs_you": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed legacy settings.json");
+    let legacy = TestHarness::open(legacy_root).await;
+    let legacy_pushes = capture_pushes(&legacy).await;
+    let (st, legacy_settings) = send_http(
+        legacy.port(),
+        "GET",
+        "/api/settings",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy_settings}");
+    assert_eq!(
+        legacy_settings["notifications"]["categories"]["turn_completed"],
+        json!(true),
+        "existing install with needs_you=true must preserve turn_completed=true"
+    );
+    let (_sid, phone_tok) = pair_mobile(legacy.port(), "dev-legacy", None).await;
+    let (st, reg) = send_http(
+        legacy.port(),
+        "POST",
+        "/api/mobile/push-token",
+        Some(&phone_tok),
+        Some(&json!({ "platform": "apns", "token": "apns-legacy" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg}");
+    let legacy_db = DeskDb::open(
+        &legacy.root().join("data/agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open legacy db");
+    let (legacy_session, _) = legacy_db
+        .create_session(
+            &json!({
+                "provider": provider_id,
+                "cwd": "/tmp",
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+        )
+        .expect("legacy session");
+    legacy_db
+        .append_event(
+            Some(&legacy_session.id),
+            "agent.turn.completed",
+            &json!({ "turnId": "turn-legacy-preserved" }),
+        )
+        .expect("append legacy done");
+    flush_events(legacy.port()).await;
+    let legacy_received = wait_pushes(&legacy_pushes, 1).await;
+    assert_eq!(legacy_received.len(), 1, "{legacy_received:?}");
+    assert_eq!(
+        legacy_received[0].1["aps"]["alert"]["body"],
+        "대화가 끝났어요"
+    );
+    drop(legacy_db);
+    legacy.stop().await;
+}

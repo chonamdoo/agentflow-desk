@@ -29,6 +29,17 @@ pub const ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT: u8 = 1;
 pub const ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT: u8 = 50;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
+pub const NOTIFICATION_CATEGORY_TURN_COMPLETED: &str = "turn_completed";
+pub const NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY: &str =
+    "notifications_turn_completed_install_origin_v1";
+pub const NOTIFICATION_INSTALL_ORIGIN_NEW: &str = "new_install";
+pub const NOTIFICATION_INSTALL_ORIGIN_LEGACY: &str = "legacy_install";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationInstallOrigin {
+    VerifiedNewInstall,
+    ExistingOrUnknown,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultProviderKind {
@@ -3731,6 +3742,34 @@ pub fn default_settings_json() -> Value {
     })
 }
 
+pub fn resolve_notification_turn_completed_enabled(settings: &Value) -> bool {
+    if let Some(explicit) = settings
+        .pointer("/notifications/categories/turn_completed")
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    settings
+        .pointer("/notifications/categories/needs_you")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn ensure_projected_turn_completed_category(view: &mut Value) {
+    let enabled = resolve_notification_turn_completed_enabled(view);
+    let Some(root) = view.as_object_mut() else {
+        return;
+    };
+    let notifications = root.entry("notifications").or_insert_with(|| json!({}));
+    if !notifications.is_object() {
+        *notifications = json!({});
+    }
+    if !notifications["categories"].is_object() {
+        notifications["categories"] = json!({});
+    }
+    notifications["categories"][NOTIFICATION_CATEGORY_TURN_COMPLETED] = Value::Bool(enabled);
+}
+
 pub fn is_setup_completed(settings: &Value) -> bool {
     let nested = settings
         .get("setup")
@@ -3794,6 +3833,27 @@ pub fn read_settings_json(data_dir: &Path) -> Value {
 }
 
 pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbError> {
+    try_read_persisted_settings_json_for_origin(
+        data_dir,
+        NotificationInstallOrigin::ExistingOrUnknown,
+    )
+}
+
+fn new_install_settings_json() -> Value {
+    json!({
+        "notifications": {
+            "toasts": true,
+            "browser": false,
+            "sound": false,
+            "categories": { "turn_completed": false }
+        }
+    })
+}
+
+pub fn try_read_persisted_settings_json_for_origin(
+    data_dir: &Path,
+    origin: NotificationInstallOrigin,
+) -> Result<Value, DbError> {
     let mut base = default_settings_json();
     if let Some(sessions) = base.get_mut("sessions").and_then(Value::as_object_mut) {
         sessions.remove("limitResumeMode");
@@ -3801,6 +3861,9 @@ pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbErro
     let bytes = match fs::read(data_dir.join("settings.json")) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if origin == NotificationInstallOrigin::VerifiedNewInstall {
+                overlay_persisted_in_place(&mut base, new_install_settings_json());
+            }
             sync_appearance_fields(&mut base, None);
             return Ok(base);
         }
@@ -3867,6 +3930,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
     crate::settings_contract::sanitize_settings_contract_for_read(&mut view);
+    ensure_projected_turn_completed_category(&mut view);
     view
 }
 
@@ -3893,7 +3957,19 @@ pub fn try_read_settings_json_with_reply_style(
     data_dir: &Path,
     reply_style_enabled: bool,
 ) -> Result<Value, DbError> {
-    let raw = try_read_persisted_settings_json(data_dir)?;
+    try_read_settings_json_with_reply_style_for_origin(
+        data_dir,
+        reply_style_enabled,
+        NotificationInstallOrigin::ExistingOrUnknown,
+    )
+}
+
+pub fn try_read_settings_json_with_reply_style_for_origin(
+    data_dir: &Path,
+    reply_style_enabled: bool,
+    origin: NotificationInstallOrigin,
+) -> Result<Value, DbError> {
+    let raw = try_read_persisted_settings_json_for_origin(data_dir, origin)?;
     Ok(project_settings_for_read_with_reply_style(
         &raw,
         reply_style_enabled,
