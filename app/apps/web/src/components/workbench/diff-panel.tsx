@@ -270,7 +270,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     files: DiffFile[];
     pending: DiffScrollAnchor | null;
     retained: DiffScrollAnchor | null;
-    restored: { top: number; height: number } | null;
+    restored: { top: number; height: number; viewport: number } | null;
   }>({ contextKey: "", files: noFiles, pending: null, retained: null, restored: null });
   const clearWrapAnchor = useCallback(() => {
     const state = wrapScrollRef.current;
@@ -290,11 +290,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
       if (
         state.restored &&
         (state.restored.height !== scroller.scrollHeight ||
+          state.restored.viewport !== scroller.clientHeight ||
           Math.abs(scroller.scrollTop - state.restored.top) > 1.5)
       ) {
         clearWrapAnchor();
       }
       const anchor = state.retained ?? captureDiffScrollAnchor(scroller);
+      state.restored = null;
       state.pending = anchor;
       state.retained = anchor;
     }
@@ -320,7 +322,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ? restoreDiffScrollAnchor(scroller, anchor)
         : null;
       if (top !== null) {
-        state.restored = { top, height: scroller.scrollHeight };
+        state.restored = { top, height: scroller.scrollHeight, viewport: scroller.clientHeight };
         state.pending = null;
       } else if (++tries < 12) {
         frame = requestAnimationFrame(apply);
@@ -500,7 +502,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         ref={body}
         className="min-h-0 flex-1 overflow-y-auto pb-[calc(var(--s5u)*2)] scroll-pb-[calc(var(--s5u)*2)] scroll-thin"
         onWheel={(e) => {
-          if (e.deltaY !== 0) clearWrapAnchor();
+          if (wrapScrollRef.current.pending && e.deltaY !== 0) clearWrapAnchor();
         }}
         onScroll={(e) => {
           const state = wrapScrollRef.current;

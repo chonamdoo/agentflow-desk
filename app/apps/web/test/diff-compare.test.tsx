@@ -134,6 +134,9 @@ function attachWrapGeometry(scroller: HTMLElement, clientHeight = 600) {
     setScrollTop: (v: number) => {
       scrollTop = Math.min(Math.max(0, totalHeight() - clientHeight), Math.max(0, v));
     },
+    setViewportHeight: (height: number) => {
+      clientHeight = height;
+    },
     setExtraHeight: (height: number) => {
       extraHeight = height;
     },
@@ -213,6 +216,7 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(1200);
       fireEvent.wheel(scroller, { deltaX: 35, deltaY: 0 });
+      fireEvent.wheel(scroller, { deltaX: 35, deltaY: 1 });
       fireEvent.touchStart(scroller);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(8100);
@@ -233,6 +237,14 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(6000);
       geo.setExtraHeight(0);
+      geo.setScrollTop(8400);
+      fireEvent.scroll(scroller);
+      fireEvent.click(wrapBtn);
+      expect(geo.getScrollTop()).toBe(1200);
+      geo.setViewportHeight(500);
+      fireEvent.click(wrapBtn);
+      expect(geo.getScrollTop()).toBe(6000);
+      geo.setViewportHeight(600);
       geo.setScrollTop(2000);
       fireEvent.scroll(scroller);
       const writesBeforeRefresh = geo.getScrollTopWrites();
