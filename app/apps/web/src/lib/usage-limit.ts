@@ -131,25 +131,6 @@ function calendarDayOrdinal(y: number, m: number, d: number): number {
   return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
 }
 
-export function isDistinctTimeZone(
-  timeZone: string | null | undefined,
-  instantIso: string,
-): boolean {
-  const candidate = timeZone?.trim();
-  if (!candidate) return false;
-  const ms = Date.parse(instantIso);
-  if (!Number.isFinite(ms)) return false;
-  const date = new Date(ms);
-  const candidateParts = resolveZonedParts(date, candidate);
-  const deviceParts = resolveZonedParts(date);
-  if (!candidateParts || !deviceParts) return false;
-  const deviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  if (candidate === deviceTz) return false;
-  return (
-    candidateParts.offset !== deviceParts.offset || candidateParts.tzLabel !== deviceParts.tzLabel
-  );
-}
-
 export function formatQuotaInstant(
   iso: string,
   lang: UiLanguage,

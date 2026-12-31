@@ -502,6 +502,12 @@ pub fn format_quota_window_accessibility_label(
     win: &UsageLimitWindowView,
     lang: NaraDisplayLang,
 ) -> String {
+    if win.expired {
+        return match lang {
+            NaraDisplayLang::Ko => format!("{}: 초기화 후 미확인", win.label),
+            NaraDisplayLang::En => format!("{}: unknown after reset", win.label),
+        };
+    }
     if win.stale {
         if let (Some(rem), Some(used)) = (win.last_remaining_percent, win.last_used_percent) {
             return match lang {
@@ -522,12 +528,6 @@ pub fn format_quota_window_accessibility_label(
         return match lang {
             NaraDisplayLang::Ko => format!("{}: 오래된 값, 새로고침 필요", win.label),
             NaraDisplayLang::En => format!("{}: stale, refresh needed", win.label),
-        };
-    }
-    if win.expired {
-        return match lang {
-            NaraDisplayLang::Ko => format!("{}: 초기화 후 미확인", win.label),
-            NaraDisplayLang::En => format!("{}: unknown after reset", win.label),
         };
     }
     let Some(rem) = win.remaining_percent else {
@@ -880,10 +880,11 @@ pub fn group_limit_accounts(
                 } else {
                     raw_remaining_percent
                 };
-                let is_sub_one_percent = !hide_live_reading
-                    && !win.is_limited
-                    && remaining_percent == Some(0)
+                let sub_one_reading = !win.is_limited
+                    && win.quota_origin.as_deref() != Some("zero")
+                    && raw_remaining_percent == Some(0)
                     && win.remaining_is_zero == Some(false);
+                let is_sub_one_percent = !hide_live_reading && sub_one_reading;
                 if let Some(pct) = remaining_percent {
                     lowest = Some(lowest.map_or(pct, |cur| cur.min(pct)));
                 }
@@ -910,7 +911,7 @@ pub fn group_limit_accounts(
                 } else {
                     remaining_percent.map(|r| 100u8.saturating_sub(r))
                 };
-                let last_remaining_percent = if hide_live_reading {
+                let last_remaining_percent = if hide_live_reading && !sub_one_reading {
                     raw_remaining_percent
                 } else {
                     None
@@ -985,8 +986,10 @@ pub fn group_limit_accounts(
                     has_fresh_measured = true;
                 }
             }
-            let is_sub_one_percent =
-                has_fresh_sub_one || (lowest == Some(0) && acc.remaining_is_zero == Some(false));
+            let is_sub_one_percent = has_fresh_sub_one
+                || (!has_fresh_exhausted
+                    && lowest == Some(0)
+                    && acc.remaining_is_zero == Some(false));
             let is_exhausted = if window_views.is_empty() {
                 acc.remaining_is_zero == Some(true)
                     || acc.quota_origin.as_deref() == Some("zero")
@@ -3281,8 +3284,12 @@ mod tests {
             sample_window("a1", "소진 창", Some(100.0), future_reset, Some(300));
         exhausted_win.remaining_is_zero = Some(true);
         exhausted_win.quota_origin = Some("zero".to_string());
-        let mut sub_one_win = sample_window("a1", "임박 창", Some(99.6), future_reset, Some(300));
+        let mut sub_one_win = sample_window("a1", "임박 창", Some(99.2), future_reset, Some(300));
         sub_one_win.remaining_is_zero = Some(false);
+        let mut past_sub_one = sub_one_win.clone();
+        past_sub_one.stale = true;
+        past_sub_one.expired = true;
+        past_sub_one.used_percent = Some(99.6);
 
         let acc = base_account(
             "a1",
@@ -3296,6 +3303,7 @@ mod tests {
                 unknown_win,
                 exhausted_win,
                 sub_one_win,
+                past_sub_one,
             ],
         );
         let grouped = group_limit_accounts(
@@ -3351,6 +3359,13 @@ mod tests {
 
         assert_eq!(wins[5].remaining_percent, Some(0));
         assert!(wins[5].is_sub_one_percent);
+        assert_eq!(compute_remaining_percent(Some(20.5)), Some(80));
+        assert_eq!(wins[6].last_used_percent, None);
+        assert_eq!(wins[6].last_remaining_percent, None);
+        assert!(
+            format_quota_window_accessibility_label(&wins[6], NaraDisplayLang::Ko)
+                .contains("초기화 후 미확인")
+        );
         assert!(!wins[5].is_exhausted);
         assert_eq!(
             format_used_percent_pair(

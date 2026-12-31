@@ -35,7 +35,7 @@ import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useCachedProviders } from "@/lib/queries";
 import { isMacPlatform } from "@/lib/shortcuts";
-import { formatQuotaInstant, isDistinctTimeZone } from "@/lib/usage-limit";
+import { formatQuotaInstant } from "@/lib/usage-limit";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
@@ -148,7 +148,7 @@ function LimitBar({
         <div
           className={cn(
             "h-full rounded-[var(--r-pill)]",
-            isExhausted ? "bg-[var(--failed)]" : "bg-[var(--fg2)]",
+            isExhausted ? "bg-[var(--failed)]" : "bg-[var(--fg)]",
           )}
           style={{ width: `${barWidth}%` }}
         />
@@ -251,20 +251,16 @@ function formatUsedPairText(row: UsageLimitRowView, lang: UiLanguage): string | 
 
 function LimitRowCard({
   row,
-  measuredAtLabel,
   mobile,
   nowMs,
   lang,
   showOrigin = false,
-  serverTimeZone,
 }: {
   row: UsageLimitRowView;
-  measuredAtLabel: string;
   mobile: boolean;
   nowMs: number;
   lang: UiLanguage;
   showOrigin?: boolean;
-  serverTimeZone?: string | null;
 }) {
   const remainingText = formatRemainingText(
     row.remainingPercent,
@@ -273,7 +269,7 @@ function LimitRowCard({
     lang,
   );
   const usedPairText = formatUsedPairText(row, lang);
-  const effectiveMeasuredAt = formatShortClock(row.measuredAt, lang, nowMs) || measuredAtLabel;
+  const effectiveMeasuredAt = formatShortClock(row.measuredAt, lang, nowMs);
   const resetText =
     row.resetsAt === null
       ? null
@@ -288,13 +284,6 @@ function LimitRowCard({
   const resetInstantText =
     row.resetsAt !== null
       ? formatQuotaInstant(row.resetsAt, lang, nowDate, { alwaysDate: true })
-      : "";
-  const serverResetInstantText =
-    row.resetsAt !== null && serverTimeZone && isDistinctTimeZone(serverTimeZone, row.resetsAt)
-      ? formatQuotaInstant(row.resetsAt, lang, nowDate, {
-          timeZone: serverTimeZone,
-          alwaysDate: true,
-        })
       : "";
   const shouldShowOrigin =
     showOrigin ||
@@ -361,10 +350,7 @@ function LimitRowCard({
             )}
           </div>
         )}
-        {(resetInstantText ||
-          serverResetInstantText ||
-          row.remainingTimePercent !== null ||
-          row.isStale) && (
+        {(resetInstantText || row.remainingTimePercent !== null || row.isStale) && (
           <div className="mt-1 space-y-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
             {resetInstantText && (
               <div
@@ -373,15 +359,6 @@ function LimitRowCard({
               >
                 <span>{lang === "ko" ? "한도 초기화" : "Limit resets"}</span>
                 <span className="font-medium text-[var(--fg2)]">{resetInstantText}</span>
-              </div>
-            )}
-            {serverResetInstantText && (
-              <div
-                className="flex items-center justify-between gap-2"
-                data-testid="usage-reset-server-tz"
-              >
-                <span>{lang === "ko" ? "서버 시간대 기준" : "Server timezone"}</span>
-                <span>{serverResetInstantText}</span>
               </div>
             )}
             {row.remainingTimePercent !== null && (
@@ -466,10 +443,7 @@ function LimitRowCard({
         isExhausted={row.isExhausted}
         lang={lang}
       />
-      {(resetInstantText ||
-        serverResetInstantText ||
-        row.remainingTimePercent !== null ||
-        row.isStale) && (
+      {(resetInstantText || row.remainingTimePercent !== null || row.isStale) && (
         <div className="mt-2 space-y-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
           {resetInstantText && (
             <div
@@ -478,15 +452,6 @@ function LimitRowCard({
             >
               <span>{lang === "ko" ? "한도 초기화" : "Limit resets"}</span>
               <span className="font-medium text-[var(--fg2)]">{resetInstantText}</span>
-            </div>
-          )}
-          {serverResetInstantText && (
-            <div
-              className="flex items-center justify-between gap-2"
-              data-testid="usage-reset-server-tz"
-            >
-              <span>{lang === "ko" ? "서버 시간대 기준" : "Server timezone"}</span>
-              <span>{serverResetInstantText}</span>
             </div>
           )}
           {row.remainingTimePercent !== null && (
@@ -523,7 +488,6 @@ function ProviderLimitGroup({
   onSelectAccount,
   nowMs,
   lang,
-  serverTimeZone,
 }: {
   group: UsageProviderGroupView;
   hostFiltered: boolean;
@@ -533,7 +497,6 @@ function ProviderLimitGroup({
   onSelectAccount?: (key: string) => void;
   nowMs: number;
   lang: UiLanguage;
-  serverTimeZone?: string | null;
 }) {
   const renderAccountSubtitle = (account: UsageAccountGroupView, includeTime: boolean) => {
     const parts: string[] = [];
@@ -582,7 +545,6 @@ function ProviderLimitGroup({
         group.accounts.map((account, index) => {
           const isFirst = index === 0;
           const isExpanded = expandedKeys.has(account.key);
-          const measuredClock = formatShortClock(account.measuredAt, lang, nowMs);
           const subtitle = renderAccountSubtitle(account, mobile && (isFirst || isExpanded));
 
           if (account.billingInactive) {
@@ -645,11 +607,9 @@ function ProviderLimitGroup({
                     <LimitRowCard
                       key={row.key}
                       row={row}
-                      measuredAtLabel={measuredClock}
                       mobile={mobile}
                       nowMs={nowMs}
                       lang={lang}
-                      serverTimeZone={serverTimeZone}
                     />
                   ))}
                 </div>
@@ -1025,7 +985,6 @@ function AccountDetailView({
   mobile,
   nowMs,
   lang,
-  serverTimeZone,
   onBack,
   onRetryReport,
   onNavigateSettings,
@@ -1041,7 +1000,6 @@ function AccountDetailView({
   mobile: boolean;
   nowMs: number;
   lang: UiLanguage;
-  serverTimeZone?: string | null;
   onBack: () => void;
   onRetryReport?: () => void;
   onNavigateSettings?: () => void;
@@ -1127,12 +1085,10 @@ function AccountDetailView({
                 <LimitRowCard
                   key={row.key}
                   row={row}
-                  measuredAtLabel={measuredClock}
                   mobile={mobile}
                   nowMs={nowMs}
                   lang={lang}
                   showOrigin
-                  serverTimeZone={serverTimeZone}
                 />
               ))}
             </div>
@@ -1798,7 +1754,6 @@ export function NaraUsageOverlay({
             onSelectAccount={(key) => setSelectedAccountKey(key)}
             nowMs={effectiveNow}
             lang={lang}
-            serverTimeZone={report?.timezone ?? null}
           />
         ))}
         {hasPaceTick && (
@@ -2335,7 +2290,6 @@ export function NaraUsageOverlay({
               mobile={isMobile}
               nowMs={effectiveNow}
               lang={lang}
-              serverTimeZone={report?.timezone ?? null}
               onBack={() => setSelectedAccountKey(null)}
               onRetryReport={onRetryReport ?? onRefreshLimits}
               onNavigateSettings={onNavigate ? () => onNavigate("/settings/providers") : undefined}

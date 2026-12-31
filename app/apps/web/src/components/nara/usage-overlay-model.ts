@@ -74,7 +74,7 @@ export interface UsageLimitRowView {
   readonly isStale: boolean;
   readonly isExpired: boolean;
   readonly statusLabel: string | null;
-  readonly measuredAt: string;
+  readonly measuredAt: string | null;
 }
 
 export interface UsageAccountGroupView {
@@ -346,7 +346,9 @@ function windowRemainingPercent(window: RateLimitWindow): number | null {
   if ((window.status === "limited" || window.status === "restricted") && used < 100) {
     return null;
   }
-  return Math.max(0, Math.min(100, 100 - Math.round(used)));
+  if (window.remainingIsZero === true || used >= 100) return 0;
+  if (window.remainingIsZero === false && used > 99) return 0;
+  return Math.max(1, Math.min(100, Math.round(100 - used)));
 }
 
 function toLimitRowView(
@@ -381,7 +383,13 @@ function toLimitRowView(
   const isLimited =
     !hideLiveReading && (window.status === "limited" || window.status === "restricted");
   const remainingIsZero = window.remainingIsZero ?? null;
-  const isSubOnePercent = !hideLiveReading && remainingPercent === 0 && remainingIsZero === false;
+  const subOneReading =
+    rawRemainingPercent === 0 &&
+    remainingIsZero === false &&
+    window.status !== "limited" &&
+    window.status !== "restricted" &&
+    window.quotaOrigin !== "zero";
+  const isSubOnePercent = !hideLiveReading && subOneReading;
   const isExhausted =
     !hideLiveReading &&
     (isLimited ||
@@ -390,7 +398,7 @@ function toLimitRowView(
       (remainingPercent === 0 && remainingIsZero !== false));
   const usedPercentDisplay =
     remainingPercent !== null && !isSubOnePercent ? Math.max(0, 100 - remainingPercent) : null;
-  const lastRemainingPercent = hideLiveReading ? rawRemainingPercent : null;
+  const lastRemainingPercent = hideLiveReading && !subOneReading ? rawRemainingPercent : null;
   const lastUsedPercent =
     lastRemainingPercent !== null ? Math.max(0, 100 - lastRemainingPercent) : null;
   const quotaOrigin: QuotaOrigin =
@@ -439,7 +447,7 @@ function toLimitRowView(
     isStale,
     isExpired,
     statusLabel,
-    measuredAt: (window.usedPercent !== null ? window.usedPercentAt : null) ?? window.observedAt,
+    measuredAt: window.usedPercent != null ? (window.usedPercentAt ?? null) : null,
   };
 }
 
@@ -719,7 +727,7 @@ export function groupUsageLimitProviders(
       const effectiveHostId = entry.hostId ?? data.hostId ?? hostId;
       const isSubOnePercent =
         freshRows.some((r) => r.isSubOnePercent) ||
-        (lowestRemainingPercent === 0 && entry.remainingIsZero === false);
+        (!hasFreshExhausted && lowestRemainingPercent === 0 && entry.remainingIsZero === false);
       const isExhausted =
         rowViews.length === 0
           ? entry.state === "limited" ||
@@ -764,7 +772,7 @@ export function groupUsageLimitProviders(
         unavailableReason,
         statusLabel,
         statusCritical,
-        measuredAt: entry.observedAt ?? entry.fetchedAt ?? rowViews[0]?.measuredAt ?? null,
+        measuredAt: rowViews[0]?.measuredAt ?? null,
         nextFetchAllowedAt: entry.nextFetchAllowedAt ?? null,
         quotaOrigin,
         quotaScope,

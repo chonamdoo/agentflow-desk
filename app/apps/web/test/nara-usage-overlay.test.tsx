@@ -1712,7 +1712,7 @@ describe("NaraUsageOverlay rendering contract", () => {
             makeWindow({
               windowId: "sub-one",
               label: "1% 미만 창",
-              usedPercent: 99.6,
+              usedPercent: 99.2,
               resetsAt: "2026-12-28T14:00:00.000Z",
               windowMinutes: 300,
               quotaOrigin: "measured",
@@ -1735,6 +1735,19 @@ describe("NaraUsageOverlay rendering contract", () => {
               stale: true,
               status: "stale",
               quotaOrigin: "stale",
+            }),
+            makeWindow({
+              windowId: "old-sub-one",
+              usedPercent: 99.6,
+              remainingIsZero: false,
+              stale: true,
+              status: "expired",
+              resetsAt: "2026-12-28T11:00:00.000Z",
+            }),
+            makeWindow({
+              windowId: "half",
+              usedPercent: 20.5,
+              usedPercentAt: null,
             }),
           ],
         },
@@ -1761,7 +1774,15 @@ describe("NaraUsageOverlay rendering contract", () => {
     );
 
     const cards = screen.getAllByTestId("usage-limit-card");
-    expect(cards).toHaveLength(6);
+    expect(cards).toHaveLength(8);
+    expect(cards[6]?.textContent).toContain("초기화 후 미확인");
+    expect(cards[6]?.textContent).not.toContain("100% 사용");
+    expect(cards[6]?.querySelector('[data-testid="usage-limit-bar"]')).toBeNull();
+    expect(cards[7]?.textContent).toContain("80% 남음");
+    expect(cards[7]?.querySelector('[data-testid="usage-used-pair"]')?.textContent).toBe(
+      "20% 사용",
+    );
+    expect(cards[7]?.querySelector("time")).toBeNull();
 
     const measured = cards[0];
     expect(measured?.textContent).toContain("80% 남음");
@@ -1780,9 +1801,8 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(measured?.querySelector('[data-testid="usage-reset-instant"]')?.textContent).toContain(
       "UTC",
     );
-    expect(measured?.querySelector('[data-testid="usage-reset-server-tz"]')?.textContent).toContain(
-      "UTC-5",
-    );
+    expect(measured?.textContent).not.toContain("서버 시간대 기준");
+    expect(measured?.textContent).not.toContain("UTC-5");
 
     const realZeroUsed = cards[1];
     expect(realZeroUsed?.textContent).toContain("100% 남음");

@@ -3319,7 +3319,7 @@ impl DeskApp {
 fn render_desktop_limit_card(
     id: impl Into<gpui::ElementId>,
     win: &desk_ui_kit::nara::UsageLimitWindowView,
-    palette: &ThemePalette,
+    palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     show_origin: bool,
 ) -> gpui::Stateful<Div> {
@@ -3370,11 +3370,11 @@ fn render_desktop_limit_card(
         );
     }
 
-    let value_label = if win.stale {
-        lang.text("오래된 값", "Stale").to_string()
-    } else if win.expired {
+    let value_label = if win.expired {
         lang.text("초기화 후 미확인", "Unknown after reset")
             .to_string()
+    } else if win.stale {
+        lang.text("오래된 값", "Stale").to_string()
     } else if win.is_exhausted && win.remaining_percent.is_none() {
         lang.text("한도 도달", "Limit reached").to_string()
     } else if win.remaining_percent.is_none() {
@@ -3512,6 +3512,10 @@ fn render_desktop_limit_card(
     }
 
     render_usage_lift_card(id, palette)
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            desk_ui_kit::nara::format_quota_window_accessibility_label(win, lang),
+            palette,
+        ))
         .w(px(crate::theme::dim::legacy::D360))
         .max_w_full()
         .child(header)

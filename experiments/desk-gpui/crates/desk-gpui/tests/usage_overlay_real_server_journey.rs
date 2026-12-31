@@ -504,8 +504,7 @@ pub fn run() {
                             NaraDisplayLang::Ko,
                         );
                         assert!(
-                            expired_a11y.contains("오래된 값")
-                                || expired_a11y.contains("초기화 후 미확인"),
+                            expired_a11y.contains("초기화 후 미확인"),
                             "expired window a11y must not look live: {expired_a11y}"
                         );
 
