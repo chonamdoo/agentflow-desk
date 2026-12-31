@@ -2090,7 +2090,9 @@ fn deterministic_catalog_enumerates_all_active_embedded_skills_without_body_or_p
     let releases = reviewed_releases().expect("reviewed releases");
     let expected_active_ids: BTreeSet<&str> = releases
         .iter()
-        .filter(|r| !r.release.revoked && !r.release.purged)
+        .filter(|r| {
+            !r.release.revoked && !r.release.purged && r.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        })
         .map(|r| r.id.as_str())
         .collect();
 

@@ -748,6 +748,9 @@ impl WorkSupervisor {
         let Ok((Some(current), session_provider)) = checked else {
             return false;
         };
+        if current.pause().is_some() {
+            return false;
+        }
         let settings = af_desk_db::read_settings_json(&self.data_dir);
         if check_task_provider(
             &self.data_dir,
@@ -774,8 +777,9 @@ impl WorkSupervisor {
         let settings = af_desk_db::read_settings_json(&self.data_dir);
         match rechecked {
             Ok((Some(latest), provider))
-                if check_task_provider(&self.data_dir, &latest, provider.as_deref(), &settings)
-                    .is_ok() => {}
+                if latest.pause().is_none()
+                    && check_task_provider(&self.data_dir, &latest, provider.as_deref(), &settings)
+                        .is_ok() => {}
             _ => {
                 slot.release().await;
                 return false;

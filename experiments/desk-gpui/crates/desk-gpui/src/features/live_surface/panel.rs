@@ -587,6 +587,7 @@ impl LiveSurfacePanel {
             stream.close();
         }
         self.state.connected = false;
+        self.state.stream_reconnecting = false;
         self.state.holds_local_control_lease = false;
         self.state.pending_claim_request = false;
         self.state.dropped_frames = 0;
@@ -695,6 +696,11 @@ impl LiveSurfacePanel {
                 if let Ok(result) = outcome {
                     match result {
                         Ok(list) => {
+                            let prev_can_control = panel.state.can_control;
+                            let prev_holds_lease = panel.state.holds_local_control_lease;
+                            let prev_blocked = panel.state.is_blocked_display();
+                            let prev_reconnecting =
+                                panel.state.state == LiveSurfaceState::Reconnecting;
                             let active_changed = panel.state.apply_surface_list_preserving(
                                 &session_id,
                                 req_conn_gen,
@@ -702,21 +708,36 @@ impl LiveSurfacePanel {
                                 panel.deleting_surface_id.as_deref(),
                             );
                             if panel.state.active_surface_id.is_none() {
+                                panel.clear_device_input_and_confirm(cx);
                                 panel.teardown_stream(cx);
                                 if let Some(callback) = panel.on_collapse.clone() {
                                     callback();
                                 }
                             } else if active_changed {
+                                panel.clear_device_input_and_confirm(cx);
                                 panel.teardown_stream(cx);
                                 if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                     panel.ensure_stream_connected(cx);
                                 }
-                            } else if panel.state.mode != LiveSurfacePanelMode::Hidden
-                                && panel.stream.is_none()
-                                && panel.stream_task.is_none()
-                                && panel.reconnect_task.is_none()
-                            {
-                                panel.ensure_stream_connected(cx);
+                            } else {
+                                if (!prev_blocked && panel.state.is_blocked_display())
+                                    || (!prev_reconnecting
+                                        && panel.state.state == LiveSurfaceState::Reconnecting)
+                                {
+                                    panel.clear_frame(cx);
+                                    panel.clear_device_input_and_confirm(cx);
+                                } else if (prev_can_control && !panel.state.can_control)
+                                    || (prev_holds_lease && !panel.state.holds_local_control_lease)
+                                {
+                                    panel.clear_device_input_and_confirm(cx);
+                                }
+                                if panel.state.mode != LiveSurfacePanelMode::Hidden
+                                    && panel.stream.is_none()
+                                    && panel.stream_task.is_none()
+                                    && panel.reconnect_task.is_none()
+                                {
+                                    panel.ensure_stream_connected(cx);
+                                }
                             }
                         }
                         Err(err) => {
@@ -854,6 +875,7 @@ impl LiveSurfacePanel {
         self.clear_frame(cx);
         self.clear_device_input_and_confirm(cx);
         self.state.connected = false;
+        self.state.stream_reconnecting = false;
         self.state.holds_local_control_lease = false;
         self.state.pending_claim_request = false;
         if self.state.state != LiveSurfaceState::Ended {
@@ -884,6 +906,8 @@ impl LiveSurfacePanel {
                 ) {
                     self.reconnect_attempts = 0;
                 }
+                let prev_can_control = self.state.can_control;
+                let prev_holds_lease = self.state.holds_local_control_lease;
                 let is_control_changed = matches!(
                     msg,
                     desk_protocol::live_surface::LiveSurfaceServerMessage::ControlChanged(_)
@@ -891,6 +915,10 @@ impl LiveSurfacePanel {
                 let effect = self.state.apply_server_event(msg);
                 if effect.discard_frame {
                     self.clear_frame(cx);
+                    self.clear_device_input_and_confirm(cx);
+                } else if (prev_can_control && !self.state.can_control)
+                    || (prev_holds_lease && !self.state.holds_local_control_lease)
+                {
                     self.clear_device_input_and_confirm(cx);
                 }
                 if let Some(pending) = reconcile_pending_control_action(
@@ -942,7 +970,10 @@ impl LiveSurfacePanel {
                 }
             }
             LiveSurfaceStreamEvent::Frame { header, payload } => {
-                if self.state.is_blocked_display() || header.generation < self.state.generation {
+                if self.state.is_blocked_display()
+                    || self.state.stream_reconnecting
+                    || header.generation < self.state.generation
+                {
                     if let Some(stream) = &self.stream {
                         let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
                     }
@@ -1014,6 +1045,7 @@ impl LiveSurfacePanel {
                 };
                 if !panel.state.connected
                     || panel.state.is_blocked_display()
+                    || panel.state.stream_reconnecting
                     || decoded.generation < panel.state.generation
                 {
                     drop_frame_images(decoded, cx);
@@ -1151,7 +1183,7 @@ impl LiveSurfacePanel {
             let epoch = self.state.control_epoch;
             self.state.holds_local_control_lease = false;
             self.state.pending_claim_request = false;
-            self.pending_control_action = None;
+            self.clear_device_input_and_confirm(cx);
             if let Some(stream) = &self.stream {
                 let _ = stream.release_control(epoch);
             }

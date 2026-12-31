@@ -35,14 +35,15 @@ pub use crate::account_selection::{
     account_matches_enabled_provider, select_active_account_for_provider,
 };
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryChannel,
-    SkillDeliveryMode, SkillPinDiagnostic, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
-    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
-    has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
-    project_instructions_path, read_persisted_session_skill_fingerprint,
-    reset_session_skill_receipts, resolve_local_slash_command_for_provider,
-    resolve_required_skills_injection_for_provider, resolve_worker_product_skill_catalog,
-    skill_receipt_set_fingerprint, worker_skill_catalog_scope_key,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
+    RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
+    WorkerSkillCatalogSnapshot, append_bounded_skill_notes, format_resumed_turn_skill_reminder,
+    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
+    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
+    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
+    resolve_local_slash_command_for_provider, resolve_required_skills_injection_for_provider,
+    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
+    worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -271,6 +272,10 @@ pub struct SpawnTurnParams {
 
 pub trait PmTurnHandle: Send + Sync {
     fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
+    fn close(&self);
+    fn closed_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
 }
 
 pub type PmTurnStarter =
@@ -1720,6 +1725,7 @@ pub enum SessionReseedReason {
     AccountChanged,
     OneShotQuoteIsolation,
     IdleCacheExpired,
+    ProjectSkillRevoked,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -3292,16 +3298,23 @@ async fn drain_next_queued_turn_once(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
-    let handle = {
+    let (handle, pm_close) = {
         let mut guard = state
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(session_id)
+        let handle = guard.remove(session_id);
+        let pm_close = handle
+            .as_ref()
+            .and_then(|h| state.take_pm_turn_close_flag(session_id, &h.turn_id));
+        (handle, pm_close)
     };
     let Some(handle) = handle else {
         return false;
     };
+    if let Some(flag) = pm_close {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     state.unregister_active_account_turn(session_id);
     let _ = handle.cancel_tx.send(());
     true
@@ -3312,6 +3325,7 @@ pub fn cancel_non_af_active_turns_on_estop(
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut senders = Vec::new();
+    let mut pm_closers = Vec::new();
     let mut done_waiters = Vec::new();
     {
         let mut guard = state
@@ -3326,6 +3340,9 @@ pub fn cancel_non_af_active_turns_on_estop(
             match af_protocol::policy::stop_sweep(true, af_bound) {
                 af_protocol::policy::StopSweepDecision::Interrupt => {
                     if let Some(handle) = guard.remove(&sid) {
+                        if let Some(flag) = state.take_pm_turn_close_flag(&sid, &handle.turn_id) {
+                            pm_closers.push(flag);
+                        }
                         senders.push(handle.cancel_tx);
                         if let Some(done_rx) = handle.done_rx {
                             done_waiters.push((sid.clone(), done_rx));
@@ -3336,6 +3353,9 @@ pub fn cancel_non_af_active_turns_on_estop(
                 af_protocol::policy::StopSweepDecision::Leave => {}
             }
         }
+    }
+    for flag in pm_closers {
+        flag.store(true, std::sync::atomic::Ordering::Release);
     }
     for sid in &cancelled_ids {
         state.unregister_active_account_turn(sid);
@@ -3426,6 +3446,21 @@ impl Drop for ActiveTurnSlotGuard {
     }
 }
 
+fn close_and_drop_pm_turn_mcp(
+    state: &SessionRuntimeState,
+    session_id: &str,
+    turn_id: &str,
+    pm_turn_mcp: &mut Option<Box<dyn PmTurnHandle>>,
+) {
+    if let Some(flag) = state.take_pm_turn_close_flag(session_id, turn_id) {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(turn) = pm_turn_mcp.take() {
+        turn.close();
+        drop(turn);
+    }
+}
+
 fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_id: &str) {
     let mut guard = state
         .active_turns
@@ -3436,7 +3471,11 @@ fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_
         .is_some_and(|entry| entry.turn_id == turn_id)
     {
         guard.remove(session_id);
+        let pm_close = state.take_pm_turn_close_flag(session_id, turn_id);
         drop(guard);
+        if let Some(flag) = pm_close {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         state.unregister_active_account_turn(session_id);
     }
 }
@@ -5019,6 +5058,8 @@ struct ActiveSkillAttemptState {
         bool,
         Option<crate::skill_mcp::ProductSkillCatalogObservation>,
     )>,
+    exposed_project_approvals:
+        Vec<crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot>,
     recorded: bool,
 }
 
@@ -5226,6 +5267,7 @@ impl TurnSkillObservationTracker {
                 loaded_receipt: prepared.loaded_receipt.clone(),
                 attempt_reason,
                 captured_catalog: None,
+                exposed_project_approvals: Vec::new(),
                 recorded: false,
             },
         }
@@ -5260,6 +5302,7 @@ impl TurnSkillObservationTracker {
                 loaded_receipt: Vec::new(),
                 attempt_reason,
                 captured_catalog: None,
+                exposed_project_approvals: Vec::new(),
                 recorded: false,
             },
         }
@@ -5277,6 +5320,7 @@ impl TurnSkillObservationTracker {
             loaded_receipt: prepared.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
+            exposed_project_approvals: Vec::new(),
             recorded: false,
         };
     }
@@ -5295,8 +5339,15 @@ impl TurnSkillObservationTracker {
             loaded_receipt: self.current.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
+            exposed_project_approvals: Vec::new(),
             recorded: false,
         };
+    }
+
+    fn current_exposed_project_approvals(
+        &self,
+    ) -> &[crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot] {
+        &self.current.exposed_project_approvals
     }
 
     fn revoke_and_capture_current(
@@ -5306,11 +5357,21 @@ impl TurnSkillObservationTracker {
         if self.current.captured_catalog.is_some() {
             if let Some(active) = session_skill_mcp.take() {
                 active.revoke_product_catalog();
+                for exposure in active.exposed_project_approvals() {
+                    if !self.current.exposed_project_approvals.contains(&exposure) {
+                        self.current.exposed_project_approvals.push(exposure);
+                    }
+                }
             }
             return;
         }
         let snapshot = if let Some(active) = session_skill_mcp.take() {
             active.revoke_product_catalog();
+            for exposure in active.exposed_project_approvals() {
+                if !self.current.exposed_project_approvals.contains(&exposure) {
+                    self.current.exposed_project_approvals.push(exposure);
+                }
+            }
             let had_product_catalog = active.has_product_catalog();
             let obs = active.take_product_catalog_observation();
             (true, had_product_catalog, obs)
@@ -5440,7 +5501,9 @@ impl TurnSkillObservationTracker {
     }
 
     fn any_prompt_dispatched(&self) -> bool {
-        self.attempts.iter().any(|attempt| attempt.prompt_dispatched)
+        self.attempts
+            .iter()
+            .any(|attempt| attempt.prompt_dispatched)
     }
 
     fn finalize(mut self, attempt_outcome: &'static str, prompt_dispatched: bool) -> Value {
@@ -5693,6 +5756,21 @@ async fn prepare_session_turn_context_inner(
     .await
 }
 
+fn format_project_skill_catalog_unavailable_note(reason: &str) -> String {
+    let detail = match reason {
+        "project_unavailable" => "project is archived or could not be verified",
+        "project_skills_reapproval_required" => {
+            "approved project skill metadata is missing or invalid; owner re-approval is required"
+        }
+        "project_skills_root_unavailable" => "project directory could not be verified",
+        "project_skills_excluded" => {
+            "approved project skills were excluded by security or size checks"
+        }
+        _ => "approved project skills could not be verified",
+    };
+    format!("Project approved skills unavailable (reason={reason}): {detail}.")
+}
+
 fn format_product_catalog_unavailable_note(reason: &str) -> String {
     let detail = match reason {
         "auto_skills_disabled" => "optional skill catalog is disabled by session policy",
@@ -5913,14 +5991,41 @@ async fn prepare_session_turn_context_with_options(
             product_catalog_block_reason(official, &options, turn_policy.enabled);
         let allows_worker_skill_catalog = catalog_block_reason.is_none();
         let catalog_af_override = options.skill_mcp_af_bin_override.clone();
+        let project_skill_context =
+            if !is_everyday_session_record(session) && !session.is_af_bound() {
+                session
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .zip(project_meta.project_path.as_deref())
+                    .and_then(|(pid, root)| {
+                        let normalized_cwd = normalize_non_traversing_path(cwd)?;
+                        let cwd_in_project = verify_dir_within_allowed_root(&normalized_cwd, root);
+                        let cwd_in_worktree = session
+                            .worktree_path
+                            .as_deref()
+                            .and_then(normalize_non_traversing_path)
+                            .filter(|wt| verify_dir_no_symlinks_from_root(wt))
+                            .is_some_and(|wt| verify_dir_within_allowed_root(&normalized_cwd, &wt));
+                        (cwd_in_project || cwd_in_worktree).then(|| ProjectSkillCatalogContext {
+                            data_dir: data_dir_owned.clone(),
+                            project_id: pid.to_string(),
+                            project_root: root.to_path_buf(),
+                        })
+                    })
+            } else {
+                None
+            };
         let (injection, worker_skill_catalog, catalog_v2_ready, unavailable_reason) =
             tokio::task::spawn_blocking(move || {
                 let worker_skill_catalog = if allows_worker_skill_catalog {
-                    resolve_worker_product_skill_catalog(
+                    resolve_worker_product_skill_catalog_for_project(
                         &catalog_scope_key,
                         Some(official),
                         &turn_policy,
                         catalog_class_b_off,
+                        project_skill_context.as_ref(),
                     )
                 } else {
                     None
@@ -6243,6 +6348,29 @@ async fn prepare_session_turn_context_with_options(
     let resumed_instruction_prefix =
         (!resumed_instruction_prefix.is_empty()).then(|| resumed_instruction_prefix.join("\n\n"));
 
+    let project_catalog_active = match worker_skill_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.project_catalog.as_ref())
+        .map(|proj| proj.binding.project_id.clone())
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid))
+            .await
+            .is_ok_and(|proj| proj.archived_at.is_none()),
+        None => true,
+    };
+    let (mut worker_skill_catalog, mut project_skill_unavailable_reason) =
+        if !project_catalog_active {
+            (
+                worker_skill_catalog
+                    .and_then(crate::agent_instructions::strip_project_skills_from_catalog),
+                Some("project_unavailable"),
+            )
+        } else {
+            let reason = worker_skill_catalog
+                .as_ref()
+                .and_then(|catalog| catalog.project_catalog_unavailable_reason);
+            (worker_skill_catalog, reason)
+        };
     let project_path = project_meta.project_path;
     let skill_transport_label =
         crate::providers::contract::skill_transport_name(official.skill_transport());
@@ -6252,30 +6380,46 @@ async fn prepare_session_turn_context_with_options(
         {
             let data_dir_for_mcp = data_dir.to_path_buf();
             let af_override = options.skill_mcp_af_bin_override.clone();
+            let db_for_mcp = Arc::clone(db);
             let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
-                Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+                    Some(af_bin) => {
+                        crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+                            &data_dir_for_mcp,
+                            &af_bin,
+                            official,
+                            &catalog_for_mcp,
+                            policy_byte_budget as u64,
+                            &[],
+                            db_for_mcp,
+                        )
+                    }
+                    None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                         &data_dir_for_mcp,
-                        &af_bin,
                         official,
                         &catalog_for_mcp,
                         policy_byte_budget as u64,
                         &[],
-                        false,
-                    )
-                }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
-                    &data_dir_for_mcp,
-                    official,
-                    &catalog_for_mcp,
-                    policy_byte_budget as u64,
-                    &[],
-                ),
-            })
-            .await
-            .ok()
-            .flatten();
+                        db_for_mcp,
+                    ),
+                })
+                .await
+                .ok()
+                .flatten();
             if let Some(active) = prepared_mcp {
+                if active.project_skills_dropped() {
+                    worker_skill_catalog = worker_skill_catalog
+                        .and_then(crate::agent_instructions::strip_project_skills_from_catalog);
+                    if project_skill_unavailable_reason.is_none() {
+                        project_skill_unavailable_reason = Some("project_unavailable");
+                    }
+                }
+                active.set_project_skill_exposure_target(
+                    crate::skill_mcp::ProjectSkillExposureTarget {
+                        data_dir: data_dir.to_path_buf(),
+                        session_id: session.id.clone(),
+                        resume_token: session.resume_token.clone(),
+                    },
+                );
                 let rule = truncate_utf8_prefix(&active.compact_index_section, policy_byte_budget)
                     .to_string();
                 (Some(Arc::new(active)), worker_skill_catalog, Some(rule))
@@ -6286,10 +6430,12 @@ async fn prepare_session_turn_context_with_options(
         } else {
             (None, None, None)
         };
+        let project_skill_unavailable_note =
+            project_skill_unavailable_reason.map(format_project_skill_catalog_unavailable_note);
         let catalog_attached = skill_mcp.is_some();
         let catalog_unavailable_note =
             catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
-        let skill_prefix = match (skill_prefix, catalog_unavailable_note) {
+        let mut skill_prefix = match (skill_prefix, catalog_unavailable_note) {
             (Some(rule), Some(note)) => {
                 let mut combined = rule;
                 append_bounded_skill_notes(&mut combined, &note, policy_byte_budget);
@@ -6299,6 +6445,17 @@ async fn prepare_session_turn_context_with_options(
             (None, Some(note)) => Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string()),
             (None, None) => None,
         };
+        if let Some(note) = project_skill_unavailable_note {
+            match skill_prefix.as_mut() {
+                Some(combined) => {
+                    append_bounded_skill_notes(combined, &note, policy_byte_budget);
+                }
+                None => {
+                    skill_prefix =
+                        Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string());
+                }
+            }
+        }
         let combined_prefix = match (skill_prefix.as_deref(), slash_command_section.as_deref()) {
             (Some(rule), Some(cmd)) => Some(format!("{rule}\n\n{cmd}")),
             (Some(rule), None) => Some(rule.to_string()),
@@ -6363,30 +6520,46 @@ async fn prepare_session_turn_context_with_options(
             .map(|skill| skill.id.clone())
             .collect();
         if let Some(catalog_snapshot) = catalog_for_mcp {
+            let db_for_mcp = Arc::clone(db);
             let catalog_active = tokio::task::spawn_blocking(move || match af_override {
                 Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
                         &data_dir_for_mcp,
                         &af_bin,
                         official,
                         &catalog_snapshot,
                         policy_byte_budget as u64,
                         &mandatory_ids,
-                        false,
+                        db_for_mcp,
                     )
                 }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
+                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                     &data_dir_for_mcp,
                     official,
                     &catalog_snapshot,
                     policy_byte_budget as u64,
                     &mandatory_ids,
+                    db_for_mcp,
                 ),
             })
             .await
             .ok()
             .flatten();
             if let Some(active) = catalog_active {
+                if active.project_skills_dropped() {
+                    worker_skill_catalog = worker_skill_catalog
+                        .and_then(crate::agent_instructions::strip_project_skills_from_catalog);
+                    if project_skill_unavailable_reason.is_none() {
+                        project_skill_unavailable_reason = Some("project_unavailable");
+                    }
+                }
+                active.set_project_skill_exposure_target(
+                    crate::skill_mcp::ProjectSkillExposureTarget {
+                        data_dir: data_dir.to_path_buf(),
+                        session_id: session.id.clone(),
+                        resume_token: session.resume_token.clone(),
+                    },
+                );
                 product_catalog_index_rule = Some(active.compact_index_section.clone());
                 crate::skill_mcp::apply_product_catalog_to_injection(
                     &mut injection,
@@ -6405,9 +6578,14 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
+    let project_skill_unavailable_note =
+        project_skill_unavailable_reason.map(format_project_skill_catalog_unavailable_note);
     let catalog_unavailable_note =
         catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
     if let Some(note) = catalog_unavailable_note.as_deref() {
+        append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
+    }
+    if let Some(note) = project_skill_unavailable_note.as_deref() {
         append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
     }
 
@@ -6434,6 +6612,9 @@ async fn prepare_session_turn_context_with_options(
             };
             if !notable_notes.is_empty() {
                 append_bounded_skill_notes(&mut reminder, &notable_notes, policy_byte_budget);
+            }
+            if let Some(note) = project_skill_unavailable_note.as_deref() {
+                append_bounded_skill_notes(&mut reminder, note, policy_byte_budget);
             }
             if let Some(rule) = product_catalog_index_rule.as_deref() {
                 let trimmed_rule = rule.trim();
@@ -6802,6 +6983,20 @@ fn assess_session_reseed(
             effective_resume_token: None,
             reseed_reason: Some(SessionReseedReason::AccountChanged),
             use_structured_handoff: true,
+        };
+    } else if let Some(ref token) = decision.effective_resume_token
+        && crate::agent_instructions::project_skill_trust::resume_token_needs_project_skill_reseed(
+            d,
+            data_dir,
+            sid,
+            session.project_id.as_deref(),
+            token,
+        )
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::ProjectSkillRevoked),
+            use_structured_handoff: false,
         };
     } else if decision.effective_resume_token.is_none()
         && (crate::work_items::has_session_compaction_pending(d, sid)
@@ -7644,52 +7839,55 @@ async fn append_pre_launch_model_telemetry(args: PreLaunchModelTelemetry<'_, '_>
     sync_db_events_and_notify(args.db, args.realtime).await;
 }
 
-struct UnpreparedPreLaunchTelemetry<'a, 'b> {
+struct UnpreparedPreLaunchTelemetry<'a> {
     db: &'a Arc<DeskDb>,
     realtime: &'a Arc<Batch4State>,
-    turn: &'a SessionTurn<'b>,
     provider: SupportedProvider,
-    account_id: Option<&'a str>,
-    status: &'static str,
-    error_code: Option<&'a str>,
-    attempt_outcome: &'static str,
-    model_requested: Option<&'a str>,
     trace: &'a InvocationTrace,
 }
 
-async fn append_unprepared_pre_launch_telemetry(
-    args: UnpreparedPreLaunchTelemetry<'_, '_>,
-    stage_timing: &mut TurnStageTracker,
-) {
-    let model_requested = normalize_optional_model(args.model_requested);
-    let skill_obs_tracker = TurnSkillObservationTracker::unprepared(
-        args.provider,
-        args.turn
-            .session
-            .resume_token
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty()),
-        is_compacted_turn(args.turn.session, args.turn.prompt),
-        "initial",
-        "context_not_prepared",
-    );
-    stage_timing.mark_execution_finished();
-    let latency = stage_timing.snapshot(None);
-    append_pre_launch_model_telemetry(PreLaunchModelTelemetry {
-        db: args.db,
-        realtime: args.realtime,
-        turn: args.turn,
-        provider: args.provider,
-        account_id: args.account_id,
-        status: args.status,
-        error_code: args.error_code,
-        model_requested: model_requested.as_deref(),
-        trace: args.trace,
-        latency: &latency,
-        skill_observation: skill_obs_tracker.finalize(args.attempt_outcome, false),
-    })
-    .await;
+impl UnpreparedPreLaunchTelemetry<'_> {
+    async fn record(
+        &self,
+        turn: &SessionTurn<'_>,
+        stage_timing: &mut TurnStageTracker,
+        account_id: Option<&str>,
+        model_requested: Option<&str>,
+        failure: Option<(&str, &'static str)>,
+    ) {
+        let (status, error_code, attempt_outcome) = match failure {
+            Some((code, outcome)) => ("failed", Some(code), outcome),
+            None => ("cancelled", None, "cancelled"),
+        };
+        let model_requested = normalize_optional_model(model_requested);
+        let skill_obs_tracker = TurnSkillObservationTracker::unprepared(
+            self.provider,
+            turn.session
+                .resume_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty()),
+            is_compacted_turn(turn.session, turn.prompt),
+            "initial",
+            "context_not_prepared",
+        );
+        stage_timing.mark_execution_finished();
+        let latency = stage_timing.snapshot(None);
+        append_pre_launch_model_telemetry(PreLaunchModelTelemetry {
+            db: self.db,
+            realtime: self.realtime,
+            turn,
+            provider: self.provider,
+            account_id,
+            status,
+            error_code,
+            model_requested: model_requested.as_deref(),
+            trace: self.trace,
+            latency: &latency,
+            skill_observation: skill_obs_tracker.finalize(attempt_outcome, false),
+        })
+        .await;
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -11330,6 +11528,12 @@ pub fn spawn_session_turn_with_provenance(
             return;
         }
         if let Some(prev) = guard.remove(&params.session.id) {
+            if let Some(flag) = params
+                .state
+                .take_pm_turn_close_flag(&params.session.id, &prev.turn_id)
+            {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             let _ = prev.cancel_tx.send(());
         }
         guard.insert(
@@ -11619,6 +11823,12 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
 
+        let pre_launch = UnpreparedPreLaunchTelemetry {
+            db: &db,
+            realtime: &realtime,
+            provider,
+            trace: &trace,
+        };
         let policy_host_mode = state.current_host_mode();
         let policy_data_dir = data_dir.clone();
         let policy_session = session.clone();
@@ -11697,26 +11907,15 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: session.account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(reason.as_str()),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: session.model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        session.account_id.as_deref(),
+                        session.model.as_deref(),
+                        (!cancelled).then_some((reason.as_str(), "not_launched")),
+                    )
+                    .await;
                 if !cancelled {
                     fail_turn_and_notify(
                         &db,
@@ -11737,26 +11936,15 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: session.account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(reason.as_str()),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "policy_stopped"
-                        },
-                        model_requested: session.model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        session.account_id.as_deref(),
+                        session.model.as_deref(),
+                        (!cancelled).then_some((reason.as_str(), "policy_stopped")),
+                    )
+                    .await;
                 if !cancelled {
                     crate::held_queue::interrupt_preserving_held(
                         &db,
@@ -11777,26 +11965,15 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: session.account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some("internal_error"),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "policy_stopped"
-                        },
-                        model_requested: session.model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        session.account_id.as_deref(),
+                        session.model.as_deref(),
+                        (!cancelled).then_some(("internal_error", "policy_stopped")),
+                    )
+                    .await;
                 if !cancelled {
                     crate::policy_shadow::log_stop_state_unavailable(&err);
                     crate::held_queue::interrupt_preserving_held(
@@ -11821,27 +11998,18 @@ pub fn spawn_session_turn_with_provenance(
                 finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
             let model_requested =
                 crate::policy_shadow::resolved_model_for_cli(&enforced_policy.resolved_model);
-            append_unprepared_pre_launch_telemetry(
-                UnpreparedPreLaunchTelemetry {
-                    db: &db,
-                    realtime: &realtime,
-                    turn: &turn,
-                    provider,
-                    account_id: session.account_id.as_deref(),
-                    status: if cancelled { "cancelled" } else { "failed" },
-                    error_code: (!cancelled)
-                        .then_some(crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE),
-                    attempt_outcome: if cancelled {
-                        "cancelled"
-                    } else {
-                        "not_launched"
-                    },
-                    model_requested: model_requested.as_deref(),
-                    trace: &trace,
-                },
-                &mut stage_timing,
-            )
-            .await;
+            pre_launch
+                .record(
+                    &turn,
+                    &mut stage_timing,
+                    session.account_id.as_deref(),
+                    model_requested.as_deref(),
+                    (!cancelled).then_some((
+                        crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
+                        "not_launched",
+                    )),
+                )
+                .await;
             if !cancelled {
                 fail_turn_and_notify(
                     &db,
@@ -11892,26 +12060,15 @@ pub fn spawn_session_turn_with_provenance(
             let _session_guard = session_lock.lock().await;
             let cancelled =
                 finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-            append_unprepared_pre_launch_telemetry(
-                UnpreparedPreLaunchTelemetry {
-                    db: &db,
-                    realtime: &realtime,
-                    turn: &turn,
-                    provider,
-                    account_id: session.account_id.as_deref(),
-                    status: if cancelled { "cancelled" } else { "failed" },
-                    error_code: (!cancelled).then_some(err.code()),
-                    attempt_outcome: if cancelled {
-                        "cancelled"
-                    } else {
-                        "not_launched"
-                    },
-                    model_requested: effective_session_model.as_deref(),
-                    trace: &trace,
-                },
-                &mut stage_timing,
-            )
-            .await;
+            pre_launch
+                .record(
+                    &turn,
+                    &mut stage_timing,
+                    session.account_id.as_deref(),
+                    effective_session_model.as_deref(),
+                    (!cancelled).then_some((err.code(), "not_launched")),
+                )
+                .await;
             if !cancelled {
                 fail_turn_and_notify(
                     &db,
@@ -11935,26 +12092,15 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: session.account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(code),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: effective_session_model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        session.account_id.as_deref(),
+                        effective_session_model.as_deref(),
+                        (!cancelled).then_some((code, "not_launched")),
+                    )
+                    .await;
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, code, &message, None, None).await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
@@ -12004,31 +12150,18 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: session.account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(error.code),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: effective_session_model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
-                if !cancelled {
-                    fail_turn_and_notify(
-                        &db, &realtime, &turn, error.code, &message, None, None,
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        session.account_id.as_deref(),
+                        effective_session_model.as_deref(),
+                        (!cancelled).then_some((error.code, "not_launched")),
                     )
                     .await;
+                if !cancelled {
+                    fail_turn_and_notify(&db, &realtime, &turn, error.code, &message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
@@ -12187,26 +12320,15 @@ pub fn spawn_session_turn_with_provenance(
                     let _session_guard = session_lock.lock().await;
                     let cancelled =
                         finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                    append_unprepared_pre_launch_telemetry(
-                        UnpreparedPreLaunchTelemetry {
-                            db: &db,
-                            realtime: &realtime,
-                            turn: &turn,
-                            provider,
-                            account_id: session.account_id.as_deref(),
-                            status: if cancelled { "cancelled" } else { "failed" },
-                            error_code: (!cancelled).then_some(code),
-                            attempt_outcome: if cancelled {
-                                "cancelled"
-                            } else {
-                                "not_launched"
-                            },
-                            model_requested: effective_session_model.as_deref(),
-                            trace: &trace,
-                        },
-                        &mut stage_timing,
-                    )
-                    .await;
+                    pre_launch
+                        .record(
+                            &turn,
+                            &mut stage_timing,
+                            session.account_id.as_deref(),
+                            effective_session_model.as_deref(),
+                            (!cancelled).then_some((code, "not_launched")),
+                        )
+                        .await;
                     if !cancelled {
                         fail_turn_and_notify(
                             &db,
@@ -12261,26 +12383,15 @@ pub fn spawn_session_turn_with_provenance(
                     let _session_guard = session_lock.lock().await;
                     let cancelled =
                         finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                    append_unprepared_pre_launch_telemetry(
-                        UnpreparedPreLaunchTelemetry {
-                            db: &db,
-                            realtime: &realtime,
-                            turn: &turn,
-                            provider,
-                            account_id: session.account_id.as_deref(),
-                            status: if cancelled { "cancelled" } else { "failed" },
-                            error_code: (!cancelled).then_some(error.code),
-                            attempt_outcome: if cancelled {
-                                "cancelled"
-                            } else {
-                                "not_launched"
-                            },
-                            model_requested: effective_session_model.as_deref(),
-                            trace: &trace,
-                        },
-                        &mut stage_timing,
-                    )
-                    .await;
+                    pre_launch
+                        .record(
+                            &turn,
+                            &mut stage_timing,
+                            session.account_id.as_deref(),
+                            effective_session_model.as_deref(),
+                            (!cancelled).then_some((error.code, "not_launched")),
+                        )
+                        .await;
                     if !cancelled {
                         fail_turn_and_notify(
                             &db,
@@ -12309,26 +12420,15 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: resolved_account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(code),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: effective_session_model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
+                pre_launch
+                    .record(
+                        &turn,
+                        &mut stage_timing,
+                        resolved_account_id.as_deref(),
+                        effective_session_model.as_deref(),
+                        (!cancelled).then_some((code, "not_launched")),
+                    )
+                    .await;
                 if !cancelled {
                     fail_turn_and_notify(&db, &realtime, &turn, code, &msg, None, None).await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
@@ -12353,26 +12453,15 @@ pub fn spawn_session_turn_with_provenance(
                     let _session_guard = session_lock.lock().await;
                     let cancelled =
                         finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                    append_unprepared_pre_launch_telemetry(
-                        UnpreparedPreLaunchTelemetry {
-                            db: &db,
-                            realtime: &realtime,
-                            turn: &turn,
-                            provider,
-                            account_id: resolved_account_id.as_deref(),
-                            status: if cancelled { "cancelled" } else { "failed" },
-                            error_code: (!cancelled).then_some("turn_context_failed"),
-                            attempt_outcome: if cancelled {
-                                "cancelled"
-                            } else {
-                                "not_launched"
-                            },
-                            model_requested: effective_session_model.as_deref(),
-                            trace: &trace,
-                        },
-                        &mut stage_timing,
-                    )
-                    .await;
+                    pre_launch
+                        .record(
+                            &turn,
+                            &mut stage_timing,
+                            resolved_account_id.as_deref(),
+                            effective_session_model.as_deref(),
+                            (!cancelled).then_some(("turn_context_failed", "not_launched")),
+                        )
+                        .await;
                     if !cancelled {
                         fail_turn_and_notify(
                             &db,
@@ -12391,22 +12480,15 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
         if cancel_rx.try_recv().is_ok() {
-            append_unprepared_pre_launch_telemetry(
-                UnpreparedPreLaunchTelemetry {
-                    db: &db,
-                    realtime: &realtime,
-                    turn: &turn,
-                    provider,
-                    account_id: resolved_account_id.as_deref(),
-                    status: "cancelled",
-                    error_code: None,
-                    attempt_outcome: "cancelled",
-                    model_requested: effective_session_model.as_deref(),
-                    trace: &trace,
-                },
-                &mut stage_timing,
-            )
-            .await;
+            pre_launch
+                .record(
+                    &turn,
+                    &mut stage_timing,
+                    resolved_account_id.as_deref(),
+                    effective_session_model.as_deref(),
+                    None,
+                )
+                .await;
             release_active_turn_slot(&state, &session.id, &turn_id);
             return;
         }
@@ -12421,37 +12503,18 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: resolved_account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(err.code),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: effective_session_model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
-                if !cancelled {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                pre_launch
+                    .record(
                         &turn,
-                        err.code,
-                        &err.message,
-                        None,
-                        None,
+                        &mut stage_timing,
+                        resolved_account_id.as_deref(),
+                        effective_session_model.as_deref(),
+                        (!cancelled).then_some((err.code, "not_launched")),
                     )
                     .await;
+                if !cancelled {
+                    fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
@@ -12464,37 +12527,18 @@ pub fn spawn_session_turn_with_provenance(
                 let _session_guard = session_lock.lock().await;
                 let cancelled =
                     finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                append_unprepared_pre_launch_telemetry(
-                    UnpreparedPreLaunchTelemetry {
-                        db: &db,
-                        realtime: &realtime,
-                        turn: &turn,
-                        provider,
-                        account_id: resolved_account_id.as_deref(),
-                        status: if cancelled { "cancelled" } else { "failed" },
-                        error_code: (!cancelled).then_some(err.code),
-                        attempt_outcome: if cancelled {
-                            "cancelled"
-                        } else {
-                            "not_launched"
-                        },
-                        model_requested: effective_session_model.as_deref(),
-                        trace: &trace,
-                    },
-                    &mut stage_timing,
-                )
-                .await;
-                if !cancelled {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
+                pre_launch
+                    .record(
                         &turn,
-                        err.code,
-                        &err.message,
-                        None,
-                        None,
+                        &mut stage_timing,
+                        resolved_account_id.as_deref(),
+                        effective_session_model.as_deref(),
+                        (!cancelled).then_some((err.code, "not_launched")),
                     )
                     .await;
+                if !cancelled {
+                    fail_turn_and_notify(&db, &realtime, &turn, err.code, &err.message, None, None)
+                        .await;
                     drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
                 }
                 return;
@@ -12560,26 +12604,15 @@ pub fn spawn_session_turn_with_provenance(
                     let _session_guard = session_lock.lock().await;
                     let cancelled =
                         finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx);
-                    append_unprepared_pre_launch_telemetry(
-                        UnpreparedPreLaunchTelemetry {
-                            db: &db,
-                            realtime: &realtime,
-                            turn: &turn,
-                            provider,
-                            account_id: resolved_account_id.as_deref(),
-                            status: if cancelled { "cancelled" } else { "failed" },
-                            error_code: (!cancelled).then_some("turn_context_failed"),
-                            attempt_outcome: if cancelled {
-                                "cancelled"
-                            } else {
-                                "not_launched"
-                            },
-                            model_requested: effective_session_model.as_deref(),
-                            trace: &trace,
-                        },
-                        &mut stage_timing,
-                    )
-                    .await;
+                    pre_launch
+                        .record(
+                            &turn,
+                            &mut stage_timing,
+                            resolved_account_id.as_deref(),
+                            effective_session_model.as_deref(),
+                            (!cancelled).then_some(("turn_context_failed", "not_launched")),
+                        )
+                        .await;
                     if !cancelled {
                         fail_turn_and_notify(
                             &db,
@@ -13125,7 +13158,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_turn_mcp = if session_readonly_mcp.is_some() {
+        let mut pm_turn_mcp = if session_readonly_mcp.is_some() {
             state
                 .start_pm_turn(
                     &db,
@@ -13142,6 +13175,17 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let pm_turn_registered = match pm_turn_mcp.as_ref() {
+            Some(turn) => match turn.closed_flag() {
+                Some(flag) => state.register_pm_turn_close_flag(&session.id, &turn_id, flag),
+                None => true,
+            },
+            None => false,
+        };
+        if !pm_turn_registered && let Some(turn) = pm_turn_mcp.take() {
+            turn.close();
+            drop(turn);
+        }
         let pm_swarm_attachment = pm_turn_mcp.as_ref().map(|turn| turn.pm_swarm_attachment());
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
@@ -13261,6 +13305,7 @@ pub fn spawn_session_turn_with_provenance(
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
                     stage_timing.record_workspace_wait(workspace_wait_started);
+                    close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                     skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
@@ -13301,6 +13346,7 @@ pub fn spawn_session_turn_with_provenance(
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
                     stage_timing.record_workspace_wait(workspace_wait_started);
+                    close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                     skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
@@ -13490,6 +13536,7 @@ pub fn spawn_session_turn_with_provenance(
         ) {
             Ok(transport) => apply_runtime_launch(transport),
             Err(err) => {
+                close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                 skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
@@ -13566,6 +13613,7 @@ pub fn spawn_session_turn_with_provenance(
         stage_timing.mark_spawn_finished();
 
         if cancel_rx.try_recv().is_ok() {
+            close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
             skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
@@ -14438,6 +14486,7 @@ pub fn spawn_session_turn_with_provenance(
                 Ok(())
             })
             .await;
+            close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
             if let Some(active_sr) = session_secret_request_mcp {
                 active_sr.close().await;
             }
@@ -15482,6 +15531,7 @@ pub fn spawn_session_turn_with_provenance(
             .secret_requests
             .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
             .await;
+        close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
         let files =
@@ -15843,6 +15893,26 @@ pub fn spawn_session_turn_with_provenance(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        let exposures = skill_obs_tracker
+                            .current_exposed_project_approvals()
+                            .to_vec();
+                        let exposure_ok = if exposures.is_empty() {
+                            true
+                        } else {
+                            let exposure_dir = data_dir.clone();
+                            let exposure_sid = session.id.clone();
+                            let exposure_tok = tok.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                crate::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+                                    &exposure_dir,
+                                    &exposure_sid,
+                                    &exposure_tok,
+                                    &exposures,
+                                )
+                            })
+                            .await
+                            .is_ok_and(|res| res.is_ok())
+                        };
                         let sid_tok = session.id.clone();
                         let tok_owned = tok.to_string();
                         let exp_provider = session.provider.clone();
@@ -15854,6 +15924,10 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
                         let _ = run_db(&db, move |d| {
+                            if !exposure_ok {
+                                let _ = d.clear_session_resume_token(&sid_tok)?;
+                                return Ok(());
+                            }
                             d.set_session_resume_token_if_identity_matches_with_focus_delivery(
                                 &sid_tok,
                                 &tok_owned,
@@ -15934,12 +16008,40 @@ pub fn spawn_session_turn_with_provenance(
                     }
                 } else {
                     let observed_agy_id = output.observed_account_identity.clone();
-                    let persisted_resume_token = if has_one_shot_quotes {
+                    let mut persisted_resume_token = if has_one_shot_quotes {
                         None
                     } else {
                         output.parsed.resume_token
                     };
-                    let anchor_token = if has_one_shot_quotes {
+                    let mut exposure_persist_failed = false;
+                    let exposures = skill_obs_tracker
+                        .current_exposed_project_approvals()
+                        .to_vec();
+                    if !exposures.is_empty()
+                        && let Some(tok) = persisted_resume_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    {
+                        let exposure_dir = data_dir.clone();
+                        let exposure_sid = session.id.clone();
+                        let exposure_ok = tokio::task::spawn_blocking(move || {
+                            crate::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+                                &exposure_dir,
+                                &exposure_sid,
+                                &tok,
+                                &exposures,
+                            )
+                        })
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if !exposure_ok {
+                            persisted_resume_token = None;
+                            exposure_persist_failed = true;
+                        }
+                    }
+                    let anchor_token = if has_one_shot_quotes || exposure_persist_failed {
                         None
                     } else {
                         persisted_resume_token.clone().or_else(|| {
@@ -15953,6 +16055,7 @@ pub fn spawn_session_turn_with_provenance(
                         .as_ref()
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
                     let clear_stale_resume = has_one_shot_quotes
+                        || exposure_persist_failed
                         || (model_downgrade_clear_stale_resume && persisted_resume_token.is_none());
                     if let Err(err) =
                         finalize_open_todo_items_for_turn(&db, &realtime, &session.id, turn.turn_id)
@@ -16327,7 +16430,8 @@ pub fn spawn_session_turn_with_provenance(
                     state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
-                let dispatched = final_prompt_dispatched || skill_obs_tracker.any_prompt_dispatched();
+                let dispatched =
+                    final_prompt_dispatched || skill_obs_tracker.any_prompt_dispatched();
                 let mut telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),

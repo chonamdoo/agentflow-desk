@@ -16239,6 +16239,7 @@ impl DeskApp {
                         .await
                         .map_err(|err| match err {
                             desk_protocol::DeskError::HttpStatus { status, .. } => Some(status),
+                            desk_protocol::DeskError::SessionRevoked => Some(401),
                             _ => None,
                         })
                 });
