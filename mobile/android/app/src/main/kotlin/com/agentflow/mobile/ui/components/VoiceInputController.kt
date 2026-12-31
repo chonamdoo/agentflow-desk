@@ -688,7 +688,11 @@ internal fun VoiceMicButton(
     )
     val buttonLabel = if (isListening) "음성 입력 중지" else "음성 입력 시작"
     val processingLocation = stringResource(R.string.voice_processing_location_android)
-    val stateLabel = if (isListening) "듣는 중" else "대기 중 · $processingLocation"
+    val stateLabel = if (isListening) {
+        stringResource(R.string.voice_state_listening)
+    } else {
+        "${stringResource(R.string.voice_state_idle)} · $processingLocation"
+    }
     val fillColor = when {
         isListening -> tokens.ember
         else -> androidx.compose.ui.graphics.Color.Transparent

@@ -8,9 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material3.HorizontalDivider
@@ -28,7 +30,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.R
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -38,6 +43,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.notification.hasNotificationPermission
@@ -50,10 +56,10 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
-internal enum class AndroidPrivacyPermissionState(val wireValue: String, val labelKo: String) {
-    GRANTED("granted", "허용됨"),
-    DENIED("not_granted_or_prompt", "허용되지 않음 또는 요청 전"),
-    UNVERIFIABLE("unverifiable", "확인할 수 없음"),
+internal enum class AndroidPrivacyPermissionState(val wireValue: String, val labelRes: Int) {
+    GRANTED("granted", R.string.privacy_permission_granted),
+    DENIED("not_granted_or_prompt", R.string.privacy_permission_not_granted_or_prompt),
+    UNVERIFIABLE("unverifiable", R.string.privacy_permission_unverifiable),
 }
 
 internal data class AndroidPrivacyPermissionRow(
@@ -75,35 +81,34 @@ internal object PrivacySettingsModel {
         calendarGranted: Boolean,
     ): List<AndroidPrivacyPermissionRow> {
         val deviceDetail = "이 기기에서 읽기 전용으로 확인한 상태입니다."
-        val unverifiedDenialDetail = "이 기기에서 읽기 전용으로 확인한 상태입니다. 요청 전과 거부 상태는 구분할 수 없습니다."
         val hostUnknown = "연결된 컴퓨터의 권한 상태는 이 기기에서 직접 확인할 수 없습니다."
         val unknown = "이 기기에서 직접 조회할 수 없습니다. 시스템 설정에서 확인하세요."
         return listOf(
             AndroidPrivacyPermissionRow(
                 id = "notifications",
                 label = "알림",
-                detail = if (notificationsGranted) deviceDetail else unverifiedDenialDetail,
+                detail = deviceDetail,
                 state = if (notificationsGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "microphone",
                 label = "마이크",
-                detail = if (microphoneGranted) deviceDetail else unverifiedDenialDetail,
+                detail = deviceDetail,
                 state = if (microphoneGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "camera",
                 label = "카메라",
-                detail = if (cameraGranted) deviceDetail else unverifiedDenialDetail,
+                detail = deviceDetail,
                 state = if (cameraGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
             AndroidPrivacyPermissionRow(
                 id = "calendar",
                 label = "캘린더",
-                detail = if (calendarGranted) deviceDetail else unverifiedDenialDetail,
+                detail = deviceDetail,
                 state = if (calendarGranted) AndroidPrivacyPermissionState.GRANTED else AndroidPrivacyPermissionState.DENIED,
                 canOpenAppSettings = true,
             ),
@@ -315,20 +320,54 @@ private fun PrivacySettingsContent(
                 modifier = Modifier.testTag("privacy-permissions-toggle"),
             )
             if (permissionsExpanded) {
-                val notGrantedOrPromptLabel = stringResource(R.string.privacy_permission_not_granted_or_prompt)
                 val notGrantedOrPromptDetail = stringResource(R.string.privacy_permission_not_granted_or_prompt_detail)
                 rows.forEach { row ->
                     HorizontalDivider(color = tokens.line)
-                    NaraRow(
-                        title = row.label,
-                        subtitle = if (row.state == AndroidPrivacyPermissionState.DENIED) notGrantedOrPromptDetail else row.detail,
-                        trailing = if (row.state == AndroidPrivacyPermissionState.DENIED) notGrantedOrPromptLabel else row.state.labelKo,
-                        onClick = if (row.canOpenAppSettings) {
-                            { openAndroidAppDetailsSettings(context) }
-                        } else {
-                            null
-                        },
-                    )
+                    if (row.state == AndroidPrivacyPermissionState.DENIED) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = AgentFlowComponentSize.controlMd)
+                                .then(
+                                    if (row.canOpenAppSettings) {
+                                        Modifier.clickable(role = Role.Button) { openAndroidAppDetailsSettings(context) }
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .semantics(mergeDescendants = true) {}
+                                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u)
+                                .testTag("privacy-permission-row-${row.id}"),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                        ) {
+                            Text(
+                                text = row.label,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = tokens.fg2,
+                            )
+                            Text(
+                                text = stringResource(row.state.labelRes),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.needs,
+                            )
+                            Text(
+                                text = notGrantedOrPromptDetail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                            )
+                        }
+                    } else {
+                        NaraRow(
+                            title = row.label,
+                            subtitle = row.detail,
+                            trailing = stringResource(row.state.labelRes),
+                            onClick = if (row.canOpenAppSettings) {
+                                { openAndroidAppDetailsSettings(context) }
+                            } else {
+                                null
+                            },
+                        )
+                    }
                 }
             }
         }

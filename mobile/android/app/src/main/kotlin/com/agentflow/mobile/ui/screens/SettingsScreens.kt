@@ -451,14 +451,29 @@ fun SettingsScreen(
                 )
                 ReadAloudScopeSetting(prefs, onReadAloudScope)
                 HorizontalDivider(color = tokens.line)
-                Text(
-                    text = stringResource(R.string.voice_processing_location_android),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = tokens.fg3,
+                Column(
                     modifier = Modifier
-                        .padding(horizontal = AgentFlowSpacing.s1u)
-                        .testTag("settings-voice-processing-location"),
-                )
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                ) {
+                    Text(
+                        text = stringResource(R.string.voice_input_label),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                    Text(
+                        text = stringResource(R.string.voice_input_settings_hint),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                    Text(
+                        text = stringResource(R.string.voice_processing_location_android),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("settings-voice-processing-location"),
+                    )
+                }
                 HorizontalDivider(color = tokens.line)
                 NaraFormToggleRow(
                     label = "조용한 시간",
