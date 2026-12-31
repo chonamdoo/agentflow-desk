@@ -127,6 +127,8 @@ fun BotProseCard(
     text: String,
     modifier: Modifier = Modifier,
     headerLabel: String = "봇이 쓴 글 (참고용, 판단 근거 아님)",
+    showCopyButton: Boolean = true,
+    wrapSelection: Boolean = true,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -161,12 +163,20 @@ fun BotProseCard(
                 color = tokens.fg4,
                 modifier = Modifier.weight(1f),
             )
-            if (text.isNotBlank()) {
+            if (showCopyButton && text.isNotBlank()) {
                 CopyTextButton(text = text)
             }
         }
         if (text.isNotBlank() || footer == null) {
-            SelectionContainer {
+            if (wrapSelection) {
+                SelectionContainer {
+                    MarkdownBlocks(
+                        blocks = remember(text) { botProseBlocks(text) },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+            } else {
                 MarkdownBlocks(
                     blocks = remember(text) { botProseBlocks(text) },
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),

@@ -265,6 +265,20 @@ public struct ProjectSessionView: View {
     private struct SideChatTarget: Identifiable {
         let id = UUID()
         let turnId: String?
+        let quote: String?
+
+        init(turnId: String?, quote: String? = nil) {
+            self.turnId = turnId
+            let clean = quote?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.quote = (clean?.isEmpty == false) ? clean : nil
+        }
+    }
+
+    private struct PendingSentQuote: Equatable {
+        let sessionId: String
+        let sendToken: Int
+        let quote: String
+        let originalDraft: String
     }
 
     private var focus: TranscriptFocus?
@@ -290,6 +304,13 @@ public struct ProjectSessionView: View {
     @State private var choosingMaterial = false
     @State private var sideChatTarget: SideChatTarget?
     @State private var sideChatQuestionDraft = ""
+    @State private var sideChatDraftsBySessionId: [String: String] = [:]
+    @State private var composerQuotesBySessionId: [String: String] = [:]
+    @State private var pendingSentQuote: PendingSentQuote?
+    @State private var activeSelectionByMessageId: [String: String] = [:]
+    @State private var keyboardAnswerMenuMessageId: String?
+    @State private var messageToast = NaraMessageToastState()
+    @State private var turnRailBodySize: CGSize = .zero
     @State private var isCreatingSideChat = false
     @State private var sideChatError: String?
     @State private var questionFollowUpNotice: String?
@@ -558,6 +579,7 @@ public struct ProjectSessionView: View {
         }
         openWorkTaskDetailSheet(taskId: task.id)
     }
+    private static let sideChatSheetId = "session-side-chat"
 
     private func openDetailSheet(_ sheet: DetailSheet) {
         composerFocused = false
@@ -626,18 +648,78 @@ public struct ProjectSessionView: View {
         sideChatFieldFocused = false
     }
 
-    private func closeSideChatSheet() {
+    private func openSideChat(turnId: String?, quote: String?) {
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            sideChatQuestionDraft = sideChatDraftsBySessionId[key] ?? ""
+        }
+        sideChatError = nil
+        activeSelectionByMessageId.removeAll()
+        if let coordinator = sheetCoordinator,
+           coordinator.activeSheetId != Self.sideChatSheetId,
+           !coordinator.presentSheet(id: Self.sideChatSheetId) {
+            return
+        }
+        sideChatTarget = SideChatTarget(turnId: turnId, quote: quote)
+    }
+
+    private func closeSideChatSheet(force: Bool = false) {
+        if !force,
+           !NaraMessageActionPolicy.shouldDismissSideChat(
+               activeAlertPresent: sheetCoordinator?.activeAlert != nil,
+               topOverlayId: sheetCoordinator?.topOverlayId,
+               sideChatSheetId: Self.sideChatSheetId
+           ) {
+            return
+        }
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            if sideChatQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sideChatDraftsBySessionId.removeValue(forKey: key)
+            } else {
+                sideChatDraftsBySessionId[key] = sideChatQuestionDraft
+            }
+        }
         invalidateSideChatRequest()
         sideChatTarget = nil
         sideChatError = nil
+        sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
+    }
+
+    private func handleSideChatDismiss() {
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            if sideChatQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sideChatDraftsBySessionId.removeValue(forKey: key)
+            } else {
+                sideChatDraftsBySessionId[key] = sideChatQuestionDraft
+            }
+        }
+        invalidateSideChatRequest()
+        sideChatError = nil
+        sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
     }
 
     private func invalidateAnswerSideActions() {
-        closeSideChatSheet()
+        closeSideChatSheet(force: true)
         pmForwardGeneration &+= 1
         isForwardingToPm = false
         answerActionNotice = nil
         answerActionError = nil
+        activeSelectionByMessageId.removeAll()
+        keyboardAnswerMenuMessageId = nil
+        messageToast.dismiss()
+    }
+
+    private func insertSelectedQuote(_ phrase: String) {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = currentEffectiveSessionId
+        guard !key.isEmpty else { return }
+        composerQuotesBySessionId[key] = trimmed
+        activeSelectionByMessageId.removeAll()
+        composerFocused = true
+        messageToast.show("선택한 구절을 인용했어요.")
     }
 
     private func copyLiveSurfaceScreenshot(_ data: Data) {
@@ -1079,7 +1161,11 @@ public struct ProjectSessionView: View {
             ))
             #endif
         }
-        .overlay(alignment: .trailing) {
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            turnRailBodySize = size
+        }
+        #if os(macOS)
+        .overlay(alignment: .leading) {
             let turnRail = Self.turnJumpRailSnapshot(
                 for: sessionId,
                 state: state,
@@ -1090,6 +1176,8 @@ public struct ProjectSessionView: View {
                 items: turnRail.items,
                 isAuthRevoked: requiresRepair,
                 isScopeRevoked: turnRail.isScopeRevoked,
+                bodySize: turnRailBodySize,
+                isTouchOnly: false,
                 onJump: { item in
                     if reduceMotion {
                         proxy.scrollTo(item.id, anchor: .top)
@@ -1101,6 +1189,7 @@ public struct ProjectSessionView: View {
                 }
             )
         }
+        #endif
         .overlay(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Color.clear
@@ -1637,14 +1726,55 @@ public struct ProjectSessionView: View {
             questionDockStates.removeAll()
             lastActiveDockKey = nil
             pendingChoiceDockKey = nil
+            activeSelectionByMessageId.removeAll()
+            keyboardAnswerMenuMessageId = nil
+            closeSideChatSheet(force: true)
+        }
+    }
+
+    private func conversation(proxy: ScrollViewProxy) -> some View {
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
+        let disconnected = isDisconnected(state: store.state)
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        let isTurnInFlight = state.isTurnInFlight
+            || (state.session == nil && cachedSession?.isActiveTurn == true)
+        return conversationContent(proxy: proxy)
+        .onChange(of: requiresRepair) { _, revoked in
+            guard revoked else { return }
+            composerQuotesBySessionId.removeAll()
+            sideChatDraftsBySessionId.removeAll()
+            pendingSentQuote = nil
+            activeSelectionByMessageId.removeAll()
+            keyboardAnswerMenuMessageId = nil
+            closeSideChatSheet(force: true)
+        }
+        .onChange(of: store.state.activeSendToken) { previousToken, nextToken in
+            guard let pending = pendingSentQuote,
+                  pending.sendToken == previousToken,
+                  nextToken == nil else {
+                return
+            }
+            pendingSentQuote = nil
+            if store.state.sessionId != pending.sessionId {
+                return
+            }
+            if store.state.errorMessage != nil || store.state.recallSendRefusal != nil || store.state.materialSendRefusal != nil {
+                composerQuotesBySessionId[pending.sessionId] = pending.quote
+                store.send(.updateComposer(pending.originalDraft))
+            } else {
+                composerQuotesBySessionId.removeValue(forKey: pending.sessionId)
+            }
         }
         .onChange(of: workItemsSheetScopeKey) { _, _ in
             activeWorkItemsDestination = nil
             showsPushedInfo = false
             workItemsViewModel.clearDrafts()
         }
-        .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
+        .naraMessageToast(messageToast, bottomOffset: composerBarHeight + AgentFlowSpace.u2)
+        .sheet(item: $sideChatTarget, onDismiss: handleSideChatDismiss) { target in
             sideChatSheet(target: target, palette: palette)
+                .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u4)
         }
         .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)-\(store.state.isAwaitingReply)-\(store.state.isRealtimeConnected)-\(isRealtimeStreamOpen)") {
             guard scenePhase == .active, !requiresRepair else { return }
@@ -1681,12 +1811,6 @@ public struct ProjectSessionView: View {
             }
             isRealtimeStreamOpen = false
         }
-    }
-
-    private func conversation(proxy: ScrollViewProxy) -> some View {
-        let requiresRepair = connectionStore?.state.requiresRepair ?? false
-        let disconnected = isDisconnected(state: store.state)
-        return conversationContent(proxy: proxy)
         .task(id: pmWorkTasksLoadKey) {
             guard let parentPmId = workTaskParentSessionId else {
                 pmWorkTasksModel.resetContext()
@@ -3073,6 +3197,15 @@ public struct ProjectSessionView: View {
                             RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                                 .fill(isMuted ? palette.s1 : palette.userBubbleBg)
                         )
+                    if let copyText = NaraMessageActionPolicy.userCopyText(
+                        rawText: message.rawText,
+                        hasAttachments: message.hasAttachments,
+                        content: message.content
+                    ) {
+                        NaraSentMessageCopyButton(text: copyText) { outcome in
+                            messageToast.show(outcome)
+                        }
+                    }
                     if let caption = matchedQueuedMessage.flatMap({
                         QueuedMessageBlock.resolve($0.id, in: store.state.queuedMessages).statusKo
                     }) ?? Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
@@ -3111,6 +3244,19 @@ public struct ProjectSessionView: View {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let partitioned = NaraInlineReportParser.partition(coreBlocks)
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
+            let currentSessionForActions = store.state.session ?? cachedSession
+            let writableForActions = canCompose && !isDisconnected && currentSessionForActions?.isArchived != true
+            let canOpenSideChatForActions = Self.canOpenSideChat(
+                writable: writableForActions,
+                hasProjectRepository: projectRepository != nil,
+                session: currentSessionForActions,
+                capabilities: projectsStore?.state.serverCapabilities,
+                providers: providers
+            )
+            let isKeyboardMenuOpen = Binding<Bool>(
+                get: { keyboardAnswerMenuMessageId == message.id },
+                set: { if !$0 && keyboardAnswerMenuMessageId == message.id { keyboardAnswerMenuMessageId = nil } }
+            )
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("어")
@@ -3132,10 +3278,6 @@ public struct ProjectSessionView: View {
                             .accessibilityIdentifier("session-msg-delivery-status-\(message.id)")
                     }
                     Spacer(minLength: 0)
-                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        CopyTextButton(text: message.content)
-                    }
-                    answerMenu(message: message, palette: palette, isDisconnected: isDisconnected)
                 }
                 if !partitioned.reports.isEmpty {
                     NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
@@ -3143,13 +3285,25 @@ public struct ProjectSessionView: View {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .text(let text):
-                        MarkdownText(
+                        NaraSelectableAnswerText(
                             text,
                             font: AgentFlowFont.body,
                             color: palette.fg,
-                            lineSpacing: AgentFlowSpace.u1
+                            lineSpacing: AgentFlowSpace.u1,
+                            onQuoteSelection: writableForActions ? { phrase in
+                                insertSelectedQuote(phrase)
+                            } : nil,
+                            onSideChatSelection: canOpenSideChatForActions ? { phrase in
+                                openSideChat(turnId: message.turnId, quote: phrase)
+                            } : nil,
+                            onSelectionChanged: { selected in
+                                if let selected {
+                                    activeSelectionByMessageId[message.id] = selected
+                                } else {
+                                    activeSelectionByMessageId.removeValue(forKey: message.id)
+                                }
+                            }
                         )
-                        .textSelection(.enabled)
                     case .fence(let fenceIndex):
                         if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
@@ -3208,6 +3362,29 @@ public struct ProjectSessionView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .contextMenu {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .accessibilityActions {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .onKeyPress { press in
+                guard press.key == KeyEquivalent("\u{F70D}"),
+                      press.modifiers.contains(.shift) else {
+                    return .ignored
+                }
+                keyboardAnswerMenuMessageId = message.id
+                return .handled
+            }
+            .confirmationDialog(
+                "답변 메뉴",
+                isPresented: isKeyboardMenuOpen,
+                titleVisibility: .hidden
+            ) {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .accessibilityIdentifier("session-assistant-message-\(message.id)")
         }
     }
 
@@ -3269,9 +3446,9 @@ public struct ProjectSessionView: View {
         }
     }
 
-    private func answerMenu(
+    @ViewBuilder
+    private func answerMenuItems(
         message: ProjectSessionMessage,
-        palette: AgentFlowPalette,
         isDisconnected: Bool
     ) -> some View {
         let session = store.state.session ?? cachedSession
@@ -3289,33 +3466,32 @@ public struct ProjectSessionView: View {
             && session?.isSideChat != true
             && !isForwardingToPm
         let trimmedAnswer = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Menu {
-            if writable {
-                Button {
-                    let quoted = quoteAnswer(trimmedAnswer, into: store.state.composerText)
-                    store.send(.updateComposer(quoted))
-                    composerFocused = true
-                } label: {
-                    Label("바로 인용", systemImage: "text.quote")
+        let activeSelection = activeSelectionByMessageId[message.id]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
+        if writable || canOpenSideChat || canTellPm {
+            Section("이어서 하기") {
+                if writable {
+                    Button {
+                        insertSelectedQuote(phraseOrFull)
+                    } label: {
+                        Label("이 답변으로 이어 묻기", systemImage: "text.quote")
+                    }
+                    .disabled(phraseOrFull.isEmpty)
                 }
-                .disabled(trimmedAnswer.isEmpty)
                 if canOpenSideChat {
                     Button {
-                        sideChatQuestionDraft = ""
-                        sideChatError = nil
-                        sideChatTarget = SideChatTarget(turnId: message.turnId)
+                        openSideChat(turnId: message.turnId, quote: phraseOrFull)
                     } label: {
-                        Label("곁가지 질문", systemImage: "arrow.branch")
+                        Label("사이드 채팅에서 질문", systemImage: "arrow.branch")
                     }
                 } else if session?.isSideChat != true,
                           projectsStore?.state.serverCapabilities.supportsSideChat == true,
                           let reason = Self.sideChatReadOnlyBlockReason(session: session, providers: providers) {
-                    Section(reason) {
-                        Button {} label: {
-                            Label("곁가지 질문", systemImage: "arrow.branch")
-                        }
-                        .disabled(true)
+                    Button {} label: {
+                        Label("사이드 채팅에서 질문 · \(reason)", systemImage: "arrow.branch")
                     }
+                    .disabled(true)
                 }
                 if let resolvedProjectId = sessionProjectId, canTellPm {
                     Button {
@@ -3325,45 +3501,39 @@ public struct ProjectSessionView: View {
                     }
                     .disabled(trimmedAnswer.isEmpty)
                 }
-                Divider()
             }
+        }
+        Section("복사하기") {
             Button {
-                copyToPasteboard(message.content)
-                answerActionNotice = "이 답변을 복사했어요."
-                answerActionError = nil
+                if let activeSelection, !activeSelection.isEmpty {
+                    copyAndToast(activeSelection)
+                }
             } label: {
-                Label("이 답변 복사", systemImage: "doc.on.doc")
+                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
+            .disabled(activeSelection?.isEmpty != false)
             Button {
-                copyToPasteboard(sessionTranscriptMarkdown())
-                answerActionNotice = "대화를 마크다운으로 복사했어요."
-                answerActionError = nil
+                copyAndToast(message.content)
             } label: {
-                Label("마크다운 복사", systemImage: "doc.text")
+                Label("답변 복사", systemImage: "doc.on.doc")
             }
+            .disabled(trimmedAnswer.isEmpty)
             Button {
-                copyToPasteboard(sessionMessageJSON(message))
-                answerActionNotice = "답변 JSON을 복사했어요."
-                answerActionError = nil
+                copyAndToast(sessionTranscriptMarkdown())
             } label: {
-                Label("JSON 복사", systemImage: "curlybraces")
+                Label("대화 전체 · Markdown", systemImage: "doc.text")
             }
             Button {
-                copyToPasteboard(sessionId)
-                answerActionNotice = "세션 ID를 복사했어요."
-                answerActionError = nil
+                copyAndToast(sessionMessageJSON(message))
+            } label: {
+                Label("답변 JSON 복사", systemImage: "curlybraces")
+            }
+            Button {
+                copyAndToast(sessionId)
             } label: {
                 Label("세션 ID 복사", systemImage: "number")
             }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg2)
-                .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
-                .contentShape(Rectangle())
         }
-        .accessibilityLabel("답변 메뉴")
-        .accessibilityIdentifier("session-answer-menu-\(message.id)")
     }
 
     private func sideChatSheet(target: SideChatTarget, palette: AgentFlowPalette) -> some View {
@@ -3379,6 +3549,7 @@ public struct ProjectSessionView: View {
             capabilities: capabilities,
             providers: providers
         )
+        let isCompact = NaraMessageActionPolicy.isCompactHeight(sessionViewportHeight)
         let unavailableMessage = sideChatAllowed
             ? nil
             : Self.sideChatUnavailableReason(
@@ -3388,42 +3559,63 @@ public struct ProjectSessionView: View {
                 capabilities: capabilities,
                 providers: providers
             )
+        let canSubmit = !trimmed.isEmpty && !isCreatingSideChat && sideChatAllowed
         return NavigationStack {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
-                        if let identifier = banner.identifier {
-                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
-                                .accessibilityIdentifier(identifier)
-                        } else {
-                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
+                            if let identifier = banner.identifier {
+                                RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                                    .accessibilityIdentifier(identifier)
+                            } else {
+                                RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                            }
                         }
+                        if let quote = target.quote {
+                            NaraSideChatQuoteBox(quote: quote, isCompact: isCompact)
+                        }
+                        Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                    Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
+                    .padding(AgentFlowSpace.u4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                HStack(alignment: .bottom, spacing: AgentFlowSpace.u2) {
                     TextField(
-                        "궁금한 내용을 입력해 주세요",
+                        target.quote == nil ? "궁금한 내용을 입력해 주세요" : "선택한 구절에 대해 질문하기",
                         text: SafeTextInput.binding($sideChatQuestionDraft, isLocked: isCreatingSideChat),
                         axis: .vertical
                     )
-                        .lineLimit(3...8)
-                        .font(AgentFlowFont.ui)
-                        .foregroundStyle(palette.fg)
-                        .focused($sideChatFieldFocused)
-                        .padding(AgentFlowSpace.u3)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .fill(palette.s2)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                        )
-                        .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
-                            sideChatFieldFocused = false
+                    .lineLimit(isCompact ? 1...3 : 2...6)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .focused($sideChatFieldFocused)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u2_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                    )
+                    .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
+                        sideChatFieldFocused = false
+                    }
+                    .onChange(of: sideChatQuestionDraft) { _, updated in
+                        let key = currentEffectiveSessionId
+                        guard !key.isEmpty else { return }
+                        if updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideChatDraftsBySessionId.removeValue(forKey: key)
+                        } else {
+                            sideChatDraftsBySessionId[key] = updated
                         }
-                        .accessibilityIdentifier("session-side-chat-field")
+                    }
+                    .accessibilityIdentifier("session-side-chat-field")
                     Button {
                         guard !trimmed.isEmpty, !isCreatingSideChat else { return }
                         let liveSession = store.state.session ?? cachedSession
@@ -3446,6 +3638,10 @@ public struct ProjectSessionView: View {
                             )
                             return
                         }
+                        let payloadQuestion = NaraMessageActionPolicy.combineSideChatQuestion(
+                            quote: target.quote,
+                            question: trimmed
+                        )
                         sideChatRequestGeneration &+= 1
                         let requestContext = SideActionRequestContext(
                             generation: sideChatRequestGeneration,
@@ -3466,7 +3662,7 @@ public struct ProjectSessionView: View {
                                 let created = try await projectRepository.createSideChat(
                                     sessionId: requestContext.sessionId,
                                     turnId: target.turnId,
-                                    question: trimmed
+                                    question: payloadQuestion
                                 )
                                 guard requestContext.matches(
                                     currentGeneration: sideChatRequestGeneration,
@@ -3477,8 +3673,10 @@ public struct ProjectSessionView: View {
                                     isDisconnected: isDisconnected(state: store.state),
                                     requiresRepair: connectionStore?.state.requiresRepair == true
                                 ) else { return }
+                                sideChatDraftsBySessionId.removeValue(forKey: requestContext.sessionId)
                                 sideChatTarget = nil
                                 sideChatQuestionDraft = ""
+                                sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
                                 onOpenSideChat?(created)
                             } catch {
                                 guard requestContext.matches(
@@ -3494,19 +3692,33 @@ public struct ProjectSessionView: View {
                             }
                         }
                     } label: {
-                        Text(isCreatingSideChat ? "만드는 중…" : "곁가지 질문 시작")
-                            .frame(maxWidth: .infinity)
+                        Group {
+                            if isCreatingSideChat {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(palette.actionInk)
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                    .foregroundStyle(canSubmit ? palette.actionInk : palette.fg3)
+                            }
+                        }
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .background(Circle().fill(canSubmit ? palette.action : palette.s3))
+                        .frame(width: AgentFlowLayout.controlMinHeight, height: AgentFlowLayout.controlMinHeight)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(trimmed.isEmpty || isCreatingSideChat || !sideChatAllowed)
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                    .accessibilityLabel(isCreatingSideChat ? "만드는 중…" : "보내기")
                     .accessibilityIdentifier("session-side-chat-submit")
                 }
-                .padding(AgentFlowSpace.u4)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, isCompact ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+                .background(palette.s1)
             }
-            .scrollDismissesKeyboard(.interactively)
             .screenBackground(palette)
-            .navigationTitle("곁가지 질문")
+            .navigationTitle("사이드 채팅")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -3514,6 +3726,20 @@ public struct ProjectSessionView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("닫기") { closeSideChatSheet() }
                 }
+            }
+            .onKeyPress(.escape) {
+                if !NaraMessageActionPolicy.shouldDismissSideChat(
+                    activeAlertPresent: sheetCoordinator?.activeAlert != nil,
+                    topOverlayId: sheetCoordinator?.topOverlayId,
+                    sideChatSheetId: Self.sideChatSheetId
+                ) {
+                    return .ignored
+                }
+                closeSideChatSheet()
+                return .handled
+            }
+            .onAppear {
+                sideChatFieldFocused = true
             }
         }
         .presentationDetents([.medium, .large])
@@ -3596,13 +3822,11 @@ public struct ProjectSessionView: View {
         return text
     }
 
-    private func copyToPasteboard(_ value: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = value
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        #endif
+    private func copyAndToast(_ value: String) {
+        let outcome = NaraClipboard.copy(value)
+        messageToast.show(outcome)
+        answerActionNotice = nil
+        answerActionError = nil
     }
 
     @ViewBuilder
@@ -3700,6 +3924,18 @@ public struct ProjectSessionView: View {
                         onRefreshMaterial: openMaterialPicker,
                         onSwitchTarget: nil,
                         onUnlink: { store.send(.clearAttachedMaterial) }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                if let activeQuote = composerQuotesBySessionId[currentEffectiveSessionId],
+                   !activeQuote.isEmpty {
+                    NaraComposerQuoteChip(
+                        quote: activeQuote,
+                        isCompact: NaraMessageActionPolicy.isCompactHeight(sessionViewportHeight),
+                        onRemove: {
+                            composerQuotesBySessionId.removeValue(forKey: currentEffectiveSessionId)
+                            composerFocused = true
+                        }
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
@@ -3928,7 +4164,29 @@ public struct ProjectSessionView: View {
                             return
                         }
                         if state.attachedQuotes.isEmpty {
-                            store.send(.sendMessage)
+                            let activeKey = currentEffectiveSessionId
+                            if let selectedQuote = composerQuotesBySessionId[activeKey], !selectedQuote.isEmpty {
+                                let originalDraft = store.state.composerText
+                                let combined = NaraMessageActionPolicy.combineQuotedDraft(
+                                    quote: selectedQuote,
+                                    draft: originalDraft
+                                )
+                                let nextToken = store.state.nextSendToken + 1
+                                pendingSentQuote = PendingSentQuote(
+                                    sessionId: activeKey,
+                                    sendToken: nextToken,
+                                    quote: selectedQuote,
+                                    originalDraft: originalDraft
+                                )
+                                store.send(.updateComposer(combined))
+                                store.send(.sendMessage)
+                                if store.state.activeSendToken != nextToken {
+                                    pendingSentQuote = nil
+                                    store.send(.updateComposer(originalDraft))
+                                }
+                            } else {
+                                store.send(.sendMessage)
+                            }
                             return
                         }
                         let activeClient = recallClient ?? connectionStore?.state.workspace?.conversationRecallClient()
@@ -3961,7 +4219,29 @@ public struct ProjectSessionView: View {
                             }
                             switch verification {
                             case .success(let verifiedRefs):
-                                store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                let activeKey = currentEffectiveSessionId
+                                if let selectedQuote = composerQuotesBySessionId[activeKey], !selectedQuote.isEmpty {
+                                    let originalDraft = store.state.composerText
+                                    let combined = NaraMessageActionPolicy.combineQuotedDraft(
+                                        quote: selectedQuote,
+                                        draft: originalDraft
+                                    )
+                                    let nextToken = store.state.nextSendToken + 1
+                                    pendingSentQuote = PendingSentQuote(
+                                        sessionId: activeKey,
+                                        sendToken: nextToken,
+                                        quote: selectedQuote,
+                                        originalDraft: originalDraft
+                                    )
+                                    store.send(.updateComposer(combined))
+                                    store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                    if store.state.activeSendToken != nextToken {
+                                        pendingSentQuote = nil
+                                        store.send(.updateComposer(originalDraft))
+                                    }
+                                } else {
+                                    store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                }
                             case .failure(let reason):
                                 store.send(.reportRecallSendBlocked(reason))
                             }

@@ -101,17 +101,26 @@ public struct BotProseCard: View {
     private let text: String
     private let fallbackNotice: String?
     private let toolEvents: [BotToolActivity]
+    private let showsCopyButton: Bool
+    private let onQuoteSelection: ((String) -> Void)?
+    private let onSelectionChanged: ((String?) -> Void)?
 
     public init(
         agentName: String,
         text: String,
         fallbackNotice: String? = nil,
-        toolEvents: [BotToolActivity] = []
+        toolEvents: [BotToolActivity] = [],
+        showsCopyButton: Bool = true,
+        onQuoteSelection: ((String) -> Void)? = nil,
+        onSelectionChanged: ((String?) -> Void)? = nil
     ) {
         self.agentName = agentName
         self.text = text
         self.fallbackNotice = fallbackNotice
         self.toolEvents = toolEvents
+        self.showsCopyButton = showsCopyButton
+        self.onQuoteSelection = onQuoteSelection
+        self.onSelectionChanged = onSelectionChanged
     }
 
     public var body: some View {
@@ -125,7 +134,7 @@ public struct BotProseCard: View {
                     .foregroundStyle(palette.fg4)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if showsCopyButton, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     CopyTextButton(text: text)
                 }
             }
@@ -136,8 +145,19 @@ public struct BotProseCard: View {
                     .foregroundStyle(palette.refusal)
             }
 
-            bodyMarkdown(palette: palette)
-                .textSelection(.enabled)
+            if onQuoteSelection != nil || onSelectionChanged != nil {
+                NaraSelectableAnswerText(
+                    text,
+                    font: AgentFlowFont.monoSmall,
+                    color: palette.fg3,
+                    lineSpacing: 4,
+                    onQuoteSelection: onQuoteSelection,
+                    onSelectionChanged: onSelectionChanged
+                )
+            } else {
+                bodyMarkdown(palette: palette)
+                    .textSelection(.enabled)
+            }
 
             if !toolEvents.isEmpty {
                 BotToolActivityStrip(activities: toolEvents)

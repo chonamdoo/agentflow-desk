@@ -722,6 +722,12 @@ public struct BotLiveRunView: View {
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
     @State private var evidenceDetailNotice: BotDashboardEvidenceLink?
+    @State private var composerQuotesByBotId: [String: String] = [:]
+    @State private var pendingSentBotQuote: (botId: String, quote: String, originalDraft: String)?
+    @State private var activeBotSelectionByMessageId: [String: String] = [:]
+    @State private var keyboardBotMenuMessageId: String?
+    @State private var messageToast = NaraMessageToastState()
+    @State private var turnRailBodySize: CGSize = .zero
     @Environment(\.scrollToEndTrackerOverride) private var scrollToEndOverride
     @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var composerFocused: Bool
@@ -1002,9 +1008,26 @@ public struct BotLiveRunView: View {
         )
         draft = reconciled.text
         attachments = reconciled.attachments
+        if let pending = pendingSentBotQuote, pending.botId == botId {
+            composerQuotesByBotId.removeValue(forKey: pending.botId)
+            pendingSentBotQuote = nil
+        }
         lastSubmittedPrompt = nil
         lastSubmittedAttachments = []
         attachmentError = nil
+    }
+
+    private func insertBotSelectedQuote(_ phrase: String) {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, canCompose else { return }
+        composerQuotesByBotId[botId] = trimmed
+        activeBotSelectionByMessageId.removeAll()
+        composerFocused = true
+        messageToast.show("선택한 구절을 인용했어요.")
+    }
+
+    private func copyBotText(_ value: String) {
+        messageToast.show(NaraClipboard.copy(value))
     }
 
     nonisolated static func applyStagedInitialDraft(
@@ -1455,7 +1478,7 @@ public struct BotLiveRunView: View {
                 }
 
                 ForEach(unpersistedStreamMessages(in: state)) { message in
-                    BotProseCard(agentName: botName, text: message.text)
+                    BotProseCard(agentName: botName, text: message.text, showsCopyButton: false)
                         .id(message.id)
                 }
             }
@@ -1475,12 +1498,18 @@ public struct BotLiveRunView: View {
             )
             #endif
         }
-        .overlay(alignment: .trailing) {
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            turnRailBodySize = size
+        }
+        #if os(macOS)
+        .overlay(alignment: .leading) {
             TurnJumpRail(
                 scope: .bot(botTurnScopeId),
                 items: botTurnItems,
                 isAuthRevoked: requiresRepair,
                 isScopeRevoked: sessionScope == nil,
+                bodySize: turnRailBodySize,
+                isTouchOnly: false,
                 onJump: { item in
                     if reduceMotion {
                         proxy.scrollTo(item.id, anchor: .top)
@@ -1492,7 +1521,9 @@ public struct BotLiveRunView: View {
                 }
             )
         }
+        #endif
         .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, gap: 0)
+        .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u2)
         .task(id: viewModel.cardQuery) {
             await viewModel.refreshSavedCards()
         }
@@ -1578,6 +1609,16 @@ public struct BotLiveRunView: View {
                     if case .disconnected = connection { return true }
                     return linkPausedAt != nil
                 }()
+                if let activeQuote = composerQuotesByBotId[botId], !activeQuote.isEmpty {
+                    NaraComposerQuoteChip(
+                        quote: activeQuote,
+                        onRemove: {
+                            composerQuotesByBotId.removeValue(forKey: botId)
+                            composerFocused = true
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
@@ -1611,14 +1652,22 @@ public struct BotLiveRunView: View {
                     onSubmit: {
                         guard canSend else { return }
                         let pendingAttachments = attachments
+                        let selectedQuote = composerQuotesByBotId[botId]
+                        let submittedPrompt = NaraMessageActionPolicy.combineQuotedDraft(
+                            quote: selectedQuote,
+                            draft: draft
+                        )
+                        if let selectedQuote, !selectedQuote.isEmpty {
+                            pendingSentBotQuote = (botId: botId, quote: selectedQuote, originalDraft: draft)
+                        }
                         attachmentError = nil
-                        lastSubmittedPrompt = draft
+                        lastSubmittedPrompt = submittedPrompt
                         lastSubmittedAttachments = pendingAttachments
                         runStartedAt = Date()
                         lastEventAt = Date()
                         lastSubmittedModel = selectedModel
                         composerFocused = false
-                        onSendPrompt(draft, selectedModel, pendingAttachments, deepDrill)
+                        onSendPrompt(submittedPrompt, selectedModel, pendingAttachments, deepDrill)
                     }
                 )
                 .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)
@@ -1629,6 +1678,15 @@ public struct BotLiveRunView: View {
             syncedDraftBotId = nextBotId
             draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
             attachments = storedDraft.attachments
+            activeBotSelectionByMessageId.removeAll()
+            keyboardBotMenuMessageId = nil
+        }
+        .onChange(of: requiresRepair) { _, revoked in
+            guard revoked else { return }
+            composerQuotesByBotId.removeAll()
+            pendingSentBotQuote = nil
+            activeBotSelectionByMessageId.removeAll()
+            keyboardBotMenuMessageId = nil
         }
         .onChange(of: draft) { _, updated in
             guard syncedDraftBotId == botId else { return }
@@ -1641,6 +1699,16 @@ public struct BotLiveRunView: View {
             let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated, attachedMaterial: attachedMaterial)
             guard nextSnapshot != storedDraft else { return }
             onUpdateDraft?(nextSnapshot)
+        }
+        .onChange(of: promptError) { _, nextError in
+            guard let nextError, !nextError.isEmpty,
+                  let pending = pendingSentBotQuote,
+                  pending.botId == botId else {
+                return
+            }
+            draft = pending.originalDraft
+            composerQuotesByBotId[pending.botId] = pending.quote
+            pendingSentBotQuote = nil
         }
         .onChange(of: sentCount) { _, _ in
             handleSentCountChanged()
@@ -2266,20 +2334,28 @@ public struct BotLiveRunView: View {
         switch message.role {
         case .user:
             let ageText = message.createdAt.map { RelativeAge.label(from: $0, now: Date()) }
+            let trimmedUserText = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             HStack {
                 Spacer(minLength: AgentFlowSpace.u8)
-                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.userBubbleFg)
-                    .lineSpacing(4)
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                            .fill(palette.userBubbleBg)
-                    )
-                    .textSelection(.enabled)
-                    .frame(maxWidth: 528, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.userBubbleFg)
+                        .lineSpacing(4)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.vertical, AgentFlowSpace.u2_5)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                                .fill(palette.userBubbleBg)
+                        )
+                        .textSelection(.enabled)
+                        .frame(maxWidth: 528, alignment: .trailing)
+                    if !trimmedUserText.isEmpty {
+                        NaraSentMessageCopyButton(text: trimmedUserText) { outcome in
+                            messageToast.show(outcome)
+                        }
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityLabel(ageText.map { "나, \($0): \(message.content)" } ?? "나: \(message.content)")
@@ -2295,6 +2371,10 @@ public struct BotLiveRunView: View {
 
         case .assistant, .tool:
             let displayBody = Self.resolvedAssistantBody(for: message)
+            let isKeyboardMenuOpen = Binding<Bool>(
+                get: { keyboardBotMenuMessageId == message.messageId },
+                set: { if !$0 && keyboardBotMenuMessageId == message.messageId { keyboardBotMenuMessageId = nil } }
+            )
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if let progressLabel = Self.inProgressIndicatorLabel(for: message, sessionState: sessionState) {
                     HStack(spacing: AgentFlowSpace.u1_5) {
@@ -2310,10 +2390,91 @@ public struct BotLiveRunView: View {
                 BotProseCard(
                     agentName: botName,
                     text: displayBody,
-                    toolEvents: message.toolEvents
+                    toolEvents: message.toolEvents,
+                    showsCopyButton: false,
+                    onQuoteSelection: canCompose ? { phrase in
+                        insertBotSelectedQuote(phrase)
+                    } : nil,
+                    onSelectionChanged: { selected in
+                        if let selected {
+                            activeBotSelectionByMessageId[message.messageId] = selected
+                        } else {
+                            activeBotSelectionByMessageId.removeValue(forKey: message.messageId)
+                        }
+                    }
                 )
             }
+            .contentShape(Rectangle())
+            .contextMenu {
+                botAnswerMenuItems(message: message)
+            }
+            .accessibilityActions {
+                botAnswerMenuItems(message: message)
+            }
+            .onKeyPress { press in
+                guard press.key == KeyEquivalent("\u{F70D}"),
+                      press.modifiers.contains(.shift) else {
+                    return .ignored
+                }
+                keyboardBotMenuMessageId = message.messageId
+                return .handled
+            }
+            .confirmationDialog(
+                "답변 메뉴",
+                isPresented: isKeyboardMenuOpen,
+                titleVisibility: .hidden
+            ) {
+                botAnswerMenuItems(message: message)
+            }
             .accessibilityIdentifier("bot-chat-message-\(message.messageId)")
+        }
+    }
+
+    @ViewBuilder
+    private func botAnswerMenuItems(message: BotChatMessage) -> some View {
+        let trimmedAnswer = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSelection = activeBotSelectionByMessageId[message.messageId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
+        if canCompose {
+            Section("이어서 하기") {
+                Button {
+                    insertBotSelectedQuote(phraseOrFull)
+                } label: {
+                    Label("이 답변으로 이어 묻기", systemImage: "text.quote")
+                }
+                .disabled(phraseOrFull.isEmpty)
+            }
+        }
+        Section("복사하기") {
+            Button {
+                if let activeSelection, !activeSelection.isEmpty {
+                    copyBotText(activeSelection)
+                }
+            } label: {
+                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
+            }
+            .disabled(activeSelection?.isEmpty != false)
+            Button {
+                copyBotText(message.content)
+            } label: {
+                Label("답변 복사", systemImage: "doc.on.doc")
+            }
+            .disabled(trimmedAnswer.isEmpty)
+        }
+        Section("봇") {
+            if botSummary != nil {
+                Button {
+                    showsBotSettings = true
+                } label: {
+                    Label("봇 설정 열기", systemImage: "gearshape")
+                }
+            }
+            Button {
+                copyBotText(botId)
+            } label: {
+                Label("봇 ID 복사", systemImage: "number")
+            }
         }
     }
 

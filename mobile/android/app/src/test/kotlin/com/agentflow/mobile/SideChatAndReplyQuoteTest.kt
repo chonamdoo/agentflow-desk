@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -331,8 +332,18 @@ class SideChatAndReplyQuoteTest {
         compose.onAllNodesWithText("PM 대화에 알려 주기", substring = true).assertCountEquals(0)
     }
 
+    private fun openAnswerMenu(tag: String = "nara-assistant-msg", label: String = "답변 메뉴 열기") {
+        val actions = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val action = actions.firstOrNull { it.label == label }
+        assertNotNull("Missing custom action '$label' on $tag", action)
+        compose.runOnIdle {
+            assertTrue(requireNotNull(action).action())
+        }
+        compose.waitForIdle()
+    }
+
     @Test
-    fun assistantMoreMenuHasOnlyQuoteAndSideChatWith44dpTargetAndHidesOnUserAndError() {
+    fun assistantUsesContextMenuWithoutInlineMoreAndUserHas48dpCopyIconOnly() {
         var quoted = ""
         val assistantMsg = ProjectSessionMessage("m-a", BotChatRole.ASSISTANT, "핵심 답변 내용")
         val userMsg = ProjectSessionMessage("m-u", BotChatRole.USER, "내 질문")
@@ -353,12 +364,17 @@ class SideChatAndReplyQuoteTest {
             }
         }
 
+        compose.onAllNodesWithTag("assistant-msg-more-m-a").assertCountEquals(0)
         compose.onAllNodesWithTag("assistant-msg-more-m-u").assertCountEquals(0)
         compose.onAllNodesWithTag("assistant-msg-more-m-e").assertCountEquals(0)
-        val moreBounds = compose.onNodeWithTag("assistant-msg-more-m-a").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((moreBounds.bottom - moreBounds.top) >= 44.dp)
+        compose.onAllNodesWithText("더 보기").assertCountEquals(0)
+        compose.onAllNodesWithTag("sent-msg-copy-btn-m-a").assertCountEquals(0)
+        compose.onAllNodesWithTag("sent-msg-copy-btn-m-e").assertCountEquals(0)
+        val copyBounds = compose.onNodeWithTag("sent-msg-copy-btn-m-u").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue((copyBounds.right - copyBounds.left) >= 48.dp)
+        assertTrue((copyBounds.bottom - copyBounds.top) >= 48.dp)
 
-        compose.onNodeWithTag("assistant-msg-more-m-a").performClick()
+        openAnswerMenu("nara-assistant-msg")
         compose.onNodeWithText("이 답변으로 이어 묻기").assertIsDisplayed().performClick()
         assertEquals("원래 글\n\n> 핵심 답변 내용", quoted)
     }
@@ -412,19 +428,20 @@ class SideChatAndReplyQuoteTest {
         }
 
         compose.onAllNodesWithTag("answer-menu-m-1").assertCountEquals(0)
-        compose.onNodeWithTag("assistant-msg-more-m-1").assertIsDisplayed().performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
-        compose.onAllNodesWithText("곁가지 질문").assertCountEquals(0)
+        compose.onAllNodesWithTag("assistant-msg-more-m-1").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
+        compose.onAllNodesWithText("봇 ID 복사").assertCountEquals(0)
         compose.onNodeWithText("PM에게 전달").assertIsDisplayed()
-        compose.onNodeWithText("JSON 복사").assertIsDisplayed().performClick()
+        compose.onNodeWithText("대화 전체 · JSON").assertIsDisplayed().performClick()
         assertEquals(1, exportedCount)
 
         compose.runOnIdle {
             sideChatAvailable = true
             providerSupportsReadOnly = false
         }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
         compose.onNodeWithText("PM에게 전달").performClick()
         assertEquals("통합 메뉴 답변", toldPm)
 
@@ -432,13 +449,13 @@ class SideChatAndReplyQuoteTest {
             providerSupportsReadOnly = true
             isSideChat = true
         }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
         compose.onNodeWithText("답변 복사").performClick()
 
         compose.runOnIdle { isSideChat = false }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed().performClick()
+        openAnswerMenu("nara-assistant-msg")
+        compose.onNodeWithText("사이드 채팅에서 질문").assertIsDisplayed().performClick()
         assertEquals("> 통합 메뉴 답변", openedSideChatPrefill)
     }
 
@@ -947,14 +964,14 @@ class SideChatAndReplyQuoteTest {
 
         listOf(null, snapshot(0, "available"), snapshot(2, "available"), snapshot(1, "unavailable")).forEach { closed ->
             compose.runOnIdle { capabilities = closed }
-            compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-            compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+            openAnswerMenu("nara-assistant-msg")
+            compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
             compose.onNodeWithText("답변 복사").performClick()
         }
 
         compose.runOnIdle { capabilities = snapshot(1, "available") }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed()
+        openAnswerMenu("nara-assistant-msg")
+        compose.onNodeWithText("사이드 채팅에서 질문").assertIsDisplayed()
         compose.onNodeWithText("답변 복사").performClick()
 
         savePng(renderView { hostView }, File(outDir, "project-session-side-chat-light-320.png"))

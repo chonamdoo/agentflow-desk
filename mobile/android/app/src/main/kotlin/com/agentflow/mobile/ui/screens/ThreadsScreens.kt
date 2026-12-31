@@ -27,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -36,11 +37,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,10 +69,25 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerActionSurface
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageActionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageToastHost
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionQuoteScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTranscriptEntry
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.SentMessageCopyButton
+import com.agentflow.mobile.core.designsystem.components.nara.copyTextHonestly
 import com.agentflow.mobile.core.designsystem.components.nara.extractBotTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.formatTranscriptJson
+import com.agentflow.mobile.core.designsystem.components.nara.formatTranscriptMarkdown
 import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
+import com.agentflow.mobile.core.designsystem.components.nara.rememberNaraSelectionController
+import com.agentflow.mobile.core.designsystem.components.nara.showNaraMessageToast
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForBot
+import com.agentflow.mobile.core.model.appendQuotedReply
+import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.GenUiFormFields
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -694,6 +712,17 @@ fun BotThreadScreen(
             }
         }
         val connection = conversationConnection(stream.connectionStatus, live.isLiveAttached)
+        val messageToastHostState = remember { SnackbarHostState() }
+        val messageToastScope = rememberCoroutineScope()
+        val showMessageToast: (Boolean, String) -> Unit = { ok, msg ->
+            messageToastScope.launch {
+                showNaraMessageToast(messageToastHostState, msg, isError = !ok)
+            }
+        }
+        val canQuoteBotReply = bot != null &&
+            composerLockReason == null &&
+            connection == ConversationConnection.CONNECTED
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         BotThreadMessageList(
             bot = bot,
             connection = connection,
@@ -773,8 +802,23 @@ fun BotThreadScreen(
             liveBotId = live.bot?.botId,
             isHistoryForbidden = live.isHistoryForbidden,
             authExpired = authExpired,
-            modifier = Modifier.weight(1f),
+            onFollowUpQuote = if (canQuoteBotReply) {
+                { quote ->
+                    onEditChatInput(appendQuotedReply(composerStateFlow.value.input, quote))
+                }
+            } else {
+                null
+            },
+            onToast = showMessageToast,
+            modifier = Modifier.fillMaxSize(),
         )
+        NaraMessageToastHost(
+            hostState = messageToastHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+        )
+        }
         if (
             inlineForm != null &&
             inlineValues != null &&
@@ -958,6 +1002,8 @@ private fun BotThreadMessageList(
     liveBotId: String? = null,
     isHistoryForbidden: Boolean = false,
     authExpired: Boolean = false,
+    onFollowUpQuote: ((String) -> Unit)? = null,
+    onToast: ((ok: Boolean, message: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -1003,6 +1049,33 @@ private fun BotThreadMessageList(
     }
     val botChatMessages = remember(timelineRows) {
         timelineRows.filterIsInstance<BotThreadTimelineRow.Chat>().map { it.message }
+    }
+    val botTranscriptEntries = remember(botChatMessages, bot?.displayName) {
+        val botName = bot?.displayName?.trim().orEmpty().ifBlank { "봇" }
+        botChatMessages.mapNotNull { msg ->
+            if (msg.content.isBlank()) return@mapNotNull null
+            val speaker = when (msg.role) {
+                BotChatRole.USER -> "나"
+                BotChatRole.ASSISTANT -> botName
+                BotChatRole.SYSTEM -> "시스템"
+                BotChatRole.TOOL -> "도구"
+            }
+            val time = if (msg.createdAtEpochMs > 0L) {
+                runCatching {
+                    java.time.Instant.ofEpochMilli(msg.createdAtEpochMs)
+                        .atZone(java.time.ZoneId.systemDefault())
+                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+            NaraTranscriptEntry(
+                role = msg.role.name.lowercase(),
+                speaker = speaker,
+                time = time,
+                text = msg.content,
+            )
+        }
     }
     val botTurnJumpItems = remember(botChatMessages, bot?.displayName) {
         extractBotTurnJumpItems(botChatMessages, bot?.displayName.orEmpty())
@@ -1441,7 +1514,14 @@ private fun BotThreadMessageList(
             key = { it.id },
             contentType = { it.contentType },
         ) { row ->
-            BotTimelineRowItem(row = row, botDisplayName = bot.displayName)
+            BotTimelineRowItem(
+                row = row,
+                botId = bot.botId,
+                botDisplayName = bot.displayName,
+                transcriptEntries = botTranscriptEntries,
+                onFollowUpQuote = onFollowUpQuote,
+                onToast = onToast,
+            )
         }
         if (workingCard != null) {
             item(key = "bot-working-card", contentType = "working-card") {
@@ -2082,14 +2162,26 @@ private fun ComposerLockNotice(reason: ProjectSessionComposerLockReason, modifie
 @Composable
 private fun BotTimelineRowItem(
     row: BotThreadTimelineRow,
+    botId: String,
     botDisplayName: String,
+    transcriptEntries: List<NaraTranscriptEntry>,
+    onFollowUpQuote: ((String) -> Unit)?,
+    onToast: ((ok: Boolean, message: String) -> Unit)?,
 ) {
     val tokens = AgentFlowTokens.colors
     when (row) {
-        is BotThreadTimelineRow.Chat -> BotChatMessageItem(row.message, botDisplayName)
+        is BotThreadTimelineRow.Chat -> BotChatMessageItem(
+            message = row.message,
+            botId = botId,
+            botDisplayName = botDisplayName,
+            transcriptEntries = transcriptEntries,
+            onFollowUpQuote = onFollowUpQuote,
+            onToast = onToast,
+        )
         is BotThreadTimelineRow.StreamMessage -> BotProseCard(
             text = row.content,
             headerLabel = "$botDisplayName 봇이 쓴 글 (참고용, 판단 근거 아님)",
+            showCopyButton = false,
         )
         is BotThreadTimelineRow.ToolCall -> DsCard(contentPadding = 12) {
             Text(
@@ -2104,30 +2196,47 @@ private fun BotTimelineRowItem(
 @Composable
 private fun BotChatMessageItem(
     message: BotChatMessage,
+    botId: String,
     botDisplayName: String,
+    transcriptEntries: List<NaraTranscriptEntry>,
+    onFollowUpQuote: ((String) -> Unit)?,
+    onToast: ((ok: Boolean, message: String) -> Unit)?,
 ) {
     val tokens = AgentFlowTokens.colors
     when (message.role) {
         BotChatRole.USER -> {
             val bubbleShape = RoundedCornerShape(AgentFlowRadius.lg)
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = AgentFlowConversationMetrics.userBubbleMaxWidth)
-                        .clip(bubbleShape)
-                        .background(tokens.s2, bubbleShape)
-                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    SelectionContainer {
-                        Text(
-                            text = message.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
-                        )
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = AgentFlowConversationMetrics.userBubbleMaxWidth)
+                            .clip(bubbleShape)
+                            .background(tokens.s2, bubbleShape)
+                            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = message.content,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg,
+                            )
+                        }
                     }
+                }
+                if (message.content.isNotBlank()) {
+                    SentMessageCopyButton(
+                        text = message.content,
+                        messageId = message.messageId,
+                        onCopyResult = { ok, msg -> onToast?.invoke(ok, msg) },
+                    )
                 }
             }
         }
@@ -2147,15 +2256,140 @@ private fun BotChatMessageItem(
             NoticeBox(title = "안내", body = message.content)
         }
         BotChatRole.ASSISTANT -> {
-            BotProseCard(
-                text = message.content,
-                headerLabel = "$botDisplayName 봇이 쓴 글 (참고용, 판단 근거 아님)",
-                footer = if (message.toolEvents.isNotEmpty()) {
-                    { BotToolActivityStrip(activities = message.toolEvents) }
-                } else {
-                    null
-                },
-            )
+            val clipboard = LocalClipboard.current
+            val copyScope = rememberCoroutineScope()
+            val selectionController = rememberNaraSelectionController()
+            val notifyToast: (Boolean, String) -> Unit = { ok, msg -> onToast?.invoke(ok, msg) }
+            val menuGroups = if (message.content.isNotBlank()) {
+                buildList {
+                    if (onFollowUpQuote != null) {
+                        add(
+                            NaraAnswerMenuGroup(
+                                title = "이어서 하기",
+                                items = listOf(
+                                    NaraAnswerMenuItem(
+                                        id = "msg-quote",
+                                        label = "이 답변으로 이어 묻기",
+                                        onClick = {
+                                            if (selectionController.hasActiveSelection) {
+                                                selectionController.captureSelectedText { selected ->
+                                                    selectionController.hide()
+                                                    onFollowUpQuote(selected)
+                                                    notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
+                                                }
+                                            } else {
+                                                onFollowUpQuote(message.content)
+                                                notifyToast(true, NaraMessageActionCopy.QUOTE_FULL_TOAST)
+                                            }
+                                        },
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                    val entries = transcriptEntries.ifEmpty {
+                        listOf(
+                            NaraTranscriptEntry(
+                                role = "assistant",
+                                speaker = botDisplayName.ifBlank { "봇" },
+                                text = message.content,
+                            ),
+                        )
+                    }
+                    add(
+                        NaraAnswerMenuGroup(
+                            title = "복사하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-sel",
+                                    label = "선택 영역 복사",
+                                    enabled = selectionController.hasActiveSelection,
+                                    onClick = {
+                                        selectionController.copySelectedText()
+                                        selectionController.hide()
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-copy",
+                                    label = "답변 복사",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, message.content, notifyToast)
+                                        }
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-md",
+                                    label = "대화 전체 · Markdown",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, formatTranscriptMarkdown(entries), notifyToast)
+                                        }
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-json",
+                                    label = "대화 전체 · JSON",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, formatTranscriptJson(entries), notifyToast)
+                                        }
+                                    },
+                                ),
+                            ),
+                        ),
+                    )
+                    if (botId.isNotBlank()) {
+                        add(
+                            NaraAnswerMenuGroup(
+                                title = "봇",
+                                items = listOf(
+                                    NaraAnswerMenuItem(
+                                        id = "msg-bot-id",
+                                        label = "봇 ID 복사",
+                                        onClick = {
+                                            copyScope.launch {
+                                                copyTextHonestly(clipboard, botId, notifyToast)
+                                            }
+                                        },
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            NaraAnswerActionSurface(
+                messageId = message.messageId,
+                groups = menuGroups,
+                selectionActive = selectionController.hasActiveSelection,
+            ) {
+                NaraSelectionQuoteScope(
+                    controller = selectionController,
+                    onQuoteSelected = onFollowUpQuote?.let { quote ->
+                        { selected ->
+                            quote(selected)
+                            notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
+                        }
+                    },
+                    onSideChatSelected = null,
+                    onCopyResult = notifyToast,
+                ) {
+                    BotProseCard(
+                        text = message.content,
+                        headerLabel = "$botDisplayName 봇이 쓴 글 (참고용, 판단 근거 아님)",
+                        showCopyButton = false,
+                        wrapSelection = false,
+                        footer = if (message.toolEvents.isNotEmpty()) {
+                            { BotToolActivityStrip(activities = message.toolEvents) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
         }
     }
 }
