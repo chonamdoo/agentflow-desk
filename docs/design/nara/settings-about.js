@@ -49,11 +49,11 @@
     { group: "상위 고지", name: "CodeDen Upstream Notice", version: "2026", license: "MIT", note: "Copyright (c) 2026 Leon van Zyl" },
     { group: "상위 고지", name: "agentFlow Core Notice", version: "2026", license: "MIT", note: "Copyright (c) 2026 조남두" },
     { group: "추가 고지", name: "CopilotKit/openbot", version: "v1.2.0", license: "MIT", note: "THIRD_PARTY_NOTICES.md 발췌" },
-    { group: "JS / Node (627 중 발췌)", name: "@babel/core", version: "7.29.13", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
-    { group: "JS / Node (627 중 발췌)", name: "@tanstack/react-router", version: "1.170.46", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
-    { group: "JS / Node (627 중 발췌)", name: "lucide-react", version: "1.70.0", license: "ISC", note: "app/THIRD_PARTY_NOTICES.txt" },
-    { group: "JS / Node (627 중 발췌)", name: "react", version: "19.3.1", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
-    { group: "JS / Node (627 중 발췌)", name: "vite", version: "8.3.6", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
+    { group: "JS / Node (628 중 발췌)", name: "@babel/core", version: "7.29.13", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
+    { group: "JS / Node (628 중 발췌)", name: "@tanstack/react-router", version: "1.170.46", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
+    { group: "JS / Node (628 중 발췌)", name: "lucide-react", version: "1.70.0", license: "ISC", note: "app/THIRD_PARTY_NOTICES.txt" },
+    { group: "JS / Node (628 중 발췌)", name: "react", version: "19.3.1", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
+    { group: "JS / Node (628 중 발췌)", name: "vite", version: "8.3.6", license: "MIT", note: "app/THIRD_PARTY_NOTICES.txt" },
     { group: "Rust (52 중 발췌)", name: "serde", version: "1.0.229", license: "MIT OR Apache-2.0", note: "app/THIRD_PARTY_NOTICES.txt" },
     { group: "Rust (52 중 발췌)", name: "syn", version: "2.0.119", license: "MIT OR Apache-2.0", note: "app/THIRD_PARTY_NOTICES.txt" },
     { group: "Rust (52 중 발췌)", name: "thiserror", version: "2.0.21", license: "MIT OR Apache-2.0", note: "app/THIRD_PARTY_NOTICES.txt" },
@@ -586,7 +586,7 @@
         ? `${sc.notice.bundledVer} (실행 ${pm.appLabel} ${pm.appItem.ver}과 불일치)`
         : `${sc.notice.bundledVer} (${pm.bundleKind})`;
     const rawText = filtered.length
-      ? `Nara Third-Party Notices (예시 발췌 · 오프라인)\n버전 표기: ${versionLine}\n원본 기준: app/THIRD_PARTY_NOTICES.txt (JS/Node 627개 · Rust 52개)\n\n${filtered.map(it => `- ${it.name}@${it.version} (${it.license}) [${it.group}]`).join("\n")}`
+      ? `Nara Third-Party Notices (예시 발췌 · 오프라인)\n버전 표기: ${versionLine}\n원본 기준: app/THIRD_PARTY_NOTICES.txt (JS/Node 628개 · Rust 52개)\n\n${filtered.map(it => `- ${it.name}@${it.version} (${it.license}) [${it.group}]`).join("\n")}`
       : "일치하는 패키지가 없어요.";
     if (state.noticeMode === "raw") {
       return `<pre class="naraAboutMonoBox" data-testid="about-notices-raw">${esc(rawText)}</pre>`;
@@ -680,7 +680,7 @@
       <section class="naraAboutSection" data-testid="about-notices-section">
         <div class="naraAboutSectionHead">
           <h3>수록 고지 읽기 전용 · 오프라인 찾기</h3>
-          <span data-about-notice-count="1">예시 발췌 ${filtered.length} / ${NOTICE_SAMPLE.length}건 (실제 파일: JS 627 · Rust 52)</span>
+          <span data-about-notice-count="1">예시 발췌 ${filtered.length} / ${NOTICE_SAMPLE.length}건 (실제 파일: JS 628 · Rust 52)</span>
         </div>
         <div class="naraAboutSearchBar">
           <label class="search">${getIcon("search", 16)}<input type="search" id="nara-about-notice-search" data-testid="about-notice-search" placeholder="패키지명·버전·라이선스 찾기 (오프라인)" aria-label="오픈소스 고지 찾기" value="${esc(state.noticeQuery)}"></label>
@@ -997,7 +997,7 @@
     const resultsEl = panelEl.querySelector("[data-about-notice-results]");
     if (resultsEl) resultsEl.innerHTML = renderNoticeResultsMarkup(filtered);
     const countEl = panelEl.querySelector("[data-about-notice-count]");
-    if (countEl) countEl.textContent = `예시 발췌 ${filtered.length} / ${NOTICE_SAMPLE.length}건 (실제 파일: JS 627 · Rust 52)`;
+    if (countEl) countEl.textContent = `예시 발췌 ${filtered.length} / ${NOTICE_SAMPLE.length}건 (실제 파일: JS 628 · Rust 52)`;
     const clearBtn = panelEl.querySelector("[data-about-clear-notice]");
     if (clearBtn) clearBtn.hidden = !state.noticeQuery;
   };
