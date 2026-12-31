@@ -30,7 +30,7 @@ use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, ResumableSessionEntry,
     ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
-    StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
+    StartSessionOutcome, StartSessionRequest, UnarchiveSessionResponse, UpdateSessionRequest,
 };
 use crate::transcript::{
     DeleteQueuedMessageResponse, EditQueuedMessageResponse, QueuedMessageRecord,
@@ -2376,7 +2376,7 @@ impl DeskClient {
     pub async fn unarchive_session(
         &self,
         session_id: &str,
-    ) -> Result<ArchiveSessionResponse, DeskError> {
+    ) -> Result<UnarchiveSessionResponse, DeskError> {
         let url = self.session_url(session_id, "unarchive")?;
         let response = self
             .authorized_request(Method::POST, url)?

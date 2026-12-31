@@ -141,6 +141,19 @@ import type { WorktreeConflictsApi } from "./worktree-conflicts-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
 
+export type ArchiveWorktreeCleanupOutcome =
+  | ArchiveSessionResponse["worktree"]
+  | {
+      readonly status: "unknown";
+      readonly reason?: null;
+      readonly message: string | null;
+      readonly unpushed?: null;
+    };
+
+export type ArchiveSessionResult = Omit<ArchiveSessionResponse, "worktree"> & {
+  readonly worktree: ArchiveWorktreeCleanupOutcome;
+};
+
 export type SessionDiffResult = DiffResult & {
   readonly commentPolicy?: CommentPolicyReport;
   readonly commentPolicyError?: string;
@@ -371,7 +384,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   archiveSession(
     sessionId: string,
     opts?: { force?: boolean; workTasks?: "stop" },
-  ): Promise<ArchiveSessionResponse>;
+  ): Promise<ArchiveSessionResult>;
   getSessionWorkTasks(
     sessionId: string,
   ): Promise<import("@codeden/contracts").WorkTasksView | null>;

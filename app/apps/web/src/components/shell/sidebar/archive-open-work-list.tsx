@@ -1,5 +1,4 @@
 import {
-  type ArchiveSessionResponse,
   extractWorkTasksNotStoppedCount,
   isUnfinishedWorkTask,
   type Session,
@@ -7,7 +6,7 @@ import {
   type WorkTaskSummary,
 } from "@codeden/contracts";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -20,12 +19,29 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
+import {
+  ApiRequestError,
+  type ArchiveSessionResult,
+  type CodeDenClient,
+  useClient,
+} from "@/lib/api";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+} from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
-import { announceArchive } from "@/lib/session-actions";
+import {
+  type ArchiveExecutionOutcome,
+  announceArchive,
+  announceArchiveStatusUnknown,
+  formatArchiveErrorMessage,
+  isViewingSession,
+  recheckArchivedSession,
+  runArchiveWithRecovery,
+} from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
@@ -189,6 +205,7 @@ export function ArchiveSessionDialog({
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
   const [busy, setBusy] = useState(false);
   const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
@@ -233,7 +250,7 @@ export function ArchiveSessionDialog({
   const hasOpenWorkTasks = openWorkTasks.length > 0 || notStoppedCount !== null;
   const actionsDisabled = busy || checkingOpenWork || checkError;
 
-  function applyArchivedResult(archived: ArchiveSessionResponse, workTasks?: "stop") {
+  function applyArchivedResult(archived: ArchiveSessionResult, workTasks?: "stop") {
     const archivedAt = archived?.session?.archivedAt ?? new Date().toISOString();
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s
@@ -257,8 +274,9 @@ export function ArchiveSessionDialog({
               })
           : undefined,
       },
-      undo: () => {
+      undo: (event) => {
         if (isClientDisconnected()) {
+          event?.preventDefault?.();
           toast.error(offlineActionErrorMessage());
           return;
         }
@@ -267,10 +285,15 @@ export function ArchiveSessionDialog({
           return;
         }
         void client.unarchiveSession(sessionId).then(
-          () => {
+          (restored) => {
             void queryClient.invalidateQueries({ queryKey: snapshotKey });
             void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
-            toast.success("Session restored to the sidebar");
+            toast.success(
+              t("sessionMenu.unarchiveDone"),
+              restored?.worktreeRemovedAt || archived.worktree.status === "removed"
+                ? { description: t("sessionMenu.unarchiveRemovedWorktreeNote") }
+                : undefined,
+            );
           },
           (error: unknown) => {
             toast.error(error instanceof Error ? error.message : String(error));
@@ -294,17 +317,81 @@ export function ArchiveSessionDialog({
     });
   }
 
-  async function rerunArchive(force: boolean, workTasks?: "stop") {
-    try {
-      const archived = await client.archiveSession(
+  function navigateAfterArchive() {
+    if (!active) return;
+    const pathname = router?.state.location.pathname;
+    if (pathname !== undefined && !isViewingSession(pathname, sessionId)) {
+      return;
+    }
+    if (projectId) {
+      void navigate({ to: "/projects/$projectId", params: { projectId } });
+    } else {
+      void navigate({ to: "/" });
+    }
+  }
+
+  function handleStatusUnknown(
+    guard: ArchiveConnectionGuard,
+    wasArchived: boolean,
+    workTasks: "stop" | undefined,
+    navigateOnRecover: boolean,
+    error: unknown,
+  ) {
+    announceArchiveStatusUnknown(() => {
+      void recheckArchivedSession({
+        client,
+        queryClient,
         sessionId,
-        workTasks ? { force, workTasks } : { force },
-      );
-      applyArchivedResult(archived, workTasks);
-    } catch (error) {
-      toast.error(t("sidebar.archiveChatFailed"), {
-        description: error instanceof Error ? error.message : String(error),
+        guard,
+        wasArchived,
+        error,
+      }).then((rechecked) => {
+        if (rechecked.kind === "recovered_archived") {
+          applyArchivedResult(rechecked.result, workTasks);
+          if (navigateOnRecover) navigateAfterArchive();
+          return;
+        }
+        if (rechecked.kind === "server_switched") {
+          toast.warning(t("sidebar.archiveChatServerSwitched"));
+          return;
+        }
+        if (rechecked.kind === "recovered_unarchived") {
+          toast(t("sidebar.archiveChatNotArchived"));
+          return;
+        }
+        handleStatusUnknown(guard, wasArchived, workTasks, navigateOnRecover, rechecked.error);
       });
+    });
+  }
+
+  async function rerunArchive(force: boolean, workTasks?: "stop") {
+    const guard = captureArchiveConnectionGuard();
+    const wasArchived = true;
+    const outcome: ArchiveExecutionOutcome = await runArchiveWithRecovery({
+      client,
+      queryClient,
+      sessionId,
+      opts: workTasks ? { force, workTasks } : { force },
+      guard,
+      wasArchived,
+    });
+    switch (outcome.kind) {
+      case "archived":
+      case "recovered_archived":
+        applyArchivedResult(outcome.result, workTasks);
+        return;
+      case "server_switched":
+        toast.warning(t("sidebar.archiveChatServerSwitched"));
+        return;
+      case "status_unknown":
+        handleStatusUnknown(guard, wasArchived, workTasks, false, outcome.error);
+        return;
+      case "recovered_unarchived":
+      case "rejected":
+        toast.error(t("sidebar.archiveChatFailed"), {
+          description: formatArchiveErrorMessage(outcome.error),
+        });
+        return;
     }
   }
 
@@ -312,32 +399,56 @@ export function ArchiveSessionDialog({
     if (actionsDisabled) return;
     setBusy(true);
     try {
-      const archived = await client.archiveSession(
+      const guard = captureArchiveConnectionGuard();
+      const wasArchived = Boolean(resolvedSession?.archivedAt);
+      const outcome = await runArchiveWithRecovery({
+        client,
+        queryClient,
         sessionId,
-        workTasks ? { force: false, workTasks } : { force: false },
-      );
-      setNotStoppedCount(null);
-      onOpenChange(false);
-      applyArchivedResult(archived, workTasks);
-      if (active) {
-        if (projectId) {
-          void navigate({ to: "/projects/$projectId", params: { projectId } });
-        } else {
-          void navigate({ to: "/" });
+        opts: workTasks ? { force: false, workTasks } : { force: false },
+        guard,
+        wasArchived,
+      });
+      switch (outcome.kind) {
+        case "archived":
+        case "recovered_archived":
+          setNotStoppedCount(null);
+          onOpenChange(false);
+          applyArchivedResult(outcome.result, workTasks);
+          navigateAfterArchive();
+          return;
+        case "server_switched":
+          setNotStoppedCount(null);
+          onOpenChange(false);
+          toast.warning(t("sidebar.archiveChatServerSwitched"));
+          return;
+        case "status_unknown":
+          setNotStoppedCount(null);
+          onOpenChange(false);
+          handleStatusUnknown(guard, wasArchived, workTasks, true, outcome.error);
+          return;
+        case "recovered_unarchived":
+          toast.error(t("sidebar.archiveChatFailed"), {
+            description: formatArchiveErrorMessage(outcome.error),
+          });
+          setNotStoppedCount(null);
+          onOpenChange(false);
+          return;
+        case "rejected": {
+          const notStopped = isWorkTasksNotStoppedError(outcome.error);
+          if (notStopped.matched) {
+            setNotStoppedCount(notStopped.openCount ?? 0);
+            await openTasksQuery.refetch();
+            return;
+          }
+          toast.error(t("sidebar.archiveChatFailed"), {
+            description: formatArchiveErrorMessage(outcome.error),
+          });
+          setNotStoppedCount(null);
+          onOpenChange(false);
+          return;
         }
       }
-    } catch (error) {
-      const notStopped = isWorkTasksNotStoppedError(error);
-      if (notStopped.matched) {
-        setNotStoppedCount(notStopped.openCount ?? 0);
-        await openTasksQuery.refetch();
-        return;
-      }
-      toast.error(t("sidebar.archiveChatFailed"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-      setNotStoppedCount(null);
-      onOpenChange(false);
     } finally {
       setBusy(false);
     }

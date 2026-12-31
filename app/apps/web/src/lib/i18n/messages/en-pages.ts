@@ -1262,7 +1262,7 @@ export const enPages = {
   "thread.archivedSuffix": " · Archived",
   "thread.base": "Base: {branch}",
   "thread.worktreeCleaned":
-    "Worktree cleaned up. It's recreated from {branch} when you send a message.",
+    "The work folder was already removed. Restoring the chat does not bring back the previous folder; sending a message creates a new work folder from {branch}.",
   "thread.itsBranch": "its branch",
   "thread.anotherSession": "another session",
   "thread.toggleRightPanel": "Toggle right panel",
@@ -1944,6 +1944,7 @@ export const enPages = {
   "worktree.removal.locked":
     "A Git lock or another cleanup operation is active and it cannot be removed.",
   "worktree.removal.missing": "The registered worktree directory was not found.",
+  "worktree.removal.none": "No work folder to remove.",
   "worktree.removal.alreadyRemoved": "This worktree has already been removed.",
   "worktree.removal.identityUnavailable":
     "The worktree registration fingerprint is unavailable, so it cannot be removed safely.",
@@ -1956,6 +1957,9 @@ export const enPages = {
   "worktree.removal.invalidRequest": "The worktree removal confirmation request is invalid.",
   "worktree.removal.failed": "Could not remove the worktree folder. Check its state and try again.",
   "worktree.removal.sessionNotFound": "Session not found.",
+  "worktree.removal.folderRemovedBadge": "Work folder removed",
+  "worktree.removal.outcomeUnknown":
+    "Session archived, but the work folder cleanup result could not be confirmed.",
   "bots.workflows.predicate.stateKey": "State key",
   "bots.workflows.predicate.op": "Operator",
   "bots.workflows.predicate.valueType": "Value type",
@@ -3102,9 +3106,14 @@ export const enPages = {
   "sessionMenu.delete": "Delete permanently…",
   "sessionMenu.deleteTitle": "Delete this conversation?",
   "sessionMenu.deleteBody":
-    "This removes the conversation and its history from Nara. This cannot be undone.",
+    "This removes the conversation and its history from Nara. This cannot be undone. Any remaining work folder stays on disk.",
   "sessionMenu.deleteConfirm": "Delete permanently",
   "sessionMenu.deleteDone": "Conversation deleted",
+  "sessionMenu.deleteWorktreeRemoved": "Its work folder was also removed.",
+  "sessionMenu.deleteWorktreeKept": "Its work folder was kept on disk.",
+  "sessionMenu.unarchiveDone": "Session restored to the sidebar",
+  "sessionMenu.unarchiveRemovedWorktreeNote":
+    "A work folder that was already removed is not restored.",
   "sessionMenu.deleteFailed": "Couldn't delete the conversation",
   "sessionMenu.deletedElsewhere": "This conversation was deleted on another device",
   "sessionMenu.deleteBusy": "This conversation is still busy. Stop it first before deleting.",
