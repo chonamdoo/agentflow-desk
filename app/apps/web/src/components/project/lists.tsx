@@ -141,6 +141,9 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
             <span className="mt-0.5 block truncate font-mono text-3xs text-[var(--fg4)]">
               {s.workKey}
               {s.branch && ` · ${s.branch}`}
+              {s.archivedAt &&
+                s.worktreeRemovedAt &&
+                ` · ${t("worktree.removal.folderRemovedBadge")}`}
             </span>
           </span>
           <span

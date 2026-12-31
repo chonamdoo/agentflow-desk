@@ -243,6 +243,7 @@ fn archive_restored(fx: &mut FixtureCx) -> GalleryView {
             "s-1",
             Ok(true),
             UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
+            false,
             cx,
         );
     })
@@ -255,6 +256,7 @@ fn archive_refused(fx: &mut FixtureCx) -> GalleryView {
             "s-2",
             Err("작업 폴더가 다른 것으로 바뀌어서 되돌릴 수 없어요."),
             UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
+            false,
             cx,
         );
     })

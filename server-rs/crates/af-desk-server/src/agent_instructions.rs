@@ -1,3 +1,6 @@
+#[path = "project_skill_trust.rs"]
+pub mod project_skill_trust;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};

@@ -14,7 +14,7 @@ import { ErrorCard } from "@/components/thread/cards/simple-cards";
 import { providerAccountsKey, providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
-import { limitResetLabel } from "@/lib/usage-limit";
+import { formatQuotaInstant, limitResetLabel } from "@/lib/usage-limit";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
@@ -907,5 +907,60 @@ describe("usage limit card", () => {
     );
     expect(screen.queryByRole("group", { name: "새 대화에 쓸 계정" })).toBeNull();
     expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
+  });
+
+  it("distinguishes reset instant from scheduled resume instant and formats midnight, next-day, and DST transitions with timezone", () => {
+    const resetAt = inHours(2);
+    const laterResumeAt = inHours(3);
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: laterResumeAt,
+      reason: null,
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    const diffCompare = screen.getByTestId("usage-limit-time-comparison");
+    expect(diffCompare.textContent).toContain(`한도 초기화 ${limitResetLabel(resetAt, "ko")}`);
+    expect(diffCompare.textContent).toContain(
+      `자동 이어 하기 예약 ${limitResetLabel(laterResumeAt, "ko")}`,
+    );
+    cleanup();
+
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: resetAt,
+      reason: null,
+    });
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    expect(screen.queryByTestId("usage-limit-time-comparison")).toBeNull();
+
+    const midnightNow = new Date("2026-12-31T14:55:00Z");
+    expect(
+      formatQuotaInstant("2026-12-31T15:00:00Z", "ko", midnightNow, {
+        timeZone: "Asia/Seoul",
+        alwaysDate: true,
+      }),
+    ).toBe("내일 2027.1/1 00:00 KST (UTC+9)");
+    expect(
+      formatQuotaInstant("2026-12-31T15:00:00Z", "ko", midnightNow, {
+        timeZone: "UTC",
+        alwaysDate: true,
+      }),
+    ).toBe("오늘 12/31 15:00 UTC+0");
+
+    const dstNow = new Date("2026-11-01T05:30:00Z");
+    expect(
+      formatQuotaInstant("2026-11-01T04:40:00Z", "ko", dstNow, {
+        timeZone: "America/New_York",
+        alwaysDate: true,
+      }),
+    ).toBe("오늘 11/1 00:40 EDT (UTC-4)");
+    expect(
+      formatQuotaInstant("2026-11-01T09:40:00Z", "ko", dstNow, {
+        timeZone: "America/New_York",
+        alwaysDate: true,
+      }),
+    ).toBe("오늘 11/1 04:40 EST (UTC-5)");
   });
 });

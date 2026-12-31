@@ -643,8 +643,6 @@ pub fn render_remote_attach_card_with_local_switch(
         .p(px(space::S5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_3())
         .flex()
         .flex_col()

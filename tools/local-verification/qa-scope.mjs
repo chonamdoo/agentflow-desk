@@ -6,6 +6,33 @@ const heavy = new Set(['mutation','model'])
 export const listPath = 'tools/local-verification/fixture-sensitive-paths.txt'
 const fixtureSource = String.raw`(?:^|/)(?:__)?(?:fixtures?|mocks?|goldens?)(?:__)?/|(?:^|/)(?:__snapshots__|expected|testdata|test[-_]data)/|\.snap$|\.(?:golden|expected|fixture)\.\w+$`
 
+export const catalogScreens = {
+  'thread-approvals': ['approvals'],
+  'popup-menus': ['menus'],
+  'gallery-screens': ['gallery'],
+  'desktop-preview': ['desktopPreview'],
+  'pm-work-tasks': ['pmWorkTasks'],
+  'settings-about': ['aboutVersions','aboutHelp'],
+  'settings-assist': ['suggestFollowup','readReply'],
+  'settings-fork': ['forkConfirm'],
+  'settings-limit-access': ['permissionScope','limitPolicy'],
+  'settings-usage-time': ['usageTime']
+}
+
+export const catalogFiles = [
+  'docs/design/nara/composer.css',
+  'docs/design/nara/composer.js',
+  'docs/design/nara/common-parts.css',
+  'docs/design/nara/common-parts.js',
+  'docs/design/nara/icons.js',
+  'docs/design/nara/onboarding.js',
+  ...Object.keys(catalogScreens).flatMap(name => ['css','js'].map(ext => `docs/design/nara/${name}.${ext}`)),
+  'docs/design/nara/check-feature-links.mjs',
+  'docs/design/nara/index.html',
+  'docs/design/nara/Nara-피처맵.html',
+  'docs/design/nara/Nara-설정-비교.html'
+]
+
 export const table = {
   checks:{doc:[],copy:['focused'],code:['focused','pair'],guard:['focused','pair','mutation'],
     access:['focused','pair','property','mutation'],data:['focused','pair','property','mutation'],ordering:order,policy:order},
@@ -16,7 +43,7 @@ export const table = {
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
     ['doc',String.raw`^(?!app/docs/factory-loop\.md$)(?:docs|app/docs|app/changes|evidence)/.*\.(?:md|txt|png|jpe?g|svg|webp|gif)$|(?:^|/)(?:readme|changelog|third_party_notices)\.md$|^design/(?:design|research)\.md$`],
     ['guard',fixtureSource],
-    ['code',String.raw`^docs/design/nara/(?:composer|common-parts|ui|popup-menus|gallery-screens|desktop-preview)\.css$`,null,''],
+    ['code',String.raw`^docs/design/nara/(?:composer|common-parts|ui|${Object.keys(catalogScreens).join('|')})\.css$`,null,''],
     ['guard',String.raw`(?:^|/)(?:tests?|\w*Tests?|e2e|__\w+__)/|[._/-](?:test|spec)s?\.\w+$`,null,''],
     ['ordering',String.raw`^design/(?:model|anneal)/|\.tla$`],
     ['copy',String.raw`^(?:app|design|experiments|mobile)/.*\.(?:css|scss|png|jpe?g|svg|webp|gif|ico)$|(?:^|/)values(?:-[\w-]+)?/strings\.xml$|(?:^|/)(?:i18n|locales?|l10n)/[^/]+\.(?:json|ya?ml|strings|po)$|\.(?:xcstrings|strings)$`]

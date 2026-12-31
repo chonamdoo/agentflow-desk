@@ -651,10 +651,11 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body);
         let changes_reply_style = body.get("personalAssist").is_some();
         let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
             && ctx.actor.starts_with("desktop_owner:");
-        let writer = if changes_reply_style {
+        let writer = if changes_reply_style || changes_skill_trust {
             if crate::personal_access::is_install_owner(ctx) {
                 if is_local_desktop_owner {
                     af_desk_db::SettingsWriter::LocalOwner
@@ -672,6 +673,15 @@ pub async fn handle(
             af_desk_db::SettingsWriter::Other
         };
         let is_owner = writer != af_desk_db::SettingsWriter::Other;
+        if changes_skill_trust && !is_owner {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the owner can approve project skills.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if changes_reply_style && !is_owner {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
@@ -801,6 +811,28 @@ pub async fn handle(
             let aliases = write_scope.aliases_in(db)?;
             let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
+            if let Some(projects) = body.get("projects").and_then(Value::as_object) {
+                for (pid, entry) in projects {
+                    let Some(list) = entry.get("approvedSkills") else {
+                        continue;
+                    };
+                    let project = db.get_project(pid)?;
+                    if (project.archived_at.is_some()
+                        && list.as_array().is_none_or(|items| !items.is_empty()))
+                        || !crate::agent_instructions::project_skill_trust::valid_patch(
+                            &project.id,
+                            Path::new(&project.path),
+                            list,
+                        )
+                    {
+                        return Err(af_desk_db::DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            message: "Refresh the project skills and approve the current files."
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
             if let Some(usage) = body.get_mut("usage") {
                 crate::mobile_project_scope::keep_hidden_budgets(
                     &aliases,

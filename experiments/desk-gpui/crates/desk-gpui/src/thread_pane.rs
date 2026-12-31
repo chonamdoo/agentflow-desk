@@ -18834,7 +18834,7 @@ pub(crate) fn format_resets_at_note(
 ) -> Option<String> {
     let trimmed = raw.trim();
     let instant = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
-    let label = crate::ui_components::quota_reset_label(trimmed, None)?;
+    let label = crate::ui_components::quota_reset_label_at(trimmed, now_secs, None, lang)?;
     let delta = instant.timestamp() - now_secs;
     if delta > 0 {
         let remaining = format_remaining_duration(delta, lang);
@@ -18895,21 +18895,43 @@ pub(crate) fn format_limit_resume_banner(
     }
     if let Some(resume_at) = resume.scheduled_resume_at() {
         let instant = chrono::DateTime::parse_from_rfc3339(resume_at).ok()?;
-        let label = crate::ui_components::quota_reset_label(resume_at, None)?;
+        let label = crate::ui_components::quota_reset_label_at(resume_at, now_secs, None, lang)?;
         let delta = instant.timestamp() - now_secs;
         let suffix = if delta > 0 {
             format!(" ({})", format_remaining_duration(delta, lang))
         } else {
             String::new()
         };
+        let reset_note = latest_limit_resets_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw_reset| {
+                let reset_dt = chrono::DateTime::parse_from_rfc3339(raw_reset).ok()?;
+                if reset_dt.timestamp() == instant.timestamp() {
+                    return None;
+                }
+                let reset_label =
+                    crate::ui_components::quota_reset_label_at(raw_reset, now_secs, None, lang)?;
+                Some(match lang {
+                    crate::ui_components::nara::NaraDisplayLang::Ko => {
+                        format!(" · 한도 초기화: {reset_label}")
+                    }
+                    crate::ui_components::nara::NaraDisplayLang::En => {
+                        format!(" · Limit resets: {reset_label}")
+                    }
+                })
+            })
+            .unwrap_or_default();
         let (badge, message) = match lang {
             crate::ui_components::nara::NaraDisplayLang::Ko => (
                 "자동 이어 하기 예약됨",
-                format!("Nara를 켜 두면 {label}에 저절로 이어서 해요.{suffix}"),
+                format!("Nara를 켜 두면 {label}에 저절로 이어서 해요.{suffix}{reset_note}"),
             ),
             crate::ui_components::nara::NaraDisplayLang::En => (
                 "Auto-continue scheduled",
-                format!("Continues automatically at {label} while Nara is running.{suffix}"),
+                format!(
+                    "Continues automatically at {label} while Nara is running.{suffix}{reset_note}"
+                ),
             ),
         };
         return Some(LimitResumeBannerView {
@@ -18927,7 +18949,8 @@ pub(crate) fn format_limit_resume_banner(
     ) && let Some(raw_reset) = latest_limit_resets_at.map(str::trim)
         && let Ok(reset_dt) = chrono::DateTime::parse_from_rfc3339(raw_reset)
         && reset_dt.timestamp() > now_secs
-        && let Some(label) = crate::ui_components::quota_reset_label(raw_reset, None)
+        && let Some(label) =
+            crate::ui_components::quota_reset_label_at(raw_reset, now_secs, None, lang)
     {
         match lang {
             crate::ui_components::nara::NaraDisplayLang::Ko => {
@@ -27393,6 +27416,20 @@ mod tests {
         assert!(ko.scheduled);
         assert!(ko.message.contains("저절로 이어서 해요"));
         assert!(ko.message.contains("2시간 후"));
+        assert!(ko.message.contains("한도 초기화:"));
+        assert!(ko.message.contains("UTC"));
+
+        let ko_same = format_limit_resume_banner(
+            Some(&scheduled),
+            Some("turn-1"),
+            Some("2026-12-27T12:00:00Z"),
+            false,
+            false,
+            now,
+            NaraDisplayLang::Ko,
+        )
+        .expect("scheduled same instant ko banner");
+        assert!(!ko_same.message.contains("한도 초기화:"));
 
         let en = format_limit_resume_banner(
             Some(&scheduled),
@@ -27407,6 +27444,7 @@ mod tests {
         assert!(en.scheduled);
         assert!(en.message.contains("Continues automatically"));
         assert!(en.message.contains("in 2h"));
+        assert!(en.message.contains("Limit resets:"));
 
         assert!(
             format_limit_resume_banner(

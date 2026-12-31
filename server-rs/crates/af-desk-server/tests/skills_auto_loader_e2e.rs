@@ -3657,6 +3657,112 @@ async fn real_server_delivers_choice_card_guide_unless_class_b_is_off() {
     }
 }
 
+#[tokio::test]
+async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
+    use af_desk_server::agent_instructions::SkillDeliveryChannel;
+    use af_desk_server::providers::SkillTransport;
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+    let env = TempEnv::new("worker-channel");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"1.0.0\"\n",
+    );
+    env.write_workspace(
+        ".agent-flow/skills/team-guide/SKILL.md",
+        "---\nname: team-guide\ndescription: Project guide\n---\nTEAM_GUIDE_4792\n",
+    );
+    let db = env.open_empty_db();
+    let (project, _) = db
+        .create_project(&json!({"name":"Project","path":env.workspace}))
+        .unwrap();
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    for provider in SupportedProvider::ALL {
+        let host = provider.skill_transport() == SkillTransport::Host;
+        for (purpose, pins, permission) in [
+            ("Session", vec![], supervised),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design", "team-guide"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                no_tools,
+            ),
+        ] {
+            let (session, _) = db.create_session(&json!({
+                "projectId":project.id,"provider":provider.id(),"role":"worker","purpose":purpose,"cwd":env.workspace,
+                "startMeta":{"autoSkills": pins.is_empty(),"pinnedSkills":pins,"maxAutoSkills":pins.len().max(1)}
+            }),af_desk_db::UsageInitiatorKind::Unknown).unwrap();
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                "Implement module interfaces",
+                SkillMcpSessionOptions {
+                    permission,
+                    af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+            let text = format!(
+                "{} {}",
+                turn.effective_prompt,
+                turn.instructions.as_deref().unwrap_or_default()
+            );
+            let mixed = pins.contains(&"team-guide");
+            assert_eq!(text.matches("TEAM_GUIDE_4792").count(), usize::from(mixed));
+            let product = turn
+                .loaded_receipt
+                .iter()
+                .find(|r| r.slug == "codebase-design")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{provider:?} {purpose} {pins:?} {:?}",
+                        turn.skill_delivery_channels
+                    )
+                });
+            let release =
+                af_skill_bundle::registry::find_reviewed_release(&product.slug, &product.version)
+                    .unwrap()
+                    .unwrap();
+            if host || permission.profile() == ToolProfile::NoTools {
+                assert!(turn.skill_mcp.is_none() && turn.staged_skills_dir.is_none());
+                assert!(!text.contains("<<<skill-mcp "));
+                assert!(
+                    turn.skill_delivery_channels
+                        .iter()
+                        .all(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody)
+                );
+                assert!(text.contains(&release.parsed.instructions_md));
+            } else if !mixed {
+                assert!(turn.skill_mcp.is_some());
+                assert!(text.contains("<<<skill-mcp codebase-design "));
+                assert!(!text.contains(&release.parsed.instructions_md));
+            } else {
+                assert_all_arrow_skill_paths_exist(&text);
+            }
+        }
+    }
+}
+
 fn assert_all_arrow_skill_paths_exist(text: &str) {
     for line in text.lines() {
         if let Some((_, rhs)) = line.rsplit_once(" -> ") {
@@ -4369,4 +4475,134 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
                 .contains("shadowed=local_project:")
         );
     }
+}
+
+#[tokio::test]
+async fn project_skill_consent_binds_registered_source_and_content() {
+    let env = TempEnv::new("trust");
+    let rel = ".agent-flow/skills/customer-guide/SKILL.md";
+    env.write_workspace(
+        rel,
+        "---\nname: customer-guide\ndescription: 고객 보고서\n---\nPRIVATE_BODY",
+    );
+    env.write_workspace("sub/.agent-flow/skills/nested/SKILL.md", "nested");
+    env.write_workspace(
+        ".agent-flow/skills/code-generation-discipline/SKILL.md",
+        "revoked",
+    );
+    env.write_workspace(".agent-flow/skills/write-for-work/SKILL.md", "reserved");
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: env.root.join("locks"),
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "project-skills".to_owned(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+
+    let port = srv.port();
+    let (status, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Trust","path":env.workspace})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().unwrap();
+    let url = format!("/api/agent-config/skills?projectId={pid}");
+    let get = || http_req(port, Method::GET, &url, None);
+    let patch = |list: Value| {
+        http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"projects":{(pid):{"approvedSkills":list}}})),
+        )
+    };
+    let (status, body) = get().await;
+    assert_eq!(status, StatusCode::OK);
+    let trust = &body["projectTrust"];
+    assert_eq!(
+        trust["candidates"].as_array().map(Vec::len),
+        Some(1),
+        "{trust}"
+    );
+    assert!(!trust.to_string().contains("PRIVATE_BODY"));
+    let row = &trust["candidates"][0];
+    assert_eq!(row["approved"], false);
+    let approval = &row["approval"];
+    let unprivileged = env.open_empty_db().patch_settings_json(
+        &env.data_dir,
+        &json!({"projects":{(pid):{"approvedSkills":[approval]}}}),
+    );
+    assert!(matches!(
+        unprivileged,
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let mut bad = approval.clone();
+    bad["source"] = json!("../.agent-flow/skills");
+    assert_eq!(patch(json!([bad])).await.0, StatusCode::BAD_REQUEST);
+    let (status, result) = patch(json!([approval])).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        get().await.1["projectTrust"]["candidates"][0]["approved"],
+        true
+    );
+    let settings = af_desk_db::read_settings_json(&env.data_dir);
+    let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
+    assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
+    let other = json!({"projects":{"other":{"approvedSkills":[approval]}}});
+    assert!(allowed(&other, "other", &env.workspace).is_empty());
+    #[cfg(unix)]
+    {
+        let previous = env.root.join("previous");
+        fs::rename(&env.workspace, &previous).unwrap();
+        assert!(allowed(&settings, pid, &previous).is_empty());
+        env.write_workspace(rel, &fs::read_to_string(previous.join(rel)).unwrap());
+        assert!(allowed(&settings, pid, &env.workspace).is_empty());
+        fs::remove_dir_all(&env.workspace).unwrap();
+        fs::rename(previous, &env.workspace).unwrap();
+        assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
+    }
+    env.write_workspace(".claude/skills/customer-guide/SKILL.md", "duplicate");
+    assert!(allowed(&settings, pid, &env.workspace).is_empty());
+    fs::remove_dir_all(env.workspace.join(".claude")).unwrap();
+    env.write_workspace(rel, "changed");
+    assert!(allowed(&settings, pid, &env.workspace).is_empty());
+    assert_eq!(patch(json!([approval])).await.0, StatusCode::BAD_REQUEST);
+    #[cfg(unix)]
+    {
+        let file = env.workspace.join(rel);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(
+            env.workspace.join("sub/.agent-flow/skills/nested/SKILL.md"),
+            file,
+        )
+        .unwrap();
+        assert!(
+            get().await.1["projectTrust"]["candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(patch(json!([])).await.0, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["saved"], json!([]));
+    srv.shutdown().await;
 }
