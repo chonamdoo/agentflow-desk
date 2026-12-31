@@ -673,11 +673,13 @@ fun NaraQuestionDock(
                     }
                 }
                 val renderPrevButton: @Composable () -> Unit = {
+                    val prevEnabled = controlsEnabled && !unknownOutcome
+                    val prevColor = if (prevEnabled) tokens.fg2 else tokens.fg4
                     Row(
                         modifier = Modifier
                             .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .clickable(role = Role.Button) {
+                            .clickable(enabled = prevEnabled, role = Role.Button) {
                                 onStateChange(state.stepBy(-1))
                             }
                             .padding(horizontal = if (isTightLandscape) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u)
@@ -688,7 +690,7 @@ fun NaraQuestionDock(
                         Icon(
                             imageVector = DsIcons.Chevron,
                             contentDescription = null,
-                            tint = tokens.fg2,
+                            tint = prevColor,
                             modifier = Modifier
                                 .size(AgentFlowComponentSize.iconSm)
                                 .graphicsLayer { rotationZ = 180f },
@@ -696,7 +698,7 @@ fun NaraQuestionDock(
                         Text(
                             text = NaraQuestionDockCopy.PREVIOUS_ACTION,
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = tokens.fg2,
+                            color = prevColor,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,

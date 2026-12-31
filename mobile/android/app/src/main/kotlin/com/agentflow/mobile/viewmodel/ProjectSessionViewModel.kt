@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.SessionLimitState
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.SessionSendException
 import com.agentflow.mobile.core.model.TurnTiming
 import com.agentflow.mobile.core.model.WorktreeConflictNotice
@@ -53,6 +54,7 @@ import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.recall.ConversationRecallRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -444,6 +446,8 @@ class ProjectSessionViewModel internal constructor(
     private val choiceClientMessageIds = mutableMapOf<Triple<String, String, String>, String>()
     private val unconfirmedExpressReplies = mutableMapOf<String, Pair<String, String>>()
     private var choiceOutcomeScopeGeneration: Long = 0L
+    private var connectionGeneration: Long = 0L
+    private val inFlightFollowUpTokens = mutableMapOf<String, Long>()
     private var visibleSessionId: String? = null
     private var focusItemId: String? = null
     private val subagentCoordinator = SubagentControlCoordinator()
@@ -690,14 +694,17 @@ class ProjectSessionViewModel internal constructor(
             parentId.isBlank() ||
             question.isEmpty() ||
             current.sideChat.isSending ||
+            parentId in inFlightFollowUpTokens ||
             current.isDeleted ||
             current.session?.isArchived == true ||
             current.session?.isSideChat == true
         ) {
             return
         }
+        val connGen = connectionGeneration
         val scopeGen = sideChatScopeGeneration
         val requestGen = ++sideChatRequestGeneration
+        inFlightFollowUpTokens[parentId] = requestGen
         cancelSideChatPoll()
         val originatingHost = hostRepository?.activeProfile?.value
         mutableState.value = current.copy(
@@ -709,8 +716,12 @@ class ProjectSessionViewModel internal constructor(
         viewModelScope.launch {
             repository.createSideChat(parentId, question)
                 .onSuccess { child ->
-                    if (sideChatScopeGeneration != scopeGen || hostRepository?.activeProfile?.value != originatingHost) {
+                    if (connectionGeneration != connGen || hostRepository?.activeProfile?.value != originatingHost) {
                         return@onSuccess
+                    }
+                    val ownsFollowUp = inFlightFollowUpTokens[parentId] == requestGen
+                    if (ownsFollowUp) {
+                        inFlightFollowUpTokens.remove(parentId)
                     }
                     if (mutableState.value.sessionId != parentId) {
                         clearSavedDraftTextIfMatches(parentId, rawDraft)
@@ -721,8 +732,8 @@ class ProjectSessionViewModel internal constructor(
                     val nextHistory = (listOf(child) + side.history.filterNot { it.sessionId == child.sessionId }).toImmutableList()
                     val shouldClearInput = latest.inputText == rawDraft
                     val nextInput = if (shouldClearInput) "" else latest.inputText
-                    val isLatestRequest = sideChatRequestGeneration == requestGen
-                    val nextSideChat = if (isLatestRequest) {
+                    val isActiveScopeRequest = sideChatScopeGeneration == scopeGen && sideChatRequestGeneration == requestGen
+                    val nextSideChat = if (isActiveScopeRequest) {
                         side.copy(
                             isOpen = true,
                             activeChildSessionId = child.sessionId,
@@ -740,6 +751,7 @@ class ProjectSessionViewModel internal constructor(
                         )
                     } else {
                         side.copy(
+                            isSending = if (ownsFollowUp) false else side.isSending,
                             history = nextHistory,
                             followUpErrorMessage = null,
                         )
@@ -751,33 +763,40 @@ class ProjectSessionViewModel internal constructor(
                     if (shouldClearInput) {
                         saveCurrentSessionDraft()
                     }
-                    if (isLatestRequest) {
+                    if (isActiveScopeRequest) {
                         loadSideChatMessages(child.sessionId, pollUntilIdle = true)
                     }
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (err is UnauthorizedSessionException) {
-                        originatingHost?.let { sessionExpiry?.expire(it) }
+                    if (connectionGeneration == connGen && hostRepository?.activeProfile?.value == originatingHost) {
+                        val ownsFollowUp = inFlightFollowUpTokens[parentId] == requestGen
+                        if (ownsFollowUp) {
+                            inFlightFollowUpTokens.remove(parentId)
+                        }
+                        if (err is UnauthorizedSessionException) {
+                            originatingHost?.let { sessionExpiry?.expire(it) }
+                        }
+                        if (mutableState.value.sessionId != parentId) {
+                            return@onFailure
+                        }
+                        val latest = mutableState.value
+                        val isActiveScopeRequest = sideChatScopeGeneration == scopeGen && sideChatRequestGeneration == requestGen
+                        val failureMsg = formatUserFacingFailure(
+                            err,
+                            "추가 질문을 보내지 못했어요. 글은 그대로 보존했어요.",
+                        )
+                        mutableState.value = latest.copy(
+                            sideChat = latest.sideChat.copy(
+                                isSending = if (isActiveScopeRequest || ownsFollowUp) false else latest.sideChat.isSending,
+                                followUpErrorMessage = if (isActiveScopeRequest) {
+                                    failureMsg
+                                } else {
+                                    latest.sideChat.followUpErrorMessage
+                                },
+                            ),
+                        )
                     }
-                    if (sideChatScopeGeneration != scopeGen ||
-                        hostRepository?.activeProfile?.value != originatingHost ||
-                        mutableState.value.sessionId != parentId
-                    ) {
-                        return@onFailure
-                    }
-                    val latest = mutableState.value
-                    val isLatestRequest = sideChatRequestGeneration == requestGen
-                    mutableState.value = latest.copy(
-                        sideChat = latest.sideChat.copy(
-                            isSending = if (isLatestRequest) false else latest.sideChat.isSending,
-                            followUpErrorMessage = if (isLatestRequest) {
-                                err.message ?: "추가 질문을 보내지 못했어요. 글은 그대로 보존했어요."
-                            } else {
-                                latest.sideChat.followUpErrorMessage
-                            },
-                        ),
-                    )
                 }
         }
     }
@@ -902,6 +921,8 @@ class ProjectSessionViewModel internal constructor(
         sideChatScopeGeneration += 1L
         sideChatRequestGeneration += 1L
         choiceOutcomeScopeGeneration += 1L
+        connectionGeneration += 1L
+        inFlightFollowUpTokens.clear()
         expectActivePollsRemaining = 0
         lastProgressTurnId = null
         terminalTurnIds.clear()
@@ -1022,7 +1043,11 @@ class ProjectSessionViewModel internal constructor(
                 isReconnecting = false,
                 subagents = nextSubagents,
                 failoverNotice = current.failoverNotice.takeIf { wasVisible },
-                sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
+                sideChat = if (!wasVisible) {
+                    current.sideChat.copy(isSending = current.sessionId in inFlightFollowUpTokens)
+                } else {
+                    current.sideChat
+                },
                 awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
         } else {
@@ -4047,14 +4072,70 @@ class ProjectSessionViewModel internal constructor(
         predicate: (ProjectSessionDetail) -> Boolean,
     ): Result<ProjectSessionDetail> {
         val cleanSession = sessionId.trim()
+        val connGen = connectionGeneration
+        val originatingHost = hostRepository?.activeProfile?.value
         val first = repository.loadSession(cleanSession)
-        val firstDetail = first.getOrNull() ?: return first
+        val firstDetail = first.getOrNull()
+        if (firstDetail == null) {
+            val err = first.exceptionOrNull()
+            if (err is UnauthorizedSessionException &&
+                connectionGeneration == connGen &&
+                hostRepository?.activeProfile?.value == originatingHost
+            ) {
+                originatingHost?.let { sessionExpiry?.expire(it) }
+            }
+            return first
+        }
         if (predicate(firstDetail) || focusItemId.isNullOrBlank()) {
+            markOutcomeCheckConnected(connGen, originatingHost, cleanSession)
             return first
         }
         val targeted = repository.loadSessionAround(cleanSession, focusItemId)
-        val targetedDetail = targeted.getOrNull() ?: return targeted
+        val targetedDetail = targeted.getOrNull()
+        if (targetedDetail == null) {
+            val err = targeted.exceptionOrNull()
+            if (err is UnauthorizedSessionException &&
+                connectionGeneration == connGen &&
+                hostRepository?.activeProfile?.value == originatingHost
+            ) {
+                originatingHost?.let { sessionExpiry?.expire(it) }
+            }
+            return targeted
+        }
+        markOutcomeCheckConnected(connGen, originatingHost, cleanSession)
         return if (predicate(targetedDetail)) targeted else first
+    }
+
+    private fun markOutcomeCheckConnected(
+        connGen: Long,
+        originatingHost: com.agentflow.mobile.core.model.HostProfile?,
+        sessionId: String,
+    ) {
+        if (connectionGeneration != connGen ||
+            hostRepository?.activeProfile?.value != originatingHost ||
+            mutableState.value.sessionId != sessionId
+        ) {
+            return
+        }
+        val latest = mutableState.value
+        if (latest.isConnectionLost) {
+            mutableState.value = latest.copy(isConnectionLost = false)
+        }
+    }
+
+    private fun formatUserFacingFailure(error: Throwable?, fallback: String): String {
+        val raw = error?.message?.takeIf { it.isNotBlank() }
+        if (error is IOException) {
+            val formatted = raw?.let(::formatUserFacingNetworkError)
+            return if (formatted != null && formatted != raw && formatted.isNotBlank()) {
+                formatted
+            } else if (raw != null && HomeBriefingHelpers.isConnectivityError(raw)) {
+                HomeBriefingHelpers.formatUserFacingError(raw)
+            } else {
+                formatUserFacingNetworkError("")
+            }
+        }
+        return raw?.let { HomeBriefingHelpers.formatUserFacingError(formatUserFacingNetworkError(it)) } ?: fallback
     }
 
     fun checkExpressQuestionOutcome(
@@ -4193,7 +4274,7 @@ class ProjectSessionViewModel internal constructor(
             return
         }
         val latest = mutableState.value
-        val msg = error?.message?.takeIf { it.isNotBlank() } ?: NaraQuestionDockCopy.CHECK_FAILED_NOTICE
+        val msg = formatUserFacingFailure(error, NaraQuestionDockCopy.CHECK_FAILED_NOTICE)
         mutableState.value = latest.copy(
             choiceOutcomeStates = (latest.choiceOutcomeStates + (
                 messageId to NaraQuestionOutcomeState(
@@ -4215,7 +4296,7 @@ class ProjectSessionViewModel internal constructor(
         source: NaraQuestionSource?,
         expectedText: String?,
     ): Boolean {
-        if (message.role != BotChatRole.USER) return false
+        if (message.role != BotChatRole.USER || message.turnState == SessionMessageTurnState.CANCELLED) return false
         val candidates = listOfNotNull(message.rawUserText, message.content)
         val normalizedExpected = expectedText?.replace("\r\n", "\n")?.trim()?.takeIf { it.isNotEmpty() }
         return candidates.any { raw ->

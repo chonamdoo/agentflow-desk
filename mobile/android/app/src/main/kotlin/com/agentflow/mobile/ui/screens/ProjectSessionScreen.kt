@@ -1585,7 +1585,11 @@ fun ProjectSessionScreen(
             val showRecallBanner = state.recall.attachedQuotes.isNotEmpty() ||
                 state.recall.sendBlockReason != null ||
                 state.recall.isVerifyingForSend
-            val activeFollowUpNotice = questionFollowUpNotice ?: state.sideChat.followUpErrorMessage
+            val activeFollowUpNotice = if (canShowQuestionDock) {
+                questionFollowUpNotice ?: state.sideChat.followUpErrorMessage
+            } else {
+                null
+            }
             val starterNoticeBanner: (@Composable () -> Unit)? = when {
                 activeFollowUpNotice != null -> {
                     {
@@ -1678,7 +1682,7 @@ fun ProjectSessionScreen(
                 },
                 canSend = lockReason == null &&
                     !composerBusy &&
-                    !(canShowQuestionDock && state.sideChat.isSending) &&
+                    !state.sideChat.isSending &&
                     (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = { next ->
@@ -1686,8 +1690,8 @@ fun ProjectSessionScreen(
                     onEditInput(next)
                 },
                 onSend = {
+                    if (state.sideChat.isSending) return@UnifiedChatComposer
                     if (canShowQuestionDock && activeDockState != null) {
-                        if (state.sideChat.isSending) return@UnifiedChatComposer
                         val rawFollowUp = state.inputText
                         val trimmedFollowUp = rawFollowUp.trim()
                         val blockReason = when {
