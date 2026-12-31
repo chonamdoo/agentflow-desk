@@ -8570,7 +8570,10 @@ async fn handle_bot_subroute(
                             if effective_rule
                                 == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
                             {
-                                let tz_val = body.get("timezone").or_else(|| meta.get("timezone"));
+                                let tz_val = body
+                                    .get("timezone")
+                                    .filter(|v| !v.is_null())
+                                    .or_else(|| meta.get("timezone"));
                                 crate::timezone::validate_local_timezone_value(tz_val).map_err(
                                     |(code, message)| af_desk_db::DbError::InvalidInput {
                                         code,

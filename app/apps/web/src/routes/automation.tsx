@@ -10,6 +10,7 @@ import {
   type AutomationDraft,
   draftFromAutomation,
   draftProblems,
+  isCronTriggerUnchanged,
   toUpdateRequest,
 } from "@/components/automations/draft";
 import { ExportMenu } from "@/components/automations/export-menu";
@@ -94,7 +95,18 @@ export function AutomationPage({
 
   const save = useMutation({
     mutationFn: async (d: AutomationDraft) => {
-      const req = toUpdateRequest(d, projectId);
+      const hasProjectTz = Boolean(project?.timezone?.trim());
+      const resolvedTz = project?.timezone?.trim() || localTimezone();
+      const baselineTrigger = item?.automation.trigger;
+      const draftToSave =
+        !hasProjectTz &&
+        d.trigger.type === "cron" &&
+        d.trigger.timezoneRule === "local" &&
+        !d.trigger.timezone?.trim() &&
+        !isCronTriggerUnchanged(d.trigger, baselineTrigger)
+          ? { ...d, trigger: { ...d.trigger, timezone: resolvedTz } }
+          : d;
+      const req = toUpdateRequest(draftToSave, projectId);
       await client.automations.validateArgs({
         ...(req as Record<string, unknown>),
         ...(req.guards?.quietHours ? { quietHours: req.guards.quietHours } : {}),
@@ -141,9 +153,10 @@ export function AutomationPage({
   }
   const a = item.automation;
   const readOnly = item.readOnly;
-  const tz = project.timezone ?? localTimezone();
+  const hasProjectTimezone = Boolean(project.timezone?.trim());
+  const tz = project.timezone?.trim() || localTimezone();
   const dirty = savedDraftSnapshot !== currentDraftSnapshot;
-  const problems = draftProblems(draft, tz);
+  const problems = draftProblems(draft, tz, a.trigger);
 
   const primaryAction = !readOnly ? (
     <Button
@@ -231,6 +244,7 @@ export function AutomationPage({
               onChange={handleDraftChange}
               disabled={readOnly}
               projectTimezone={tz}
+              projectTimezoneUnset={!hasProjectTimezone}
               defaultAutonomy={defaultAutonomy}
               docKey={a.id}
               defaultWorkKey={`automation:${a.templateId ?? "name"}`}

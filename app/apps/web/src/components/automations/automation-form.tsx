@@ -69,6 +69,7 @@ export function AutomationForm({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
   defaultAutonomy,
   docKey,
   defaultWorkKey,
@@ -78,6 +79,7 @@ export function AutomationForm({
   onChange: (d: AutomationDraft) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
   defaultAutonomy: AutonomyLevel;
   /** Recreates the prompt editor when a different automation is loaded. */
   docKey: string;
@@ -132,6 +134,7 @@ export function AutomationForm({
           onChange={(trigger) => set({ trigger })}
           disabled={disabled}
           projectTimezone={projectTimezone}
+          projectTimezoneUnset={projectTimezoneUnset}
           allowCron={action.type !== "triage"}
           showTimezoneRule={showTimezoneRule}
           previewTargetKey={docKey}

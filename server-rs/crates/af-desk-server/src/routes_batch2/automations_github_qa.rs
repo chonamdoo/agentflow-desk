@@ -2658,17 +2658,19 @@ async fn handle_automations(
                     let aliases = Registry::aliases(db)?;
                     let orig = db.get_automation(&id)?;
                     let mut trig = orig.trigger.clone();
-                    if let Some(obj) = trig.as_object_mut()
-                        && obj
+                    if let Some(obj) = trig.as_object_mut() {
+                        obj.remove("timezoneRuleChangedAtMs");
+                        if obj
                             .get("type")
                             .and_then(Value::as_str)
                             .is_some_and(|t| t.eq_ignore_ascii_case("cron"))
-                        && obj.get("timezoneRule").is_none_or(Value::is_null)
-                    {
-                        obj.insert(
-                            "timezoneRule".to_string(),
-                            json!(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY),
-                        );
+                            && obj.get("timezoneRule").is_none_or(Value::is_null)
+                        {
+                            obj.insert(
+                                "timezoneRule".to_string(),
+                                json!(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY),
+                            );
+                        }
                     }
                     if let Err((code, msg)) =
                         crate::timezone::validate_local_cron_trigger_timezone(&trig, None, false)

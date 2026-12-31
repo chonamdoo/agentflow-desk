@@ -119,13 +119,14 @@ export function nextRuns(
   timezone: string | undefined,
   count: number,
   after?: Date,
+  options?: { readonly includeRepeatedDst?: boolean },
 ): Date[] {
   if (count <= 0) return [];
   try {
     const intlTz = timezone?.trim() ? toIntlTimeZone(timezone) : null;
     if (timezone?.trim() && !intlTz) return [];
     const cron = new Cron(expression, intlTz ? { timezone: intlTz } : {});
-    if (!intlTz || isFixedIntlTimeZone(intlTz)) {
+    if (!intlTz || isFixedIntlTimeZone(intlTz) || options?.includeRepeatedDst) {
       return cron.nextRuns(count, after);
     }
     const out: Date[] = [];

@@ -480,11 +480,19 @@ export function RoutineDraftForm({
     customCron,
   });
 
+  const timezoneChanged = mode === "create" || timezoneDraft !== baseline.timezone;
+  const rawTimezonePreserved =
+    mode === "edit" &&
+    !timezoneChanged &&
+    timezoneRuleDraft === "legacy" &&
+    baseline.rawTimezone !== "" &&
+    !isValidTimezone(baseline.rawTimezone);
   const needsPreview = scheduleMode !== "off" && scheduleMode !== "first_chat";
   const isLocalPreview = needsPreview && timezoneRuleDraft === "local";
   const needsLocalValidation = isLocalPreview && (scheduleChanged || timezoneRuleChanged);
+  const needsLocalTzValidation = isLocalPreview && (timezoneChanged || timezoneRuleChanged);
   const localTzValid = isValidLocalIanaTimezone(timezoneDraft);
-  const tzValid = needsLocalValidation ? localTzValid : intlTimeZone !== null;
+  const tzValid = needsLocalTzValidation ? localTzValid : intlTimeZone !== null;
   const intervalMinutesTotal =
     scheduleMode === "interval"
       ? intervalUnit === "minutes"
@@ -639,7 +647,7 @@ export function RoutineDraftForm({
       ...(scheduleChanged
         ? {
             scheduleMode,
-            timezone: timezoneDraft,
+            ...(rawTimezonePreserved ? {} : { timezone: timezoneDraft }),
             ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
               ? { timeOfDay: timeDraft.trim() }
               : {}),

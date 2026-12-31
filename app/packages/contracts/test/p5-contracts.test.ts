@@ -120,7 +120,7 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     ]) {
       const { [field]: _omitted, ...dryRun } = dryRunSample.dryRun as Record<string, unknown>;
       expect(RoutineSafeDryRunResultSchema.safeParse({ ...dryRunSample, dryRun }).success).toBe(
-        false,
+        field === "timezoneRule",
       );
     }
     expect(

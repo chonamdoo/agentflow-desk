@@ -96,7 +96,16 @@ export function NewAutomationPage({
 
   const create = useMutation({
     mutationFn: async (v: { draft: AutomationDraft; run: boolean }) => {
-      const req = toCreateRequest(v.draft, projectId, enabled);
+      const hasProjectTz = Boolean(project?.timezone?.trim());
+      const resolvedTz = project?.timezone?.trim() || localTimezone();
+      const draftToSave =
+        !hasProjectTz &&
+        v.draft.trigger.type === "cron" &&
+        v.draft.trigger.timezoneRule === "local" &&
+        !v.draft.trigger.timezone?.trim()
+          ? { ...v.draft, trigger: { ...v.draft.trigger, timezone: resolvedTz } }
+          : v.draft;
+      const req = toCreateRequest(draftToSave, projectId, enabled);
       await client.automations.validateArgs({
         ...(req as Record<string, unknown>),
         ...(req.guards?.quietHours ? { quietHours: req.guards.quietHours } : {}),
@@ -148,7 +157,8 @@ export function NewAutomationPage({
   });
 
   if (!project) return null;
-  const tz = project.timezone ?? localTimezone();
+  const hasProjectTimezone = Boolean(project.timezone?.trim());
+  const tz = project.timezone?.trim() || localTimezone();
   const problems = draft ? draftProblems(draft, tz) : [t("automations.problem.loading")];
   const submit = (run: boolean) => draft && create.mutate({ draft, run });
 
@@ -237,6 +247,7 @@ export function NewAutomationPage({
                 draft={draft}
                 onChange={handleDraftChange}
                 projectTimezone={tz}
+                projectTimezoneUnset={!hasProjectTimezone}
                 defaultAutonomy={defaultAutonomy}
                 docKey={`new:${sessionId ? `session:${sessionId}` : (templateId ?? "blank")}`}
                 defaultWorkKey="automation:<name>"

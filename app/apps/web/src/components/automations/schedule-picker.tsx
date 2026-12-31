@@ -247,6 +247,7 @@ export function SchedulePicker({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
   showTimezoneRule = false,
   previewTargetKey,
 }: {
@@ -254,6 +255,7 @@ export function SchedulePicker({
   onChange: (t: CronTrigger) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
   showTimezoneRule?: boolean;
   previewTargetKey?: string;
 }) {
@@ -288,7 +290,7 @@ export function SchedulePicker({
     targetKey: previewTargetKey ?? "automation-schedule",
   });
   const legacyPreview = useMemo(
-    () => (isLocal ? null : schedulePreview(trigger.expression, tz, 3, undefined, lang)),
+    () => (isLocal ? null : schedulePreview(trigger.expression, tz, 3, undefined, lang, "legacy")),
     [isLocal, lang, trigger.expression, tz],
   );
   const localSummary = useMemo(
@@ -314,9 +316,7 @@ export function SchedulePicker({
           : "Next: no upcoming runs"
       : localNotice?.text;
   const previewIsError = isLocal ? localIsError : Boolean(legacyPreview?.error);
-  const showDstNote = isLocal
-    ? localPreviewRequest.ok && zoneObservesDst(canonicalTz)
-    : !legacyPreview?.error && !showTimezoneRule && zoneObservesDst(tz);
+  const showDstNote = isLocal && localPreviewRequest.ok && zoneObservesDst(canonicalTz);
   return (
     <div className="space-y-3" data-testid="schedule-picker">
       <div className="flex flex-wrap items-center gap-2">
@@ -360,6 +360,13 @@ export function SchedulePicker({
         </datalist>
       </Field>
       {showDstNote ? <p className="t-2xs ink3">{dstTransitionNote(lang)}</p> : null}
+      {isLocal && !trigger.timezone?.trim() && projectTimezoneUnset ? (
+        <p className="t-2xs ink3" data-testid="schedule-timezone-fallback-note">
+          {lang === "en"
+            ? `No project timezone set. Preview uses browser timezone (${canonicalTz}); saving stores this timezone (unsaved runs follow the server timezone).`
+            : `프로젝트 시간대가 없습니다. 미리보기는 브라우저 시간대(${canonicalTz}) 기준이며, 저장 시 이 시간대가 함께 저장됩니다(저장 전 기존 실행은 서버 시간대 기준).`}
+        </p>
+      ) : null}
       {showTimezoneRule && trigger.timezoneRule !== "local" ? (
         <p className="t-2xs ink3">
           {lang === "en"

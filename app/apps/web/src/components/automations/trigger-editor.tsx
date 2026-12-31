@@ -109,6 +109,7 @@ export function TriggerEditor({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
   allowCron = true,
   showTimezoneRule = false,
   previewTargetKey,
@@ -117,6 +118,7 @@ export function TriggerEditor({
   onChange: (t: AutomationTrigger) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
   /** Triage runs on issue events only. */
   allowCron?: boolean;
   showTimezoneRule?: boolean;
@@ -165,6 +167,7 @@ export function TriggerEditor({
           onChange={onChange}
           disabled={disabled}
           projectTimezone={projectTimezone}
+          projectTimezoneUnset={projectTimezoneUnset}
           showTimezoneRule={showTimezoneRule}
           previewTargetKey={previewTargetKey}
         />

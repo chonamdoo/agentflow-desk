@@ -28,16 +28,17 @@ fn normalize_automation_trigger_timezone_rule(
     existing_trigger: Option<&Value>,
     default_local: bool,
     changed_at_ms: Option<i64>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     let Some(obj) = trigger.as_object_mut() else {
-        return Ok(());
+        return Ok(false);
     };
     let is_cron = obj
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
     if !is_cron {
-        return Ok(());
+        obj.remove("timezoneRuleChangedAtMs");
+        return Ok(false);
     }
     let existing_is_cron = existing_trigger
         .and_then(|t| t.get("type"))
@@ -91,16 +92,126 @@ fn normalize_automation_trigger_timezone_rule(
             });
         }
     };
-    if let Some(ts) = changed_at_ms {
-        if !existing_is_cron || prev_rule != next_rule {
-            obj.insert("timezoneRuleChangedAtMs".to_string(), json!(ts));
-        } else if let Some(prev_ts) = existing_trigger
-            .and_then(|t| t.get("timezoneRuleChangedAtMs"))
-            .and_then(Value::as_i64)
-        {
-            obj.entry("timezoneRuleChangedAtMs".to_string())
-                .or_insert_with(|| json!(prev_ts));
+    let Some(ts) = changed_at_ms else {
+        obj.remove("timezoneRuleChangedAtMs");
+        return Ok(false);
+    };
+    if !existing_is_cron || prev_rule != next_rule {
+        obj.insert("timezoneRuleChangedAtMs".to_string(), json!(ts));
+        return Ok(true);
+    }
+    obj.remove("timezoneRuleChangedAtMs");
+    Ok(false)
+}
+
+fn trim_non_empty<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn automation_schedule_version(
+    trigger: &Value,
+    guards: &Value,
+    tz_name: Option<&str>,
+) -> String {
+    let expr = trim_non_empty(trigger, "cron")
+        .or_else(|| trim_non_empty(trigger, "expression"))
+        .unwrap_or("");
+    let catch_up = guards
+        .get("catchUpMissed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base = format!(
+        "v1|{}|{}|{}",
+        expr,
+        tz_name.unwrap_or("").trim(),
+        u8::from(catch_up)
+    );
+    if trim_non_empty(trigger, "timezoneRule").is_some_and(|s| s.eq_ignore_ascii_case("local")) {
+        format!("{base}|local")
+    } else {
+        base
+    }
+}
+
+fn align_automation_cursors_on_tx(
+    tx: &Connection,
+    automation_id: &str,
+    now_ms: i64,
+    updated_at: &str,
+) -> Result<(), DbError> {
+    let Some((trig_raw, target_raw, guards_raw)) = tx
+        .query_row(
+            "SELECT trigger, target, guards FROM automations WHERE id = ?1",
+            [automation_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let trigger = serde_json::from_str::<Value>(&trig_raw).unwrap_or(Value::Null);
+    let target = serde_json::from_str::<Value>(&target_raw).unwrap_or(Value::Null);
+    let guards = serde_json::from_str::<Value>(&guards_raw).unwrap_or(Value::Null);
+    let trigger_tz = trim_non_empty(&trigger, "timezone");
+    let target_pid =
+        trim_non_empty(&target, "projectId").or_else(|| trim_non_empty(&target, "project_id"));
+    let is_bot_target = trim_non_empty(&target, "botId")
+        .or_else(|| trim_non_empty(&target, "bot_id"))
+        .is_some();
+    let scopes: Vec<(String, Option<String>)> = if let Some(pid) = target_pid {
+        let proj_tz = tx
+            .query_row(
+                "SELECT timezone FROM projects WHERE id = ?1 LIMIT 1",
+                [pid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        vec![(pid.to_string(), proj_tz)]
+    } else if is_bot_target {
+        vec![("__global__".to_string(), None)]
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT id, timezone FROM projects WHERE archived_at IS NULL ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
+        if out.is_empty() {
+            vec![("__global__".to_string(), None)]
+        } else {
+            out
+        }
+    };
+    for (scope_key, proj_tz) in scopes {
+        let tz_name = trigger_tz.or(proj_tz.as_deref());
+        let sched_ver = automation_schedule_version(&trigger, &guards, tz_name);
+        tx.execute(
+            "INSERT INTO automation_schedule_cursors (
+                automation_id, project_scope_key, schedule_version,
+                evaluated_through_ms, last_claimed_slot_ms, pending_slot_ms, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)
+             ON CONFLICT(automation_id, project_scope_key) DO UPDATE SET
+                 schedule_version = excluded.schedule_version,
+                 evaluated_through_ms = MAX(automation_schedule_cursors.evaluated_through_ms, excluded.evaluated_through_ms),
+                 last_claimed_slot_ms = NULL,
+                 pending_slot_ms = NULL,
+                 updated_at = excluded.updated_at",
+            params![automation_id, scope_key, sched_ver, now_ms, updated_at],
+        )?;
     }
     Ok(())
 }
@@ -3110,6 +3221,14 @@ impl DeskDb {
             || patch_clone.get("name").is_some();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let reactivating = patch_clone.get("enabled").and_then(Value::as_bool)
+                    == Some(true)
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM automations WHERE id = ?1 AND enabled = 0)",
+                        [&aid],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                let mut rule_switched = false;
                 if let Some(mut trig) = patch_clone.get("trigger").cloned() {
                     let existing_trig_raw: Option<String> = tx
                         .query_row(
@@ -3121,7 +3240,7 @@ impl DeskDb {
                     let existing_trig = existing_trig_raw
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok());
-                    normalize_automation_trigger_timezone_rule(
+                    rule_switched = normalize_automation_trigger_timezone_rule(
                         &mut trig,
                         existing_trig.as_ref(),
                         false,
@@ -3143,7 +3262,8 @@ impl DeskDb {
                         params![desc.as_str(), now, aid],
                     )?;
                 }
-                if let Some(enabled) = patch_clone.get("enabled").and_then(Value::as_bool) {
+                let next_enabled = patch_clone.get("enabled").and_then(Value::as_bool);
+                if let Some(enabled) = next_enabled {
                     tx.execute(
                         "UPDATE automations SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
                         params![i64::from(enabled), now, aid],
@@ -3162,6 +3282,18 @@ impl DeskDb {
                         );
                         tx.execute(&sql, params![s, now, aid])?;
                     }
+                }
+                if rule_switched {
+                    align_automation_cursors_on_tx(tx, &aid, now_ms, &now)?;
+                } else if reactivating {
+                    tx.execute(
+                        "UPDATE automation_schedule_cursors
+                         SET evaluated_through_ms = MAX(evaluated_through_ms, ?1),
+                             pending_slot_ms = NULL,
+                             updated_at = ?2
+                         WHERE automation_id = ?3",
+                        params![now_ms, now, aid],
+                    )?;
                 }
                 if !is_owner && touches_exec_scope {
                     set_policy_flag_on_tx(

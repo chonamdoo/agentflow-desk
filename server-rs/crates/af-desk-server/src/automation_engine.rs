@@ -245,25 +245,7 @@ fn is_local_automation_timezone_rule(trigger: &Value) -> bool {
 }
 
 fn schedule_version_for_automation(auto: &AutomationRecord, tz_name: Option<&str>) -> String {
-    let expr = jstr(&auto.trigger, "cron")
-        .or_else(|| jstr(&auto.trigger, "expression"))
-        .unwrap_or("");
-    let catch_up = auto
-        .guards
-        .get("catchUpMissed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let base = format!(
-        "v1|{}|{}|{}",
-        expr.trim(),
-        tz_name.unwrap_or("").trim(),
-        u8::from(catch_up)
-    );
-    if is_local_automation_timezone_rule(&auto.trigger) {
-        format!("{base}|local")
-    } else {
-        base
-    }
+    af_desk_db::write::automation_schedule_version(&auto.trigger, &auto.guards, tz_name)
 }
 
 const LIVE_TICK_MAX_WINDOW_MS: i64 = 120_000;
@@ -4140,7 +4122,7 @@ pub async fn run_automation_scheduler_tick(
                 Some((ver, eval_ms, _, _)) if ver == &sched_ver => {
                     (*eval_ms).max(rule_changed_at.unwrap_or(i64::MIN))
                 }
-                _ => rule_changed_at.unwrap_or(window_start),
+                _ => window_start.max(rule_changed_at.unwrap_or(i64::MIN)),
             };
             let is_local_tz = is_local_automation_timezone_rule(&auto.trigger);
             let is_live_window = now_ms.saturating_sub(window_start) <= LIVE_TICK_MAX_WINDOW_MS;

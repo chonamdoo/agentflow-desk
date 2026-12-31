@@ -142,12 +142,15 @@ export function schedulePreview(
   count = 3,
   after?: Date,
   lang?: UiLanguage,
+  timezoneRule?: "legacy" | "local",
 ): { summary: string; next: Date[]; error: string | null } {
   const error = cronError(expression, timezone);
   if (error) return { summary: "Invalid schedule", next: [], error };
   return {
     summary: describeCron(expression, lang),
-    next: nextRuns(expression, timezone, count, after),
+    next: nextRuns(expression, timezone, count, after, {
+      includeRepeatedDst: timezoneRule === "legacy",
+    }),
     error,
   };
 }

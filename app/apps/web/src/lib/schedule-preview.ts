@@ -31,6 +31,7 @@ export type SchedulePreviewState =
   | { readonly status: "loading" }
   | { readonly status: "ready"; readonly response: SchedulePreviewResponse }
   | { readonly status: "unsupported" }
+  | { readonly status: "readonly" }
   | { readonly status: "rejected" }
   | { readonly status: "error" };
 
@@ -254,6 +255,13 @@ export function schedulePreviewStatusNotice(
       };
     case "invalid":
       return { tone: "error", text: state.message };
+    case "readonly":
+      return {
+        tone: "muted",
+        text: ko
+          ? "읽기 전용 모드에서는 서버 미리보기를 불러오지 않습니다."
+          : "Server preview is skipped in read-only mode.",
+      };
     case "rejected":
       return {
         tone: "error",
@@ -361,7 +369,7 @@ export function useSchedulePreview(opts: {
   if (!enabled) return { status: "idle" };
   if (!request.ok) return { status: "invalid", message: request.message };
   if (disconnected) return { status: "offline" };
-  if (viewOnly) return { status: "rejected" };
+  if (viewOnly) return { status: "readonly" };
   if (unsupported) return { status: "unsupported" };
   if (queryEnabled && !query.isFetching) {
     if (query.data) return query.data;
