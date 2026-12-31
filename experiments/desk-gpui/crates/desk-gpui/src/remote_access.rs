@@ -26,11 +26,16 @@ const NO_LOGIN_PROVIDER_NOTICE: &str =
 const LOGIN_UNSUPPORTED_NOTICE: &str = "이 컴퓨터의 Nara 버전에서는 여기서 로그인할 수 없어요. 그 컴퓨터에서 직접 로그인하거나 Nara를 업데이트해 주세요.";
 const LOCAL_HOST_LABEL: &str = "이 Mac";
 
+pub(crate) struct PendingLoginAfterCreate {
+    pub(crate) origin: LoginOrigin,
+}
+
 pub(crate) struct RemoteAccess {
     pub(crate) login: Entity<RemoteLoginModal>,
     pub(crate) onboarding: Entity<HostOnboardingModal>,
     pub(crate) login_session_supported: Option<bool>,
     pub(crate) keeps_new_draft: bool,
+    pub(crate) pending_login_after_create: Option<PendingLoginAfterCreate>,
     pending_focus: bool,
     modal_open: bool,
     carried: Option<CarriedDraft>,
@@ -148,6 +153,7 @@ impl RemoteAccess {
             onboarding,
             login_session_supported: None,
             keeps_new_draft: false,
+            pending_login_after_create: None,
             pending_focus: false,
             modal_open: false,
             carried: None,
@@ -302,7 +308,7 @@ impl DeskApp {
         )
     }
 
-    fn open_login(
+    pub(crate) fn open_login(
         &mut self,
         origin: LoginOrigin,
         choices: Vec<LoginChoice>,
@@ -375,6 +381,42 @@ impl DeskApp {
             .collect()
     }
 
+    pub(crate) fn open_named_account_for_login(
+        &mut self,
+        provider_id: String,
+        origin: LoginOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        let connection = self.quota_connection_generation.load(Ordering::Acquire);
+        self.provider_accounts_state.accounts_collapsed = false;
+        self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
+        let display_lang = self.display_lang;
+        let host_kind = self.provider_accounts_state.host_kind;
+        let account_registry = self.provider_registry.clone();
+        let existing_accounts = self.provider_accounts_state.accounts.clone();
+        let account_capabilities = self
+            .provider_accounts_state
+            .account_capabilities_by_provider
+            .clone();
+        let theme_mode = self.theme_mode;
+        self.remote_access.pending_login_after_create = Some(PendingLoginAfterCreate { origin });
+        self.show_add_account_modal = true;
+        self.pending_add_account_focus = true;
+        self.add_account_modal.update(cx, |m, cx| {
+            m.state.display_lang = display_lang;
+            m.state.set_registry(account_registry);
+            m.state.reset_with_accounts(host_kind, existing_accounts);
+            m.state.account_capabilities = account_capabilities;
+            m.state.preset_for_login(
+                &provider_id,
+                desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
+            );
+            m.theme_mode = theme_mode;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(crate) fn open_composer_login(&mut self, cx: &mut Context<Self>) {
         let mut choices = self.login_choices();
         if let Some(provider) = self.thread_pane.read(cx).chosen_provider_id() {
@@ -382,6 +424,17 @@ impl DeskApp {
             if choices.iter().any(|choice| choice.provider_id == provider) {
                 choices.retain(|choice| choice.provider_id == provider);
             }
+        }
+        if self.login_sessions_available()
+            && choices.len() == 1
+            && matches!(choices[0].account, LoginAccount::Create(_))
+        {
+            self.open_named_account_for_login(
+                choices[0].provider_id.clone(),
+                LoginOrigin::Composer,
+                cx,
+            );
+            return;
         }
         let opened =
             self.login_sessions_available() && self.open_login(LoginOrigin::Composer, choices, cx);
@@ -401,6 +454,12 @@ impl DeskApp {
         self.note_remote_access_modals(cx);
         match event {
             RemoteLoginEvent::TermsAccepted => self.reload_cloud_hosts_registry(),
+            RemoteLoginEvent::NameRequired {
+                origin,
+                provider_id,
+            } => {
+                self.open_named_account_for_login(provider_id.clone(), *origin, cx);
+            }
             RemoteLoginEvent::Connected(account_id) => {
                 self.provider_accounts_state
                     .clear_account_auth_expired(account_id);

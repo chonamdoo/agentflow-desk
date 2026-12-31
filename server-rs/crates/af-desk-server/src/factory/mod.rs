@@ -618,6 +618,9 @@ async fn handle_global_kill_switch_post(ctx: &FactoryRouteContext<'_>) -> Respon
         };
         GlobalFactoryCommand::Resume { expected_revision }
     };
+    if active && let Some(sup) = ctx.state.factory_supervisor() {
+        sup.set_global_kill_switch(true);
+    }
     let dir = ctx.data_dir.to_path_buf();
     let result = run_db(ctx.db, move |db| {
         db.apply_global_factory_command(&dir, command)
@@ -625,8 +628,8 @@ async fn handle_global_kill_switch_post(ctx: &FactoryRouteContext<'_>) -> Respon
     .await;
     match result {
         Ok(state) => {
-            if let Some(sup) = ctx.state.factory_supervisor() {
-                sup.set_global_kill_switch(active);
+            if !active && let Some(sup) = ctx.state.factory_supervisor() {
+                sup.set_global_kill_switch(false);
             }
             json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp)
         }
@@ -3111,6 +3114,184 @@ mod tests {
         assert_eq!(scan.reverts.len(), 1);
         assert_eq!(scan.reverts[0].reverted_sha, merge_sha);
         assert_eq!(scan.scanned_since_ts, Some(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn global_kill_switch_stop_reaches_supervisor_when_origin_unknown_without_claiming_save()
+    {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use af_factory_core::{LoopPhase, StopReason};
+        use http::StatusCode;
+        use http_body_util::BodyExt;
+        use serde_json::{Value, json};
+        use tokio::sync::watch;
+
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::factory::loop_task::{
+            FactoryLoopConfig, FactoryPorts, FactorySupervisor, PassTrigger,
+        };
+        use crate::factory::ports::{FakeAf, FakeClock, FakeGithub, FakeInbox};
+        use crate::http_primitives::RouteRequest;
+        use crate::runtime_state::{BotRuntimeState, ExecEnvState};
+        use crate::session_state::SessionRuntimeState;
+        use crate::routes_wave0::HostRuntimeState;
+
+        let root = unique_temp_dir("global-ks-unknown-origin");
+        let data_dir = root.join("data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+        let settings_path = data_dir.join("settings.json");
+        let initial_settings = json!({
+            "version": 1,
+            "factory": { "enabled": true }
+        })
+        .to_string();
+        fs::write(&settings_path, &initial_settings).expect("seed settings");
+
+        let db = Arc::new(
+            DeskDb::open_without_install_origin_init(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db without origin"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "KillSwitchUnit",
+                "path": repo_dir,
+                "kind": "github",
+                "github": { "owner": "acme", "repo": "demo" }
+            }))
+            .expect("create project");
+        let now = 1_764_892_800;
+        db.set_project_factory_mode_at(
+            &proj.id,
+            "software_factory",
+            Some(&json!({ "dailyBudgetUsd": 25.0, "trustedAuthors": ["teammate"] })),
+            now,
+        )
+        .expect("set software_factory");
+
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let realtime = Arc::new(Batch4State::default());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let supervisor = FactorySupervisor::new(
+            Arc::clone(&db),
+            data_dir.clone(),
+            host_state.mode_handle(),
+            Arc::clone(&realtime),
+            FactoryPorts {
+                github: Arc::new(FakeGithub::new("maintainer")),
+                af: Arc::new(FakeAf::new()),
+                clock: Arc::new(FakeClock::new(now)),
+                inbox: Arc::new(FakeInbox::new()),
+            },
+            FactoryLoopConfig {
+                spawn_background_tasks: false,
+                ..FactoryLoopConfig::default()
+            },
+            shutdown_rx,
+        );
+        struct Host {
+            supervisor: Arc<FactorySupervisor>,
+            sessions: Arc<SessionRuntimeState>,
+        }
+
+        impl super::FactoryHost for Host {
+            fn factory_supervisor(&self) -> Option<Arc<FactorySupervisor>> {
+                Some(Arc::clone(&self.supervisor))
+            }
+
+            fn card_commit_lock(&self, _: &str, _: &str) -> Arc<tokio::sync::Mutex<()>> {
+                unreachable!("stop does not commit cards")
+            }
+
+            fn session_state(&self) -> &Arc<SessionRuntimeState> {
+                &self.sessions
+            }
+        }
+
+        let bot = Arc::new(BotRuntimeState::new(Arc::new(ExecEnvState::default())));
+        let host = Host {
+            supervisor: Arc::clone(&supervisor),
+            sessions: Arc::new(SessionRuntimeState::new(bot)),
+        };
+
+        let stop_body = serde_json::to_vec(&json!({ "active": true })).expect("stop body");
+        let stop_ctx = super::FactoryRouteContext {
+            request: RouteRequest {
+                db: &db,
+                realtime: &realtime,
+                data_dir: &data_dir,
+                host_state: &host_state,
+                actor: "local",
+                body: &stop_body,
+                raw_query: None,
+                csp_host: None,
+                skip_csp: true,
+            },
+            state: &host,
+        };
+        let stop_resp = super::handle_global_kill_switch_post(&stop_ctx).await;
+        assert_eq!(stop_resp.status(), StatusCode::CONFLICT);
+        let stop_json: Value = serde_json::from_slice(
+            &stop_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect stop body")
+                .to_bytes(),
+        )
+        .expect("stop json");
+        assert_eq!(stop_json["error"]["code"], json!("install_origin_unknown"));
+        assert_eq!(
+            fs::read_to_string(&settings_path).expect("read settings"),
+            initial_settings
+        );
+
+        let stopped_report = supervisor
+            .run_pass(&proj.id, PassTrigger::Tick)
+            .await
+            .expect("run pass while stopped");
+        assert_eq!(stopped_report.phase, LoopPhase::Stopped);
+        assert_eq!(
+            stopped_report.stop_reason,
+            Some(StopReason::GlobalKillSwitch)
+        );
+
+        let resume_body = serde_json::to_vec(&json!({ "active": false, "expectedRevision": 0 }))
+            .expect("resume body");
+        let resume_ctx = super::FactoryRouteContext {
+            request: RouteRequest {
+                db: &db,
+                realtime: &realtime,
+                data_dir: &data_dir,
+                host_state: &host_state,
+                actor: "local",
+                body: &resume_body,
+                raw_query: None,
+                csp_host: None,
+                skip_csp: true,
+            },
+            state: &host,
+        };
+        let resume_resp = super::handle_global_kill_switch_post(&resume_ctx).await;
+        assert_eq!(resume_resp.status(), StatusCode::CONFLICT);
+        let still_stopped = supervisor
+            .run_pass(&proj.id, PassTrigger::Tick)
+            .await
+            .expect("run pass after failed resume");
+        assert_eq!(still_stopped.phase, LoopPhase::Stopped);
+        assert_eq!(
+            still_stopped.stop_reason,
+            Some(StopReason::GlobalKillSwitch)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1880,9 +1880,20 @@ impl SessionsDb<'_> {
                     "slice is not awaiting a run id",
                 ));
             }
+            if slice
+                .af_run_id
+                .as_deref()
+                .is_some_and(|existing| existing != af_run_id)
+            {
+                return Err(conflict(
+                    "slice_run_already_recorded",
+                    "slice already has a different recorded run id",
+                ));
+            }
             conn.execute(
                 "UPDATE pm_swarm_slices SET state = 'submitted', af_run_id = ?2, updated_at = ?3 \
-                 WHERE slice_id = ?1 AND state IN ('submitting', 'unknown')",
+                 WHERE slice_id = ?1 AND state IN ('submitting', 'unknown') \
+                 AND (af_run_id IS NULL OR af_run_id = ?2)",
                 params![slice_id, af_run_id, now_iso()],
             )?;
             require_slice(conn, slice_id)

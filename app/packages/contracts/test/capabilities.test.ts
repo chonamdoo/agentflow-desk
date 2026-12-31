@@ -91,6 +91,8 @@ describe("capability contract", () => {
       "sessions.approved_recall",
       "sessions.delete",
       "sessions.pm_work_tasks",
+      "sessions.limit_resume_policy",
+      "sessions.limit_reset_notify",
       "lsp.manager",
       "lsp.bridge",
       "agent_config.hooks_skills_write",
@@ -222,9 +224,28 @@ describe("capability contract", () => {
       "bots.memory_restore_review",
       "personal_assist.device_query",
       "providers.multi_account_login",
+      "sessions.limit_resume_policy",
+      "sessions.limit_reset_notify",
     ] as const) {
       expect(capabilityState(empty, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);
+    }
+  });
+
+  it("decodes sessions.limit_resume_policy and sessions.limit_reset_notify states", () => {
+    const closed = { state: "unavailable", reason: "not_built" };
+    for (const id of ["sessions.limit_resume_policy", "sessions.limit_reset_notify"] as const) {
+      expect(CapabilityId.parse(id)).toBe(id);
+      expect(CapabilityId.options.filter((item) => item === id)).toHaveLength(1);
+      const available = Capabilities.parse({ schema: 1, items: { [id]: { state: "available" } } });
+      expect(capabilityState(available, id)).toEqual({ state: "available" });
+      const disabled = Capabilities.parse({
+        schema: 1,
+        items: { [id]: { state: "unavailable", reason: "disabled" } },
+      });
+      expect(capabilityState(disabled, id)).toEqual({ state: "unavailable", reason: "disabled" });
+      const future = Capabilities.parse({ schema: 2, items: { [id]: { state: "available" } } });
+      expect(capabilityState(future, id)).toEqual(closed);
     }
   });
 });

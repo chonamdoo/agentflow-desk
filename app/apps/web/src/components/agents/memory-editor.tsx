@@ -1,7 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { Lock } from "lucide-react";
+import { EmptyState } from "@/components/common/bits";
+import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
+import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { Chip } from "@/components/ui/design-system";
-import { ConfigFilesView } from "./config-files-view";
-import { useSkillSwitches } from "./skill-switches";
+import { useI18n } from "@/lib/i18n";
+import { useConnectionStore } from "@/stores/connection";
+import { ConfigFilesPanel, ConfigFilesView, useAgentConfigFiles } from "./config-files-view";
+import { isForbiddenError, isUnauthorizedError, useSkillSwitches } from "./skill-switches";
 import { SkillSyncPanel } from "./skill-sync-panel";
 
 export function MemoryEditor({ projectId }: { projectId: string | null }) {
@@ -24,6 +30,51 @@ const SKILL_SWITCH_STAGES = [
 export function SkillsView({ projectId }: { projectId: string | null }) {
   const queryClient = useQueryClient();
   const switches = useSkillSwitches(projectId);
+  const query = useAgentConfigFiles(projectId);
+  const { files } = query;
+  const { t } = useI18n();
+  const unauthorized =
+    switches.unauthorized ||
+    isUnauthorizedError(files.failureReason) ||
+    isUnauthorizedError(files.error);
+  const forbidden =
+    !unauthorized &&
+    (switches.forbidden || isForbiddenError(files.failureReason) || isForbiddenError(files.error));
+  if (unauthorized) {
+    return <UnauthorizedScreen />;
+  }
+  if (forbidden) {
+    return (
+      <div
+        role="alert"
+        data-testid="project-skills-forbidden"
+        className="card flex min-h-0 flex-1 items-center justify-center"
+      >
+        <EmptyState icon={<Lock />} title={t("skills.forbiddenTitle")}>
+          {t("skills.forbiddenHint")}
+        </EmptyState>
+      </div>
+    );
+  }
+  const filesFailed = listQueryFailed(files);
+  const filesHasData = files.data !== undefined;
+  const showAlert = switches.failed || filesFailed || switches.trustUnavailable;
+  const showFilesError = filesFailed && (!filesHasData || !switches.failed);
+  const alertTitle = showFilesError
+    ? t("skills.filesLoadError")
+    : switches.failed
+      ? t("skills.loadError")
+      : t("skills.trustError");
+  const alertHint = showFilesError
+    ? t(filesHasData ? "skills.filesLastKnown" : "skills.checkAgain")
+    : switches.failed
+      ? t(switches.hasData ? "skills.lastKnown" : "skills.checkAgain")
+      : t("skills.trustHint");
+  const handleRetry = () => {
+    if (useConnectionStore.getState().auth === "unauthorized") return;
+    if (switches.failed || switches.trustUnavailable) void switches.refetch();
+    if (filesFailed) void files.refetch();
+  };
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-(--s3u)">
       <SkillSyncPanel
@@ -33,17 +84,32 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
           void queryClient.invalidateQueries({ queryKey: ["agent-config-file"] });
         }}
       />
-      <ConfigFilesView
+      {showAlert && (
+        <QueryErrorAlert
+          testId="project-skills-query-error"
+          title={alertTitle}
+          hint={alertHint}
+          retryLabel={t("skills.retry")}
+          retrying={switches.isFetching || files.isFetching}
+          onRetry={handleRetry}
+        />
+      )}
+      <ConfigFilesPanel
+        key={query.editorScope}
+        {...query}
         projectId={projectId}
         kinds={["skill"]}
         create="skill"
         placeholder="Describe when the skill applies and the steps to follow…"
-        emptyText="No skills yet. Create one to teach agents a repeatable workflow."
+        emptyText={
+          showAlert ? "" : "No skills yet. Create one to teach agents a repeatable workflow."
+        }
         selectOnClickOnly
         selectPrompt="목록에서 스킬을 선택하면 본문을 불러옵니다."
         addonsPending={switches.isPending}
         rowAddon={switches.addon}
         onFilesChanged={() => void switches.refetch()}
+        hideQueryError
       />
       <div className="card hidden shrink-0 flex-wrap items-center gap-x-(--s4u) gap-y-(--s2u) px-(--s4u) py-(--s2u) text-2xs md:flex">
         <span className="font-semibold text-fg">Skill switch levels</span>

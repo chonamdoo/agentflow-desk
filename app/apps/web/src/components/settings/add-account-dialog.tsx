@@ -5,7 +5,8 @@ import {
   type ProviderKind,
   supportsProviderMultiAccount,
 } from "@codeden/contracts";
-import { useState } from "react";
+import { isDirectApiHarness } from "@codeden/contracts/bots";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
@@ -21,9 +22,10 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import type { ProviderContract } from "@/lib/api/diagnostics-api";
 import {
-  ACCOUNT_ALIAS_MAX_LEN,
+  accountBadgeMark,
   normalizeAccountFailoverProvider,
-  validateAccountAlias,
+  publicAccountName,
+  validateRequiredAccountName,
 } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
@@ -130,7 +132,10 @@ export function AddAccountDialog({
       : null;
   const providerKind = validPickedProvider ?? initialProvider ?? providerOptions[0]?.value ?? "";
   const [aliasInput, setAliasInput] = useState("");
-  const [aliasError, setAliasError] = useState<string | null>(null);
+  const [nameTried, setNameTried] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
+  const composingRef = useRef(false);
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
   const [apiKey, setApiKey] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
@@ -139,7 +144,10 @@ export function AddAccountDialog({
   const resetFormState = () => {
     setPickedProvider(null);
     setChosenAuthMode(null);
-    setAliasError(null);
+    setAliasInput("");
+    setNameTried(false);
+    setIsComposing(false);
+    composingRef.current = false;
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -161,10 +169,10 @@ export function AddAccountDialog({
   );
   const contract = findProviderContract(contracts, effectiveProvider);
   const authSupport = resolveProviderAuthSupport(contract, descriptor);
-  const multiProfileSupported =
-    (multiAccountLoginAvailable &&
-      (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
-    sameProviderAccounts.length === 0;
+  const supportsAdditionalLogin =
+    multiAccountLoginAvailable &&
+    (descriptor === undefined || supportsProviderMultiAccount(descriptor.capabilities));
+  const multiProfileSupported = supportsAdditionalLogin || sameProviderAccounts.length === 0;
   const cliOptionEnabled = isCliOptionEnabled(
     authSupport,
     subscriptionLoginSupported,
@@ -183,17 +191,37 @@ export function AddAccountDialog({
       : resolvedAuthMode === "api_key"
         ? authSupport.allowsApiKey
         : authSupport.allowsLocalNone;
-  const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
+  const nameValidation = validateRequiredAccountName(aliasInput, sameProviderAccounts);
+  const showNameError = !isComposing && !nameValidation.ok && (aliasInput.length > 0 || nameTried);
+  const nameHint = (() => {
+    if (isComposing) return "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.";
+    if (!nameValidation.ok) {
+      return showNameError
+        ? nameValidation.message
+        : "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.";
+    }
+    const mk = accountBadgeMark(nameValidation.name);
+    const sameMarkCount = sameProviderAccounts.filter(
+      (entry) => accountBadgeMark(publicAccountName(entry)) === mk,
+    ).length;
+    if (sameProviderAccounts.length === 0) {
+      return `모델 선택기에서 '${nameValidation.name}' 이름으로 표시돼요.`;
+    }
+    return sameMarkCount > 0
+      ? "앞 글자가 같은 계정이 있어 입력창 배지에 번호를 붙여 구분해요."
+      : `아이콘에 표시할 글자 · ${mk}`;
+  })();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (composingRef.current) return;
     if (!effectiveProvider || !contractsReady || !selectedAuthSupported) return;
-    const validation = validateAccountAlias(aliasInput, null, sameProviderAccounts);
+    const validation = validateRequiredAccountName(aliasInput, sameProviderAccounts);
     if (!validation.ok) {
-      setAliasError(validation.message);
+      setNameTried(true);
+      nameInputRef.current?.focus();
       return;
     }
-    setAliasError(null);
     if (resolvedAuthMode === "api_key" && !apiKey.trim()) {
       toast.error("API 키를 입력하세요.");
       return;
@@ -210,14 +238,23 @@ export function AddAccountDialog({
     try {
       const created = await client.providerAccounts.create({
         providerKind: effectiveProvider,
-        ...(validation.alias ? { label: validation.alias, displayAlias: validation.alias } : {}),
+        label: validation.name,
+        ...(isDirectApiHarness(effectiveProvider.toLowerCase().replaceAll("_", "-"))
+          ? {}
+          : { displayAlias: validation.name }),
         authMode: resolvedAuthMode,
-        ...(resolvedAuthMode === "subscription_cli" ? { profileIsolation: "isolated_dir" } : {}),
+        ...(resolvedAuthMode === "subscription_cli"
+          ? {
+              profileIsolation:
+                descriptor?.capabilities.isolatedMultiProfile === false
+                  ? "host_default"
+                  : "isolated_dir",
+            }
+          : {}),
         ...(resolvedAuthMode === "api_key" ? { apiKey: apiKey.trim() } : {}),
         ...(needsEndpoint && endpointUrl.trim() ? { endpointUrl: endpointUrl.trim() } : {}),
       });
       setApiKey("");
-      setAliasInput("");
       setEndpointUrl("");
       resetFormState();
       onCreated(created);
@@ -244,7 +281,7 @@ export function AddAccountDialog({
           </DialogTitle>
           <DialogDescription>{t("providers.addDescription")}</DialogDescription>
         </DialogHeader>
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
+        <form noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
           {contractsStatus === "loading" && (
             <p
               role="status"
@@ -308,7 +345,7 @@ export function AddAccountDialog({
                     nextDesc,
                   );
                   setPickedProvider(next);
-                  setAliasError(null);
+                  setNameTried(false);
                   setChosenAuthMode(
                     defaultAuthModeFor(
                       nextSupport,
@@ -339,28 +376,47 @@ export function AddAccountDialog({
               )}
             </label>
           )}
-          <label htmlFor="add-account-label" className="block space-y-[var(--s1u)] text-xs">
-            <span className="font-medium text-foreground">별칭 (선택)</span>
+          <div className="block space-y-[var(--s1u)] text-xs">
+            <label htmlFor="add-account-label" className="font-medium text-foreground">
+              계정 이름 (필수)
+            </label>
             <Input
+              ref={nameInputRef}
               id="add-account-label"
-              maxLength={ACCOUNT_ALIAS_MAX_LEN}
+              required
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              aria-required="true"
+              aria-invalid={showNameError}
+              aria-describedby="add-account-name-hint"
               value={aliasInput}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                setIsComposing(true);
+              }}
+              onCompositionEnd={(e) => {
+                composingRef.current = false;
+                setIsComposing(false);
+                setAliasInput(e.currentTarget.value);
+              }}
               onChange={(e) => {
                 setAliasInput(e.target.value);
-                if (aliasError) setAliasError(null);
               }}
-              placeholder={defaultPlaceholder}
+              placeholder="예) 업무용"
             />
-            <span className="block text-xs text-muted-foreground">
-              비워 두면 ‘{defaultPlaceholder}’으로 표시합니다. 별칭은 표시 전용이며 로그인이나 계정
-              ID에 쓰지 않습니다.
+            <span
+              id="add-account-name-hint"
+              role={showNameError ? "alert" : "status"}
+              className={
+                showNameError
+                  ? "block text-xs text-[var(--failed)]"
+                  : "block text-xs text-muted-foreground"
+              }
+            >
+              {nameHint}
             </span>
-            {aliasError && (
-              <span role="alert" className="block text-xs text-[var(--failed)]">
-                {aliasError}
-              </span>
-            )}
-          </label>
+          </div>
           {!isLocalOnly && (
             <label className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">인증 방식</span>
@@ -433,7 +489,14 @@ export function AddAccountDialog({
             </Button>
             <Button
               type="submit"
-              disabled={busy || !effectiveProvider || !contractsReady || !selectedAuthSupported}
+              disabled={
+                busy ||
+                isComposing ||
+                !nameValidation.ok ||
+                !effectiveProvider ||
+                !contractsReady ||
+                !selectedAuthSupported
+              }
             >
               {busy ? "추가 중…" : "추가"}
             </Button>

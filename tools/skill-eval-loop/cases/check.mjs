@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runWorkerSkillsControlCheck } from "./worker-skills-check.mjs";
 
 if (process.argv.length !== 3) throw new Error("Pass the path to af-skill-eval-loop");
 const grader = resolve(process.argv[2]);
@@ -138,7 +139,16 @@ try {
   assert(plans.at(-1).cases.length >= 12);
   assert.equal(uniqueInputs, plans[0].cases.length + plans.at(-1).cases.length);
   console.log(
-    JSON.stringify({ source: "synthetic-controls", uniqueInputs, plans: plans.map(verify) }, null, 2),
+    JSON.stringify(
+      {
+        source: "synthetic-controls",
+        uniqueInputs,
+        plans: plans.map(verify),
+        workerSkillsControls: runWorkerSkillsControlCheck(),
+      },
+      null,
+      2,
+    ),
   );
 } finally {
   rmSync(temp, { recursive: true, force: true });

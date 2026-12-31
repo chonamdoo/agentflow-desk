@@ -59,6 +59,7 @@ pub struct ExecEnvState {
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub lsp_manager: Mutex<Option<Arc<crate::lsp_manager::LspManager>>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
+    pub limit_resume_policy_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ExecEnvState {

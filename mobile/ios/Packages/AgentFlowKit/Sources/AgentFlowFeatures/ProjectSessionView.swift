@@ -41,11 +41,15 @@ public struct ProjectSessionView: View {
     private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     private let swarmBatchRepository: (any SwarmBatchRepository)?
+    private let pmWorkTasksRepository: (any PmWorkTasksRepository)?
+    private let inboxRepository: (any InboxRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let projectRepository: (any ProjectRepository)?
     private let onOpenSideChat: ((ProjectSessionSummary) -> Void)?
+    private let onOpenWorkTaskSession: ((String, String, String, String) -> Void)?
+    private let onReturnToParentPm: ((String, String, String) -> Void)?
     private let onInsertIntoParentMainChat: ((String, String) -> Void)?
     private let hostResourcesStore: HostResourcesStore?
     private let followupsSettings: FollowupsSettings?
@@ -77,11 +81,15 @@ public struct ProjectSessionView: View {
         workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         swarmBatchRepository: (any SwarmBatchRepository)? = nil,
+        pmWorkTasksRepository: (any PmWorkTasksRepository)? = nil,
+        inboxRepository: (any InboxRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         projectRepository: (any ProjectRepository)? = nil,
         onOpenSideChat: ((ProjectSessionSummary) -> Void)? = nil,
+        onOpenWorkTaskSession: ((String, String, String, String) -> Void)? = nil,
+        onReturnToParentPm: ((String, String, String) -> Void)? = nil,
         onInsertIntoParentMainChat: ((String, String) -> Void)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
@@ -106,11 +114,15 @@ public struct ProjectSessionView: View {
         self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
         self.swarmBatchRepository = swarmBatchRepository
+        self.pmWorkTasksRepository = pmWorkTasksRepository
+        self.inboxRepository = inboxRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.projectRepository = projectRepository
         self.onOpenSideChat = onOpenSideChat
+        self.onOpenWorkTaskSession = onOpenWorkTaskSession
+        self.onReturnToParentPm = onReturnToParentPm
         self.onInsertIntoParentMainChat = onInsertIntoParentMainChat
         self.hostResourcesStore = hostResourcesStore
         self.followupsSettings = followupsSettings
@@ -253,6 +265,21 @@ public struct ProjectSessionView: View {
     private struct SideChatTarget: Identifiable {
         let id = UUID()
         let turnId: String?
+        let quote: String?
+
+        init(turnId: String?, quote: String? = nil) {
+            self.turnId = turnId
+            let clean = quote?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.quote = (clean?.isEmpty == false) ? clean : nil
+        }
+    }
+
+    private struct PendingSentQuote: Equatable {
+        let sessionId: String
+        let sendToken: Int
+        let quote: String
+        let combined: String
+        let originalDraft: String
     }
 
     private var focus: TranscriptFocus?
@@ -278,6 +305,13 @@ public struct ProjectSessionView: View {
     @State private var choosingMaterial = false
     @State private var sideChatTarget: SideChatTarget?
     @State private var sideChatQuestionDraft = ""
+    @State private var sideChatDraftsBySessionId: [String: String] = [:]
+    @State private var composerQuotesBySessionId: [String: String] = [:]
+    @State private var pendingSentQuotesBySessionId: [String: PendingSentQuote] = [:]
+    @State private var activeSelectionByMessageId: [String: String] = [:]
+    @State private var keyboardAnswerMenuMessageId: String?
+    @State private var messageToast = NaraMessageToastState()
+    @State private var turnRailBodySize: CGSize = .zero
     @State private var isCreatingSideChat = false
     @State private var sideChatError: String?
     @State private var questionFollowUpNotice: String?
@@ -296,6 +330,11 @@ public struct ProjectSessionView: View {
     @State private var showsPushedInfo = false
     @State private var workItemsViewModel = SessionWorkItemsViewModel()
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
+    @State private var pmWorkTasksModel = PmWorkTasksViewModel()
+    @State private var showWorkTasksSheet = false
+    @State private var activeWorkTasksSheetId: String?
+    @State private var inspectingWorkTaskId: String?
+    @State private var activeWorkTaskDetailSheetId: String?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
@@ -318,6 +357,230 @@ public struct ProjectSessionView: View {
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
     private static let materialPickerSheetId = "session-material-picker"
+    private static let workTasksListSheetId = "session-pm-work-tasks-list"
+    private static let workTaskDetailSheetId = "session-pm-work-task-detail"
+
+    private var activeSessionForWorkTasks: ProjectSessionSummary? {
+        store.state.session ?? cachedSession
+    }
+
+    private var workTaskParentSessionId: String? {
+        guard let session = activeSessionForWorkTasks else { return nil }
+        if session.isWorkTask,
+           let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !parent.isEmpty {
+            return parent
+        }
+        if session.role == "pm" {
+            return sessionId
+        }
+        return nil
+    }
+
+    private var isWorkTaskSession: Bool {
+        activeSessionForWorkTasks?.isWorkTask == true
+            && activeSessionForWorkTasks?.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private var isWorkTaskReadOnlyBlocked: Bool {
+        if pmWorkTasksModel.isPastAttempt {
+            return true
+        }
+        guard isWorkTaskSession else {
+            return false
+        }
+        if pmWorkTasksModel.isWorkSessionWriteLocked {
+            return true
+        }
+        return !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)
+    }
+
+    private func pmWorkTasksCanMutate(state: ProjectSessionState, disconnected: Bool) -> Bool {
+        PmWorkTasksViewModel.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isOffline: disconnected,
+            isArchived: (state.session ?? cachedSession)?.isArchived == true,
+            isPastAttempt: pmWorkTasksModel.isPastAttempt,
+            isAccessUnavailable: state.accessState.isUnavailable || state.isDeleted,
+            isMismatchedOwner: pmWorkTasksModel.isMismatchedOwner,
+            isUnlinkedWorkSession: isWorkTaskSession && (pmWorkTasksModel.isUnlinkedWorkSession || pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)),
+            isScopeDenied: pmWorkTasksModel.isScopeDenied
+        )
+    }
+
+    private var pmWorkTasksExplicitlyDisabled: Bool {
+        guard case .unavailable(let reason) = projectsStore?.state.serverCapabilities.sessionsPmWorkTasks else {
+            return false
+        }
+        return reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private func pmWorkTasksShouldLoad() -> Bool {
+        PmWorkTasksViewModel.shouldLoad(
+            capabilities: projectsStore?.state.serverCapabilities,
+            isPmSession: activeSessionForWorkTasks?.role == "pm",
+            isWorkTaskWithParent: isWorkTaskSession,
+            initialWorkTasks: pmWorkTasksModel.view
+        )
+    }
+
+    private var workTaskLoadNote: some View {
+        let offline = pmWorkTasksModel.loadFailureKind == .offline
+        let retry: (() -> Void)? = pmWorkTasksModel.canRetryLoad ? { retryWorkTasksLoad() } : nil
+        return NaraNote(
+            message: offline ? "연결이 끊겨 작업 목록을 불러오지 못했어요" : "작업 목록을 불러오지 못했어요",
+            reason: offline ? nil : pmWorkTasksModel.loadError,
+            tone: offline ? .neutral : .failed,
+            actionTitle: retry == nil ? nil : NaraCopy.retryAction,
+            actionIdentifier: "pm-work-tasks-retry",
+            onAction: retry
+        )
+    }
+
+    @ViewBuilder
+    private func workTaskNotes(state: ProjectSessionState) -> some View {
+        let detailUnavailable = isWorkTaskSession && pmWorkTasksModel.loadError != nil
+            && !pmWorkTasksModel.isFeatureDisabled && !pmWorkTasksModel.isMismatchedOwner
+            && !pmWorkTasksModel.isScopeDenied
+        if pmWorkTasksModel.shouldShowEmptyListError || detailUnavailable,
+           !state.accessState.isUnavailable,
+           !(pmWorkTasksModel.loadFailureKind == .offline && state.isOffline && state.errorMessage != nil) {
+            workTaskLoadNote
+                .accessibilityIdentifier("pm-work-tasks-load-error")
+        } else if pmWorkTasksModel.shouldShowScopeDeniedNotice, !state.accessState.isUnavailable {
+            NaraNote(
+                message: pmWorkTasksModel.loadError ?? "이 프로젝트의 작업 목록에 접근할 수 없어요.",
+                tone: .neutral
+            )
+            .accessibilityIdentifier("pm-work-tasks-scope-denied")
+        }
+
+        if isWorkTaskSession,
+           let detailError = pmWorkTasksModel.detailError,
+           !state.accessState.isUnavailable {
+            NaraNote(
+                message: "작업 상세를 불러오지 못했어요",
+                reason: detailError,
+                tone: .failed,
+                actionTitle: NaraCopy.retryAction,
+                actionIdentifier: "pm-work-tasks-detail-retry",
+                onAction: {
+                    if let task = pmWorkTasksModel.activeTask {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } else {
+                        retryWorkTasksLoad()
+                    }
+                }
+            )
+            .accessibilityIdentifier("pm-work-tasks-detail-error")
+        }
+
+        if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
+            NaraNote(message: "이전 시도의 대화예요. 읽기만 할 수 있어요.", tone: .neutral)
+                .accessibilityIdentifier("pm-work-task-past-attempt-note")
+        } else if isWorkTaskSession && pmWorkTasksModel.isMismatchedOwner {
+            NaraNote(message: "이 프로젝트의 PM 작업 목록과 맞지 않아 변경을 막았어요.", tone: .failed)
+        } else if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
+            NaraNote(message: "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요.", tone: .neutral)
+        }
+
+        if isWorkTaskSession, let todo = pmWorkTasksModel.activeTask?.todo {
+            PmWorkTaskTodoSummaryBar(todo: todo, taskId: pmWorkTasksModel.activeTask?.id ?? sessionId)
+        }
+
+        if let actionError = pmWorkTasksModel.actionError, isWorkTaskSession {
+            NaraNote(message: actionError, tone: .failed)
+        } else if let actionNotice = pmWorkTasksModel.actionNotice, isWorkTaskSession {
+            NaraNote(message: actionNotice, tone: .neutral)
+        }
+    }
+
+    private func retryWorkTasksLoad() {
+        guard let parentPmId = workTaskParentSessionId else { return }
+        let offline = isDisconnected(state: store.state)
+        if offline {
+            store.send(.refresh)
+        }
+        let allowLoad = pmWorkTasksShouldLoad() && !offline
+        Task {
+            await pmWorkTasksModel.load(
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                expectedProjectId: sessionProjectId,
+                pmSessionId: parentPmId,
+                currentSessionId: sessionId,
+                isWorkTaskSession: isWorkTaskSession,
+                repository: pmWorkTasksRepository,
+                allowLoad: allowLoad,
+                isOffline: offline,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+            )
+        }
+    }
+
+    private var pmWorkTasksLoadKey: String {
+        let caps = projectsStore?.state.serverCapabilities
+        let capState = "\(caps?.supportsPmWorkTasks == true ? "1" : "0")"
+        let disabledState = "\(pmWorkTasksExplicitlyDisabled ? "1" : "0")"
+        let offlineState = "\(isDisconnected(state: store.state) ? "1" : "0")"
+        return "\(hostId ?? "")|\(workItemsAuthContextKey ?? "")|\(sessionProjectId ?? "")|\(workTaskParentSessionId ?? "")|\(sessionId)|\(isWorkTaskSession ? "1" : "0")|\(capState)|\(disabledState)|\(offlineState)|\(workItemsRefreshToken)"
+    }
+
+    private func openWorkTasksSheet() {
+        composerFocused = false
+        guard let coordinator = sheetCoordinator else {
+            showWorkTasksSheet = true
+            return
+        }
+        guard coordinator.presentSheet(id: Self.workTasksListSheetId) else { return }
+        activeWorkTasksSheetId = Self.workTasksListSheetId
+        showWorkTasksSheet = true
+    }
+
+    private func closeWorkTasksSheet() {
+        showWorkTasksSheet = false
+        if let id = activeWorkTasksSheetId {
+            activeWorkTasksSheetId = nil
+            sheetCoordinator?.dismissSheet(id: id)
+        }
+    }
+
+    private func openWorkTaskDetailSheet(taskId: String) {
+        closeWorkTasksSheet()
+        composerFocused = false
+        inspectingWorkTaskId = taskId
+        if let coordinator = sheetCoordinator, coordinator.presentSheet(id: Self.workTaskDetailSheetId) {
+            activeWorkTaskDetailSheetId = Self.workTaskDetailSheetId
+        }
+        Task {
+            await pmWorkTasksModel.loadDetail(taskId: taskId, repository: pmWorkTasksRepository)
+        }
+    }
+
+    private func closeWorkTaskDetailSheet() {
+        inspectingWorkTaskId = nil
+        if let id = activeWorkTaskDetailSheetId {
+            activeWorkTaskDetailSheetId = nil
+            sheetCoordinator?.dismissSheet(id: id)
+        }
+    }
+
+    private func selectWorkTask(_ task: PmWorkTask) {
+        closeWorkTasksSheet()
+        if let targetSessionId = task.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !targetSessionId.isEmpty,
+           let parentPmId = workTaskParentSessionId {
+            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+            onOpenWorkTaskSession?(targetProjectId, targetSessionId, task.title, parentPmId)
+            return
+        }
+        openWorkTaskDetailSheet(taskId: task.id)
+    }
+    private static let sideChatSheetId = "session-side-chat"
 
     private func openDetailSheet(_ sheet: DetailSheet) {
         composerFocused = false
@@ -386,18 +649,116 @@ public struct ProjectSessionView: View {
         sideChatFieldFocused = false
     }
 
-    private func closeSideChatSheet() {
+    private func openSideChat(turnId: String?, quote: String?) {
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            sideChatQuestionDraft = sideChatDraftsBySessionId[key] ?? ""
+        }
+        sideChatError = nil
+        activeSelectionByMessageId.removeAll()
+        if let coordinator = sheetCoordinator,
+           coordinator.activeSheetId != Self.sideChatSheetId,
+           !coordinator.presentSheet(id: Self.sideChatSheetId) {
+            return
+        }
+        sideChatTarget = SideChatTarget(turnId: turnId, quote: quote)
+    }
+
+    private func closeSideChatSheet(force: Bool = false) {
+        if !force,
+           !NaraMessageActionPolicy.shouldDismissSideChat(
+               activeAlertPresent: sheetCoordinator?.activeAlert != nil,
+               topOverlayId: sheetCoordinator?.topOverlayId,
+               sideChatSheetId: Self.sideChatSheetId
+           ) {
+            return
+        }
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            if sideChatQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sideChatDraftsBySessionId.removeValue(forKey: key)
+            } else {
+                sideChatDraftsBySessionId[key] = sideChatQuestionDraft
+            }
+        }
         invalidateSideChatRequest()
         sideChatTarget = nil
         sideChatError = nil
+        sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
+    }
+
+    private func handleSideChatDismiss() {
+        let key = currentEffectiveSessionId
+        if !key.isEmpty {
+            if sideChatQuestionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sideChatDraftsBySessionId.removeValue(forKey: key)
+            } else {
+                sideChatDraftsBySessionId[key] = sideChatQuestionDraft
+            }
+        }
+        invalidateSideChatRequest()
+        sideChatError = nil
+        sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
     }
 
     private func invalidateAnswerSideActions() {
-        closeSideChatSheet()
+        closeSideChatSheet(force: true)
         pmForwardGeneration &+= 1
         isForwardingToPm = false
         answerActionNotice = nil
         answerActionError = nil
+        activeSelectionByMessageId.removeAll()
+        keyboardAnswerMenuMessageId = nil
+        messageToast.dismiss()
+    }
+
+    private func insertSelectedQuote(_ phrase: String) {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = currentEffectiveSessionId
+        guard !key.isEmpty else { return }
+        composerQuotesBySessionId[key] = trimmed
+        activeSelectionByMessageId.removeAll()
+        composerFocused = true
+        messageToast.show("선택한 구절을 인용했어요.")
+    }
+
+    private func resolvePendingSentQuotes(state: ProjectSessionState) {
+        let finishedSessionIds = pendingSentQuotesBySessionId.compactMap { sid, pending -> String? in
+            let stillInPendingList = state.pendingSubmissionsBySessionId[sid]?.contains(where: { $0.sendToken == pending.sendToken }) == true
+            let stillActive = sid == state.sessionId && state.activeSendToken == pending.sendToken
+            return (stillInPendingList || stillActive) ? nil : sid
+        }
+        for sid in finishedSessionIds {
+            guard let pending = pendingSentQuotesBySessionId.removeValue(forKey: sid) else {
+                continue
+            }
+            if sid == state.sessionId {
+                let failed = state.errorMessage != nil
+                    || state.recallSendRefusal != nil
+                    || state.materialSendRefusal != nil
+                if failed {
+                    let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                        currentDraft: state.composerText,
+                        originalDraft: pending.originalDraft,
+                        combinedDraft: pending.combined,
+                        quote: pending.quote
+                    )
+                    if resolution.draft != state.composerText {
+                        store.send(.updateComposer(resolution.draft))
+                    }
+                    if resolution.shouldRestoreQuote {
+                        composerQuotesBySessionId[sid] = pending.quote
+                    } else {
+                        composerQuotesBySessionId.removeValue(forKey: sid)
+                    }
+                } else {
+                    composerQuotesBySessionId.removeValue(forKey: sid)
+                }
+            } else {
+                composerQuotesBySessionId.removeValue(forKey: sid)
+            }
+        }
     }
 
     private func copyLiveSurfaceScreenshot(_ data: Data) {
@@ -531,6 +892,7 @@ public struct ProjectSessionView: View {
             && (store.state.session ?? cachedSession)?.isArchived != true
             && connectionStore?.state.requiresRepair != true
             && !store.state.isDeleted
+            && !isWorkTaskReadOnlyBlocked
     }
 
     private func secretRequestContext(state: ProjectSessionState, disconnected: Bool) -> SecretRequestContext {
@@ -549,10 +911,14 @@ public struct ProjectSessionView: View {
     private func htmlArtifactsScope(state: ProjectSessionState, disconnected: Bool) -> SessionHtmlArtifactScope {
         let profile = connectionStore?.state.activeProfile
         let effectiveHostId = hostId ?? profile?.id
-        let liveKey = Self.liveAuthContextKey(
+        let allowedProjects = (connectionStore?.state.currentDeviceAllowedProjectIds ?? [])
+            .sorted()
+            .joined(separator: ",")
+        let baseKey = Self.liveAuthContextKey(
             propAuthContextKey: workItemsAuthContextKey,
             connectionState: connectionStore?.state
         )
+        let liveKey = allowedProjects.isEmpty ? baseKey : "\(baseKey ?? "")|projects:\(allowedProjects)"
         let isAuthorized = connectionStore.map {
             $0.state.activeProfile != nil && !$0.state.requiresRepair
         } ?? (sessionScope != nil && !workItemsIsExpired)
@@ -582,12 +948,33 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollViewReader { proxy in
-            conversation(proxy: proxy).modifier(SearchHitScroll(
-                focus: focus,
-                proxy: proxy,
-                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
-            ))
+            HStack(spacing: 0) {
+                conversation(proxy: proxy).modifier(SearchHitScroll(
+                    focus: focus,
+                    proxy: proxy,
+                    isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+                ))
+                if layoutTier.docksRightPanelInline && pmWorkTasksModel.shouldShowTaskList {
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(width: AgentFlowBorder.hairline)
+                    ScrollView {
+                        PmWorkTasksListView(
+                            model: pmWorkTasksModel,
+                            showsHeader: true,
+                            isCompactTouch: false,
+                            activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                            onSelectTask: selectWorkTask,
+                            onRetry: retryWorkTasksLoad
+                        )
+                        .padding(AgentFlowSpace.u3)
+                    }
+                    .frame(width: NaraLayoutTier.rightPanelWidth)
+                    .background(palette.bg)
+                }
+            }
             .worktreeConflicts(
                 projectId: (store.state.session ?? cachedSession)?.projectId ?? projectId,
                 sessionId: sessionId,
@@ -620,7 +1007,7 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func conversation(proxy: ScrollViewProxy) -> some View {
+    private func conversationContent(proxy: ScrollViewProxy) -> some View {
         let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
@@ -671,6 +1058,58 @@ public struct ProjectSessionView: View {
                 )
 
                 WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
+
+                workTaskNotes(state: state)
+
+                if isWorkTaskSession,
+                   !pmWorkTasksModel.isPastAttempt,
+                   let detail = pmWorkTasksModel.activeTaskDetail,
+                   let request = detail.request {
+                    PmWorkTaskRequestCard(
+                        task: detail.task,
+                        request: request,
+                        canMutate: pmWorkTasksCanMutate(state: state, disconnected: disconnected),
+                        isBusy: pmWorkTasksModel.busyRequestId == request.id,
+                        onApproveDecision: { decision, reason in
+                            Task {
+                                await pmWorkTasksModel.respondApproval(
+                                    request: request,
+                                    decision: decision,
+                                    denialReason: reason,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    inboxRepository: inboxRepository,
+                                    workTasksRepository: pmWorkTasksRepository
+                                )
+                            }
+                        },
+                        onAnswerQuestion: { response in
+                            Task {
+                                await pmWorkTasksModel.respondQuestion(
+                                    request: request,
+                                    response: response,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    projectRepository: projectRepository,
+                                    workTasksRepository: pmWorkTasksRepository
+                                )
+                            }
+                        }
+                    )
+                }
+
+                if isWorkTaskSession,
+                   let detail = pmWorkTasksModel.activeTaskDetail,
+                   detail.hasAttemptsField,
+                   !detail.attempts.isEmpty {
+                    PmWorkTaskPastAttemptsSection(
+                        taskId: detail.task.id,
+                        attempts: detail.attempts,
+                        onOpenAttempt: { attemptSessionId in
+                            guard let parentPmId = workTaskParentSessionId else { return }
+                            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                            onOpenWorkTaskSession?(targetProjectId, attemptSessionId, "\(detail.task.title) · 지난 시도", parentPmId)
+                        }
+                    )
+                }
 
                 if session?.role == "pm",
                    let resolvedProjectId = sessionProjectId,
@@ -765,7 +1204,11 @@ public struct ProjectSessionView: View {
             ))
             #endif
         }
-        .overlay(alignment: .trailing) {
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            turnRailBodySize = size
+        }
+        #if os(macOS)
+        .overlay(alignment: .leading) {
             let turnRail = Self.turnJumpRailSnapshot(
                 for: sessionId,
                 state: state,
@@ -776,6 +1219,8 @@ public struct ProjectSessionView: View {
                 items: turnRail.items,
                 isAuthRevoked: requiresRepair,
                 isScopeRevoked: turnRail.isScopeRevoked,
+                bodySize: turnRailBodySize,
+                isTouchOnly: false,
                 onJump: { item in
                     if reduceMotion {
                         proxy.scrollTo(item.id, anchor: .top)
@@ -787,6 +1232,17 @@ public struct ProjectSessionView: View {
                 }
             )
         }
+        #elseif os(iOS)
+        .onChange(
+            of: (sessionScope == nil || (state.sessionId == sessionId && (state.accessState.isUnavailable || state.isDeleted)))
+                ? sessionId
+                : nil,
+            initial: true
+        ) { _, revokedSessionId in
+            guard let revokedSessionId else { return }
+            TurnJumpBookmarkStore.shared.clear(scope: .session(revokedSessionId))
+        }
+        #endif
         .overlay(alignment: .bottom) {
             ZStack(alignment: .bottom) {
                 Color.clear
@@ -879,9 +1335,66 @@ public struct ProjectSessionView: View {
                     }
                 )
             }
+            if !layoutTier.docksRightPanelInline && layoutTier != .phone && pmWorkTasksModel.shouldShowTaskList {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("작업 \(pmWorkTasksModel.tasks.count)") {
+                        openWorkTasksSheet()
+                    }
+                    .font(AgentFlowFont.xxs.weight(.medium).monospacedDigit())
+                    .accessibilityIdentifier("pm-work-tasks-toggle")
+                }
+                #else
+                ToolbarItem(placement: .automatic) {
+                    Button("작업 \(pmWorkTasksModel.tasks.count)") {
+                        openWorkTasksSheet()
+                    }
+                    .font(AgentFlowFont.xxs.weight(.medium).monospacedDigit())
+                    .accessibilityIdentifier("pm-work-tasks-toggle")
+                }
+                #endif
+            }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let focus { SearchHitNotice(focus: focus) }
+            VStack(spacing: 0) {
+                if isWorkTaskSession, let parentPmId = workTaskParentSessionId {
+                    let activeTask = pmWorkTasksModel.activeTask
+                    let canMutateTask = pmWorkTasksCanMutate(state: state, disconnected: disconnected)
+                    PmWorkTaskBackBar(
+                        task: activeTask,
+                        unreadCount: pmWorkTasksModel.unreadPmAnswerCount,
+                        canMutate: canMutateTask,
+                        isBusy: activeTask != nil && pmWorkTasksModel.busyTaskId == activeTask?.id,
+                        onBackToPm: {
+                            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                            onReturnToParentPm?(targetProjectId, parentPmId, projectName)
+                        },
+                        onPause: {
+                            guard let activeTask else { return }
+                            Task {
+                                await pmWorkTasksModel.setPaused(
+                                    true,
+                                    task: activeTask,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    repository: pmWorkTasksRepository
+                                )
+                            }
+                        },
+                        onResume: {
+                            guard let activeTask else { return }
+                            Task {
+                                await pmWorkTasksModel.setPaused(
+                                    false,
+                                    task: activeTask,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    repository: pmWorkTasksRepository
+                                )
+                            }
+                        }
+                    )
+                }
+                if let focus { SearchHitNotice(focus: focus) }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: activeDockKey != nil ? 0 : AgentFlowLayout.decisionCardGap) {
@@ -986,6 +1499,11 @@ public struct ProjectSessionView: View {
                 }
                 let activeDockPayload: NaraQuestionDockPayload? = dockedRespond.map(NaraQuestionDockPayload.from(userQuestion:))
                     ?? dockedA2Ui?.payload
+                if layoutTier == .phone && !hidesAuxForDock && pmWorkTasksModel.shouldShowTaskList {
+                    PmWorkTasksMobileTriggerBar(count: pmWorkTasksModel.tasks.count) {
+                        openWorkTasksSheet()
+                    }
+                }
                 composerBar(
                     state: state,
                     disconnected: disconnected,
@@ -1112,6 +1630,8 @@ public struct ProjectSessionView: View {
                 closeMaterialPicker()
             }
             closeDetailSheet()
+            closeWorkTasksSheet()
+            closeWorkTaskDetailSheet()
             invalidateAnswerSideActions()
         }
         .onChange(of: linkPausedAt) { pausedAt, resumed in
@@ -1149,6 +1669,9 @@ public struct ProjectSessionView: View {
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
+            if newPhase == .background {
+                htmlArtifactsModel.invalidateAll()
+            }
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
                 checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
@@ -1158,6 +1681,10 @@ public struct ProjectSessionView: View {
             closeRecallSearch()
             closeMaterialPicker()
             closeDetailSheet()
+            closeWorkTasksSheet()
+            closeWorkTaskDetailSheet()
+            PmWorkTasksAnswerSeenStore.shared.reset()
+            pmWorkTasksModel.resetContext()
             dismissStopConfirmation()
             invalidateAnswerSideActions()
             isVerifyingQuotes = false
@@ -1168,12 +1695,18 @@ public struct ProjectSessionView: View {
             activeSessionId = newValue
             if oldValue != newValue {
                 closeDetailSheet()
+                closeWorkTasksSheet()
+                closeWorkTaskDetailSheet()
+                pmWorkTasksModel.resetContext()
                 invalidateAnswerSideActions()
             }
         }
         .onChange(of: workItemsAuthContextKey, initial: true) { oldValue, newValue in
             activeAuthContextKey = newValue
             if oldValue != newValue {
+                if oldValue != nil {
+                    PmWorkTasksAnswerSeenStore.shared.reset()
+                }
                 invalidateAnswerSideActions()
             }
         }
@@ -1249,14 +1782,44 @@ public struct ProjectSessionView: View {
             questionDockStates.removeAll()
             lastActiveDockKey = nil
             pendingChoiceDockKey = nil
+            activeSelectionByMessageId.removeAll()
+            keyboardAnswerMenuMessageId = nil
+            closeSideChatSheet(force: true)
+        }
+    }
+
+    private func conversation(proxy: ScrollViewProxy) -> some View {
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
+        let disconnected = isDisconnected(state: store.state)
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = store.state
+        let isTurnInFlight = state.isTurnInFlight
+            || (state.session == nil && cachedSession?.isActiveTurn == true)
+        return conversationContent(proxy: proxy)
+        .onChange(of: requiresRepair) { _, revoked in
+            guard revoked else { return }
+            composerQuotesBySessionId.removeAll()
+            sideChatDraftsBySessionId.removeAll()
+            pendingSentQuotesBySessionId.removeAll()
+            activeSelectionByMessageId.removeAll()
+            keyboardAnswerMenuMessageId = nil
+            closeSideChatSheet(force: true)
+        }
+        .onChange(of: store.state.activeSendToken) { _, _ in
+            resolvePendingSentQuotes(state: store.state)
+        }
+        .onChange(of: store.state.pendingSubmissionsBySessionId) { _, _ in
+            resolvePendingSentQuotes(state: store.state)
         }
         .onChange(of: workItemsSheetScopeKey) { _, _ in
             activeWorkItemsDestination = nil
             showsPushedInfo = false
             workItemsViewModel.clearDrafts()
         }
-        .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
+        .naraMessageToast(messageToast, bottomOffset: composerBarHeight + AgentFlowSpace.u2)
+        .sheet(item: $sideChatTarget, onDismiss: handleSideChatDismiss) { target in
             sideChatSheet(target: target, palette: palette)
+                .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u4)
         }
         .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)-\(store.state.isAwaitingReply)-\(store.state.isRealtimeConnected)-\(isRealtimeStreamOpen)") {
             guard scenePhase == .active, !requiresRepair else { return }
@@ -1292,6 +1855,124 @@ public struct ProjectSessionView: View {
                 }
             }
             isRealtimeStreamOpen = false
+        }
+        .task(id: pmWorkTasksLoadKey) {
+            guard let parentPmId = workTaskParentSessionId else {
+                pmWorkTasksModel.resetContext()
+                return
+            }
+            let allowLoad = pmWorkTasksShouldLoad() && !disconnected
+            await pmWorkTasksModel.load(
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                expectedProjectId: sessionProjectId,
+                pmSessionId: parentPmId,
+                currentSessionId: sessionId,
+                isWorkTaskSession: isWorkTaskSession,
+                repository: pmWorkTasksRepository,
+                allowLoad: allowLoad,
+                isOffline: disconnected,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+            )
+        }
+        .task(id: "wt-rt-\(hostId ?? "")-\(workTaskParentSessionId ?? "")-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active,
+                  !requiresRepair,
+                  let realtimeClient,
+                  let parentPmId = workTaskParentSessionId,
+                  pmWorkTasksShouldLoad() else {
+                return
+            }
+            for await event in realtimeClient.streamWorkTasksEvents(sessionId: parentPmId) {
+                if Task.isCancelled { break }
+                await pmWorkTasksModel.handleRealtimeEvent(
+                    event,
+                    expectedProjectId: sessionProjectId,
+                    repository: pmWorkTasksRepository,
+                    allowLoad: pmWorkTasksShouldLoad() && !isDisconnected(state: store.state)
+                )
+            }
+        }
+        .sheet(isPresented: $showWorkTasksSheet, onDismiss: closeWorkTasksSheet) {
+            NavigationStack {
+                ScrollView {
+                    PmWorkTasksListView(
+                        model: pmWorkTasksModel,
+                        showsHeader: false,
+                        isCompactTouch: layoutTier == .phone,
+                        activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                        onSelectTask: selectWorkTask,
+                        onRetry: retryWorkTasksLoad
+                    )
+                    .padding(AgentFlowSpace.u4)
+                }
+                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+                .navigationTitle("작업 목록")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기", action: closeWorkTasksSheet)
+                    }
+                }
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            #endif
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { inspectingWorkTaskId != nil },
+                set: { if !$0 { closeWorkTaskDetailSheet() } }
+            ),
+            onDismiss: closeWorkTaskDetailSheet
+        ) {
+            if let taskId = inspectingWorkTaskId,
+               let task = pmWorkTasksModel.tasks.first(where: { $0.id == taskId }) {
+                let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
+                PmWorkTaskDetailSheet(
+                    task: task,
+                    detail: detail,
+                    isLoading: pmWorkTasksModel.isLoadingDetail,
+                    errorMessage: pmWorkTasksModel.detailError ?? pmWorkTasksModel.actionError,
+                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                    isBusy: pmWorkTasksModel.busyTaskId == task.id,
+                    onPause: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                true,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository
+                            )
+                        }
+                    },
+                    onResume: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                false,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository
+                            )
+                        }
+                    },
+                    onOpenSession: { sid, title in
+                        closeWorkTaskDetailSheet()
+                        guard let parentPmId = workTaskParentSessionId else { return }
+                        let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                        onOpenWorkTaskSession?(targetProjectId, sid, title, parentPmId)
+                    },
+                    onClose: closeWorkTaskDetailSheet,
+                    onRetry: pmWorkTasksModel.detailError != nil ? {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } : nil
+                )
+            }
         }
     }
 
@@ -2560,6 +3241,15 @@ public struct ProjectSessionView: View {
                             RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                                 .fill(isMuted ? palette.s1 : palette.userBubbleBg)
                         )
+                    if let copyText = NaraMessageActionPolicy.userCopyText(
+                        rawText: message.rawText,
+                        hasAttachments: message.hasAttachments,
+                        content: message.content
+                    ) {
+                        NaraSentMessageCopyButton(text: copyText) { outcome in
+                            messageToast.show(outcome)
+                        }
+                    }
                     if let caption = matchedQueuedMessage.flatMap({
                         QueuedMessageBlock.resolve($0.id, in: store.state.queuedMessages).statusKo
                     }) ?? Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
@@ -2598,6 +3288,19 @@ public struct ProjectSessionView: View {
             let coreBlocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
             let partitioned = NaraInlineReportParser.partition(coreBlocks)
             let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(partitioned.others.map(\.fenceIndex)))
+            let currentSessionForActions = store.state.session ?? cachedSession
+            let writableForActions = canCompose && !isDisconnected && currentSessionForActions?.isArchived != true
+            let canOpenSideChatForActions = Self.canOpenSideChat(
+                writable: writableForActions,
+                hasProjectRepository: projectRepository != nil,
+                session: currentSessionForActions,
+                capabilities: projectsStore?.state.serverCapabilities,
+                providers: providers
+            )
+            let isKeyboardMenuOpen = Binding<Bool>(
+                get: { keyboardAnswerMenuMessageId == message.id },
+                set: { if !$0 && keyboardAnswerMenuMessageId == message.id { keyboardAnswerMenuMessageId = nil } }
+            )
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Text("어")
@@ -2619,10 +3322,6 @@ public struct ProjectSessionView: View {
                             .accessibilityIdentifier("session-msg-delivery-status-\(message.id)")
                     }
                     Spacer(minLength: 0)
-                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        CopyTextButton(text: message.content)
-                    }
-                    answerMenu(message: message, palette: palette, isDisconnected: isDisconnected)
                 }
                 if !partitioned.reports.isEmpty {
                     NaraInlineReportGroupView(blocks: partitioned.reports.map(\.block))
@@ -2630,13 +3329,25 @@ public struct ProjectSessionView: View {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .text(let text):
-                        MarkdownText(
+                        NaraSelectableAnswerText(
                             text,
                             font: AgentFlowFont.body,
                             color: palette.fg,
-                            lineSpacing: AgentFlowSpace.u1
+                            lineSpacing: AgentFlowSpace.u1,
+                            onQuoteSelection: writableForActions ? { phrase in
+                                insertSelectedQuote(phrase)
+                            } : nil,
+                            onSideChatSelection: canOpenSideChatForActions ? { phrase in
+                                openSideChat(turnId: message.turnId, quote: phrase)
+                            } : nil,
+                            onSelectionChanged: { selected in
+                                if let selected {
+                                    activeSelectionByMessageId[message.id] = selected
+                                } else {
+                                    activeSelectionByMessageId.removeValue(forKey: message.id)
+                                }
+                            }
                         )
-                        .textSelection(.enabled)
                     case .fence(let fenceIndex):
                         if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
@@ -2645,6 +3356,7 @@ public struct ProjectSessionView: View {
                     }
                 }
                 if !isDisconnected,
+                   store.state.sessionId == sessionId,
                    let htmlScope,
                    htmlScope.canLoad,
                    let workspace = connectionStore?.state.workspace {
@@ -2658,6 +3370,7 @@ public struct ProjectSessionView: View {
                         SessionHtmlArtifactCardsView(
                             artifacts: htmlArtifacts,
                             sessionId: sessionId,
+                            threadId: message.threadId,
                             itemId: message.id,
                             scope: htmlScope,
                             model: htmlArtifactsModel,
@@ -2695,6 +3408,24 @@ public struct ProjectSessionView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .contextMenu {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .accessibilityActions {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .naraKeyboardAnswerMenu(cornerRadius: AgentFlowRadius.md) {
+                keyboardAnswerMenuMessageId = message.id
+            }
+            .confirmationDialog(
+                "답변 메뉴",
+                isPresented: isKeyboardMenuOpen,
+                titleVisibility: .hidden
+            ) {
+                answerMenuItems(message: message, isDisconnected: isDisconnected)
+            }
+            .accessibilityIdentifier("session-assistant-message-\(message.id)")
         }
     }
 
@@ -2756,9 +3487,9 @@ public struct ProjectSessionView: View {
         }
     }
 
-    private func answerMenu(
+    @ViewBuilder
+    private func answerMenuItems(
         message: ProjectSessionMessage,
-        palette: AgentFlowPalette,
         isDisconnected: Bool
     ) -> some View {
         let session = store.state.session ?? cachedSession
@@ -2776,33 +3507,32 @@ public struct ProjectSessionView: View {
             && session?.isSideChat != true
             && !isForwardingToPm
         let trimmedAnswer = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return Menu {
-            if writable {
-                Button {
-                    let quoted = quoteAnswer(trimmedAnswer, into: store.state.composerText)
-                    store.send(.updateComposer(quoted))
-                    composerFocused = true
-                } label: {
-                    Label("바로 인용", systemImage: "text.quote")
+        let activeSelection = activeSelectionByMessageId[message.id]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
+        if writable || canOpenSideChat || canTellPm {
+            Section("이어서 하기") {
+                if writable {
+                    Button {
+                        insertSelectedQuote(phraseOrFull)
+                    } label: {
+                        Label("이 답변으로 이어 묻기", systemImage: "text.quote")
+                    }
+                    .disabled(phraseOrFull.isEmpty)
                 }
-                .disabled(trimmedAnswer.isEmpty)
                 if canOpenSideChat {
                     Button {
-                        sideChatQuestionDraft = ""
-                        sideChatError = nil
-                        sideChatTarget = SideChatTarget(turnId: message.turnId)
+                        openSideChat(turnId: message.turnId, quote: phraseOrFull)
                     } label: {
-                        Label("곁가지 질문", systemImage: "arrow.branch")
+                        Label("사이드 채팅에서 질문", systemImage: "arrow.branch")
                     }
                 } else if session?.isSideChat != true,
                           projectsStore?.state.serverCapabilities.supportsSideChat == true,
                           let reason = Self.sideChatReadOnlyBlockReason(session: session, providers: providers) {
-                    Section(reason) {
-                        Button {} label: {
-                            Label("곁가지 질문", systemImage: "arrow.branch")
-                        }
-                        .disabled(true)
+                    Button {} label: {
+                        Label("사이드 채팅에서 질문 · \(reason)", systemImage: "arrow.branch")
                     }
+                    .disabled(true)
                 }
                 if let resolvedProjectId = sessionProjectId, canTellPm {
                     Button {
@@ -2812,45 +3542,39 @@ public struct ProjectSessionView: View {
                     }
                     .disabled(trimmedAnswer.isEmpty)
                 }
-                Divider()
             }
+        }
+        Section("복사하기") {
             Button {
-                copyToPasteboard(message.content)
-                answerActionNotice = "이 답변을 복사했어요."
-                answerActionError = nil
+                if let activeSelection, !activeSelection.isEmpty {
+                    copyAndToast(activeSelection)
+                }
             } label: {
-                Label("이 답변 복사", systemImage: "doc.on.doc")
+                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
             }
+            .disabled(activeSelection?.isEmpty != false)
             Button {
-                copyToPasteboard(sessionTranscriptMarkdown())
-                answerActionNotice = "대화를 마크다운으로 복사했어요."
-                answerActionError = nil
+                copyAndToast(message.content)
             } label: {
-                Label("마크다운 복사", systemImage: "doc.text")
+                Label("답변 복사", systemImage: "doc.on.doc")
             }
+            .disabled(trimmedAnswer.isEmpty)
             Button {
-                copyToPasteboard(sessionMessageJSON(message))
-                answerActionNotice = "답변 JSON을 복사했어요."
-                answerActionError = nil
+                copyAndToast(sessionTranscriptMarkdown())
             } label: {
-                Label("JSON 복사", systemImage: "curlybraces")
+                Label("대화 전체 · Markdown", systemImage: "doc.text")
             }
             Button {
-                copyToPasteboard(sessionId)
-                answerActionNotice = "세션 ID를 복사했어요."
-                answerActionError = nil
+                copyAndToast(sessionMessageJSON(message))
+            } label: {
+                Label("답변 JSON 복사", systemImage: "curlybraces")
+            }
+            Button {
+                copyAndToast(sessionId)
             } label: {
                 Label("세션 ID 복사", systemImage: "number")
             }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg2)
-                .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
-                .contentShape(Rectangle())
         }
-        .accessibilityLabel("답변 메뉴")
-        .accessibilityIdentifier("session-answer-menu-\(message.id)")
     }
 
     private func sideChatSheet(target: SideChatTarget, palette: AgentFlowPalette) -> some View {
@@ -2866,6 +3590,7 @@ public struct ProjectSessionView: View {
             capabilities: capabilities,
             providers: providers
         )
+        let isCompact = NaraMessageActionPolicy.isCompactHeight(sessionViewportHeight)
         let unavailableMessage = sideChatAllowed
             ? nil
             : Self.sideChatUnavailableReason(
@@ -2875,42 +3600,63 @@ public struct ProjectSessionView: View {
                 capabilities: capabilities,
                 providers: providers
             )
+        let canSubmit = !trimmed.isEmpty && !isCreatingSideChat && sideChatAllowed
         return NavigationStack {
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
-                        if let identifier = banner.identifier {
-                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
-                                .accessibilityIdentifier(identifier)
-                        } else {
-                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
+                            if let identifier = banner.identifier {
+                                RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                                    .accessibilityIdentifier(identifier)
+                            } else {
+                                RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                            }
                         }
+                        if let quote = target.quote {
+                            NaraSideChatQuoteBox(quote: quote, isCompact: isCompact)
+                        }
+                        Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
                     }
-                    Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
+                    .padding(AgentFlowSpace.u4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                HStack(alignment: .bottom, spacing: AgentFlowSpace.u2) {
                     TextField(
-                        "궁금한 내용을 입력해 주세요",
+                        target.quote == nil ? "궁금한 내용을 입력해 주세요" : "선택한 구절에 대해 질문하기",
                         text: SafeTextInput.binding($sideChatQuestionDraft, isLocked: isCreatingSideChat),
                         axis: .vertical
                     )
-                        .lineLimit(3...8)
-                        .font(AgentFlowFont.ui)
-                        .foregroundStyle(palette.fg)
-                        .focused($sideChatFieldFocused)
-                        .padding(AgentFlowSpace.u3)
-                        .background(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .fill(palette.s2)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                        )
-                        .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
-                            sideChatFieldFocused = false
+                    .lineLimit(isCompact ? 1...3 : 2...6)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg)
+                    .focused($sideChatFieldFocused)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.vertical, AgentFlowSpace.u2_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                    )
+                    .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
+                        sideChatFieldFocused = false
+                    }
+                    .onChange(of: sideChatQuestionDraft) { _, updated in
+                        let key = currentEffectiveSessionId
+                        guard !key.isEmpty else { return }
+                        if updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideChatDraftsBySessionId.removeValue(forKey: key)
+                        } else {
+                            sideChatDraftsBySessionId[key] = updated
                         }
-                        .accessibilityIdentifier("session-side-chat-field")
+                    }
+                    .accessibilityIdentifier("session-side-chat-field")
                     Button {
                         guard !trimmed.isEmpty, !isCreatingSideChat else { return }
                         let liveSession = store.state.session ?? cachedSession
@@ -2933,6 +3679,10 @@ public struct ProjectSessionView: View {
                             )
                             return
                         }
+                        let payloadQuestion = NaraMessageActionPolicy.combineSideChatQuestion(
+                            quote: target.quote,
+                            question: trimmed
+                        )
                         sideChatRequestGeneration &+= 1
                         let requestContext = SideActionRequestContext(
                             generation: sideChatRequestGeneration,
@@ -2953,7 +3703,7 @@ public struct ProjectSessionView: View {
                                 let created = try await projectRepository.createSideChat(
                                     sessionId: requestContext.sessionId,
                                     turnId: target.turnId,
-                                    question: trimmed
+                                    question: payloadQuestion
                                 )
                                 guard requestContext.matches(
                                     currentGeneration: sideChatRequestGeneration,
@@ -2964,8 +3714,10 @@ public struct ProjectSessionView: View {
                                     isDisconnected: isDisconnected(state: store.state),
                                     requiresRepair: connectionStore?.state.requiresRepair == true
                                 ) else { return }
+                                sideChatDraftsBySessionId.removeValue(forKey: requestContext.sessionId)
                                 sideChatTarget = nil
                                 sideChatQuestionDraft = ""
+                                sheetCoordinator?.dismissSheet(id: Self.sideChatSheetId)
                                 onOpenSideChat?(created)
                             } catch {
                                 guard requestContext.matches(
@@ -2981,19 +3733,33 @@ public struct ProjectSessionView: View {
                             }
                         }
                     } label: {
-                        Text(isCreatingSideChat ? "만드는 중…" : "곁가지 질문 시작")
-                            .frame(maxWidth: .infinity)
+                        Group {
+                            if isCreatingSideChat {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(canSubmit ? palette.actionInk : palette.fg3)
+                            } else {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                                    .foregroundStyle(canSubmit ? palette.actionInk : palette.fg3)
+                            }
+                        }
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .background(Circle().fill(canSubmit ? palette.action : palette.s3))
+                        .frame(width: AgentFlowLayout.controlMinHeight, height: AgentFlowLayout.controlMinHeight)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .disabled(trimmed.isEmpty || isCreatingSideChat || !sideChatAllowed)
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                    .accessibilityLabel(isCreatingSideChat ? "만드는 중…" : "보내기")
                     .accessibilityIdentifier("session-side-chat-submit")
                 }
-                .padding(AgentFlowSpace.u4)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, isCompact ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+                .background(palette.s1)
             }
-            .scrollDismissesKeyboard(.interactively)
             .screenBackground(palette)
-            .navigationTitle("곁가지 질문")
+            .navigationTitle("사이드 채팅")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -3001,6 +3767,20 @@ public struct ProjectSessionView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("닫기") { closeSideChatSheet() }
                 }
+            }
+            .onKeyPress(.escape) {
+                if !NaraMessageActionPolicy.shouldDismissSideChat(
+                    activeAlertPresent: sheetCoordinator?.activeAlert != nil,
+                    topOverlayId: sheetCoordinator?.topOverlayId,
+                    sideChatSheetId: Self.sideChatSheetId
+                ) {
+                    return .ignored
+                }
+                closeSideChatSheet()
+                return .handled
+            }
+            .onAppear {
+                sideChatFieldFocused = true
             }
         }
         .presentationDetents([.medium, .large])
@@ -3083,13 +3863,11 @@ public struct ProjectSessionView: View {
         return text
     }
 
-    private func copyToPasteboard(_ value: String) {
-        #if canImport(UIKit)
-        UIPasteboard.general.string = value
-        #elseif canImport(AppKit)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        #endif
+    private func copyAndToast(_ value: String) {
+        let outcome = NaraClipboard.copy(value)
+        messageToast.show(outcome)
+        answerActionNotice = nil
+        answerActionError = nil
     }
 
     @ViewBuilder
@@ -3102,13 +3880,34 @@ public struct ProjectSessionView: View {
     ) -> some View {
         let disconnected = isDisconnected(state: state)
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
+        let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty || hasSelectedQuote)
 
         if !canCompose {
             let session = state.session ?? cachedSession
             let notice: String = {
                 if state.isDeleted {
                     return "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
+                    return "이전 시도의 대화예요. 읽기만 할 수 있어요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.isMismatchedOwner || pmWorkTasksModel.isScopeDenied) {
+                    return "이 프로젝트의 PM 작업 목록과 맞지 않아 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
+                    return "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isFeatureDisabled {
+                    return "작업 세션 기능이 꺼져 있어 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.loadError != nil || pmWorkTasksModel.detailError != nil) {
+                    return "작업 상태를 확인하지 못해 메시지를 잠갔어요. 다시 불러온 뒤 보내 주세요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)) {
+                    return "작업 상태를 확인하는 중이에요. 확인이 끝나면 입력할 수 있어요."
                 }
                 if estopActive {
                     return "전체 정지 중에는 메시지를 보낼 수 없습니다."
@@ -3169,6 +3968,18 @@ public struct ProjectSessionView: View {
                         onRefreshMaterial: openMaterialPicker,
                         onSwitchTarget: nil,
                         onUnlink: { store.send(.clearAttachedMaterial) }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                if let activeQuote = composerQuotesBySessionId[currentEffectiveSessionId],
+                   !activeQuote.isEmpty {
+                    NaraComposerQuoteChip(
+                        quote: activeQuote,
+                        isCompact: NaraMessageActionPolicy.isCompactHeight(sessionViewportHeight),
+                        onRemove: {
+                            composerQuotesBySessionId.removeValue(forKey: currentEffectiveSessionId)
+                            composerFocused = true
+                        }
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
@@ -3295,6 +4106,7 @@ public struct ProjectSessionView: View {
                             target: .session(sessionId),
                             currentProvider: session?.provider,
                             currentAccountId: session?.accountId,
+                            currentHostLoginInUse: session?.hostLoginInUse == true && session?.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                             currentModel: session?.model,
                             currentServiceTier: session?.serviceTier,
                             autonomy: session?.autonomy,
@@ -3321,7 +4133,10 @@ public struct ProjectSessionView: View {
                                 questionFollowUpNotice = "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
                                 return
                             }
-                            guard state.attachedQuotes.isEmpty else {
+                            let hasSelectedQuote = composerQuotesBySessionId[currentEffectiveSessionId]?
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .isEmpty == false
+                            guard state.attachedQuotes.isEmpty && !hasSelectedQuote else {
                                 questionFollowUpNotice = "추가 질문에는 인용을 붙일 수 없어요. 인용을 빼고 다시 보내 주세요."
                                 return
                             }
@@ -3397,7 +4212,30 @@ public struct ProjectSessionView: View {
                             return
                         }
                         if state.attachedQuotes.isEmpty {
-                            store.send(.sendMessage)
+                            let activeKey = currentEffectiveSessionId
+                            if let selectedQuote = composerQuotesBySessionId[activeKey], !selectedQuote.isEmpty {
+                                let originalDraft = store.state.composerText
+                                let combined = NaraMessageActionPolicy.combineQuotedDraft(
+                                    quote: selectedQuote,
+                                    draft: originalDraft
+                                )
+                                let nextToken = store.state.nextSendToken + 1
+                                pendingSentQuotesBySessionId[activeKey] = PendingSentQuote(
+                                    sessionId: activeKey,
+                                    sendToken: nextToken,
+                                    quote: selectedQuote,
+                                    combined: combined,
+                                    originalDraft: originalDraft
+                                )
+                                store.send(.updateComposer(combined))
+                                store.send(.sendMessage)
+                                if store.state.activeSendToken != nextToken {
+                                    pendingSentQuotesBySessionId.removeValue(forKey: activeKey)
+                                    store.send(.updateComposer(originalDraft))
+                                }
+                            } else {
+                                store.send(.sendMessage)
+                            }
                             return
                         }
                         let activeClient = recallClient ?? connectionStore?.state.workspace?.conversationRecallClient()
@@ -3430,7 +4268,30 @@ public struct ProjectSessionView: View {
                             }
                             switch verification {
                             case .success(let verifiedRefs):
-                                store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                let activeKey = currentEffectiveSessionId
+                                if let selectedQuote = composerQuotesBySessionId[activeKey], !selectedQuote.isEmpty {
+                                    let originalDraft = store.state.composerText
+                                    let combined = NaraMessageActionPolicy.combineQuotedDraft(
+                                        quote: selectedQuote,
+                                        draft: originalDraft
+                                    )
+                                    let nextToken = store.state.nextSendToken + 1
+                                    pendingSentQuotesBySessionId[activeKey] = PendingSentQuote(
+                                        sessionId: activeKey,
+                                        sendToken: nextToken,
+                                        quote: selectedQuote,
+                                        combined: combined,
+                                        originalDraft: originalDraft
+                                    )
+                                    store.send(.updateComposer(combined))
+                                    store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                    if store.state.activeSendToken != nextToken {
+                                        pendingSentQuotesBySessionId.removeValue(forKey: activeKey)
+                                        store.send(.updateComposer(originalDraft))
+                                    }
+                                } else {
+                                    store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                                }
                             case .failure(let reason):
                                 store.send(.reportRecallSendBlocked(reason))
                             }

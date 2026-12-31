@@ -1,19 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use af_desk_db::conversation_quotes::ConversationWindow;
+use af_desk_db::pm_swarm::work::has_untruncated_work_result;
 use af_desk_db::{
-    COMPOSITION_CHANGED, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
+    COMPOSITION_CHANGED, DbError, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
     START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
 };
 use af_protocol::FactoryWorkerRefusal;
 use serde_json::{Value, json};
 
+use crate::providers::SupportedProvider;
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
-use crate::providers::{SkillTransport, SupportedProvider};
 
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
 const MAX_ACTIVITY_CHARS: usize = 200;
-const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
+const MAX_DIRECT_MESSAGES: usize = 8;
+const MAX_DIRECT_CHARS: usize = 2_000;
+pub const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
 const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,7 @@ pub struct WorkSnapshot {
     pub notes: HashMap<String, WorkSessionNotes>,
     pub session_providers: HashMap<String, String>,
     pub provider_refusals: HashMap<String, FactoryWorkerRefusal>,
+    pub read_only_blocked_providers: HashSet<String>,
     pub runs: HashMap<String, RunFacts>,
     pub answers: PmAnswerSummary,
     pub estop: bool,
@@ -119,7 +124,41 @@ impl Standing {
     }
 }
 
+pub fn needs_provider_check(task: &PmWorkTask) -> bool {
+    task.plan_approved
+        && !task.is_accepted()
+        && task.slice.state != SliceState::Withdrawn
+        && !task.has_active_turn()
+        && task.request.is_none()
+        && (task.slice.state == SliceState::Approved
+            || (task.runs_in_session() && task.session_id.is_some()))
+}
+
 impl WorkSnapshot {
+    pub fn missing_full_result_refs<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a str> {
+        if !task.runs_in_session() || self.is_done(task) || self.is_over(task) {
+            return Vec::new();
+        }
+        task.requires_full_results
+            .iter()
+            .map(String::as_str)
+            .filter(|needed| {
+                !self.tasks.iter().any(|other| {
+                    other.slice.plan_id == task.slice.plan_id
+                        && other.slice.project_id == task.slice.project_id
+                        && other.slice.plan_sha == task.slice.plan_sha
+                        && other.slice_ref == *needed
+                        && has_untruncated_work_result(other)
+                })
+            })
+            .collect()
+    }
+
+    pub fn has_unmet_dependency(&self, task: &PmWorkTask) -> bool {
+        (task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty())
+            || !self.missing_full_result_refs(task).is_empty()
+    }
+
     fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
         self.runs.get(&task.slice.slice_id)
     }
@@ -142,12 +181,19 @@ impl WorkSnapshot {
     }
 
     pub fn waiting_for<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a PmWorkTask> {
+        let check_full = task.runs_in_session() && !self.is_done(task) && !self.is_over(task);
+        let required = &task.requires_full_results;
         self.tasks
             .iter()
             .filter(|other| {
                 other.slice.plan_id == task.slice.plan_id
+                    && other.slice.project_id == task.slice.project_id
+                    && other.slice.plan_sha == task.slice.plan_sha
                     && task.depends_on.contains(&other.slice_ref)
-                    && !self.is_done(other)
+                    && (!self.is_done(other)
+                        || (check_full
+                            && required.iter().any(|needed| needed == &other.slice_ref)
+                            && !has_untruncated_work_result(other)))
             })
             .collect()
     }
@@ -165,6 +211,7 @@ impl WorkSnapshot {
             notes: HashMap::new(),
             session_providers: HashMap::new(),
             provider_refusals: HashMap::new(),
+            read_only_blocked_providers: HashSet::new(),
             runs,
             answers: PmAnswerSummary::default(),
             estop,
@@ -186,6 +233,7 @@ impl WorkSnapshot {
             notes: HashMap::new(),
             session_providers,
             provider_refusals: HashMap::new(),
+            read_only_blocked_providers: self.read_only_blocked_providers.clone(),
             runs,
             answers: PmAnswerSummary::default(),
             estop: false,
@@ -278,7 +326,7 @@ impl WorkSnapshot {
     }
 
     fn queued(&self, task: &PmWorkTask) -> Standing {
-        if task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty() {
+        if self.has_unmet_dependency(task) {
             Standing::new(WorkStatus::Waiting, "dependency")
         } else if self.host_hold {
             Standing::new(WorkStatus::Waiting, "host_hold")
@@ -287,14 +335,42 @@ impl WorkSnapshot {
         }
     }
 
-    pub fn is_mcp_unsupported(&self, task: &PmWorkTask) -> bool {
-        task.runs_in_session()
-            && !task.has_active_turn()
-            && task.request.is_none()
-            && task.session_id.is_some()
-            && task.outbox.is_empty()
-            && task.turn.as_ref().map(|turn| turn.status.as_str()) == Some("completed")
+    fn is_sending(task: &PmWorkTask) -> bool {
+        task.request
+            .as_ref()
+            .is_some_and(|request| request.phase != WorkRequestPhase::Open)
+    }
+
+    fn effective_provider<'a>(&'a self, task: &'a PmWorkTask) -> &'a str {
+        if task.runs_in_session() {
+            self.session_providers
+                .get(&task.slice.slice_id)
+                .map(String::as_str)
+                .unwrap_or(&task.slice.pinned_provider)
+        } else {
+            &task.slice.pinned_provider
+        }
+    }
+
+    pub fn lacks_session_mcp(&self, task: &PmWorkTask) -> bool {
+        needs_provider_check(task)
+            && task.runs_in_session()
+            && !self.is_done(task)
+            && !self.is_over(task)
+            && !self.provider_refusals.contains_key(&task.slice.slice_id)
             && self.session_lacks_mcp(task)
+    }
+
+    pub fn is_mcp_unsupported(&self, task: &PmWorkTask) -> bool {
+        if !self.lacks_session_mcp(task) {
+            return false;
+        }
+        if task.session_id.is_some() {
+            return true;
+        }
+        (task.outbox.is_empty() || task.failure_code.is_none())
+            && task.slice.state == SliceState::Approved
+            && !self.has_unmet_dependency(task)
     }
 
     pub fn can_resume_task(&self, task: &PmWorkTask) -> bool {
@@ -303,33 +379,28 @@ impl WorkSnapshot {
     }
 
     fn session_lacks_mcp(&self, task: &PmWorkTask) -> bool {
-        let effective_provider = self
-            .session_providers
-            .get(&task.slice.slice_id)
-            .map(String::as_str)
-            .unwrap_or(&task.slice.pinned_provider);
-        SupportedProvider::from_id(effective_provider)
-            .is_ok_and(|provider| provider.skill_transport() == SkillTransport::Host)
+        SupportedProvider::from_id(self.effective_provider(task)).is_ok_and(|provider| {
+            !provider.supports_session_work_tools_mcp()
+                || self.read_only_blocked_providers.contains(provider.id())
+        })
     }
 
     fn can_resume_standing(&self, task: &PmWorkTask, standing: &Standing) -> bool {
         !self.provider_refusals.contains_key(&task.slice.slice_id)
             && !self.is_mcp_unsupported(task)
+            && !self.lacks_session_mcp(task)
             && self
                 .run(task)
                 .is_none_or(|run| run.status != RunStatus::Blocked)
             && self.is_unfinished(task)
             && !self.estop
+            && self.missing_full_result_refs(task).is_empty()
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
                 || standing.is(WorkStatus::NeedsReview, "no_result"))
     }
 
     fn session_standing(&self, task: &PmWorkTask) -> Standing {
-        let sending = task
-            .request
-            .as_ref()
-            .is_some_and(|request| request.phase != WorkRequestPhase::Open);
-        if task.has_active_turn() || sending {
+        if task.has_active_turn() || Self::is_sending(task) {
             return Standing::plain(WorkStatus::Running);
         }
         if let (false, Some(code)) = (task.outbox.is_empty(), task.failure_code.as_deref()) {
@@ -338,6 +409,14 @@ impl WorkSnapshot {
         if task.session_id.is_none() || !task.outbox.is_empty() {
             if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
                 return Standing::new(WorkStatus::Paused, &refusal.code);
+            }
+            if self.has_unmet_dependency(task) {
+                return Standing::new(WorkStatus::Waiting, "dependency");
+            }
+            if (task.session_id.is_some() || task.slice.state == SliceState::Approved)
+                && self.session_lacks_mcp(task)
+            {
+                return Standing::new(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED);
             }
             return self.queued(task);
         }
@@ -352,7 +431,17 @@ impl WorkSnapshot {
             ),
             Some("interrupted") => Standing::new(WorkStatus::Paused, PAUSED_BY_INTERRUPT),
             Some(_) => Standing::new(WorkStatus::Failed, "turn_failed"),
-            None => self.queued(task),
+            None => {
+                if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
+                    Standing::new(WorkStatus::Paused, &refusal.code)
+                } else if self.has_unmet_dependency(task) {
+                    Standing::new(WorkStatus::Waiting, "dependency")
+                } else if self.session_lacks_mcp(task) {
+                    Standing::new(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)
+                } else {
+                    self.queued(task)
+                }
+            }
         }
     }
 
@@ -384,7 +473,9 @@ impl WorkSnapshot {
                 .and_then(Value::as_str)
                 .and_then(one_line);
         }
-        if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
+        if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id)
+            && standing.is(WorkStatus::Paused, &refusal.code)
+        {
             return one_line(&refusal.message);
         }
         if !task.runs_in_session() {
@@ -460,6 +551,24 @@ impl WorkSnapshot {
             && !standing.is(WorkStatus::NeedsReview, "start_unknown")
             && !standing.is(WorkStatus::NeedsReview, "run_blocked");
         let can_resume = self.can_resume_standing(task, &standing);
+        let mut waiting_for: Vec<Value> = self
+            .waiting_for(task)
+            .iter()
+            .map(|other| {
+                json!({
+                    "ref": other.slice_ref,
+                    "title": other.title.as_deref().unwrap_or(&other.slice_ref),
+                })
+            })
+            .collect();
+        for missing in self.missing_full_result_refs(task) {
+            if !waiting_for.iter().any(|item| item["ref"] == missing) {
+                waiting_for.push(json!({
+                    "ref": missing,
+                    "title": missing,
+                }));
+            }
+        }
         json!({
             "id": task.slice.slice_id,
             "ref": task.slice_ref,
@@ -470,14 +579,7 @@ impl WorkSnapshot {
             "reason": standing.reason,
             "activity": self.activity(task, &standing),
             "completion": task.completion,
-            "waitingFor": self
-                .waiting_for(task)
-                .iter()
-                .map(|other| json!({
-                    "ref": other.slice_ref,
-                    "title": other.title.as_deref().unwrap_or(&other.slice_ref),
-                }))
-                .collect::<Vec<_>>(),
+            "waitingFor": waiting_for,
             "todo": self.todo(task),
             "provider": task.slice.pinned_provider,
             "model": task.slice.pinned_model,
@@ -541,7 +643,10 @@ impl WorkSnapshot {
         Some(value)
     }
 
-    pub fn digest(&self) -> Vec<String> {
+    pub fn digest(
+        &self,
+        owner_messages: impl Fn(&str, usize) -> Result<ConversationWindow, DbError>,
+    ) -> Vec<String> {
         self.tasks
             .iter()
             .map(|task| {
@@ -558,16 +663,44 @@ impl WorkSnapshot {
                 if let Some(activity) = self.activity(task, &standing) {
                     line.push_str(&format!(" now=\"{activity}\""));
                 }
-                if let Some(said) = task
-                    .owner_message
-                    .as_ref()
-                    .and_then(|message| one_line(&message.text))
-                {
-                    line.push_str(&format!(" owner_said_in_task=\"{said}\""));
+                if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
+                    let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
+                    append_direct_messages(&mut line, messages);
                 }
                 line
             })
             .collect()
+    }
+}
+
+fn append_direct_messages(line: &mut String, window: ConversationWindow) {
+    let mut remaining = MAX_DIRECT_CHARS;
+    let mut recent = Vec::new();
+    let mut incomplete = window.omitted || window.messages.is_empty();
+    for message in window.messages {
+        let text = af_redact::redact_sensitive_text_untruncated(&message.text);
+        let len = text.chars().count();
+        if len > remaining {
+            incomplete = true;
+            if recent.is_empty() {
+                let head = MAX_DIRECT_CHARS / 2;
+                let tail = MAX_DIRECT_CHARS - head - 1;
+                let mut excerpt = text.chars().take(head).collect::<String>();
+                excerpt.push('…');
+                excerpt.extend(text.chars().skip(len - tail));
+                recent.push(excerpt);
+            }
+            break;
+        }
+        incomplete |= text.trim().is_empty();
+        remaining -= len;
+        recent.push(text);
+    }
+    if incomplete {
+        line.push_str(" owner_messages_incomplete=true");
+    }
+    for text in recent.iter().rev() {
+        line.push_str(&format!(" owner_said_in_task={}", json!(text)));
     }
 }
 

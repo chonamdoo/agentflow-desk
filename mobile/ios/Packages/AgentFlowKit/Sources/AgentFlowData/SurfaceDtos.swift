@@ -128,6 +128,11 @@ public struct UsageReportDTO: Decodable, Sendable {
         public let totals: AccountTotals
     }
 
+    public struct DayBucket: Decodable, Sendable {
+        public let key: String
+        public let totals: AccountTotals
+    }
+
     public struct DailyAccountRow: Decodable, Sendable {
         public let date: String
         public let hostId: String?
@@ -144,6 +149,7 @@ public struct UsageReportDTO: Decodable, Sendable {
     public let previousTotals: Totals?
     public let series: [String: [Series]]?
     public let billing: [String: String]?
+    public let byDay: [DayBucket]?
     public let byAccount: [AccountBucket]?
     public let dailyByAccount: [DailyAccountRow]?
 }
@@ -1431,6 +1437,11 @@ enum SurfaceMapper {
             byAccount: byAccount,
             dailyByAccount: dailyByAccount
         )
+        if overview.providerSeries.isEmpty {
+            for bucket in report.byDay ?? [] where !bucket.key.isEmpty {
+                overview.dailyTotals[bucket.key] = mapAccountTotals(bucket.totals)
+            }
+        }
         overview.unpricedTurns = report.totals.unpricedTurns ?? 0
         return overview
     }

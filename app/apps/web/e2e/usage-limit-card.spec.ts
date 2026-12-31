@@ -1,14 +1,20 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const SCRIPTED_CLI = `#!/bin/sh
 case "$1" in
   --version) echo '2.1.353 (Claude Code)'; exit 0 ;;
   auth)
-    if [ -f "\${0%/*}/signed-in-\${CLAUDE_CONFIG_DIR##*/}" ]; then
-      echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"owner@example.invalid","orgId":"org-e2e"}'
+    profile="\${CLAUDE_CONFIG_DIR##*/}"
+    marker="\${0%/*}/signed-in-$profile"
+    if [ -f "$marker" ]; then
+      email=""
+      IFS= read -r email < "$marker" || true
+      [ -n "$email" ] || email="$profile@example.invalid"
+      printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"%s","orgId":"org-e2e"}\\n' "$email"
     else
       echo '{"loggedIn":false}'
     fi
@@ -20,6 +26,8 @@ case " $* " in
     printf '{"type":"result","is_error":true,"result":"You have hit your limit · resets %s"}\\n' "$at" ;;
 esac
 `;
+
+test.use({ timezoneId: "Asia/Seoul" });
 
 for (const multiAccountLogin of [true, false]) {
   test(`a conversation stopped by a usage limit tells when it can go on and ${multiAccountLogin ? "starts over on another account" : "goes on with another account"}`, async ({
@@ -49,10 +57,14 @@ for (const multiAccountLogin of [true, false]) {
         return res.json();
       };
       await api("POST", "/setup/complete", {});
-      await api("PATCH", "/settings", {
+      const legacyEnabled = await api("PATCH", "/settings", {
         appearance: { language: "ko" },
         sessions: { autoRetry: true },
         providers: { multiAccountLogin },
+      });
+      expect(legacyEnabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "notify",
       });
       const { project } = await api("POST", "/projects", {
         source: { type: "local", path: server.repo },
@@ -73,7 +85,30 @@ for (const multiAccountLogin of [true, false]) {
         writeFileSync(join(bin, `signed-in-${id}`), "");
         const probed = await api("POST", `/provider-accounts/${id}/probe?refresh=manual`, {});
         expect(probed.status.verificationState).toBe("verified");
+        expect(probed.status.accountEmail).toBe(`${id}@example.invalid`);
       }
+      const duplicate = await addAccount("중복 신원 계정");
+      writeFileSync(join(bin, `signed-in-${duplicate}`), `${own}@example.invalid\n`);
+      const rejected = await api(
+        "POST",
+        `/provider-accounts/${duplicate}/probe?refresh=manual`,
+        {},
+      );
+      expect(rejected.status).toMatchObject({
+        authState: "error",
+        verificationState: "unverified",
+        failureClass: "account_org_mismatch",
+      });
+      const notifySession = (
+        await api("POST", "/sessions", {
+          projectId: project.id,
+          role: "agent",
+          provider: "claude",
+          purpose: "알림 전용 한도 시험",
+          workKey: "task:limit-notify",
+          accountId: multiAccountLogin ? own : undefined,
+        })
+      ).session;
       const created = await api("POST", "/sessions", {
         projectId: project.id,
         role: "agent",
@@ -85,7 +120,7 @@ for (const multiAccountLogin of [true, false]) {
       const session = created.session;
 
       await page.goto(server.launchUrl);
-      await page.goto(`${server.url}/sessions/${session.id}`);
+      await page.goto(`${server.url}/sessions/${notifySession.id}`);
       const box = page.getByRole("combobox", { name: "메시지" });
       const card = page.getByTestId("usage-limit-card").last();
       const outlook = card.getByTestId("usage-limit-outlook");
@@ -93,7 +128,46 @@ for (const multiAccountLogin of [true, false]) {
         await box.fill(text);
         await page.getByRole("button", { name: "전송", exact: true }).click();
       };
+      const labelAt = (iso: string) =>
+        page.evaluate((value) => {
+          const time = new Date(value);
+          const today = new Date();
+          const day = time.toDateString() === today.toDateString() ? "오늘" : "내일";
+          const year = time.getFullYear() === today.getFullYear() ? "" : `${time.getFullYear()}.`;
+          const clock = time.toLocaleTimeString("ko-KR", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23",
+          });
+          return `${day} ${year}${time.getMonth() + 1}/${time.getDate()} ${clock} KST (UTC+9)`;
+        }, iso);
 
+      await say("알림만 확인해 주세요");
+      await expect(outlook).toContainText("직접 이어 갈 때까지 작업은 멈춰 있어요.");
+      const notifyDetail = await api("GET", `/sessions/${notifySession.id}`);
+      expect(notifyDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "notify_only",
+      });
+      expect(notifyDetail.session.limitNotification).toMatchObject({
+        state: "scheduled",
+        reason: null,
+      });
+      const notifyAt = await labelAt(notifyDetail.session.limitNotification.notifyAt as string);
+      await expect(outlook).toHaveText(
+        `한도가 풀리면 ${notifyAt}에 알려 드려요. 직접 이어 갈 때까지 작업은 멈춰 있어요.`,
+      );
+      await expect(outlook).not.toContainText("저절로 이어서 해요.");
+
+      const autoResumeEnabled = await api("PATCH", "/settings", {
+        sessions: { limitResumeMode: "auto_resume" },
+      });
+      expect(autoResumeEnabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "auto_resume",
+      });
+
+      await page.goto(`${server.url}/sessions/${session.id}`);
       await say("안내문을 써 주세요");
       await expect(outlook).toContainText("저절로 이어서 해요.");
       const scheduledDetail = await api("GET", `/sessions/${session.id}`);
@@ -103,25 +177,10 @@ for (const multiAccountLogin of [true, false]) {
       });
       const resumeAt = scheduledDetail.session.limitResume.resumeAt as string;
       const resetAt = scheduledDetail.turns.at(-1).error.resetsAt as string;
-      const clockOf = (iso: string) =>
-        page.evaluate(
-          (value) =>
-            new Date(value).toLocaleTimeString("ko-KR", {
-              hour: "2-digit",
-              minute: "2-digit",
-              hourCycle: "h23",
-            }),
-          iso,
-        );
-      const expectedClock = await clockOf(resumeAt);
-      const expectedResetClock = await clockOf(resetAt);
-      const expectedResume = new RegExp(
-        `Nara를 켜 두면 (오늘|내일) ${expectedClock}에 저절로 이어서 해요\\.`,
-      );
-      const expectedManual = new RegExp(
-        `(오늘|내일) ${expectedResetClock}에 다시 쓸 수 있어요\\. 자동 이어 하기가 꺼져 있어요\\. 직접 다시 보내 주세요\\.`,
-      );
+      const expectedResume = `Nara를 켜 두면 ${await labelAt(resumeAt)}에 저절로 이어서 해요.`;
+      const expectedManual = `${await labelAt(resetAt)}에 다시 쓸 수 있어요. 자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요.`;
       await expect(outlook).toContainText(expectedResume);
+      await expect(card).not.toContainText("중복 신원 계정");
       await expect(
         card
           .getByRole("group", {
@@ -139,14 +198,54 @@ for (const multiAccountLogin of [true, false]) {
       await expect(card).toBeVisible();
       await expect(outlook).toContainText(expectedResume);
 
-      await api("PATCH", "/settings", { sessions: { autoRetry: false } });
+      const legacyDisabled = await api("PATCH", "/settings", { sessions: { autoRetry: false } });
+      expect(legacyDisabled.sessions).toMatchObject({
+        autoRetry: false,
+        limitResumeMode: "manual",
+      });
       await expect(outlook).toContainText(expectedManual);
+      const disabledDetail = await api("GET", `/sessions/${session.id}`);
+      expect(disabledDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "setting_off",
+      });
+
+      const legacyReenabled = await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+      expect(legacyReenabled.sessions).toMatchObject({
+        autoRetry: true,
+        limitResumeMode: "manual",
+      });
+      const reenabledDetail = await api("GET", `/sessions/${session.id}`);
+      expect(reenabledDetail.session.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "setting_off",
+      });
+      await expect(outlook).toContainText(expectedManual);
+      await expect(outlook).not.toContainText("저절로 이어서 해요.");
       if (!multiAccountLogin) {
-        await api("PATCH", "/settings", { sessions: { autoRetry: true } });
+        const autoResumeRestored = await api("PATCH", "/settings", {
+          sessions: { limitResumeMode: "auto_resume" },
+        });
+        expect(autoResumeRestored.sessions).toMatchObject({
+          autoRetry: true,
+          limitResumeMode: "auto_resume",
+        });
+        const beforeSecondTurn = await api("GET", `/sessions/${session.id}`);
+        expect(beforeSecondTurn.session.limitResume).toMatchObject({
+          state: "not_scheduled",
+          reason: "setting_off",
+        });
+        await expect(outlook).toContainText(expectedManual);
       }
       await say("다시 해 주세요");
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
       await expect(outlook).toContainText(multiAccountLogin ? expectedManual : expectedResume);
+      const secondDetail = await api("GET", `/sessions/${session.id}`);
+      expect(secondDetail.session.limitResume).toMatchObject(
+        multiAccountLogin
+          ? { state: "not_scheduled", reason: "setting_off" }
+          : { state: "scheduled", reason: null },
+      );
       await expect(page.getByTestId("usage-limit-outlook")).toHaveCount(1);
       await page.setViewportSize({ width: 390, height: 844 });
       await page.screenshot({ path: info.outputPath("limit-narrow.png") });
@@ -158,6 +257,9 @@ for (const multiAccountLogin of [true, false]) {
       await page.setViewportSize({ width: 1280, height: 800 });
 
       if (!multiAccountLogin) await page.reload();
+      const draftText = "계정 전환 전 초안";
+      await box.fill(draftText);
+      await expectComposerValue(box, draftText);
       const request = page.waitForRequest((r) => r.url().endsWith("/switch-account"));
       await card
         .getByRole("button", {
@@ -168,11 +270,13 @@ for (const multiAccountLogin of [true, false]) {
       if (!multiAccountLogin) {
         await expect(outlook).toContainText("계정을 바꿨어요: Claude · 밤 계정");
         await expect(outlook).not.toContainText("이어서 해요");
+        await expectComposerValue(box, draftText);
         await page.reload();
         await expect(outlook).toHaveText(
           "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
         );
-        await expect(outlook).not.toContainText(expectedResetClock);
+        await expect(outlook).not.toContainText(/\d{2}:\d{2}/);
+        await expectComposerValue(box, draftText);
         await expect(card.getByRole("button", { name: "다시 시도하기" })).toBeVisible();
         await expect(page).toHaveURL(new RegExp(session.id));
         await page.screenshot({ path: info.outputPath("limit-switched.png") });
@@ -182,6 +286,7 @@ for (const multiAccountLogin of [true, false]) {
         await card.getByRole("button", { name: "다시 시도하기" }).click();
         await expect(page.getByTestId("usage-limit-card")).toHaveCount(3);
         await expect(card).toContainText("밤 계정");
+        await expectComposerValue(box, draftText);
 
         await api("POST", "/bots", {
           botId: "limitbot",
@@ -203,6 +308,7 @@ for (const multiAccountLogin of [true, false]) {
       }
       await expect(page.getByText("이전 대화 내용은 넘어가지 않았어요.")).toBeVisible();
       await expect(page).not.toHaveURL(new RegExp(session.id));
+      await expectComposerValue(box, "");
       const next = new URL(page.url()).pathname.split("/").at(-1);
       const { sessions } = await api("GET", "/snapshot");
       expect(sessions.find((s: { id: string }) => s.id === next)).toMatchObject({
@@ -211,10 +317,12 @@ for (const multiAccountLogin of [true, false]) {
       });
       expect((await api("GET", `/sessions/${next}`)).turns).toEqual([]);
       const before = await api("GET", `/sessions/${session.id}`);
+      expect(before.session.accountId).toBe(own);
       expect(before.session.archivedAt ?? null).toBeNull();
       expect(before.turns).toHaveLength(2);
       await page.goto(`${server.url}/sessions/${session.id}`);
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
+      await expectComposerValue(box, draftText);
     } finally {
       await server.stop();
     }

@@ -1,4 +1,4 @@
-import type { LimitResume } from "@codeden/contracts";
+import type { LimitNotification, LimitResume } from "@codeden/contracts";
 import {
   byStart,
   hasEarlierTurns,
@@ -60,11 +60,32 @@ function sameLimitResume(
 ): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
+  const revA = a.state === "scheduled" ? (a.revision ?? null) : null;
+  const revB = b.state === "scheduled" ? (b.revision ?? null) : null;
   return (
     a.state === b.state &&
     a.failedTurnId === b.failedTurnId &&
     (a.resumeAt ?? null) === (b.resumeAt ?? null) &&
-    (a.reason ?? null) === (b.reason ?? null)
+    (a.reason ?? null) === (b.reason ?? null) &&
+    revA === revB
+  );
+}
+
+function sameLimitNotification(
+  a: LimitNotification | null | undefined,
+  b: LimitNotification | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const revA = a.state === "scheduled" ? (a.revision ?? null) : null;
+  const revB = b.state === "scheduled" ? (b.revision ?? null) : null;
+  return (
+    a.state === b.state &&
+    a.failedTurnId === b.failedTurnId &&
+    (a.notifyAt ?? null) === (b.notifyAt ?? null) &&
+    (a.notifiedAt ?? null) === (b.notifiedAt ?? null) &&
+    (a.reason ?? null) === (b.reason ?? null) &&
+    revA === revB
   );
 }
 
@@ -74,7 +95,8 @@ export function coversTranscript(have: TranscriptState, next: TranscriptState): 
     have.seq === next.seq &&
     (hasNewerTerminalTransition(have, next) ||
       hasSubagentControlChange(have, next) ||
-      !sameLimitResume(have.limitResume, next.limitResume))
+      !sameLimitResume(have.limitResume, next.limitResume) ||
+      !sameLimitNotification(have.limitNotification, next.limitNotification))
   ) {
     return false;
   }
@@ -179,6 +201,8 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
     };
   }
   const limitResume = newer.limitResume !== undefined ? newer.limitResume : older.limitResume;
+  const limitNotification =
+    newer.limitNotification !== undefined ? newer.limitNotification : older.limitNotification;
   const hostInstanceId =
     newer.hostInstanceId !== undefined ? newer.hostInstanceId : older.hostInstanceId;
   const projectId = newer.projectId !== undefined ? newer.projectId : older.projectId;
@@ -196,6 +220,7 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
     earlierTurns: back.earlierTurns,
     hasMoreTurns: back.hasMoreTurns,
     ...(limitResume !== undefined ? { limitResume } : {}),
+    ...(limitNotification !== undefined ? { limitNotification } : {}),
   };
 }
 

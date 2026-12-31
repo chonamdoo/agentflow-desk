@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AfPresetSummarySchema,
   AgentConfigProvider,
+  ExecutionDecision,
   FileReadQuery,
   FileRoot,
   HARNESS_PROGRESS_SCHEMA_VERSION,
@@ -226,5 +227,72 @@ describe("open provider schemas accept unseen fourth providers", () => {
     });
     expect(state.config.providers).toEqual(providers);
     expect(state.history[0]?.results[0]?.provider).toBe("kimi");
+  });
+
+  it("parses additive policy autonomy explanation fields and keeps legacy responses unconfirmed", () => {
+    const legacy = ExecutionDecision.parse({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "auto",
+    });
+    expect(legacy.requestedAutonomy).toBeUndefined();
+    expect(legacy.requestedAutonomySource).toBeUndefined();
+    expect(legacy.autonomyRestrictions).toBeUndefined();
+
+    const explained = ExecutionDecision.parse({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "supervised",
+      requestedAutonomy: "full",
+      requestedAutonomySource: "request",
+      autonomyRestrictions: [
+        { reason: "owner_cap", cap: "auto" },
+        { reason: "unattended_cap", cap: "supervised" },
+      ],
+    });
+    expect(explained.requestedAutonomy).toBe("full");
+    expect(explained.requestedAutonomySource).toBe("request");
+    expect(explained.autonomyRestrictions).toEqual([
+      { reason: "owner_cap", cap: "auto" },
+      { reason: "unattended_cap", cap: "supervised" },
+    ]);
+
+    const deniedWithExplanation = ExecutionDecision.parse({
+      allowed: false,
+      code: "provider_disabled",
+      reason: "Provider disabled",
+      effectiveAutonomy: null,
+      requestedAutonomy: "read_only",
+      requestedAutonomySource: "role_default",
+      autonomyRestrictions: [],
+    });
+    expect(deniedWithExplanation.effectiveAutonomy).toBeNull();
+    expect(deniedWithExplanation.requestedAutonomySource).toBe("role_default");
+
+    expect(
+      ExecutionDecision.safeParse({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "unknown_source",
+        autonomyRestrictions: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ExecutionDecision.safeParse({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [{ reason: "unknown_cap", cap: "auto" }],
+      }).success,
+    ).toBe(false);
   });
 });

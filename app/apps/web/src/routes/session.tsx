@@ -1,4 +1,5 @@
 import { type ForkOrigin, isEverydaySession } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   ArrowRightLeft,
@@ -10,12 +11,18 @@ import {
 import { type ReactNode, useEffect } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { useHomeProjectRequestController } from "@/components/orchestration/home-project-request-controller";
-import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
+import {
+  useWorkTaskSessionState,
+  WorkTaskSessionBar,
+  WorkTaskSessionDock,
+} from "@/components/orchestration/pm-work-task-session";
+import { PmWorkTasksMobileTrigger } from "@/components/orchestration/pm-work-tasks-panel";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
+import { pmWorkTasksKeys } from "@/lib/pm-work-tasks";
 import { useFocusedTranscript, useSession, useSnapshot } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -161,7 +168,9 @@ export function SessionPage({
   focusThread?: { threadId: string; itemId: string };
 }) {
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const session = useSession(sessionId);
+  const workTaskState = useWorkTaskSessionState(session);
   const forkedFrom = session?.forkedFrom;
   const everyday = session ? isEverydaySession(session) : false;
   const openChildThread = useLayoutStore((s) => s.openChildThread);
@@ -198,12 +207,57 @@ export function SessionPage({
   if (session?.role === "orchestrator" && orchestrator?.id === sessionId) {
     return <OrchestratorChatView key={sessionId} sessionId={sessionId} focusItemId={focusItemId} />;
   }
+  const workTaskAccess = workTaskState.access;
+  const workTaskParentId = workTaskState.parentSessionId;
   return (
     <ThreadView
       key={sessionId}
       sessionId={sessionId}
       focusItemId={focusItemId}
-      belowHeader={session?.role === "pm" ? <PmWorkTasksPanel sessionId={sessionId} /> : undefined}
+      belowHeader={
+        workTaskState.isWorkTask && session ? (
+          <WorkTaskSessionBar session={session} state={workTaskState} />
+        ) : undefined
+      }
+      aboveComposer={
+        workTaskState.isWorkTask && session ? (
+          <WorkTaskSessionDock session={session} state={workTaskState} />
+        ) : session?.role === "pm" ? (
+          <PmWorkTasksMobileTrigger sessionId={sessionId} />
+        ) : undefined
+      }
+      composerReadOnlyNotice={workTaskState.isWorkTask ? workTaskAccess?.readOnlyNotice : undefined}
+      composerPlaceholder={
+        workTaskState.isWorkTask && workTaskAccess?.verifiedTask
+          ? `${workTaskAccess.verifiedTask.title} 담당에게 메시지`
+          : undefined
+      }
+      checkInterceptSend={
+        workTaskState.isWorkTask
+          ? (input) => {
+              if (!workTaskAccess?.canSend) {
+                return {
+                  kind: "blocked",
+                  targetLabel: "작업 세션",
+                  content: input.text ?? "",
+                  message:
+                    workTaskAccess?.inlineBlockMessage ??
+                    "작업 상태를 확인하는 중이에요. 잠시 후 다시 보내 주세요.",
+                };
+              }
+              return { kind: "none" };
+            }
+          : undefined
+      }
+      onSendSuccess={
+        workTaskState.isWorkTask && workTaskParentId
+          ? () => {
+              void queryClient.invalidateQueries({
+                queryKey: pmWorkTasksKeys.all(workTaskParentId),
+              });
+            }
+          : undefined
+      }
       empty={empty}
     />
   );

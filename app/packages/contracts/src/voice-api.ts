@@ -47,15 +47,8 @@ export type VoiceListResponse = z.infer<typeof VoiceListResponse>;
 export const SttEngine = z.enum(["elevenlabs", "openai", "local"]);
 export type SttEngine = z.infer<typeof SttEngine>;
 
-/**
- * `POST /api/stt?engine=&language=`: the body is the recorded audio (raw bytes with an
- * `audio/*` content type, or multipart with a `file` field), up to 25 MB. `engine` defaults
- * to `settings.voice.dictation.engine` (when that is `browser`, ElevenLabs). The `local`
- * engine only takes WAV, 16-bit PCM, mono at `LOCAL_STT_SAMPLE_RATE`, at most
- * `LOCAL_STT_MAX_SECONDS` long (the UI converts the recording before uploading).
- */
 export const SttQuery = z.object({
-  engine: SttEngine.optional(),
+  engine: SttEngine,
   /** ISO 639-1 hint, e.g. `en`. */
   language: z.string().min(2).max(10).optional(),
 });

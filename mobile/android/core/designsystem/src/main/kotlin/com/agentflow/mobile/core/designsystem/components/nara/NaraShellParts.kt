@@ -1,7 +1,6 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -20,7 +19,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -56,11 +57,13 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -149,6 +152,7 @@ private fun NaraHeadIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (enabled) tokens.fg2 else tokens.fg4,
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
     }
 }
@@ -454,23 +458,20 @@ fun NaraAlert(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = AgentFlowTokens.colors
-    val shape = RoundedCornerShape(AgentFlowRadius.xl)
-    AlertDialog(
+    NaraAlert(
         onDismissRequest = onDismiss,
-        modifier = modifier
-            .clip(shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .testTag("nara-part-alert"),
-        shape = shape,
-        containerColor = tokens.sheetBg,
-        titleContentColor = tokens.fg,
-        textContentColor = tokens.fg2,
+        modifier = modifier.testTag("nara-part-alert"),
         title = {
-            Text(spec.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+            Text(
+                spec.title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.semantics { heading() },
+            )
         },
         text = {
-            Text(spec.body, style = MaterialTheme.typography.bodyMedium)
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(spec.body, style = MaterialTheme.typography.bodyMedium)
+            }
         },
         confirmButton = {
             PrimaryActionButton(label = spec.confirmLabel, onClick = onConfirm)
@@ -480,5 +481,31 @@ fun NaraAlert(
                 SecondaryActionButton(label = cancel, onClick = onDismiss)
             }
         },
+    )
+}
+
+@Composable
+fun NaraAlert(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: @Composable () -> Unit,
+    text: @Composable () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        shape = shape,
+        containerColor = tokens.sheetBg,
+        tonalElevation = 0.dp,
+        titleContentColor = tokens.fg,
+        textContentColor = tokens.fg2,
+        title = title,
+        text = text,
+        confirmButton = confirmButton,
+        dismissButton = dismissButton,
     )
 }

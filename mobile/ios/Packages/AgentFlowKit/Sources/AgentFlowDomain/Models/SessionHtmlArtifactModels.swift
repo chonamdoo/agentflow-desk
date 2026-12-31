@@ -134,12 +134,19 @@ public struct SessionHtmlArtifactPreview: Codable, Sendable, Equatable, Hashable
         expectedItemId: String
     ) throws -> SessionHtmlArtifactPreview {
         guard let root = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
-              Set(root.keys).isSubset(of: allowedEnvelopeKeys),
+              Set(root.keys) == allowedEnvelopeKeys,
+              root["artifactId"] is String,
+              root["sessionId"] is String,
+              root["itemId"] is String,
+              root["title"] is String,
+              root["rawSource"] is String,
               let previewObj = root["htmlPreview"] as? [String: Any],
               Set(previewObj.keys).isSubset(of: allowedPreviewKeys),
+              previewObj["schema"] is String,
               isStrictBool(previewObj["supported"]),
               isStrictNonNegativeInt(previewObj["strippedCount"]),
               previewObj["truncated"] == nil || isStrictBool(previewObj["truncated"]),
+              previewObj["unsupportedReason"] == nil || previewObj["unsupportedReason"] is String,
               let nodesArray = previewObj["nodes"] as? [Any],
               nodesArray.allSatisfy(isValidNodeObject(_:)) else {
             throw SessionHtmlArtifactPreviewError.invalidPayload
@@ -222,8 +229,16 @@ public struct SessionHtmlArtifactPreview: Codable, Sendable, Equatable, Hashable
 }
 
 public enum SessionHtmlArtifactPolicy {
+    public static let maxPreviewBytes = 524_288
+
+    public static func isStrictIdentifier(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty else { return false }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines) == raw
+            && !raw.contains("\0")
+    }
+
     public static func isTurnResultId(_ id: String) -> Bool {
-        guard id.hasPrefix("tres-") else { return false }
+        guard isStrictIdentifier(id), id.hasPrefix("tres-") else { return false }
         return isLowerSha256Hex(String(id.dropFirst(5)))
     }
 
@@ -234,26 +249,46 @@ public enum SessionHtmlArtifactPolicy {
         }
     }
 
+    public static func fingerprint(for artifact: SessionArtifact) -> String {
+        [
+            artifact.id,
+            artifact.sha256 ?? "",
+            String(artifact.sizeBytes),
+            artifact.threadId ?? "",
+            artifact.itemId ?? "",
+            artifact.name
+        ].joined(separator: "\u{1F}")
+    }
+
     public static func isAttributedHtmlTurnArtifact(
         _ artifact: SessionArtifact,
         sessionId: String,
-        threadId: String? = nil
+        threadId: String? = nil,
+        requireThreadId: Bool = false
     ) -> Bool {
-        guard !sessionId.isEmpty,
+        guard isStrictIdentifier(sessionId),
               isTurnResultId(artifact.id),
               artifact.kind == "file",
               !artifact.isExecutable,
+              artifact.sizeBytes >= 0,
               artifact.sessionId == sessionId,
-              let artifactThreadId = artifact.threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !artifactThreadId.isEmpty,
-              let itemId = artifact.itemId?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !itemId.isEmpty,
+              let artifactThreadId = artifact.threadId,
+              isStrictIdentifier(artifactThreadId),
+              isStrictIdentifier(artifact.itemId),
               SessionArtifactPreviewDecoder.normalizedMediaType(artifact.mediaType) == "text/html",
               isLowerSha256Hex(artifact.sha256) else {
             return false
         }
-        if let expectedThreadId = threadId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !expectedThreadId.isEmpty {
+        if requireThreadId {
+            guard let expectedThreadId = threadId, isStrictIdentifier(expectedThreadId) else {
+                return false
+            }
+            return artifactThreadId == expectedThreadId
+        }
+        if let expectedThreadId = threadId {
+            guard isStrictIdentifier(expectedThreadId) else {
+                return false
+            }
             return artifactThreadId == expectedThreadId
         }
         return true
@@ -262,14 +297,20 @@ public enum SessionHtmlArtifactPolicy {
     public static func groupByItem(
         _ artifacts: [SessionArtifact],
         sessionId: String,
-        threadId: String? = nil
+        threadId: String? = nil,
+        requireThreadId: Bool = false
     ) -> [String: [SessionArtifact]] {
-        guard !sessionId.isEmpty, !artifacts.isEmpty else { return [:] }
+        guard isStrictIdentifier(sessionId), !artifacts.isEmpty else { return [:] }
         var grouped: [String: [SessionArtifact]] = [:]
         for artifact in artifacts {
-            guard isAttributedHtmlTurnArtifact(artifact, sessionId: sessionId, threadId: threadId),
-                  let itemId = artifact.itemId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !itemId.isEmpty else {
+            guard isAttributedHtmlTurnArtifact(
+                artifact,
+                sessionId: sessionId,
+                threadId: threadId,
+                requireThreadId: requireThreadId
+            ),
+                  let itemId = artifact.itemId,
+                  isStrictIdentifier(itemId) else {
                 continue
             }
             grouped[itemId, default: []].append(artifact)
@@ -285,7 +326,11 @@ public enum SessionHtmlArtifactPolicy {
     ) -> [SessionArtifact] {
         guard message.role == .assistant,
               !message.isError,
-              message.turnState.isSent else {
+              message.turnState.isSent,
+              isStrictIdentifier(sessionId),
+              isStrictIdentifier(message.id),
+              let messageThreadId = message.threadId,
+              isStrictIdentifier(messageThreadId) else {
             return []
         }
         if let activeTurnId,
@@ -300,9 +345,39 @@ public enum SessionHtmlArtifactPolicy {
             isAttributedHtmlTurnArtifact(
                 artifact,
                 sessionId: sessionId,
-                threadId: message.threadId
-            ) && artifact.itemId?.trimmingCharacters(in: .whitespacesAndNewlines) == message.id
+                threadId: messageThreadId,
+                requireThreadId: true
+            ) && artifact.itemId == message.id
         }
+    }
+
+    public static func containsNullByte(_ preview: SessionHtmlArtifactPreview) -> Bool {
+        if preview.artifactId.contains("\0")
+            || preview.sessionId.contains("\0")
+            || preview.itemId.contains("\0")
+            || preview.title.contains("\0")
+            || preview.rawSource.contains("\0")
+            || preview.htmlPreview.schema.contains("\0")
+            || (preview.htmlPreview.unsupportedReason?.contains("\0") == true) {
+            return true
+        }
+        for node in preview.htmlPreview.nodes {
+            switch node {
+            case .heading(_, let text), .paragraph(let text), .quote(let text), .code(let text):
+                if text.contains("\0") { return true }
+            case .list(_, let items):
+                if items.contains(where: { $0.contains("\0") }) { return true }
+            case .table(let caption, let headers, let rows):
+                if caption?.contains("\0") == true
+                    || headers.contains(where: { $0.contains("\0") })
+                    || rows.contains(where: { row in row.contains(where: { $0.contains("\0") }) }) {
+                    return true
+                }
+            case .divider:
+                break
+            }
+        }
+        return false
     }
 
     public static func validatePreviewPayload(
@@ -311,10 +386,21 @@ public enum SessionHtmlArtifactPolicy {
         expectedSessionId: String,
         expectedItemId: String
     ) throws -> SessionHtmlArtifactPreview {
+        guard isTurnResultId(expectedArtifactId),
+              isStrictIdentifier(expectedSessionId),
+              isStrictIdentifier(expectedItemId) else {
+            throw SessionHtmlArtifactPreviewError.invalidPayload
+        }
         guard preview.artifactId == expectedArtifactId,
               preview.sessionId == expectedSessionId,
               preview.itemId == expectedItemId else {
             throw SessionHtmlArtifactPreviewError.identityMismatch
+        }
+        guard !containsNullByte(preview) else {
+            throw SessionHtmlArtifactPreviewError.invalidPayload
+        }
+        if preview.rawSource.utf8.count > maxPreviewBytes {
+            throw SessionHtmlArtifactPreviewError.tooLarge
         }
         guard preview.htmlPreview.isValidSchema,
               preview.htmlPreview.strippedCount >= 0 else {

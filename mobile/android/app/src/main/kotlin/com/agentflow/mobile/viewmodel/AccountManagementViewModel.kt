@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.AccountImpact
 import com.agentflow.mobile.core.model.AccountManagementAccess
+import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LoginAttemptState
 import com.agentflow.mobile.core.model.ProviderId
@@ -113,8 +115,19 @@ class AccountManagementViewModel internal constructor(
         mutableState.update { it.copy(error = null, notice = null) }
     }
 
-    override fun createAccount(provider: ProviderId, alias: String) =
-        mutate("계정을 추가했어요. 이어서 로그인해 주세요.") { repository.createAccount(it, provider, alias) }
+    override fun createAccount(provider: ProviderId, alias: String) {
+        if (host == null) return
+        when (val result = AccountNameRules.validate(alias, emptyList())) {
+            is AccountNameValidation.Invalid -> {
+                mutableState.update { it.copy(error = result.message, notice = null) }
+            }
+            is AccountNameValidation.Valid -> {
+                mutate("계정을 추가했어요. 이어서 로그인해 주세요.") {
+                    repository.createAccount(it, provider, result.name)
+                }
+            }
+        }
+    }
 
     override fun renameAccount(accountId: String, alias: String) {
         if (alias.isBlank()) return

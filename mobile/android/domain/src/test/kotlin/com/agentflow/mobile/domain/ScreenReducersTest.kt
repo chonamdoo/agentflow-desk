@@ -213,6 +213,20 @@ class ScreenReducersTest {
         assertEquals(HomeChatRole.ASSISTANT, loadedAfterReply.messages[1].role)
         assertEquals("이번 주 PR 4건을 정리했습니다.", loadedAfterReply.messages[1].text)
         assertFalse(loadedAfterReply.messages.any { it.text == "지시를 보냈습니다." })
+
+        val resolvedDifferentBlankSession = BriefingReducer.sessionResolved(
+            loadedAfterReply.copy(currentProvider = "codex", currentAccountId = "acc-1"),
+            ProjectSessionSummary(
+                sessionId = "sess-2",
+                projectId = "",
+                title = "홈 2",
+                status = "idle",
+            ),
+        )
+        assertEquals("sess-2", resolvedDifferentBlankSession.sessionId)
+        assertNull(resolvedDifferentBlankSession.currentModel)
+        assertNull(resolvedDifferentBlankSession.currentProvider)
+        assertNull(resolvedDifferentBlankSession.currentAccountId)
     }
 
     @Test

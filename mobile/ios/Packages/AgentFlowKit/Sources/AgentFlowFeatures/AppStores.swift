@@ -250,6 +250,7 @@ public final class AppStores {
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
     let botRepo: any BotRepository
     let projectRepo: any ProjectRepository
+    let inboxRepo: any InboxRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushSync: PushRegistrationCoordinator
     private let qaRepo: any QaRepository
@@ -484,6 +485,7 @@ public final class AppStores {
         self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
         self.projectRepo = projectRepo
+        self.inboxRepo = inboxRepo
         self.evidenceRepo = evidenceRepo
         let pushSync = PushRegistrationCoordinator(pushRepo: pushRepo)
         self.pushSync = pushSync
@@ -1942,6 +1944,9 @@ public final class AppStores {
         qa.send(.load(projectId: nil, afRun: nil))
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if !accountFailover.state.isLoading {
+            accountFailover.send(.load)
+        }
         if usage.state.errorMessage != nil {
             usage.send(.load)
         }
@@ -2011,6 +2016,7 @@ public final class AppStores {
             invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.providersRevision &+= 1
             projects.send(.load)
+            accountFailover.send(.load)
         case .estopUpdated:
             halt.send(.refresh)
             bots.send(.load)
@@ -2976,6 +2982,9 @@ extension AppStores {
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if !accountFailover.state.isLoading {
+            accountFailover.send(.load)
+        }
         if usage.state.errorMessage != nil {
             usage.send(.load)
         }

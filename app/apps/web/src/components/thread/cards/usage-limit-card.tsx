@@ -35,17 +35,16 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import {
+  limitNotificationReasonKey,
   limitOutlook,
   limitResetLabel,
   limitResumeReasonKey,
-  limitStreak,
   mayCallBot,
 } from "@/lib/usage-limit";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
-
-const MAX_RESUMED_STREAK = 3;
+import { UsageLimitReservation } from "./usage-limit-reservation";
 
 function poolKey(provider: string, accountId: string): string {
   return `${normalizeAccountFailoverProvider(provider)}\0${accountId}`;
@@ -142,13 +141,36 @@ export function UsageLimitCard({
     const limit = s.byId[sessionId];
     return latestTurnId && limit?.turnId === latestTurnId ? limit : undefined;
   });
+  const capabilities = useCapabilities();
+  const rawLimitResumeMode = useSnapshotData(
+    (s) => s.settings?.sessions?.limitResumeMode,
+    undefined,
+  );
+  const splitSupported =
+    isCapabilityAvailable(capabilities, "sessions.limit_resume_policy") &&
+    isCapabilityAvailable(capabilities, "sessions.limit_reset_notify") &&
+    (rawLimitResumeMode === "manual" ||
+      rawLimitResumeMode === "notify" ||
+      rawLimitResumeMode === "auto_resume");
   const transcriptResume = useTranscriptsStore((s) => s.byId[sessionId]?.limitResume);
   const limitResume = transcriptResume !== undefined ? transcriptResume : session?.limitResume;
   const matchedResume =
     limitResume && latestTurnId && limitResume.failedTurnId === latestTurnId ? limitResume : null;
+  const transcriptNotification = useTranscriptsStore((s) => s.byId[sessionId]?.limitNotification);
+  const limitNotification =
+    transcriptNotification !== undefined ? transcriptNotification : session?.limitNotification;
+  const matchedNotification =
+    splitSupported &&
+    limitNotification &&
+    latestTurnId &&
+    limitNotification.failedTurnId === latestTurnId
+      ? limitNotification
+      : null;
   const calledBot = useTranscriptsStore((s) => mayCallBot(s.byId[sessionId], latestTurnId));
   const ownLimitKnown =
     matchedResume?.state === "scheduled" ||
+    matchedNotification?.state === "scheduled" ||
+    matchedNotification?.state === "notified" ||
     (matchedResume?.state === "not_scheduled" &&
       matchedResume.reason !== "policy_denied" &&
       matchedResume.reason !== "reset_unknown");
@@ -156,7 +178,6 @@ export function UsageLimitCard({
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;
-  const streak = useTranscriptsStore((s) => limitStreak(s.byId[sessionId]));
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
@@ -178,7 +199,7 @@ export function UsageLimitCard({
   }
   const [picked, setPicked] = useState<string | null>(null);
 
-  const opensNew = isCapabilityAvailable(useCapabilities(), "providers.multi_account_login");
+  const opensNew = isCapabilityAvailable(capabilities, "providers.multi_account_login");
 
   const start = useMutation({
     scope: { id: `session-options-${sessionId}` },
@@ -242,7 +263,11 @@ export function UsageLimitCard({
         : t("limit.title", { account });
 
   const isAccountChanged =
-    matchedResume?.state === "not_scheduled" && matchedResume.reason === "account_changed";
+    matchedResume?.state === "not_scheduled" &&
+    (matchedResume.reason === "account_changed" ||
+      (matchedResume.reason === "notify_only" &&
+        matchedNotification?.state === "not_scheduled" &&
+        matchedNotification.reason === "account_changed"));
   const resetsAt = isAccountChanged
     ? null
     : item.error.resetsAt !== undefined
@@ -256,14 +281,7 @@ export function UsageLimitCard({
             : null;
   const outlook = limitOutlook({
     resetsAt,
-    scheduled:
-      limitResume !== undefined
-        ? matchedResume?.state === "scheduled"
-          ? true
-          : null
-        : live
-          ? live.resumes && streak <= MAX_RESUMED_STREAK
-          : null,
+    scheduled: matchedResume?.state === "scheduled" ? true : null,
     autoRetry: limitResume !== undefined ? true : autoRetry,
   });
   const targets =
@@ -282,21 +300,29 @@ export function UsageLimitCard({
     if (unconfirmed) return t("limit.unconfirmed");
     if (!own) return t("limit.outlook.other");
     if (switched)
-      return t(
-        limitResume === undefined && outlook === "resumes"
-          ? "limit.switchedResumes"
-          : "limit.switchedOutlook",
-        {
-          account: current ? nameOf(current) : providerName,
-        },
-      );
+      return t("limit.switchedOutlook", {
+        account: current ? nameOf(current) : providerName,
+      });
     if (matchedResume?.state === "scheduled") {
       return t("limit.resume.scheduled", {
         when: limitResetLabel(matchedResume.resumeAt, lang),
       });
     }
+    if (matchedNotification?.state === "scheduled") {
+      return t("limit.notification.scheduled", {
+        when: limitResetLabel(matchedNotification.notifyAt, lang),
+      });
+    }
+    if (matchedNotification?.state === "notified") {
+      return t("limit.notification.notified", {
+        when: limitResetLabel(matchedNotification.notifiedAt, lang),
+      });
+    }
     if (matchedResume?.state === "not_scheduled") {
-      const reasonText = t(limitResumeReasonKey(matchedResume.reason));
+      const reasonText =
+        matchedResume.reason === "notify_only" && matchedNotification?.state === "not_scheduled"
+          ? t(limitNotificationReasonKey(matchedNotification.reason))
+          : t(limitResumeReasonKey(matchedResume.reason));
       const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
       if (
         matchedResume.reason !== "reset_unknown" &&
@@ -314,6 +340,13 @@ export function UsageLimitCard({
     });
   };
 
+  const hasDistinctResetAndResume = (() => {
+    if (matchedResume?.state !== "scheduled" || !resetsAt) return false;
+    const resetMs = Date.parse(resetsAt);
+    const resumeMs = Date.parse(matchedResume.resumeAt);
+    return Number.isFinite(resetMs) && Number.isFinite(resumeMs) && resetMs !== resumeMs;
+  })();
+
   return (
     <div
       role="status"
@@ -328,6 +361,33 @@ export function UsageLimitCard({
       <div className="min-w-0 flex-1">
         <strong>{title}</strong>
         {active && <p data-testid="usage-limit-outlook">{outlookText()}</p>}
+        {active &&
+          hasDistinctResetAndResume &&
+          resetsAt &&
+          matchedResume?.state === "scheduled" && (
+            <p
+              data-testid="usage-limit-time-comparison"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums"
+            >
+              {lang === "ko"
+                ? `한도 초기화 ${limitResetLabel(resetsAt, lang)} · 자동 이어 하기 예약 ${limitResetLabel(matchedResume.resumeAt, lang)}`
+                : `Limit resets ${limitResetLabel(resetsAt, lang)} · Auto-continue scheduled ${limitResetLabel(matchedResume.resumeAt, lang)}`}
+            </p>
+          )}
+        {active && latestTurnId && own && !unconfirmed && !switched && (
+          <UsageLimitReservation
+            key={JSON.stringify([sessionId, latestTurnId])}
+            sessionId={sessionId}
+            latestTurnId={latestTurnId}
+            splitSupported={splitSupported}
+            matchedResume={matchedResume}
+            matchedNotification={matchedNotification}
+            resetsAt={resetsAt}
+            accountLabel={limited ? nameOf(limited) : null}
+            isRunning={Boolean(session && isActiveSession(session))}
+            offline={offline}
+          />
+        )}
         {target && (
           <>
             <p>{t(opensNew ? "limit.otherAccount" : "limit.otherAccountHere")}</p>
@@ -385,7 +445,14 @@ export function UsageLimitCard({
               !unconfirmed &&
               (switched ||
                 (matchedResume?.state !== "scheduled" &&
-                  (outlook === "unknown" || outlook === "passed"))) && (
+                  matchedNotification?.state !== "scheduled" &&
+                  (outlook === "unknown" ||
+                    outlook === "passed" ||
+                    (matchedResume?.state === "not_scheduled" &&
+                      matchedResume.reason === "cancelled") ||
+                    matchedNotification?.state === "notified" ||
+                    (matchedNotification?.state === "not_scheduled" &&
+                      matchedNotification.reason === "cancelled")))) && (
                 <Button
                   variant="outline"
                   className="pointer-coarse:min-h-11"

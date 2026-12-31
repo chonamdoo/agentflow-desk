@@ -119,10 +119,12 @@ public final class LiveAccountManagementRepository: AccountManagementRepository,
     }
 
     public func addAccount(provider: ProviderId, alias: String?) async throws -> String {
-        let clean = alias?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = clean?.isEmpty == false ? clean : nil
-        let body = NewAccountRequestDTO(providerKind: provider.wire, label: name, displayAlias: name)
         return try await perform { baseURL, token in
+            let validation = AccountNameRules.validate(alias ?? "", existingNames: [])
+            guard case .valid(let name) = validation else {
+                throw DomainError.invalidInput(validation.message ?? AccountNameRules.emptyMessage)
+            }
+            let body = NewAccountRequestDTO(providerKind: provider.wire, label: name, displayAlias: name)
             let dto: NewAccountResponseDTO = try await apiClient.post(
                 baseURL: baseURL, path: "/api/provider-accounts", body: body, bearerToken: token
             )

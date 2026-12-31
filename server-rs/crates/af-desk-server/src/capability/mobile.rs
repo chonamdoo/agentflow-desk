@@ -14,4 +14,9 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[route(Verb::Any, "/api/mobile/push-token")],
         state: available,
     },
+    Row {
+        capability: Capability::NotificationsTurnCompletedCategory,
+        routes: &[],
+        state: available,
+    },
 ];

@@ -433,6 +433,20 @@ data class SessionQuestionAnswerDto(
 data class SessionQuestionReceiptDto(
     val ok: Boolean? = null,
     val requestId: String? = null,
+    val idempotentReplay: Boolean? = null,
+)
+
+@Serializable
+data class SessionApprovalResponseRequestDto(
+    val requestId: String,
+    val response: SessionApprovalDecisionDto,
+)
+
+@Serializable
+data class SessionApprovalDecisionDto(
+    val kind: String = "approval",
+    val decision: String,
+    val message: String? = null,
 )
 
 @Serializable

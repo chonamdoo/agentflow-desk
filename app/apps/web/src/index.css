@@ -3539,6 +3539,10 @@
     outline-offset: calc(-1 * var(--border-hairline));
   }
 
+  .message-suggestion {
+    margin-bottom: var(--s2u);
+  }
+
   .message-box[data-dragging="true"] {
     background: var(--sel);
   }
@@ -4054,6 +4058,10 @@
     align-items: center;
     column-gap: var(--s1_5u);
     padding: var(--s1_5u) var(--s3u);
+
+    > .message-suggestion {
+      margin-block: var(--s1_5u) 0;
+    }
   }
 
   @media (max-height: 479.98px), (pointer: coarse) {
@@ -4154,7 +4162,17 @@
       .message-box:not(:has(.message-responsive[data-expanded="true"]))
       .message-tools
       button[data-composer-picker="model"]
-      > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]):not(
+        [data-account-badge-wrap]
+      ) {
+      display: none;
+    }
+
+    [data-e810-shell="true"][data-phone-landscape="true"]
+      .message-box:not(:has(.message-responsive[data-expanded="true"]))
+      .message-tools
+      button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon {
       display: none;
     }
   }
@@ -4251,7 +4269,13 @@
 
     .message-tools
       button[data-composer-picker="model"]
-      > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]):not(
+        [data-account-badge-wrap]
+      ) {
+      display: none;
+    }
+
+    .message-tools button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon {
       display: none;
     }
 
@@ -4282,11 +4306,23 @@
 
     .message-responsive
       > button[data-composer-picker="model"]
-      > :not(.model-compact-icon):not([data-testid="model-full-access"]),
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]):not(
+        [data-account-badge-wrap]
+      ),
     .message-responsive[data-expanded="true"]
       .message-options:not(.message-role-options)
       button[data-composer-picker="model"]
-      > :not(.model-compact-icon):not([data-testid="model-full-access"]) {
+      > :not(.model-compact-icon):not([data-testid="model-full-access"]):not(
+        [data-account-badge-wrap]
+      ) {
+      display: none;
+    }
+
+    .message-responsive > button[data-composer-picker="model"][data-has-account-badge] > .model-compact-icon,
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"][data-has-account-badge]
+      > .model-compact-icon {
       display: none;
     }
 
@@ -4564,6 +4600,10 @@
 
     .message-box {
       padding: var(--s1u) var(--s3u);
+    }
+
+    .message-box[data-has-suggestion="true"] {
+      padding-top: var(--s2_5u);
     }
 
     .message-body {
@@ -4879,6 +4919,8 @@
   .nara-sheet[data-kind="alert"] {
     width: min(var(--nara-alert-w, 320px), calc(100% - var(--s8u)));
     padding: var(--s5u) var(--s4u) var(--s4u);
+    background: var(--popover);
+    overflow-y: auto;
   }
 
   @media (max-width: 700px) {

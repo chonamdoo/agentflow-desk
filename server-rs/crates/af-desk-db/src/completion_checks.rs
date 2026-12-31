@@ -12,10 +12,10 @@ use crate::read::{
     finalize_summary, get_session_on_conn, parse_ledger_ts_utc, resolve_turn_cost_details,
     uncached_ledger_input,
 };
-use crate::settings::{is_provider_disabled, try_read_persisted_settings_json};
+use crate::settings::is_provider_disabled;
 use crate::write::{
-    append_event_on_conn, new_uuid, now_iso, persist_settings_on_conn, set_policy_flag_on_tx,
-    sha256_lower_hex, with_write_tx,
+    append_event_on_conn, new_uuid, now_iso, persist_guarded_settings_on_conn,
+    set_policy_flag_on_tx, sha256_lower_hex, with_write_tx,
 };
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::write_sessions::{NEXT_ITEM_POSITION_SQL, record_delivered_input};
@@ -1284,7 +1284,8 @@ impl DeskDb {
         let hash_owned = approved_hash.map(|s| s.trim().to_string());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut settings = try_read_persisted_settings_json(data_dir)?;
+                let mut settings =
+                    crate::write::try_read_persisted_settings_json_on_conn(tx, data_dir)?;
                 let prev = read_project_completion_checks_setting(&settings, &pid);
                 let next_setting = if enabled {
                     let hash =
@@ -1322,7 +1323,7 @@ impl DeskDb {
                     "approvedHash": next_setting.approved_hash,
                     "approvedAt": next_setting.approved_at,
                 });
-                persist_settings_on_conn(tx, data_dir, &settings)?;
+                persist_guarded_settings_on_conn(tx, data_dir, &mut settings, false)?;
                 let interrupted =
                     if !next_setting.enabled || prev.approved_hash != next_setting.approved_hash {
                         record_stop_for_project_on_conn(

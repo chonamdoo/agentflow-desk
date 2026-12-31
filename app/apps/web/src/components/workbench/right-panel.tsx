@@ -27,16 +27,24 @@ import {
   NaraRightStack,
   useNaraPipStore,
 } from "@/components/nara";
+import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { isActive } from "@/lib/format";
 import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import {
+  fetchPmWorkTasks,
+  isWorkTaskSession,
+  pmWorkTasksKeys,
+  resolvePmWorkTasksParentId,
+} from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSessionLookup } from "@/lib/queries";
 import { NARA_TIER_BREAKPOINTS } from "@/lib/responsive-tier";
 import { hasRightPanel, hasSessionPanel, isNotGitRepo } from "@/lib/session-workspace";
@@ -65,6 +73,21 @@ import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
 
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
+const RIGHT_PANEL_SCROLL_CACHE_LIMIT = 64;
+const rightPanelScrollPositions = new Map<string, number>();
+
+function saveRightPanelScroll(key: string, scrollTop: number) {
+  if (rightPanelScrollPositions.has(key)) rightPanelScrollPositions.delete(key);
+  rightPanelScrollPositions.set(key, scrollTop);
+  if (rightPanelScrollPositions.size > RIGHT_PANEL_SCROLL_CACHE_LIMIT) {
+    const oldest = rightPanelScrollPositions.keys().next().value;
+    if (oldest !== undefined) rightPanelScrollPositions.delete(oldest);
+  }
+}
+
+function findPanelScrollContainers(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>("[data-panel-scroll]"));
+}
 
 function formatTabCount(count: number): string {
   return count > 99 ? "99+" : String(count);
@@ -182,6 +205,8 @@ export function SessionRightStack({
   const client = useClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const offline = useClientDisconnected();
@@ -475,27 +500,38 @@ export function SessionRightStack({
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
     : null;
   const hostHeaderContent = (
-    <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      {sessionStatusLabel && (
-        <div
-          data-testid="overview-session-status"
-          className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
-        >
-          <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
-          <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
-        </div>
-      )}
-      <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
-      {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
-      {showHostSection && (
-        <HostServersSection
-          servers={hostServers}
-          sessionId={sessionId}
-          currentProjectId={session?.projectId ?? undefined}
-          hasWorkbench={hasWorkbench}
-        />
-      )}
-    </section>
+    <>
+      {pmWorkParentId ? (
+        <section data-overview-section="pm-work-tasks">
+          <PmWorkTasksPanel
+            sessionId={pmWorkParentId}
+            activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}
+            variant="rail"
+          />
+        </section>
+      ) : null}
+      <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+        {sessionStatusLabel && (
+          <div
+            data-testid="overview-session-status"
+            className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+          >
+            <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+            <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
+          </div>
+        )}
+        <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
+        {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
+        {showHostSection && (
+          <HostServersSection
+            servers={hostServers}
+            sessionId={sessionId}
+            currentProjectId={session?.projectId ?? undefined}
+            hasWorkbench={hasWorkbench}
+          />
+        )}
+      </section>
+    </>
   );
 
   return (
@@ -589,6 +625,9 @@ export function RightPanel({
   const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const activeRightSessionId = useLayoutStore((s) => s.activeRightSessionId);
+  const rightTabSelectedForSessionId = useLayoutStore((s) => s.rightTabSelectedForSessionId);
+  const pendingExternalRightTab = useLayoutStore((s) => s.pendingExternalRightTab);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -597,24 +636,32 @@ export function RightPanel({
   const setPip = useNaraPipStore((s) => s.setPip);
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
+  const pmWorkTasksQuery = useQuery({
+    queryKey: pmWorkTasksKeys.list(pmWorkParentId ?? ""),
+    queryFn: ({ signal }) => fetchPmWorkTasks(pmWorkParentId ?? "", signal),
+    enabled: Boolean(pmWorkParentId),
+    retry: false,
+  });
+  const pmWorkTaskCount =
+    pmWorkParentId && pmWorkTasksQuery.data?.sessionId === pmWorkParentId
+      ? pmWorkTasksQuery.data.tasks.length
+      : 0;
+  const hasPmWorkTasksTab = Boolean(
+    pmWorkParentId && (pmWorkTaskCount > 0 || pmWorkTasksQuery.isError),
+  );
+  const selectTab = (nextTab: RightTab) => {
+    openTab(nextTab, sessionId);
+  };
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
   const [browserOpen, setBrowserOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const observeBrowser = useCallback((node: HTMLDivElement | null) => {
-    bodyRef.current = node;
-    if (!node) return;
-    const sync = () => setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
-    sync();
-    const observer =
-      typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
-    observer?.observe(node, { childList: true, subtree: true });
-    return () => observer?.disconnect();
-  }, []);
   const workItemsQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
@@ -639,6 +686,16 @@ export function RightPanel({
   );
 
   const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
+    ...(hasPmWorkTasksTab
+      ? [
+          {
+            id: "work-tasks" as const,
+            label: locale === "ko" ? "작업 목록" : "Work tasks",
+            icon: ListChecks,
+            ...(pmWorkTaskCount > 0 ? { count: formatTabCount(pmWorkTaskCount) } : {}),
+          },
+        ]
+      : []),
     {
       id: "diff",
       label: locale === "ko" ? "변경" : "Diff",
@@ -668,19 +725,35 @@ export function RightPanel({
   const visibleTabs = hasWorkbench
     ? tabs
     : showSessionTabs
-      ? tabs.filter((item) => item.id === "diff" || item.id === "details")
-      : [];
-  const validTab = visibleTabs.some((item) => item.id === tab)
-    ? tab
-    : hasDiffAndDetails
-      ? "diff"
-      : "details";
+      ? tabs.filter(
+          (item) => item.id === "work-tasks" || item.id === "diff" || item.id === "details",
+        )
+      : hasPmWorkTasksTab
+        ? tabs.filter((item) => item.id === "work-tasks")
+        : [];
+  const explicitTabSelected =
+    rightTabSelectedForSessionId === sessionId ||
+    (pendingExternalRightTab && activeRightSessionId === null);
+  const preferWorkTasks =
+    hasPmWorkTasksTab &&
+    !explicitTabSelected &&
+    (session?.role === "pm" || isWorkTaskSession(session));
+  const validTab = preferWorkTasks
+    ? "work-tasks"
+    : visibleTabs.some((item) => item.id === tab)
+      ? tab
+      : hasPmWorkTasksTab
+        ? "work-tasks"
+        : hasDiffAndDetails
+          ? "diff"
+          : "details";
+  const hasOtherTabs = hasDiffAndDetails || hasPmWorkTasksTab;
   const active =
     tab === "thread" && showChild
       ? "thread"
-      : showSideChat && (!hasDiffAndDetails || tab === "side-chat")
+      : showSideChat && (!hasOtherTabs || tab === "side-chat")
         ? "side-chat"
-        : !hasDiffAndDetails && showChild
+        : !hasOtherTabs && showChild
           ? "thread"
           : validTab;
 
@@ -719,6 +792,139 @@ export function RightPanel({
         : (tabs.find((item) => item.id === active)?.label ??
           (locale === "ko" ? "세부 정보" : "Details"));
 
+  const scrollKey = `${sessionId}:${active}`;
+  const skipScrollRestore = active === "thread" || active === "side-chat" || active === "browser";
+  const observeBrowser = useCallback(
+    (node: HTMLDivElement | null) => {
+      bodyRef.current = node;
+      if (!node) return;
+      const sync = () =>
+        setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
+      sync();
+      if (skipScrollRestore) {
+        const observer =
+          typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+        observer?.observe(node, { childList: true, subtree: true });
+        return () => observer?.disconnect();
+      }
+      const initialized = new WeakSet<HTMLElement>();
+      const pending = new Map<HTMLElement, { target: number; maxScroll: number }>();
+      const programmaticTop = new Map<HTMLElement, number>();
+      const keyFor = (el: HTMLElement) => {
+        const marker = el.getAttribute("data-panel-scroll");
+        return marker ? `${scrollKey}:${marker}` : null;
+      };
+      const applyToElement = (el: HTMLElement) => {
+        const key = keyFor(el);
+        if (!key) return;
+        const target = rightPanelScrollPositions.get(key) ?? 0;
+        if (!initialized.has(el)) {
+          initialized.add(el);
+          el.scrollTop = target;
+          programmaticTop.set(el, el.scrollTop);
+          if (target > 0 && Math.abs(el.scrollTop - target) > 1) {
+            pending.set(el, {
+              target,
+              maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+            });
+          } else {
+            pending.delete(el);
+          }
+          return;
+        }
+        const entry = pending.get(el);
+        if (!entry) return;
+        const nextMax = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (nextMax <= entry.maxScroll && nextMax < entry.target) return;
+        el.scrollTop = entry.target;
+        programmaticTop.set(el, el.scrollTop);
+        if (Math.abs(el.scrollTop - entry.target) <= 1) {
+          pending.delete(el);
+        } else {
+          pending.set(el, { target: entry.target, maxScroll: nextMax });
+        }
+      };
+      const applyAll = () => {
+        for (const el of findPanelScrollContainers(node)) {
+          applyToElement(el);
+        }
+      };
+      const cancelPending = (event: Event) => {
+        const raw = event.target;
+        if (!(raw instanceof Element) || !node.contains(raw)) return;
+        const container = raw.closest<HTMLElement>("[data-panel-scroll]");
+        if (!container || !node.contains(container)) return;
+        if (event.type === "keydown") {
+          const key = (event as KeyboardEvent).key;
+          if (
+            key !== "ArrowDown" &&
+            key !== "ArrowUp" &&
+            key !== "PageDown" &&
+            key !== "PageUp" &&
+            key !== "Home" &&
+            key !== "End" &&
+            key !== " "
+          ) {
+            return;
+          }
+        }
+        pending.delete(container);
+      };
+      const onScroll = (event: Event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !node.contains(target)) return;
+        const key = keyFor(target);
+        if (!key) return;
+        const pendingEntry = pending.get(target);
+        const expected = programmaticTop.get(target);
+        if (pendingEntry) {
+          if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) return;
+          pending.delete(target);
+          programmaticTop.delete(target);
+          saveRightPanelScroll(key, target.scrollTop);
+          return;
+        }
+        if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) {
+          programmaticTop.delete(target);
+          return;
+        }
+        programmaticTop.delete(target);
+        saveRightPanelScroll(key, target.scrollTop);
+      };
+      node.addEventListener("scroll", onScroll, { capture: true, passive: true });
+      node.addEventListener("wheel", cancelPending, { capture: true, passive: true });
+      node.addEventListener("pointerdown", cancelPending, { capture: true, passive: true });
+      node.addEventListener("touchstart", cancelPending, { capture: true, passive: true });
+      node.addEventListener("keydown", cancelPending, { capture: true });
+      applyAll();
+      let raf: number | null = null;
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(applyAll);
+      }
+      const observer =
+        typeof MutationObserver !== "undefined"
+          ? new MutationObserver(() => {
+              sync();
+              applyAll();
+            })
+          : null;
+      observer?.observe(node, { childList: true, subtree: true });
+      return () => {
+        node.removeEventListener("scroll", onScroll, true);
+        node.removeEventListener("wheel", cancelPending, true);
+        node.removeEventListener("pointerdown", cancelPending, true);
+        node.removeEventListener("touchstart", cancelPending, true);
+        node.removeEventListener("keydown", cancelPending, true);
+        if (raf !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(raf);
+        }
+        observer?.disconnect();
+      };
+    },
+    [scrollKey, skipScrollRestore],
+  );
+
+  const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
     : null;
@@ -739,38 +945,40 @@ export function RightPanel({
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"
       headerContent={
-        <div
-          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
-          role="tablist"
-        >
-          {showSideChat && (
-            <TabButton
-              active={active === "side-chat"}
-              onClick={() => openTab("side-chat")}
-              icon={MessageSquareText}
-              label={t("sideChat.title")}
-            />
-          )}
-          {showChild && (
-            <TabButton
-              active={active === "thread"}
-              onClick={() => openTab("thread")}
-              icon={Bot}
-              label={locale === "ko" ? "서브에이전트" : "Subagent"}
-            />
-          )}
-          {visibleTabs.map((item) => (
-            <TabButton
-              key={item.id}
-              active={active === item.id}
-              onClick={() => openTab(item.id)}
-              icon={item.icon}
-              label={item.label}
-              count={item.count}
-              compact={typeof width === "number" && width < 470}
-            />
-          ))}
-        </div>
+        hasHeaderTabs ? (
+          <div
+            className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
+            role="tablist"
+          >
+            {showSideChat && (
+              <TabButton
+                active={active === "side-chat"}
+                onClick={() => selectTab("side-chat")}
+                icon={MessageSquareText}
+                label={t("sideChat.title")}
+              />
+            )}
+            {showChild && (
+              <TabButton
+                active={active === "thread"}
+                onClick={() => selectTab("thread")}
+                icon={Bot}
+                label={locale === "ko" ? "서브에이전트" : "Subagent"}
+              />
+            )}
+            {visibleTabs.map((item) => (
+              <TabButton
+                key={item.id}
+                active={active === item.id}
+                onClick={() => selectTab(item.id)}
+                icon={item.icon}
+                label={item.label}
+                count={item.count}
+                compact={typeof width === "number" && width < 470}
+              />
+            ))}
+          </div>
+        ) : undefined
       }
       headerActions={
         active === "browser" && hasWorkbench && canPinPip && browserOpen ? (
@@ -802,6 +1010,19 @@ export function RightPanel({
           className="px-[var(--s3u)] pt-[var(--s2u)]"
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
+          {active === "work-tasks" && pmWorkParentId && (
+            <div
+              data-panel-scroll="work-tasks"
+              className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin"
+            >
+              <PmWorkTasksPanel
+                sessionId={pmWorkParentId}
+                activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}
+                variant="rail"
+                hideHeading
+              />
+            </div>
+          )}
           {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
           {active === "artifacts" && hasWorkbench && (

@@ -373,6 +373,7 @@ internal fun ProjectEditor(
                 onBack = { envSubView = null },
                 backContentDescription = "뒤로",
                 showServiceTier = false,
+                showAccountContext = false,
                 modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
             )
             return@NaraSheet
@@ -423,6 +424,7 @@ internal fun ProjectEditor(
                             permission = null,
                             onOpenModel = { envSubView = ProjectEnvSubView.MODEL },
                             onOpenEffort = { envSubView = ProjectEnvSubView.EFFORT },
+                            showAccountContext = false,
                         )
                         Text("모델과 추론 강도만 저장합니다. 계정은 새 대화에서 선택하세요.")
                     } else {

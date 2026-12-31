@@ -31,7 +31,7 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::{
-    quota_measured_at_label, quota_period_label, quota_period_name, quota_reading,
+    quota_measured_at_label_at, quota_period_label, quota_period_name, quota_reading,
     quota_reset_countdown, quota_reset_label, quota_reset_passed,
 };
 
@@ -255,6 +255,29 @@ pub fn default_account_number_label(
     format!("계정 {}", default_account_number(item, same_provider_items))
 }
 
+pub fn is_sensitive_account_name(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    text.contains('@')
+        || text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.contains(":\\")
+        || [
+            "sk-", "bearer ", "bearer\t", "basic ", "basic\t", "ghp_", "gho_", "ghu_", "ghs_",
+            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "ya29.",
+        ]
+        .iter()
+        .filter_map(|prefix| lower.strip_prefix(prefix))
+        .any(|value| value.len() >= 12 && value.is_ascii() && !value.contains(' '))
+        || lower
+            .strip_prefix("aiza")
+            .is_some_and(|value| value.len() >= 16 && value.is_ascii() && !value.contains(' '))
+}
+
 pub fn effective_account_display_name(
     item: &ProviderAccountWithStatus,
     same_provider_items: &[&ProviderAccountWithStatus],
@@ -264,12 +287,12 @@ pub fn effective_account_display_name(
         .display_alias
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_sensitive_account_name(s))
     {
         return alias.to_string();
     }
     let trimmed = item.account.label.trim();
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && !is_sensitive_account_name(trimmed) {
         return trimmed.to_string();
     }
     default_account_number_label(item, same_provider_items)
@@ -393,6 +416,14 @@ pub fn validate_account_alias(
             )
             .to_string());
     }
+    if is_sensitive_account_name(&collapsed) {
+        return Err(lang
+            .text(
+                "이메일, 경로, API 키처럼 보이는 이름은 쓸 수 없어요.",
+                "Names that look like emails, paths, or API keys are not allowed.",
+            )
+            .to_string());
+    }
     if is_reserved_account_number(&collapsed) && collapsed != base_label {
         return Err(lang
             .text(
@@ -422,6 +453,176 @@ pub fn validate_account_alias(
             .to_string());
     }
     Ok((Some(collapsed.clone()), collapsed))
+}
+
+pub fn normalize_account_name(raw: &str) -> String {
+    let nfc = normalize_alias_nfc(raw);
+    nfc.trim()
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_reserved_account_name(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    let rest = lower
+        .strip_prefix("계정")
+        .or_else(|| lower.strip_prefix("account"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let digits = rest.trim_start_matches(' ');
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn validate_new_account_name(
+    raw_input: &str,
+    same_provider_items: &[&ProviderAccountWithStatus],
+    lang: NaraDisplayLang,
+) -> Result<String, String> {
+    let name = normalize_account_name(raw_input);
+    if name.is_empty() {
+        return Err(lang
+            .text("계정 이름을 입력해 주세요.", "Enter an account name.")
+            .to_string());
+    }
+    if name.chars().count() > ACCOUNT_ALIAS_MAX_CHARS
+        || !name.chars().any(char::is_alphanumeric)
+        || !name.chars().all(is_valid_alias_char)
+    {
+        return Err(lang
+            .text(
+                "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력해 주세요.",
+                "Use up to 14 letters, numbers, spaces, periods, underscores, or hyphens.",
+            )
+            .to_string());
+    }
+    if is_sensitive_account_name(&name) {
+        return Err(lang
+            .text(
+                "이메일, 경로, API 키처럼 보이는 이름은 쓸 수 없어요.",
+                "Names that look like emails, paths, or API keys are not allowed.",
+            )
+            .to_string());
+    }
+    if is_reserved_account_name(&name) {
+        return Err(lang
+            .text(
+                "자동으로 붙는 번호 대신 직접 정한 이름을 입력해 주세요.",
+                "Enter a name you choose instead of an automatic number.",
+            )
+            .to_string());
+    }
+    let target_key = name.to_lowercase();
+    let has_conflict = same_provider_items.iter().any(|other| {
+        let other_name = effective_account_display_name(other, same_provider_items);
+        normalize_account_name(&other_name).to_lowercase() == target_key
+    });
+    if has_conflict {
+        return Err(lang
+            .text(
+                "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
+                "This name is already used for this service. Enter a different name.",
+            )
+            .to_string());
+    }
+    Ok(name)
+}
+
+pub fn account_badge_mark(raw: &str) -> String {
+    let name = normalize_account_name(raw);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first.is_ascii_alphabetic()
+        && let Some(second) = chars.next()
+        && second.is_ascii_alphabetic()
+    {
+        let mut two = String::with_capacity(2);
+        two.push(first.to_ascii_uppercase());
+        two.push(second.to_ascii_uppercase());
+        return two;
+    }
+    first.to_string()
+}
+
+pub fn raw_account_name_for_badge(item: &ProviderAccountWithStatus) -> &str {
+    if let Some(alias) = item
+        .account
+        .display_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_sensitive_account_name(s))
+    {
+        return alias;
+    }
+    let label = item.account.label.trim();
+    if !label.is_empty() && !is_sensitive_account_name(label) && !is_reserved_account_number(label)
+    {
+        return label;
+    }
+    ""
+}
+
+pub fn account_badges_for_provider(
+    accounts: &[&ProviderAccountWithStatus],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if accounts.len() < 2 {
+        for item in accounts {
+            out.insert(item.account.id.clone(), String::new());
+        }
+        return out;
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for item in accounts {
+        let key = account_badge_mark(raw_account_name_for_badge(item));
+        groups.entry(key).or_default().push(item.account.id.as_str());
+    }
+    for ids in groups.values_mut() {
+        ids.sort_unstable();
+    }
+    for item in accounts {
+        let key = account_badge_mark(raw_account_name_for_badge(item));
+        let ids = &groups[&key];
+        let pos = ids
+            .iter()
+            .position(|id| *id == item.account.id.as_str())
+            .unwrap_or(0);
+        let badge = if key.is_empty() {
+            format!("#{}", pos + 1)
+        } else if ids.len() == 1 {
+            key
+        } else {
+            format!("{key}{}", pos + 1)
+        };
+        out.insert(item.account.id.clone(), badge);
+    }
+    out
+}
+
+pub fn preview_new_account_badge(
+    raw_name: &str,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> String {
+    if same_provider_items.is_empty() {
+        return String::new();
+    }
+    let key = account_badge_mark(raw_name);
+    let same_count = same_provider_items
+        .iter()
+        .filter(|item| account_badge_mark(raw_account_name_for_badge(item)) == key)
+        .count();
+    if key.is_empty() {
+        format!("#{}", same_count + 1)
+    } else if same_count == 0 {
+        key
+    } else {
+        format!("{key}{}", same_count + 1)
+    }
 }
 
 pub fn classify_account_recovery(
@@ -1858,10 +2059,7 @@ fn subscription_meter(
                 .resets_at
                 .as_deref()
                 .and_then(|raw| quota_reset_countdown(raw, now, lang)),
-            measured_at: entry
-                .observed_at
-                .as_deref()
-                .and_then(|raw| quota_measured_at_label(raw, offset, lang)),
+            measured_at: None,
             is_limited,
             ..Default::default()
         }
@@ -1888,11 +2086,22 @@ fn subscription_meter(
     }
 }
 
+fn window_reset(w: &RateLimitWindow, now: i64) -> bool {
+    w.status.eq_ignore_ascii_case("expired") || quota_reset_passed(w.resets_at.as_deref(), now)
+}
+
+fn window_measured_at(
+    w: &RateLimitWindow,
+    now: i64,
+    offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    w.used_percent?;
+    quota_measured_at_label_at(w.used_percent_at.as_deref()?, now, offset, lang)
+}
+
 fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
-    w.stale
-        || w.status.eq_ignore_ascii_case("expired")
-        || w.status.eq_ignore_ascii_case("stale")
-        || quota_reset_passed(w.resets_at.as_deref(), now)
+    w.stale || w.status.eq_ignore_ascii_case("stale") || window_reset(w, now)
 }
 
 fn insert_quota_window<'a>(
@@ -1928,7 +2137,7 @@ fn build_status_bar_window(
     let (remaining_percent, state, tone) = quota_reading(
         if w.stale { "stale" } else { &w.status },
         w.used_percent,
-        window_expired(w, now),
+        window_reset(w, now),
         80.0,
         lang,
     );
@@ -1956,7 +2165,7 @@ fn build_status_bar_window(
             .resets_at
             .as_deref()
             .and_then(|t| quota_reset_countdown(t, now, lang)),
-        measured_at: quota_measured_at_label(&w.observed_at, offset, lang),
+        measured_at: window_measured_at(w, now, offset, lang),
         severity_label,
         is_limited: tone == StatusTone::Failed,
         is_warning: tone == StatusTone::Needs,
@@ -2060,7 +2269,7 @@ pub(crate) fn account_quota_detail_with_mode(
         let (pct, state, tone) = quota_reading(
             if w.stale { "stale" } else { &w.status },
             w.used_percent,
-            window_expired(w, now),
+            window_reset(w, now),
             80.0,
             lang,
         );
@@ -2085,7 +2294,7 @@ pub(crate) fn account_quota_detail_with_mode(
             };
             text.push_str(&format!(" ({suffix})"));
         }
-        if let Some(measured) = quota_measured_at_label(&w.observed_at, None, lang) {
+        if let Some(measured) = window_measured_at(w, now, None, lang) {
             text.push_str(&format!(" · {measured}"));
         }
         parts.push(text);
@@ -5106,19 +5315,19 @@ mod tests {
             |t: &str, m: i32| quota_reset_label(t, chrono::FixedOffset::east_opt(m * 60));
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T04:00:00Z", 540).as_deref(),
-            Some("12/1 13:00")
+            Some("12/1 13:00 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-03T06:52:00.123Z", 540).as_deref(),
-            Some("12/3 15:52")
+            Some("12/3 15:52 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-11-30T04:30:00Z", 540).as_deref(),
-            Some("11/30 13:30")
+            Some("11/30 13:30 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-02T15:00:00Z", 540).as_deref(),
-            Some("12/3 00:00")
+            Some("12/3 00:00 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-03", 540).as_deref(),
@@ -5126,15 +5335,15 @@ mod tests {
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-11-30T23:30:00Z", 540).as_deref(),
-            Some("12/1 08:30")
+            Some("12/1 08:30 UTC+9")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-01T01:30:00Z", -300).as_deref(),
-            Some("11/30 20:30")
+            Some("11/30 20:30 UTC-5")
         );
         assert_eq!(
             format_resets_at_short_with_offset("2026-12-31T20:00:00Z", 540).as_deref(),
-            Some("1/1 05:00")
+            Some("1/1 05:00 UTC+9")
         );
         assert_eq!(format_resets_at_short_with_offset("", 540), None);
         assert_eq!(
@@ -5264,7 +5473,10 @@ mod tests {
         assert_eq!(claude_p.window_label, "주간 남음");
         assert_eq!(claude_p.remaining_percent, Some(0));
         assert_eq!(claude_p.severity_label.as_deref(), Some("없음"));
-        assert_eq!(claude_p.resets_at_short.as_deref(), Some("12/1 13:00"));
+        assert_eq!(
+            claude_p.resets_at_short.as_deref(),
+            Some("12/1 13:00 UTC+9")
+        );
         assert!(claude_p.is_limited);
         assert!(!claude_p.is_warning);
 
@@ -5273,7 +5485,7 @@ mod tests {
         assert_eq!(codex_p.window_label, "주간 남음");
         assert_eq!(codex_p.remaining_percent, Some(45));
         assert_eq!(codex_p.severity_label, None);
-        assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52"));
+        assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52 UTC+9"));
 
         assert_eq!(meters[2].label, "Gemini");
         assert_eq!(meters[2].windows.len(), 2);
@@ -5282,14 +5494,14 @@ mod tests {
         assert_eq!(meters[2].windows[0].severity_label.as_deref(), Some("적음"));
         assert_eq!(
             meters[2].windows[0].resets_at_short.as_deref(),
-            Some("12/3 00:00")
+            Some("12/3 00:00 UTC+9")
         );
         assert!(meters[2].windows[0].is_warning);
         assert_eq!(meters[2].windows[1].window_label, "5시간 남음");
         assert_eq!(meters[2].windows[1].remaining_percent, Some(74));
         assert_eq!(
             meters[2].windows[1].resets_at_short.as_deref(),
-            Some("11/30 13:30")
+            Some("11/30 13:30 UTC+9")
         );
         assert_eq!(meters[2].windows[1].severity_label, None);
 
@@ -5303,6 +5515,23 @@ mod tests {
         stale_week.window_id = "seven_day".into();
         stale_week.stale = true;
         stale_week.observed_at = "2026-11-30T01:00:00Z".into();
+        let offset = chrono::FixedOffset::east_opt(540 * 60);
+        let lang = NaraDisplayLang::Ko;
+        let mut undated = stale_week.clone();
+        undated.resets_at = None;
+        undated.used_percent_at = None;
+        let meter = build_status_bar_window(&undated, now, offset, lang);
+        assert_eq!(meter.severity_label.as_deref(), Some("최신 한도 미확인"));
+        assert_eq!(meter.measured_at, None);
+        let detail = account_quota_detail(&[&undated], true, now);
+        assert!(detail.contains("최신 한도 미확인"));
+        assert!(!detail.contains("잰 시각"));
+        undated.used_percent_at = Some("2026-11-30T00:15:00Z".into());
+        undated.resets_at = Some("2026-11-30T00:45:00Z".into());
+        let reset = build_status_bar_window(&undated, now, offset, lang);
+        assert_eq!(reset.severity_label.as_deref(), Some("초기화 후 미확인"));
+        assert_eq!(reset.measured_at.as_deref(), Some("잰 시각 09:15 UTC+9"));
+        assert!(account_quota_detail(&[&undated], true, now).contains("초기화 후 미확인"));
         updated.accounts[1]
             .status
             .quota_snapshot

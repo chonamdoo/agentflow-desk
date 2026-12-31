@@ -381,6 +381,53 @@ public final class AppRouter {
         self[keyPath: selectedPath].removeLast()
     }
 
+    func openWorkTaskSession(
+        projectId: String,
+        projectName: String,
+        sessionId: String,
+        title: String,
+        parentSessionId: String
+    ) {
+        let route = AppRoute.projectSession(
+            projectId: projectId,
+            sessionId: sessionId,
+            projectName: projectName,
+            initialTitle: title
+        )
+        let path = self[keyPath: selectedPath]
+        if case .projectSession(_, let currentId, _, _) = path.last {
+            if currentId == sessionId {
+                return
+            }
+            if currentId != parentSessionId {
+                replace(path.last!, with: route)
+                return
+            }
+        }
+        push(route)
+    }
+
+    func returnToParentPm(projectId: String, projectName: String, parentSessionId: String, parentTitle: String) {
+        let path = self[keyPath: selectedPath]
+        if path.count >= 2,
+           case .projectSession(_, let previousId, _, _) = path[path.count - 2],
+           previousId == parentSessionId {
+            pop()
+            return
+        }
+        let target = AppRoute.projectSession(
+            projectId: projectId,
+            sessionId: parentSessionId,
+            projectName: projectName,
+            initialTitle: parentTitle
+        )
+        if let last = path.last {
+            replace(last, with: target)
+        } else {
+            push(target)
+        }
+    }
+
     func dismissal(for route: AppRoute) -> () -> Void {
         let presentation = presentationID
         return { [weak self] in

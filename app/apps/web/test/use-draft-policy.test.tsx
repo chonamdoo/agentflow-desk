@@ -1,10 +1,11 @@
 import type { AutonomyLevel, ExecutionDecision, ProviderInfo } from "@codeden/contracts";
-import { screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import type { ResolvedDraft } from "@/lib/new-session";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const AGY_PROVIDER: ProviderInfo = {
@@ -84,6 +85,14 @@ function DraftPolicyProbe({
     <div>
       <output data-testid="policy-pending">{policy.pending ? "pending" : "idle"}</output>
       <output data-testid="policy-message">{policy.message ?? "ALLOWED"}</output>
+      <output data-testid="policy-scope-status">{policy.permissionScope.status}</output>
+      <output data-testid="policy-scope-reason">
+        {policy.permissionScope.status === "unconfirmed"
+          ? policy.permissionScope.unconfirmedReason
+          : policy.permissionScope.status === "confirmed"
+            ? `${policy.permissionScope.requestedAutonomySource}:${policy.permissionScope.effectiveAutonomy}`
+            : (policy.permissionScope.code ?? "denied")}
+      </output>
     </div>
   );
 }
@@ -103,6 +112,10 @@ function makeHttpTestClient(
 }
 
 describe("useDraftPolicy role and read-only enforcement", () => {
+  afterEach(() => {
+    useConnectionStore.getState().resetHostConnection();
+  });
+
   it("keeps read-only autonomy blocked for agy without weakening server policy", async () => {
     const evaluate = vi.fn(async (input) => evaluateLikeServer(input));
     const draft = makeDraft({ autonomy: "read_only", planMode: false });
@@ -125,5 +138,153 @@ describe("useDraftPolicy role and read-only enforcement", () => {
         planMode: false,
       }),
     );
+  });
+
+  it("exposes server autonomy explanation and marks legacy or offline states unconfirmed", async () => {
+    const evaluate = vi.fn(
+      async (): Promise<ExecutionDecision> => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "supervised",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "request",
+        autonomyRestrictions: [{ reason: "owner_cap", cap: "supervised" }],
+      }),
+    );
+    const draft = makeDraft({ autonomy: "auto", planMode: false });
+    renderWithClient(
+      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
+      makeHttpTestClient(evaluate),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("confirmed"),
+    );
+    expect(screen.getByTestId("policy-scope-reason").textContent).toBe("request:supervised");
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("offline");
+    });
+  });
+
+  it("treats legacy 4-field evaluate responses as unconfirmed explanation", async () => {
+    const evaluate = vi.fn(
+      async (): Promise<ExecutionDecision> => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+      }),
+    );
+    const draft = makeDraft({ autonomy: "auto", planMode: false });
+    renderWithClient(
+      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
+      makeHttpTestClient(evaluate),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("legacy_server"),
+    );
+    expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
+  });
+
+  it("drops stale draft permission on boot-hold and account switch and ignores late responses", async () => {
+    const base = createMockClient();
+    const snapshot = await base.getSnapshot();
+    let resolveBootHoldAcctA: ((value: ExecutionDecision) => void) | null = null;
+    let resolveBootHoldAcctB: ((value: ExecutionDecision) => void) | null = null;
+    let callCount = 0;
+    const evaluate = vi.fn(async (): Promise<ExecutionDecision> => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "auto",
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "request",
+          autonomyRestrictions: [],
+        };
+      }
+      if (callCount === 2) {
+        return new Promise<ExecutionDecision>((resolve) => {
+          resolveBootHoldAcctA = resolve;
+        });
+      }
+      return new Promise<ExecutionDecision>((resolve) => {
+        resolveBootHoldAcctB = resolve;
+      });
+    });
+    const client: CodeDenClient = {
+      ...base,
+      kind: "http",
+      getSnapshot: async () => snapshot,
+      sessionPolicy: {
+        evaluate,
+        candidates: async () => [],
+      },
+    };
+    const draft = makeDraft({ autonomy: "auto", planMode: false });
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    useConnectionStore.getState().setAccountScope("acct-a");
+    renderWithClient(
+      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
+      client,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("confirmed"),
+    );
+
+    act(() => {
+      useConnectionStore.getState().setHostMode("boot-hold", "server-a");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("loading");
+    });
+
+    act(() => {
+      useConnectionStore.getState().setAccountScope("acct-b");
+    });
+    await waitFor(() => expect(resolveBootHoldAcctB).not.toBeNull());
+
+    act(() => {
+      resolveBootHoldAcctA?.({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "full",
+        requestedAutonomy: "full",
+        requestedAutonomySource: "request",
+        autonomyRestrictions: [],
+      });
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
+
+    act(() => {
+      resolveBootHoldAcctB?.({
+        allowed: false,
+        code: "host_boot_hold",
+        reason: "Host is in boot-hold mode; resume the host before starting new work.",
+        effectiveAutonomy: null,
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "request",
+        autonomyRestrictions: [],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("denied");
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("host_boot_hold");
+    });
   });
 });

@@ -233,7 +233,7 @@ function normalizeRootPath(value: string | null | undefined): string | null {
 }
 
 const RICH_VIEWER_EXT_RE =
-  /\.(html?|svg|json|jsonl|csv|tsv|png|jpe?g|webp|gif|pdf|mp3|wav|ogg|flac|m4a|mp4|m4v|mov|webm|sh|bash|zsh|command|bat|cmd|ps1|exe|dmg|pkg|appimage|msi|bin|run)$/i;
+  /\.(html?|svg|json|jsonl|ipynb|csv|tsv|png|jpe?g|webp|gif|pdf|mp3|wav|ogg|flac|m4a|mp4|m4v|mov|webm|sh|bash|zsh|command|bat|cmd|ps1|exe|dmg|pkg|appimage|msi|bin|run)$/i;
 
 function isRichViewerPath(path: string | null): boolean {
   return Boolean(path && RICH_VIEWER_EXT_RE.test(path));
@@ -894,7 +894,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
       </div>
 
-      <div className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin">
+      <div
+        data-panel-scroll="files-tree"
+        className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin"
+      >
         {changedFiles.length > 0 && (
           <Card
             flat
@@ -1104,7 +1107,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin">
+        <div
+          key={selected ?? "none"}
+          data-panel-scroll={selected ? `files-preview:${selected}` : undefined}
+          className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin"
+        >
           {matches && (
             <div
               data-testid="files-content-matches"
@@ -1223,7 +1230,6 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               <div className="flex min-h-0 flex-1 flex-col" data-testid="files-markdown-preview">
                 <FileViewer
                   status="ready"
-                  hideHeader
                   allowDownload={false}
                   meta={{
                     exists: true,
@@ -1240,6 +1246,24 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                   textContent={file.data.content}
                 />
               </div>
+            ) : /\.ipynb$/i.test(file.data.path) ? (
+              <FileViewer
+                status={file.data.truncated ? "too_large" : "ready"}
+                allowDownload={false}
+                meta={{
+                  exists: true,
+                  path: file.data.path,
+                  name: literalBasename(file.data.path),
+                  sizeBytes: file.data.sizeBytes,
+                  etag: "",
+                  viewerKind: "code",
+                  mimeType: "application/x-ipynb+json",
+                  isExecutable: false,
+                  previewable: !file.data.truncated,
+                  maxPreviewBytes: 2 * 1024 * 1024,
+                }}
+                textContent={file.data.truncated ? null : file.data.content}
+              />
             ) : (
               <FileView
                 file={{ name: file.data.path, contents: file.data.content }}

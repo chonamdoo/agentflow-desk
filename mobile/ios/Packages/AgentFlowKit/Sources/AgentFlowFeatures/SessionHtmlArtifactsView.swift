@@ -26,12 +26,18 @@ public final class SessionHtmlArtifactsModel {
     @ObservationIgnored private var lastLoadedRefreshToken: UInt64?
     @ObservationIgnored private var retryNonceByArtifactId: [String: UInt64] = [:]
     @ObservationIgnored private var autoRetryCountByArtifactId: [String: Int] = [:]
+    @ObservationIgnored private var fingerprintsByArtifactId: [String: String] = [:]
 
     private static let authLossCodes: Set<String> = [
         "mobile_readonly",
         "readonly_forbidden",
         "forbidden_origin",
         "token_revoked",
+        "device_revoked",
+        "session_expired",
+        "mobile_scope_denied",
+        "project_forbidden",
+        "forbidden",
         "unauthorized",
         "sign_in_required"
     ]
@@ -75,6 +81,7 @@ public final class SessionHtmlArtifactsModel {
         loadingArtifactIds.removeAll()
         retryNonceByArtifactId.removeAll()
         autoRetryCountByArtifactId.removeAll()
+        fingerprintsByArtifactId.removeAll()
         expandedArtifactId = nil
         rawModeArtifactIds.removeAll()
         isLoadingList = false
@@ -142,10 +149,16 @@ public final class SessionHtmlArtifactsModel {
                 artifacts,
                 sessionId: scope.sessionId
             )
-            let validIds = Set(nextGrouped.values.flatMap { $0.map(\.id) })
+            var nextFingerprints: [String: String] = [:]
+            for list in nextGrouped.values {
+                for artifact in list {
+                    nextFingerprints[artifact.id] = SessionHtmlArtifactPolicy.fingerprint(for: artifact)
+                }
+            }
             let isRefresh = force || (hasLoadedList && lastLoadedRefreshToken != refreshToken)
             groupedByItem = nextGrouped
-            pruneInvalidArtifacts(keeping: validIds)
+            pruneInvalidArtifacts(nextFingerprints: nextFingerprints)
+            fingerprintsByArtifactId = nextFingerprints
             if isRefresh {
                 clearRetryableErrorsForRefresh(manual: force)
             }
@@ -177,15 +190,30 @@ public final class SessionHtmlArtifactsModel {
         for artifact: SessionArtifact,
         scope: SessionHtmlArtifactScope,
         itemId: String,
+        threadId: String? = nil,
         fetcher: @escaping @Sendable (String, String, String) async throws -> SessionHtmlArtifactPreview
     ) async {
         syncScope(scope)
+        let expectedFingerprint = SessionHtmlArtifactPolicy.fingerprint(for: artifact)
         guard scope.canLoad,
               !isAuthRevoked(for: scope),
-              SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(artifact, sessionId: scope.sessionId),
-              artifact.itemId?.trimmingCharacters(in: .whitespacesAndNewlines) == itemId,
-              groupedByItem[itemId]?.contains(where: { $0.id == artifact.id }) == true else {
+              SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(
+                  artifact,
+                  sessionId: scope.sessionId,
+                  threadId: threadId,
+                  requireThreadId: threadId != nil
+              ),
+              artifact.itemId == itemId,
+              groupedByItem[itemId]?.contains(where: {
+                  $0.id == artifact.id && SessionHtmlArtifactPolicy.fingerprint(for: $0) == expectedFingerprint
+              }) == true else {
             dropArtifact(artifact.id)
+            return
+        }
+        if artifact.sizeBytes > SessionHtmlArtifactPolicy.maxPreviewBytes {
+            loadingArtifactIds.remove(artifact.id)
+            dropPreviewPresentation(artifact.id)
+            errorsByArtifactId[artifact.id] = .tooLarge
             return
         }
         if previewsByArtifactId[artifact.id] != nil || errorsByArtifactId[artifact.id] != nil {
@@ -206,7 +234,8 @@ public final class SessionHtmlArtifactsModel {
                 generation: requestGen,
                 scope: scope,
                 itemId: itemId,
-                artifactId: artifact.id
+                artifactId: artifact.id,
+                fingerprint: expectedFingerprint
             ) else {
                 return
             }
@@ -229,7 +258,8 @@ public final class SessionHtmlArtifactsModel {
                 generation: requestGen,
                 scope: scope,
                 itemId: itemId,
-                artifactId: artifact.id
+                artifactId: artifact.id,
+                fingerprint: expectedFingerprint
             ) else {
                 return
             }
@@ -247,7 +277,8 @@ public final class SessionHtmlArtifactsModel {
                 generation: requestGen,
                 scope: scope,
                 itemId: itemId,
-                artifactId: artifact.id
+                artifactId: artifact.id,
+                fingerprint: expectedFingerprint
             ) else {
                 return
             }
@@ -300,6 +331,7 @@ public final class SessionHtmlArtifactsModel {
         errorsByArtifactId.removeValue(forKey: artifactId)
         retryNonceByArtifactId.removeValue(forKey: artifactId)
         autoRetryCountByArtifactId.removeValue(forKey: artifactId)
+        fingerprintsByArtifactId.removeValue(forKey: artifactId)
         dropPreviewPresentation(artifactId)
     }
 
@@ -307,14 +339,17 @@ public final class SessionHtmlArtifactsModel {
         generation requestGen: UInt64,
         scope: SessionHtmlArtifactScope,
         itemId: String,
-        artifactId: String
+        artifactId: String,
+        fingerprint: String
     ) -> Bool {
         !Task.isCancelled
             && generation == requestGen
             && currentScope == scope
             && scope.canLoad
             && !isAuthRevoked(for: scope)
-            && groupedByItem[itemId]?.contains(where: { $0.id == artifactId }) == true
+            && groupedByItem[itemId]?.contains(where: {
+                $0.id == artifactId && SessionHtmlArtifactPolicy.fingerprint(for: $0) == fingerprint
+            }) == true
     }
 
     private static func isAuthLossPreviewError(_ error: SessionHtmlArtifactPreviewError) -> Bool {
@@ -369,14 +404,22 @@ public final class SessionHtmlArtifactsModel {
         }
     }
 
-    private func pruneInvalidArtifacts(keeping validIds: Set<String>) {
+    private func pruneInvalidArtifacts(nextFingerprints: [String: String]) {
         let existingIds = Set(previewsByArtifactId.keys)
             .union(errorsByArtifactId.keys)
             .union(loadingArtifactIds)
             .union(rawModeArtifactIds)
+            .union(fingerprintsByArtifactId.keys)
             .union(expandedArtifactId.map { [$0] } ?? [])
-        for staleId in existingIds where !validIds.contains(staleId) {
-            dropArtifact(staleId)
+        for staleId in existingIds {
+            guard let nextFingerprint = nextFingerprints[staleId] else {
+                dropArtifact(staleId)
+                continue
+            }
+            if let previousFingerprint = fingerprintsByArtifactId[staleId],
+               previousFingerprint != nextFingerprint {
+                dropArtifact(staleId)
+            }
         }
     }
 }
@@ -423,12 +466,15 @@ struct SessionHtmlArtifactsLifecycle: ViewModifier {
                         Text(listError)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button("다시 시도") {
                             model.retryList()
                         }
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .accessibilityIdentifier("session-html-list-retry")
                     }
@@ -476,6 +522,7 @@ struct SessionHtmlArtifactCardsView: View {
     @Environment(\.colorScheme) private var colorScheme
     let artifacts: [SessionArtifact]
     let sessionId: String
+    let threadId: String?
     let itemId: String
     let scope: SessionHtmlArtifactScope
     let model: SessionHtmlArtifactsModel
@@ -484,13 +531,18 @@ struct SessionHtmlArtifactCardsView: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let validArtifacts = artifacts.filter {
-            SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact($0, sessionId: sessionId)
-                && $0.itemId?.trimmingCharacters(in: .whitespacesAndNewlines) == itemId
+            SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(
+                $0,
+                sessionId: sessionId,
+                threadId: threadId,
+                requireThreadId: true
+            ) && $0.itemId == itemId
         }
         if scope.canLoad, !model.isAuthRevoked(for: scope), !validArtifacts.isEmpty {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(validArtifacts) { artifact in
-                    let cardKey = "\(scope.identityKey)|\(itemId)|\(artifact.id)"
+                    let fingerprint = SessionHtmlArtifactPolicy.fingerprint(for: artifact)
+                    let cardKey = "\(scope.identityKey)|\(threadId ?? "")|\(itemId)|\(fingerprint)"
                     let taskKey = "\(cardKey)|\(model.retryNonce(for: artifact.id))"
                     cardRow(artifact: artifact, palette: palette)
                         .id(cardKey)
@@ -502,7 +554,8 @@ struct SessionHtmlArtifactCardsView: View {
                             await model.loadPreview(
                                 for: artifact,
                                 scope: scope,
-                                itemId: itemId
+                                itemId: itemId,
+                                threadId: threadId
                             ) { artifactId, reqSessionId, reqItemId in
                                 try await workspace.fetchArtifactHtmlPreview(
                                     artifactId: artifactId,
@@ -525,6 +578,7 @@ struct SessionHtmlArtifactCardsView: View {
                 Text(error.userMessageKo)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if error.isRetryable {
                     Button("다시 시도") {
@@ -532,6 +586,8 @@ struct SessionHtmlArtifactCardsView: View {
                     }
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(minHeight: AgentFlowComponentSize.controlMd)
                     .accessibilityIdentifier("session-html-artifact-retry")
                 }

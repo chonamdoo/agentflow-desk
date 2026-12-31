@@ -181,6 +181,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
@@ -1065,6 +1066,8 @@ object DeskMappers {
             cardState = state,
             sessionId = dto.sessionId,
             rawKind = dto.kind,
+            projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
+            requestId = dto.requestId?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1110,6 +1113,11 @@ object DeskMappers {
         val resolvedTitle = firstNonBlank(dto.title, dto.purpose, fallbackTitle)
         val updatedAtEpochMs = parseInstantMs(dto.updatedAt) ?: parseInstantMs(dto.createdAt) ?: 0L
         val resolvedAfRun = (dto.afRun ?: dto.afRunCamel)?.takeIf { it.isNotBlank() }
+        val resolvedProvider = dto.provider?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedAccountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitHostLogin = (dto.hostLoginInUse as? JsonPrimitive)?.let {
+            !it.isString && it.booleanOrNull == true
+        } == true
         return ProjectSessionSummary(
             sessionId = dto.id,
             projectId = resolvedProjectId,
@@ -1117,13 +1125,14 @@ object DeskMappers {
             status = dto.status,
             role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
             provider = dto.provider?.takeIf { it.isNotBlank() },
-            accountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() },
+            accountId = resolvedAccountId,
             model = dto.model?.takeIf { it.isNotBlank() },
             updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
-            parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
+            parentSessionId = dto.parentSessionId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
             forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
             archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
             pinnedAt = dto.pinnedAt?.trim()?.takeIf { it.isNotEmpty() },
@@ -1132,6 +1141,8 @@ object DeskMappers {
             sessionMode = dto.sessionMode?.trim()?.takeIf { it.isNotEmpty() },
             worktreeRemovedAt = dto.worktreeRemovedAt?.trim()?.takeIf { it.isNotEmpty() },
             serviceTier = dto.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
+            purpose = dto.purpose?.trim()?.takeIf { it.isNotEmpty() },
+            hostLoginInUse = explicitHostLogin && resolvedAccountId == null && resolvedProvider != null,
         )
     }
 
@@ -1168,6 +1179,7 @@ object DeskMappers {
                 dto.status.trim().equals("archived", ignoreCase = true) ||
                 projectId.isNotEmpty() ||
                 dto.id.startsWith("af:") ||
+                dto.purpose.equals(com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE, ignoreCase = true) ||
                 dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
             ) {
                 return@mapNotNull null
@@ -1189,7 +1201,11 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.id.isNotBlank() && it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+            it.id.isNotBlank() &&
+                it.archivedAt.isNullOrBlank() &&
+                !it.status.equals("archived", ignoreCase = true) &&
+                !it.projectId.isNullOrBlank() &&
+                !it.purpose.equals(com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE, ignoreCase = true)
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
@@ -1370,6 +1386,7 @@ object DeskMappers {
                 ?: parseInstantMs(activeTurnStartedAt),
             limitState = SessionLimitParser.parse(sessionDto.limitResume, ownTurns.lastOrNull()?.error),
             turnTiming = turnTiming,
+            workTasks = PmWorkTasksMapper.mapListJson(dto.workTasks),
         )
     }
 

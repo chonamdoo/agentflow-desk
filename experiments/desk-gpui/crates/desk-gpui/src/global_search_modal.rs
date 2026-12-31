@@ -1768,8 +1768,6 @@ impl GlobalSearchModal {
             .flex_shrink_0()
             .px(px(space::S4U))
             .py(px(space::S2U))
-            .border_t_1()
-            .border_color(rgba(palette.line))
             .text_size(px(type_scale::XS2))
             .text_color(rgb(palette.fg2))
             .when_some(directory.entry(self.selected_index), |footer, entry| {
@@ -2183,8 +2181,6 @@ pub fn build_global_search_card_shell(
         .min_h(px(dim::legacy::D260))
         .rounded(px(radius::XL))
         .bg(rgb(palette.bg))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_3())
         .flex()
         .flex_col()
@@ -2195,8 +2191,6 @@ pub fn build_global_search_card_shell(
                 .flex_shrink_0()
                 .px(px(space::S3_5U))
                 .py(px(space::S2_5U))
-                .border_b_1()
-                .border_color(rgba(palette.line))
                 .flex()
                 .items_center()
                 .gap(px(space::S2_5U))
@@ -2310,23 +2304,11 @@ pub fn render_global_search_surface_with_lang(
         btn
     });
 
-    let mut close_btn = div()
-        .id("global-search-close-btn")
-        .size(px(space::legacy::PX26))
-        .rounded(px(radius::SM))
-        .bg(rgb(palette.s2))
-        .hover(|s| s.bg(rgb(palette.s3)))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .child(icon_svg(
-            IconName::Close,
-            13.0,
-            Hsla::from(rgb(palette.fg2)),
-        ));
+    let mut close_btn = crate::ui_components::render_modal_close_button(
+        "global-search-close-btn",
+        lang.text("닫기", "Close"),
+        palette,
+    );
     if let Some(m) = modal_entity.clone() {
         close_btn = close_btn.on_click(move |_, _, app| {
             m.update(app, |this, _| {
@@ -2345,8 +2327,6 @@ pub fn render_global_search_surface_with_lang(
         .flex_shrink_0()
         .px(px(space::S3_5U))
         .py(px(space::S2U))
-        .border_b_1()
-        .border_color(rgba(palette.line))
         .flex()
         .flex_col()
         .gap(px(space::S1_5U));
@@ -2836,8 +2816,6 @@ pub fn render_global_search_surface_with_lang(
         .flex_shrink_0()
         .px(px(space::S3_5U))
         .py(px(space::S2U))
-        .border_t_1()
-        .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()

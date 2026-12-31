@@ -39,9 +39,10 @@ use crate::ui_components::nara::{
     nara_num_with_body,
 };
 use crate::ui_components::{
-    format_provider_display_name, quota_measured_at_label, quota_meter_color_hex,
-    quota_period_label, quota_period_name, quota_reading, quota_reset_countdown, quota_reset_label,
-    quota_reset_passed, render_block_scroll_viewport, render_quota_meter, truncate_utf8_preview,
+    format_provider_display_name, quota_measured_at_label_at, quota_meter_color_hex,
+    quota_period_label, quota_period_name, quota_reading, quota_reset_countdown,
+    quota_reset_label_at, quota_reset_passed, render_block_scroll_viewport, render_quota_meter,
+    truncate_utf8_preview,
 };
 
 actions!(desk_reports, [ReportsPaste]);
@@ -2498,7 +2499,8 @@ fn report_quota_reading(
             &window.status
         },
         window.used_percent,
-        is_rate_limit_expired_at(window, now),
+        window.status.eq_ignore_ascii_case("expired")
+            || quota_reset_passed(window.resets_at.as_deref(), now),
         warn_percent as f64,
         lang,
     )
@@ -2686,27 +2688,77 @@ pub(crate) fn render_quota_grid_for_lang(
         for w in items {
             let period = quota_period_label(&w.window_id, lang);
             let (remaining, label, tone) = report_quota_reading(w, warn_percent, now, lang);
+            let is_sub_one = w
+                .used_percent
+                .is_some_and(|u| u.is_finite() && u > 99.0 && u < 100.0);
             let pill_text = match remaining {
-                Some(p) if tone == StatusTone::Failed && p > 0 => {
-                    lang_format!(lang, "{p}% 남음 · {label}", "{p}% left · {label}")
+                Some(_) if is_sub_one => {
+                    if tone == StatusTone::Failed {
+                        lang_format!(
+                            lang,
+                            "1% 미만 남음 (99% 초과 사용) · {label}",
+                            "< 1% left (> 99% used) · {label}"
+                        )
+                    } else {
+                        lang.text("1% 미만 남음 (99% 초과 사용)", "< 1% left (> 99% used)")
+                            .to_string()
+                    }
                 }
-                Some(p) => lang_format!(lang, "{p}% 남음", "{p}% left"),
+                Some(p) => {
+                    let used = 100u8.saturating_sub(p);
+                    if tone == StatusTone::Failed && p > 0 {
+                        lang_format!(
+                            lang,
+                            "{p}% 남음 ({used}% 사용) · {label}",
+                            "{p}% left ({used}% used) · {label}"
+                        )
+                    } else if p == 0 {
+                        lang.text(
+                            "0% 남음 (100% 사용 · 소진됨)",
+                            "0% left (100% used · exhausted)",
+                        )
+                        .to_string()
+                    } else {
+                        lang_format!(lang, "{p}% 남음 ({used}% 사용)", "{p}% left ({used}% used)")
+                    }
+                }
                 None if tone == StatusTone::Needs => lang
                     .text("주의 · 남은 양 미확인", "Low · amount left unknown")
                     .to_string(),
+                None if w.stale || w.status.trim().eq_ignore_ascii_case("stale") => {
+                    if let Some(prev_rem) =
+                        desk_ui_kit::nara::compute_remaining_percent(w.used_percent)
+                    {
+                        let prev_used = 100u8.saturating_sub(prev_rem);
+                        lang_format!(
+                            lang,
+                            "{label} · 이전 {prev_rem}% 남음 ({prev_used}% 사용)",
+                            "{label} · prev {prev_rem}% left ({prev_used}% used)"
+                        )
+                    } else {
+                        label.to_string()
+                    }
+                }
                 None => label.to_string(),
             };
             let reset_line = w.resets_at.as_deref().and_then(|raw| {
-                quota_reset_countdown(raw, now, lang).or_else(|| {
-                    quota_reset_label(raw, None)
-                        .map(|r| lang_format!(lang, "{r} 초기화", "Resets {r}"))
-                })
+                let instant = quota_reset_label_at(raw, now, None, lang);
+                let countdown = quota_reset_countdown(raw, now, lang);
+                match (instant, countdown) {
+                    (Some(at), Some(cd)) => Some(lang_format!(
+                        lang,
+                        "한도 초기화 {at} ({cd})",
+                        "Resets {at} ({cd})"
+                    )),
+                    (Some(at), None) => Some(lang_format!(lang, "한도 초기화 {at}", "Resets {at}")),
+                    (None, Some(cd)) => Some(cd),
+                    (None, None) => None,
+                }
             });
             let measured_line = w
                 .used_percent_at
                 .as_deref()
-                .or(Some(w.observed_at.as_str()))
-                .and_then(|raw| quota_measured_at_label(raw, None, lang));
+                .and_then(|raw| quota_measured_at_label_at(raw, now, None, lang));
             let bar_hex = quota_meter_color_hex(remaining, tone == StatusTone::Failed, palette);
             let pill_tone = if bar_hex == palette.failed {
                 StatusTone::Failed
@@ -4524,6 +4576,23 @@ mod tests {
                 crate::ui_components::nara::NaraDisplayLang::Ko
             ),
             (Some(8), "주의", StatusTone::Needs)
+        );
+
+        let mut stale = UsageRateLimitWindowRecord {
+            status: "stale".into(),
+            resets_at: None,
+            ..win.clone()
+        };
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        assert_eq!(
+            report_quota_reading(&stale, 85, now_secs, lang),
+            (None, "최신 한도 미확인", StatusTone::Idle)
+        );
+        stale.stale = true;
+        stale.status = "expired".into();
+        assert_eq!(
+            report_quota_reading(&stale, 85, now_secs, lang),
+            (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
         let expired_status_win = UsageRateLimitWindowRecord {

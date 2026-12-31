@@ -3644,6 +3644,34 @@ async fn archive_keeps_unpushed_commits_left_on_another_branch() {
 }
 
 #[tokio::test]
+async fn ttl_sweep_rechecks_settings_after_checking_published_work() {
+    let lab = CleanupLab::new("ttl-policy", "first-seen");
+    let folders = work_folders_to_remove_only(&lab, Some(&["pushed"]));
+    lab.archive_all_ten_days_ago();
+    let settings = lab.data_dir().join("settings.json");
+    let gh = GhCli::with_bin(lab.gh.clone());
+    for changed in [
+        r#"{"worktrees":{"cleanup":false}}"#,
+        r#"{"worktrees":{"afterDays":30}}"#,
+        "{",
+    ] {
+        fs::write(&settings, "{}").unwrap();
+        fs::write(
+            lab.tmp.path().join("gh/pushed.during"),
+            format!(r#"printf '%s' '{changed}' > "$(dirname "$0")/../data/settings.json""#),
+        )
+        .unwrap();
+        let removed = lab.sweep(gh.clone()).await;
+        assert_eq!(fs::read_to_string(&settings).unwrap(), changed);
+        assert_eq!(removed, 0);
+        assert!(folders[0].path.join("README.md").exists());
+    }
+    fs::write(&settings, "{}").unwrap();
+    assert_eq!(lab.sweep(gh).await, 1);
+    assert!(!folders[0].path.exists());
+}
+
+#[tokio::test]
 async fn hourly_sweep_keeps_unpublished_work_with_default_settings_after_an_upgrade() {
     let lab = CleanupLab::new("publish-sweep", "first-seen");
     let to_keep = work_folders_to_keep(&lab);

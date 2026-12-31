@@ -115,14 +115,12 @@ export function EffortColumn({
       </div>
       {levels.length === 0 ? (
         <p className="px-3 py-2.5 text-xs text-muted-foreground">
-          {missing
-            ? "This model isn't in the provider's list any more. Pick another to set its effort."
-            : "This model has no effort levels."}
+          {missing ? t("composer.effort.missing") : t("composer.effort.empty")}
         </p>
       ) : (
         <div
           role="radiogroup"
-          aria-label="Reasoning effort"
+          aria-label={t("composer.effort.heading")}
           className="flex shrink-0 flex-col gap-0.5 p-1.5"
           onKeyDown={onKeyDown}
           onKeyUp={onKeyUp}

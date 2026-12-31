@@ -1200,6 +1200,7 @@ impl ProviderAdapter for ClaudeAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--debug"),
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
+    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {

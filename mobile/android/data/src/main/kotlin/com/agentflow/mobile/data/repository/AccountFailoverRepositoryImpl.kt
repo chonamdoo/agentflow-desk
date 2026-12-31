@@ -86,6 +86,7 @@ class AccountFailoverRepositoryImpl @Inject constructor(
                 lastCheckedAt = envelope.status?.lastCheckedAt,
                 unavailableReason = envelope.status?.usage?.unavailableReason,
                 providerName = providers.nameOf(provider),
+                profileIsolation = d.profileIsolation,
             )
         }.toImmutableList()
         AccountFailoverSnapshot(

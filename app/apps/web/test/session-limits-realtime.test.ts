@@ -1,4 +1,9 @@
-import type { EventEnvelope, LimitResume, UiServerMessage } from "@codeden/contracts";
+import type {
+  EventEnvelope,
+  LimitNotification,
+  LimitResume,
+  UiServerMessage,
+} from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { createMockClient } from "@/lib/api/mock";
@@ -21,6 +26,7 @@ it("keeps the account the conversation used at the limit and forgets it when the
   if (!session) throw new Error("Expected a session");
   session.accountId = null;
   snapshot.settings.sessions.autoRetry = true;
+  snapshot.settings.sessions.limitResumeMode = "auto_resume";
   const queries = new QueryClient();
   queries.setQueryData(snapshotKey, snapshot);
   const stop = startRealtime(
@@ -170,4 +176,121 @@ it("invalidates only sessions with limitResume on bot.estop_changed", async () =
     await vi.waitFor(() => expect(queries.getQueryState(withKey)?.isInvalidated).toBe(true));
     expect(queries.getQueryState(withoutKey)?.isInvalidated).toBe(false);
   });
+});
+
+it("does not mark provider.limit_reached as auto-resuming when split limitResumeMode is notify", async () => {
+  let receive: ((message: UiServerMessage) => void) | undefined;
+  const base = createMockClient();
+  const snapshot = await base.getSnapshot();
+  const session = snapshot.sessions[0];
+  if (!session) throw new Error("Expected a session");
+  snapshot.settings.sessions.autoRetry = true;
+  snapshot.settings.sessions.limitResumeMode = "notify";
+  const queries = new QueryClient();
+  queries.setQueryData(snapshotKey, snapshot);
+  const stop = startRealtime(
+    {
+      ...base,
+      getSnapshot: async () => snapshot,
+      subscribe: (_from, listener) => {
+        receive = listener;
+        return () => {};
+      },
+    },
+    queries,
+  );
+  try {
+    await vi.waitFor(() => expect(receive).toBeDefined());
+    receive?.({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          ts: new Date().toISOString(),
+          sessionId: session.id,
+          type: "agent.turn.failed",
+          payload: {
+            type: "turn.failed",
+            threadId: "r",
+            turnId: "t9",
+            error: { code: "usage_limit_reached", message: "limit", retryable: false },
+          },
+        } as EventEnvelope,
+        {
+          seq: snapshot.seq + 2,
+          ts: new Date().toISOString(),
+          sessionId: session.id,
+          type: "provider.limit_reached",
+          payload: {
+            sessionId: session.id,
+            projectId: session.projectId,
+            provider: session.provider,
+            message: "limit",
+            resetsAt: new Date(Date.now() + 3_600_000).toISOString(),
+            accountId: "a1",
+          },
+        } as EventEnvelope,
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(useSessionLimitsStore.getState().byId[session.id]).toMatchObject({
+        resumes: false,
+        turnId: "t9",
+      }),
+    );
+  } finally {
+    stop();
+  }
+});
+
+it("invalidates sessions with limitNotification on settings.updated", async () => {
+  let receive: ((message: UiServerMessage) => void) | undefined;
+  const base = createMockClient();
+  const snapshot = await base.getSnapshot();
+  const session = snapshot.sessions[0];
+  if (!session) throw new Error("Expected a session");
+  const notify: LimitNotification = {
+    state: "scheduled",
+    failedTurnId: "t1",
+    notifyAt: new Date(Date.now() + 3_600_000).toISOString(),
+    notifiedAt: null,
+    reason: null,
+    revision: "n1",
+  };
+  const withTranscript = emptyTranscript(session.id);
+  withTranscript.limitNotification = notify;
+  useTranscriptsStore.setState({ byId: { [session.id]: withTranscript } });
+  const queries = new QueryClient();
+  queries.setQueryData(snapshotKey, snapshot);
+  const key = ["session", session.id, 20, null] as const;
+  queries.setQueryData(key, { session: { ...session, limitNotification: notify } });
+  const stop = startRealtime(
+    {
+      ...base,
+      getSnapshot: async () => snapshot,
+      subscribe: (_from, listener) => {
+        receive = listener;
+        return () => {};
+      },
+    },
+    queries,
+  );
+  try {
+    await vi.waitFor(() => expect(receive).toBeDefined());
+    receive?.({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: null,
+          ts: new Date().toISOString(),
+          type: "settings.updated",
+          payload: { settings: snapshot.settings },
+        } as EventEnvelope,
+      ],
+    });
+    await vi.waitFor(() => expect(queries.getQueryState(key)?.isInvalidated).toBe(true));
+  } finally {
+    stop();
+  }
 });

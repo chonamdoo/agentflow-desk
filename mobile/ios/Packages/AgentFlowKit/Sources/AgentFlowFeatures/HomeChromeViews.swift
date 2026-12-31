@@ -983,14 +983,19 @@ struct HomeQuickAccessSheet: View {
                     .accessibilityAction(.escape, onClose)
             case .modalDrawer:
                 GeometryReader { bounds in
+                    let drawerWidth = min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth))
                     ZStack(alignment: .leading) {
                         palette.scrim
                             .contentShape(Rectangle())
                             .ignoresSafeArea()
                             .onTapGesture(perform: onClose)
-                            .accessibilityHidden(true)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("빠른 메뉴 닫기")
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityAction { onClose() }
+                            .padding(.leading, drawerWidth)
                         panelContent(palette: palette, groups: groups, showsClose: true)
-                            .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
+                            .frame(width: drawerWidth)
                             .frame(maxHeight: .infinity)
                             .background(
                                 palette.drawerSurface
@@ -999,6 +1004,7 @@ struct HomeQuickAccessSheet: View {
                             )
                             .accessibilityAction(.escape, onClose)
                     }
+                    .accessibilityAddTraits(.isModal)
                 }
             }
         }

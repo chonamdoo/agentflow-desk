@@ -370,6 +370,8 @@ data class SessionDto(
     val limitResume: JsonElement? = null,
     val sessionMode: String? = null,
     val worktreeRemovedAt: String? = null,
+    val parentSessionId: String? = null,
+    val hostLoginInUse: JsonElement? = null,
 )
 
 @Serializable
@@ -440,6 +442,7 @@ data class SessionDetailResponseDto(
     val queuedMessages: List<QueuedMessageDto> = emptyList(),
     val activeTodoPlan: JsonElement? = null,
     val turnTiming: JsonElement? = null,
+    val workTasks: JsonObject? = null,
 )
 
 @Serializable
@@ -500,6 +503,7 @@ data class InboxItemDto(
     val body: String? = null,
     val projectId: String? = null,
     val sessionId: String? = null,
+    val requestId: String? = null,
     val createdAt: String? = null,
 )
 
@@ -674,6 +678,7 @@ data class ProviderAccountDetailDto(
     val providerKind: String = "",
     val label: String = "",
     val authMode: String = "subscription_cli",
+    val profileIsolation: String? = null,
     val enabled: Boolean = true,
     val priority: Int = 0,
     val archivedAt: String? = null,

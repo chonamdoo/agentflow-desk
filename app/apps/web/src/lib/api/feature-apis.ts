@@ -203,7 +203,7 @@ export interface VoiceApi {
   /** ElevenLabs voices (409 `missing_api_key` without a key). */
   voices(): Promise<VoiceListResponse>;
   /** Spoken audio (`audio/mpeg`) from the server's ElevenLabs proxy. */
-  tts(req: TtsRequest): Promise<Blob>;
+  tts(req: TtsRequest, signal?: AbortSignal): Promise<Blob>;
   /** Transcribe recorded audio with a cloud engine or local Whisper (WAV for local). */
   stt(audio: Blob, query: SttQuery, signal?: AbortSignal): Promise<SttResponse>;
   /** Local Whisper: runtime and model download status on the server. */

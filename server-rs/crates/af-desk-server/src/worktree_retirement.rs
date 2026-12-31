@@ -162,11 +162,41 @@ impl WorktreeRemovalOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeCleanupPolicy {
+    data_dir: PathBuf,
+    after_days: u64,
+}
+
+impl WorktreeCleanupPolicy {
+    pub fn load(data_dir: &Path) -> Option<Self> {
+        let settings = af_desk_db::settings::try_read_settings_json(data_dir).ok()?;
+        let policy = af_desk_db::read_worktrees_settings(&settings);
+        policy.cleanup.then(|| Self {
+            data_dir: data_dir.to_path_buf(),
+            after_days: policy.after_days,
+        })
+    }
+
+    pub fn after_days(&self) -> u64 {
+        self.after_days
+    }
+
+    pub fn recheck(&self) -> Result<(), String> {
+        if Self::load(&self.data_dir).as_ref() == Some(self) {
+            Ok(())
+        } else {
+            Err("Automatic cleanup settings changed or could not be read".to_owned())
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionCleanupIntent {
     Archive,
     Ttl {
         cutoff: String,
+        policy: WorktreeCleanupPolicy,
     },
     Manual {
         project_id: String,
@@ -385,7 +415,7 @@ impl SessionWorktreeCleanup {
                     let err = run_db(&self.db, move |db| {
                         let db_intent = match &intent {
                             SessionCleanupIntent::Archive => RetirementIntent::Archive,
-                            SessionCleanupIntent::Ttl { cutoff } => {
+                            SessionCleanupIntent::Ttl { cutoff, .. } => {
                                 RetirementIntent::Ttl { cutoff }
                             }
                             SessionCleanupIntent::Manual {
@@ -455,7 +485,7 @@ impl SessionWorktreeCleanup {
         let claim = match run_db(&self.db, move |db| {
             let db_intent = match &intent {
                 SessionCleanupIntent::Archive => RetirementIntent::Archive,
-                SessionCleanupIntent::Ttl { cutoff } => RetirementIntent::Ttl { cutoff },
+                SessionCleanupIntent::Ttl { cutoff, .. } => RetirementIntent::Ttl { cutoff },
                 SessionCleanupIntent::Manual {
                     project_id,
                     expected_fingerprint,
@@ -545,9 +575,12 @@ impl SessionWorktreeCleanup {
         let claim = Arc::new(claim);
         let verification = self.retirement.verify();
         let checked = async {
-            let verified = verification.await?;
+            let mut verified = verification.await?;
             if !is_manual {
                 published_work::ensure_published(&self.db, &claim, original.path(), github).await?;
+            }
+            if let SessionCleanupIntent::Ttl { policy, .. } = self.intent {
+                verified.policy = Some(policy);
             }
             Ok::<_, WorktreeRemovalOutcome>(verified)
         };
@@ -705,6 +738,7 @@ fn is_repository_root(approved: Option<&Path>, identity: &WorktreeIdentity) -> b
 }
 
 struct VerifiedWorktreeRemoval {
+    policy: Option<WorktreeCleanupPolicy>,
     repo: PathBuf,
     worktree: Arc<WorktreeIdentity>,
     admin: Arc<WorktreeIdentity>,
@@ -731,6 +765,11 @@ impl VerifiedWorktreeRemoval {
                 "open_handles",
                 format!("{reason}, so it was kept"),
             );
+        }
+        if let Some(policy) = &self.policy
+            && let Err(reason) = policy.recheck()
+        {
+            return WorktreeRemovalOutcome::skipped_with_reason("cleanup_policy_changed", reason);
         }
         match self.move_into_private().await {
             Ok(moved) => moved.finish().await,
@@ -771,6 +810,7 @@ impl VerifiedWorktreeRemoval {
             }
         };
         let moved = MovedWorktree {
+            policy: self.policy,
             path: private_path.join(name),
             repo: self.repo,
             original: self.worktree,
@@ -806,6 +846,7 @@ impl VerifiedWorktreeRemoval {
 }
 
 struct MovedWorktree {
+    policy: Option<WorktreeCleanupPolicy>,
     repo: PathBuf,
     original: Arc<WorktreeIdentity>,
     admin: Arc<WorktreeIdentity>,
@@ -1000,6 +1041,11 @@ impl MovedWorktree {
                     .verify_open_handles(&quarantined)
                     .and_then(|()| ensure_held_unchanged(files, &stamps, &held))
                     .and_then(|()| verify_quarantined_index_stamp(&quarantined))
+                    .and_then(|()| {
+                        self.policy
+                            .as_ref()
+                            .map_or(Ok(()), WorktreeCleanupPolicy::recheck)
+                    })
                     .and_then(|()| remove_tracked_folders(&self.path, files))
                     .and_then(|()| self.remove_emptied_folder(Some(&snapshot.gitfile_raw)));
                 match finalized {
@@ -2776,6 +2822,7 @@ async fn verify_worktree_removal(
         ));
     }
     Ok(VerifiedWorktreeRemoval {
+        policy: None,
         repo: canon_repo,
         worktree: Arc::clone(worktree),
         admin,
@@ -3699,6 +3746,7 @@ mod tests {
             );
             cleanup.realtime = Some(realtime);
             cleanup.intent = SessionCleanupIntent::Ttl {
+                policy: WorktreeCleanupPolicy::load(&fixture.root).expect("default policy"),
                 cutoff: "2026-02-01T00:00:00Z".to_string(),
             };
 
@@ -3787,6 +3835,26 @@ mod tests {
         let session = db.get_session(&session_id).expect("session");
         assert_eq!(session.updated_at, past_cutoff);
         assert!(session.worktree_removed_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_ttl_restores_a_moved_folder_if_cleanup_is_disabled() {
+        let fixture = Fixture::new();
+        let mut verified = fixture.verified().await;
+        verified.policy = Some(WorktreeCleanupPolicy::load(&fixture.root).expect("default policy"));
+        let Ok(moved) = verified.move_into_private().await else {
+            panic!("clean worktree must move");
+        };
+        fs::write(
+            fixture.root.join("settings.json"),
+            r#"{"worktrees":{"cleanup":false}}"#,
+        )
+        .unwrap();
+        let outcome = moved.finish().await;
+        assert!(!outcome.is_removed(), "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
+        fixture.verified().await;
     }
 
     #[tokio::test]

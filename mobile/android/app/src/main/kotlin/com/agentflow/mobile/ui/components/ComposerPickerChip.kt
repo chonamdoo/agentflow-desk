@@ -31,7 +31,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
+import com.agentflow.mobile.core.designsystem.components.ProviderAccountBadge
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -53,6 +53,8 @@ internal fun ComposerPickerChip(
     providerName: String? = null,
     metaLabel: String? = null,
     showChevron: Boolean = false,
+    accountBadge: String? = null,
+    isUnknownAccount: Boolean = false,
     onClick: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -87,11 +89,20 @@ internal fun ComposerPickerChip(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (!providerId.isNullOrBlank()) {
-                ProviderBrandBadge(
+                val ringColor = when {
+                    focused && enabled -> tokens.liftControl
+                    background.alpha > 0f -> background
+                    else -> tokens.bg
+                }
+                ProviderAccountBadge(
                     providerId = providerId,
                     displayName = providerName ?: providerId,
+                    accountBadge = accountBadge,
+                    isUnknownAccount = isUnknownAccount,
                     size = 16.dp,
                     showTile = false,
+                    ringColor = ringColor,
+                    badgeTestTag = "composer-account-badge",
                 )
             }
             Text(

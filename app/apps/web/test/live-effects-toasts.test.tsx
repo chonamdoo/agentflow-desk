@@ -47,7 +47,8 @@ vi.mock("@/lib/platform", () => ({
   platform: {
     setBadge: () => {},
     isFocused: () => live.platform?.isFocused() ?? true,
-    notify: (...args: Parameters<PlatformBridge["notify"]>) => live.platform?.notify(...args),
+    notify: (...args: Parameters<PlatformBridge["notify"]>) =>
+      live.platform?.notify(...args) ?? false,
   },
 }));
 
@@ -90,7 +91,7 @@ function setup(notifications: Partial<Settings["notifications"]> = {}) {
   live.snap = snapshot(1, [], notifications);
   const queryClient = new QueryClient();
   queryClient.setQueryData(["snapshot"], live.snap);
-  render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <Toaster />
       <LiveEffects />
@@ -98,6 +99,7 @@ function setup(notifications: Partial<Settings["notifications"]> = {}) {
   );
   return {
     emit: (env: EventEnvelope) => act(() => live.listener?.(env)),
+    unmount: () => view.unmount(),
   };
 }
 
@@ -253,6 +255,7 @@ describe("toasts while a dark factory runs (#97)", () => {
     const { emit } = setup({ browser: true });
     for (let i = 1; i <= 5; i++) emit(created(i + 1, runFailed(agent(`s-b${i}`, "failed"))));
     expect(tab.shown).toHaveLength(5);
+    expect(await toastCount()).toBe(0);
     expect(tab.onScreen().map((n) => n.title)).toEqual([
       expect.stringMatching(/^(5 failures need a look|확인할 실패 5건)$/),
     ]);
@@ -269,6 +272,7 @@ describe("toasts while a dark factory runs (#97)", () => {
     const tab = await backgroundTab();
     const { emit } = setup({ browser: true });
     emit(created(2, runFailed(agent("s-b1", "failed"))));
+    expect(await toastCount()).toBe(0);
     expect(tab.onScreen().map((n) => n.title)).toEqual(["Run failed: Fix bug in s-b1"]);
     tab.shown[0]?.click();
     expect(navigate).toHaveBeenCalledWith({
@@ -313,5 +317,61 @@ describe("toasts while a dark factory runs (#97)", () => {
       live.pathname = "/";
       localSpy.mockRestore();
     }
+  });
+
+  it("prioritizes in-app on active tab, falls back on denied or throwing Notification in background, and stays silent when channels are off", async () => {
+    const activeTab = await backgroundTab();
+    const { createWebPlatform } =
+      await vi.importActual<typeof import("@/lib/platform")>("@/lib/platform");
+    live.platform = { ...createWebPlatform(), isFocused: () => true };
+    const active = setup({ toasts: true, browser: true });
+    active.emit(created(2, runFailed(agent("s-active", "failed"))));
+    expect(await toastCount()).toBe(1);
+    expect(activeTab.shown).toHaveLength(0);
+    act(() => toast.dismiss());
+    active.unmount();
+
+    const DeniedNotification = Object.assign(vi.fn(), { permission: "denied" });
+    vi.stubGlobal("Notification", DeniedNotification);
+    live.platform = { ...createWebPlatform(), isFocused: () => false };
+    const deniedFallback = setup({ toasts: true, browser: true });
+    deniedFallback.emit(created(3, runFailed(agent("s-denied", "failed"))));
+    expect(await toastCount()).toBe(1);
+    act(() => toast.dismiss());
+    deniedFallback.unmount();
+
+    const deniedNoToast = setup({ toasts: false, browser: true });
+    deniedNoToast.emit(created(4, runFailed(agent("s-denied-off", "failed"))));
+    expect(await toastCount()).toBe(0);
+    deniedNoToast.unmount();
+
+    class ThrowingNotification {
+      static permission: NotificationPermission = "granted";
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+    }
+    vi.stubGlobal("Notification", ThrowingNotification);
+    live.platform = { ...createWebPlatform(), isFocused: () => false };
+    const throwingFallback = setup({ toasts: true, browser: true });
+    throwingFallback.emit(created(5, runFailed(agent("s-throw", "failed"))));
+    expect(await toastCount()).toBe(1);
+    act(() => toast.dismiss());
+    throwingFallback.unmount();
+
+    const allOffTab = await backgroundTab();
+    const allOff = setup({ toasts: false, browser: false });
+    allOff.emit(created(6, runFailed(agent("s-off", "failed"))));
+    expect(await toastCount()).toBe(0);
+    expect(allOffTab.shown).toHaveLength(0);
+    allOff.unmount();
+  });
+
+  it("leaves blocking inbox items to useAttention without duplicating a browser notification", async () => {
+    const tab = await backgroundTab();
+    const { emit } = setup({ toasts: true, browser: true });
+    emit(created(2, inboxItem("inb-approval-1", "approval")));
+    expect(tab.shown).toHaveLength(0);
+    expect(await toastCount()).toBe(0);
   });
 });

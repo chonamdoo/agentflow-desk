@@ -15,7 +15,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 @Composable
 fun NaraUpdateNoticeDot(
-    label: String,
+    label: String? = null,
     modifier: Modifier = Modifier,
     testTag: String = "update-notice-dot",
 ) {
@@ -26,6 +26,8 @@ fun NaraUpdateNoticeDot(
             .clip(CircleShape)
             .background(tokens.amb, CircleShape)
             .testTag(testTag)
-            .semantics { contentDescription = label },
+            .semantics {
+                if (label != null) contentDescription = label
+            },
     )
 }

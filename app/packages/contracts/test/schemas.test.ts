@@ -3,9 +3,12 @@ import {
   AfStateSchema,
   AGENT_EVENT_TYPES,
   AgentEvent,
+  AgentSkillListResponse,
   ArchivedSessionsPage,
   Automation,
   agentEventToNewEvent,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   ClaudeSdkStatus,
   ClientToServerMessage,
   CloneProjectRequest,
@@ -24,8 +27,11 @@ import {
   inboxAttempts,
   isAgentEnvelope,
   isKnownInboxItemKind,
+  LIMIT_NOTIFICATION_REASONS,
   LIMIT_RESUME_REASONS,
+  LimitResumeMutationResponse,
   Project,
+  ProjectSkillApproval,
   ProviderStatus,
   Role,
   RuntimeResponse,
@@ -91,16 +97,92 @@ describe("agent events", () => {
     expect(ErrorInfo.parse({ message: "x", resetsAt: ts }).resetsAt).toBe(ts);
     expect(ErrorInfo.safeParse({ message: "x", resetsAt: "tomorrow" }).success).toBe(false);
     expect(Session.parse({ ...sampleSession, limitResume: null }).limitResume).toBeNull();
-    const scheduled = { state: "scheduled", failedTurnId: "t1", resumeAt: ts, reason: null };
+    const scheduled = {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: ts,
+      reason: null,
+      revision: "rev-1",
+    };
     expect(Session.parse({ ...sampleSession, limitResume: scheduled }).limitResume).toEqual(
       scheduled,
     );
+    expect(LIMIT_RESUME_REASONS).toContain("notify_only");
+    expect(LIMIT_RESUME_REASONS).toContain("cancelled");
     for (const reason of [...LIMIT_RESUME_REASONS, "future_reason"]) {
       const notScheduled = { state: "not_scheduled", failedTurnId: "t1", resumeAt: null, reason };
       expect(Session.parse({ ...sampleSession, limitResume: notScheduled }).limitResume).toEqual(
         notScheduled,
       );
     }
+    const notifyScheduled = {
+      state: "scheduled",
+      failedTurnId: "t1",
+      notifyAt: ts,
+      notifiedAt: null,
+      reason: null,
+      revision: "nrev-1",
+    };
+    expect(
+      Session.parse({ ...sampleSession, limitNotification: notifyScheduled }).limitNotification,
+    ).toEqual(notifyScheduled);
+    const notified = {
+      state: "notified",
+      failedTurnId: "t1",
+      notifyAt: null,
+      notifiedAt: ts,
+      reason: null,
+    };
+    expect(
+      Session.parse({ ...sampleSession, limitNotification: notified }).limitNotification,
+    ).toEqual(notified);
+    for (const reason of [...LIMIT_NOTIFICATION_REASONS, "future_reason"]) {
+      const notScheduled = {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        notifyAt: null,
+        notifiedAt: null,
+        reason,
+      };
+      expect(
+        Session.parse({ ...sampleSession, limitNotification: notScheduled }).limitNotification,
+      ).toEqual(notScheduled);
+    }
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitNotification: { state: "scheduled", failedTurnId: "t1", notifyAt: null, reason: null },
+      }).success,
+    ).toBe(false);
+    expect(CancelLimitResumeRequest.parse({ failedTurnId: "t1" })).toEqual({ failedTurnId: "t1" });
+    expect(
+      ChangeLimitResumeRequest.parse({
+        failedTurnId: "t1",
+        mode: "notify",
+        expectedRevision: "rev-1",
+      }),
+    ).toEqual({ failedTurnId: "t1", mode: "notify", expectedRevision: "rev-1" });
+    expect(
+      ChangeLimitResumeRequest.safeParse({
+        failedTurnId: "t1",
+        mode: "manual",
+        expectedRevision: "rev-1",
+      }).success,
+    ).toBe(false);
+    expect(
+      LimitResumeMutationResponse.parse({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "cancelled",
+        },
+        limitNotification: null,
+      }).ok,
+    ).toBe(true);
     expect(
       Session.safeParse({
         ...sampleSession,
@@ -965,6 +1047,144 @@ describe("§40 unified session role policy", () => {
       expect(
         TranscriptSearchQuery.safeParse({ q: "needle", role: disallowed }).success,
         disallowed,
+      ).toBe(false);
+    }
+  });
+});
+
+describe("AgentSkillListResponse legacy projectTrust compatibility", () => {
+  const validSha = `sha256:${"a".repeat(64)}`;
+  const validScope = "b".repeat(64);
+  const makeApproval = (slug: string, extra: Record<string, unknown> = {}) => ({
+    slug,
+    source: ".agent-flow/skills" as const,
+    sha256: validSha,
+    scope: validScope,
+    ...extra,
+  });
+  const makeCandidate = (slug: string, extra: Record<string, unknown> = {}) => ({
+    approval: makeApproval(slug),
+    description: `${slug} description`,
+    approved: true,
+    ...extra,
+  });
+  const unsupportedLegacySlugs = ["My_Skill", "-bad", "BadName", "tool_x"] as const;
+
+  it("drops unsupported legacy slugs from unversioned responses", () => {
+    const validApproval = makeApproval("guide");
+    const validCandidate = makeCandidate("guide");
+    const parsed = AgentSkillListResponse.safeParse({
+      skills: [],
+      projectTrust: {
+        candidates: [validCandidate, ...unsupportedLegacySlugs.map((slug) => makeCandidate(slug))],
+        saved: [validApproval, ...unsupportedLegacySlugs.map((slug) => makeApproval(slug))],
+        limit: 24,
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.projectTrust).toEqual({
+      candidates: [validCandidate],
+      saved: [validApproval],
+      limit: 24,
+    });
+    expect(parsed.data.projectTrust?.version).toBeUndefined();
+    expect(parsed.data.projectTrust?.issues).toBeUndefined();
+  });
+
+  it("keeps ProjectSkillApproval strict and rejects malformed legacy entries", () => {
+    expect(ProjectSkillApproval.safeParse(makeApproval("guide")).success).toBe(true);
+    for (const slug of unsupportedLegacySlugs) {
+      expect(ProjectSkillApproval.safeParse(makeApproval(slug)).success, slug).toBe(false);
+    }
+    const invalidResponses = [
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { sha256: "bad" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { source: ".other/skills" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { scope: "bad" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { extra: true })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("../escape")],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), { ...makeApproval("My_Skill"), slug: 123 }],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("guide"), makeCandidate("My_Skill", { description: 123 })],
+        saved: [],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("guide"), makeCandidate("My_Skill", { approved: "yes" })],
+        saved: [],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("My_Skill")],
+        saved: [],
+        limit: 0,
+      },
+    ];
+    for (const projectTrust of invalidResponses) {
+      expect(AgentSkillListResponse.safeParse({ skills: [], projectTrust }).success).toBe(false);
+    }
+  });
+
+  it("rejects unsupported slugs when version or issues exist", () => {
+    for (const meta of [{ version: 1 }, { issues: [{ code: "unavailable" as const }] }]) {
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [makeCandidate("guide"), makeCandidate("My_Skill")],
+            saved: [makeApproval("guide")],
+            limit: 24,
+            ...meta,
+          },
+        }).success,
+      ).toBe(false);
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [makeCandidate("guide")],
+            saved: [makeApproval("guide"), makeApproval("My_Skill")],
+            limit: 24,
+            ...meta,
+          },
+        }).success,
+      ).toBe(false);
+    }
+    for (const version of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [],
+            saved: [],
+            limit: 24,
+            version,
+          },
+        }).success,
       ).toBe(false);
     }
   });

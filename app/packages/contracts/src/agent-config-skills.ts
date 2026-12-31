@@ -49,11 +49,119 @@ export const AgentSkill = z.object({
 });
 export type AgentSkill = z.infer<typeof AgentSkill>;
 
+const SUPPORTED_PROJECT_SKILL_SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const LEGACY_PROJECT_SKILL_SLUG = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export const ProjectSkillSource = z.enum([
+  ".agent-flow/skills",
+  ".agents/skills",
+  ".claude/skills",
+]);
+export type ProjectSkillSource = z.infer<typeof ProjectSkillSource>;
+
+export const ProjectSkillApproval = z
+  .object({
+    slug: z.string().regex(SUPPORTED_PROJECT_SKILL_SLUG),
+    source: ProjectSkillSource,
+    sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    scope: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type ProjectSkillApproval = z.infer<typeof ProjectSkillApproval>;
+
+const LegacyProjectSkillApproval = ProjectSkillApproval.extend({
+  slug: z.string().regex(LEGACY_PROJECT_SKILL_SLUG),
+}).strict();
+
+const ProjectSkillCandidate = z.object({
+  approval: ProjectSkillApproval,
+  description: z.string(),
+  approved: z.boolean(),
+});
+
+const LegacyProjectSkillCandidate = ProjectSkillCandidate.extend({
+  approval: LegacyProjectSkillApproval,
+});
+
+function isLegacyUnsupportedApproval(value: unknown): boolean {
+  const parsed = LegacyProjectSkillApproval.safeParse(value);
+  return parsed.success && !SUPPORTED_PROJECT_SKILL_SLUG.test(parsed.data.slug);
+}
+
+function isLegacyUnsupportedCandidate(value: unknown): boolean {
+  const parsed = LegacyProjectSkillCandidate.safeParse(value);
+  return parsed.success && !SUPPORTED_PROJECT_SKILL_SLUG.test(parsed.data.approval.slug);
+}
+
+function filterLegacyProjectSkillTrust(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.version !== undefined || record.issues !== undefined) {
+    return value;
+  }
+  const next: Record<string, unknown> = { ...record };
+  if (Array.isArray(record.candidates)) {
+    next.candidates = record.candidates.filter((item) => !isLegacyUnsupportedCandidate(item));
+  }
+  if (Array.isArray(record.saved)) {
+    next.saved = record.saved.filter((item) => !isLegacyUnsupportedApproval(item));
+  }
+  return next;
+}
+
+export const ProjectSkillTrustIssue = z.discriminatedUnion("code", [
+  z
+    .object({
+      code: z.literal("directory_limit"),
+      source: ProjectSkillSource,
+      limit: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("collision"),
+      source: ProjectSkillSource,
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("reserved"),
+      source: ProjectSkillSource,
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("unavailable"),
+      source: ProjectSkillSource.optional(),
+    })
+    .strict(),
+]);
+export type ProjectSkillTrustIssue = z.infer<typeof ProjectSkillTrustIssue>;
+
+const ProjectSkillTrustShape = z.object({
+  candidates: z.array(ProjectSkillCandidate),
+  saved: z.array(ProjectSkillApproval),
+  limit: z.number().int().positive(),
+  version: z.number().int().nonnegative().optional(),
+  issues: z.array(ProjectSkillTrustIssue).optional(),
+});
+
+export const ProjectSkillTrust = z.preprocess(
+  filterLegacyProjectSkillTrust,
+  ProjectSkillTrustShape,
+);
+export type ProjectSkillTrust = z.infer<typeof ProjectSkillTrust>;
+
 /**
  * `GET /api/agent-config/skills?projectId=`: the user's skills, plus the project's when given,
  * each with its state for the project's checkout (user settings only without a project).
  */
-export const AgentSkillListResponse = z.object({ skills: z.array(AgentSkill) });
+export const AgentSkillListResponse = z.object({
+  skills: z.array(AgentSkill),
+  projectTrust: ProjectSkillTrust.optional(),
+});
 export type AgentSkillListResponse = z.infer<typeof AgentSkillListResponse>;
 
 /**

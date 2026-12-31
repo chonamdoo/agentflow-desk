@@ -1882,3 +1882,109 @@ fn assert_auto_turn_usage(provider: &str, model: &str, (cost, unpriced): (f64, i
     assert_eq!((one_day.turns, one_day.unknown_turns), (1, 0));
     assert!(on("2026-12-09").is_none());
 }
+
+#[test]
+fn save_project_completion_checks_enforces_install_origin_and_rollback_boundaries() {
+    use af_desk_db::settings::{
+        EffectiveSessionsLimitPolicy, LimitResumeMode, try_read_persisted_settings_json,
+    };
+
+    let hash = "c".repeat(64);
+
+    let root_unknown = TempDirGuard::new("cc-unknown-origin");
+    let data_unknown = root_unknown.path().join("data");
+    fs::create_dir_all(&data_unknown).expect("data dir");
+    let db_unknown = DeskDb::open_without_install_origin_init(
+        &data_unknown.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db without origin");
+    let err = db_unknown
+        .save_project_completion_checks(&data_unknown, "proj-unknown", true, Some(&hash))
+        .expect_err("unknown origin must block saving completion checks");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "install_origin_unknown",
+            ..
+        }
+    ));
+    assert!(!data_unknown.join("settings.json").exists());
+
+    let root_rb = TempDirGuard::new("cc-pending-rollback");
+    let (data_rb, db_rb) = open_db(root_rb.path());
+    db_rb
+        .execute_legacy_server_rollback(&data_rb)
+        .expect("prepare rollback");
+    let rb_snapshot = fs::read(data_rb.join("settings.json")).expect("rollback snapshot");
+    let err = db_rb
+        .save_project_completion_checks(&data_rb, "proj-rb", true, Some(&hash))
+        .expect_err("pending rollback must block saving completion checks");
+    assert!(matches!(
+        err,
+        DbError::Conflict {
+            code: "rollback_reconciliation_required",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(data_rb.join("settings.json")).expect("read unchanged"),
+        rb_snapshot
+    );
+
+    let root_new = TempDirGuard::new("cc-new-install");
+    let (data_new, db_new) = open_db(root_new.path());
+    db_new
+        .save_project_completion_checks(&data_new, "proj-new", true, Some(&hash))
+        .expect("save on verified new install");
+    let persisted_new = try_read_persisted_settings_json(&data_new).expect("read new settings");
+    assert_eq!(
+        persisted_new["sessions"]["limitResumeMode"],
+        json!("notify")
+    );
+    assert_eq!(
+        db_new.resolve_effective_sessions_limit_policy(&data_new),
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry: true,
+            limit_resume_mode: LimitResumeMode::Notify,
+            explicit_limit_resume_mode: true,
+        }
+    );
+
+    let root_existing = TempDirGuard::new("cc-existing-install");
+    let data_existing = root_existing.path().join("data");
+    fs::create_dir_all(&data_existing).expect("data dir");
+    fs::write(
+        data_existing.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": { "autoRetry": false }
+        })
+        .to_string(),
+    )
+    .expect("seed existing settings");
+    let db_existing = DeskDb::open(
+        &data_existing.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open existing db");
+    db_existing
+        .save_project_completion_checks(&data_existing, "proj-existing", true, Some(&hash))
+        .expect("save on verified existing install");
+    let persisted_existing =
+        try_read_persisted_settings_json(&data_existing).expect("read existing settings");
+    assert_eq!(persisted_existing["sessions"]["autoRetry"], json!(false));
+    assert!(
+        persisted_existing["sessions"]
+            .get("limitResumeMode")
+            .is_none()
+    );
+    assert_eq!(
+        db_existing.resolve_effective_sessions_limit_policy(&data_existing),
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry: false,
+            limit_resume_mode: LimitResumeMode::Manual,
+            explicit_limit_resume_mode: false,
+        }
+    );
+}

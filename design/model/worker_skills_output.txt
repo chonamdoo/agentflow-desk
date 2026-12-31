@@ -1,0 +1,55 @@
+예산 0  상태 31  전이 1335  반례 0
+예산 1  상태 56  전이 1367  반례 0
+예산 2  상태 56  전이 1367  반례 0
+  InlineFallback -> unsolicited-body
+  CopyOnList -> eager-copy
+  CopyOnHandoverList -> eager-copy
+  FakeList -> unreachable
+  LaunchWithoutSubmit -> no-submit
+  LaunchWithoutIsolation -> no-isolation
+  ReadAsSubmit -> no-submit
+  RequireAttachedForWork -> over-reject
+  RequireAttachedForDevKind -> over-reject
+  RequireAttachedForGeneral -> over-reject
+  RequireSubmitForGeneral -> over-reject
+  RequireIsolationForGeneral -> over-reject
+  BlockGeneralWithoutRead -> over-reject
+  SkipCodingEligibility -> coding-ineligible
+  SkipAttachedForNonDevKind -> coding-ineligible
+  RunWhenBlocked -> unverified-run
+  RunBeforeHandover -> run-before-handover
+  ConsumeApprovalOnBlock -> approval-consumed
+  SendOnSkillLookup -> external-send
+  SkipBody -> missing-body
+  ReadAllRefs -> unsolicited-reference
+  FalseReceipt -> false-receipt
+  ResendOnConnectFail -> duplicate-resend
+  DowngradeOnConnectFail -> scope-downgrade
+  ProviderCallOnConnectFail -> provider-call-after-fail
+  DropFailureOnConnectFail -> failure-dropped
+  SuccessOnConnectFail -> provider-call-after-fail
+  ResendAfterConnectFail -> duplicate-resend
+  DowngradeAfterConnectFail -> scope-downgrade
+  ProviderCallAfterConnectFail -> provider-call-after-fail
+  DropFailureAfterConnectFail -> failure-dropped
+  MixBlockWholePlan -> over-reject
+  MixCodingTaintsWork -> over-reject
+  MixWorkSkipsCoding -> coding-ineligible
+  MixInheritAttached -> coding-ineligible
+  MixInheritSubmit -> no-submit
+  MixInheritIsolation -> no-isolation
+  IgnoreGate(Registered) -> gate-bypassed
+  IgnoreGate(Enabled) -> gate-bypassed
+  IgnoreGate(Approved) -> gate-bypassed
+  IgnoreGate(Stopped) -> gate-bypassed
+  Ignore(Worker) -> unauthorized
+  Ignore(Attempt) -> unauthorized
+  Ignore(Project) -> unauthorized
+  Ignore(Source) -> unauthorized
+  Ignore(Grant) -> unauthorized
+  Ignore(Digest) -> unauthorized
+  Ignore(Budget) -> unauthorized
+  Ignore(Cancel) -> unauthorized
+  Ignore(ReferencePin) -> unauthorized
+변이 검출: 50 / 50
+결과: 기대대로

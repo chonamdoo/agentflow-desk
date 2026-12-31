@@ -1,4 +1,3 @@
-import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeft,
@@ -43,6 +42,7 @@ import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/
 import type { BotOptionItem } from "@/components/mcp-marketplace/McpInstallDrawer";
 import { useNaraSheetGuard } from "@/components/nara";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
+import { AboutSettings } from "@/components/settings/about-settings";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -65,17 +65,14 @@ import { ServerDeploymentSection } from "@/components/settings/server-deployment
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
-import { UpdateCheck } from "@/components/settings/update-check";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
 import { HostDisconnectBanner } from "@/components/shell/host-mode-banner";
-import { Logo } from "@/components/shell/logo";
 import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { useConfirmedUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
 import { Button } from "@/components/ui/button";
 import { UpdateNoticeDot } from "@/components/ui/design-system";
-import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
@@ -154,42 +151,6 @@ function CodingWorkflowSettingsCard() {
           onOpenChange={setWorkflowOpen}
         />
       )}
-    </SettingsSection>
-  );
-}
-
-function About() {
-  // The server's version (the web bundle's constant may be older after a relabelled build).
-  const version = useSnapshotData((s) => s.serverVersion ?? CODEDEN_VERSION, CODEDEN_VERSION);
-  const { t } = useI18n();
-  return (
-    <SettingsSection title={t("settings.about.title")}>
-      {/* A narrow card (a phone, a squeezed column): the logo above the text, which keeps the width. */}
-      <div className="@container">
-        <div className="flex flex-col items-start gap-3 p-5 @[30rem]:flex-row @[30rem]:items-center @[30rem]:gap-4">
-          <Logo className="size-10 @[30rem]:size-12" />
-          <div className="min-w-0">
-            <div className="text-[length:var(--t-title)] font-semibold">
-              Nara{" "}
-              <span className="font-mono text-[length:var(--t-ui)] font-normal text-muted-foreground">
-                v{version}
-              </span>
-            </div>
-            <p className="mt-[var(--s0_5u)] text-[length:var(--t-ui)] text-muted-foreground">
-              {t("settings.about.tagline")}
-            </p>
-            <p className="mt-1 text-2xs text-muted-foreground">
-              {t("settings.about.noticesBefore")}{" "}
-              <code className="font-mono">THIRD_PARTY_NOTICES.txt</code>{" "}
-              {t("settings.about.noticesAfter")}
-            </p>
-            <UpdateCheck />
-            {isMockMode && (
-              <p className="mt-1 text-2xs text-status-waiting">{t("settings.about.mockBanner")}</p>
-            )}
-          </div>
-        </div>
-      </div>
     </SettingsSection>
   );
 }
@@ -445,9 +406,10 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.about",
     headingKey: "settings.heading.about",
     descKey: "settings.desc.about",
-    keywords: "정보 버전 업데이트 기기 about version updates release",
+    keywords:
+      "정보 버전 업데이트 기기 오픈소스 고지 라이선스 개인정보 진단 도움말 기타 THIRD_PARTY_NOTICES.txt about version updates release notices privacy diagnostics",
     icon: Info,
-    render: () => <About />,
+    render: () => <AboutSettings />,
   },
   {
     id: "usage",
