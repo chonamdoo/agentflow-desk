@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
-use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
+pub(super) use af_desk_db::pm_swarm::work::{MAX_EARLIER_RESULT_CHARS, chosen_work_result_content as chosen_content, has_untruncated_work_result};
+pub(super) use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -35,7 +36,6 @@ pub const READ_BOARD_MAX_AGE: Duration = Duration::from_secs(20);
 pub const PROVIDER_MCP_UNSUPPORTED_MESSAGE: &str =
     "This task's provider does not support MCP tools to submit results";
 const STOP_LIMIT: Duration = Duration::from_secs(10);
-const MAX_EARLIER_RESULT_CHARS: usize = 20_000;
 
 pub enum TaskProviderError {
     Refused(af_protocol::FactoryWorkerRefusal),
@@ -626,13 +626,14 @@ impl WorkSupervisor {
             return false;
         }
         if task.slice.state == SliceState::Approved {
-            return snapshot.waiting_for(task).is_empty() && self.start(task, snapshot).await;
+            return !snapshot.has_unmet_dependency(task) && self.start(task, snapshot).await;
         }
         let deliverable = task.runs_in_session()
             && !task.has_active_turn()
             && task.request.is_none()
             && task.failure_code.is_none()
-            && !task.outbox.is_empty();
+            && !task.outbox.is_empty()
+            && snapshot.missing_full_result_refs(task).is_empty();
         deliverable && self.deliver_next(task).await
     }
 
@@ -696,7 +697,14 @@ impl WorkSupervisor {
             slot.release().await;
             return false;
         }
-        let first_message = first_message(task, &work, &snapshot.tasks);
+        let Some(first_message) = first_message(
+            task,
+            &work,
+            &snapshot.tasks,
+        ) else {
+            slot.release().await;
+            return false;
+        };
         let done_checks = snapshot.done_checks();
         let task_id = task.slice.slice_id.clone();
         let checks_enabled = crate::completion_checks::is_feature_enabled(&self.state);
@@ -758,6 +766,7 @@ impl WorkSupervisor {
         };
         let task_id_recheck = current.slice.slice_id.clone();
         let rechecked = run_db(&self.db, move |db| {
+            db.check_pm_work_task_resumable(&task_id_recheck)?;
             let latest = db.get_pm_work_task(&task_id_recheck)?;
             let provider = db.pm_work_session_provider(&task_id_recheck)?;
             Ok((latest, provider))
@@ -879,18 +888,6 @@ fn is_provider_refusal(error: Option<&PmToolError>) -> bool {
     })
 }
 
-pub(super) fn chosen_content(result: &Value) -> Option<&str> {
-    let content = result.get("content")?;
-    let chosen = result.pointer("/choice/id").and_then(Value::as_str);
-    match (chosen, content.get("options").and_then(Value::as_array)) {
-        (Some(chosen), Some(options)) => options
-            .iter()
-            .find(|option| option["id"] == chosen)
-            .and_then(|option| option["content"].as_str()),
-        _ => content.get("content").and_then(Value::as_str),
-    }
-}
-
 struct EarlierResult {
     section: String,
     truncated: bool,
@@ -941,7 +938,11 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
     }
 }
 
-fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> String {
+fn first_message(
+    task: &PmWorkTask,
+    work: &str,
+    siblings: &[PmWorkTask],
+) -> Option<String> {
     let finish = match task.completion {
         WorkCompletion::HumanChoice => {
             "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk.session.work.submit_result`의 `options`로 내요."
@@ -951,7 +952,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
         }
     };
     let needed: HashSet<&str> = task.depends_on.iter().map(String::as_str).collect();
-    let earlier_results: Vec<EarlierResult> = siblings
+    let matched: Vec<&PmWorkTask> = siblings
         .iter()
         .filter(|other| {
             other.slice.plan_id == task.slice.plan_id
@@ -959,8 +960,16 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
                 && other.slice.state != SliceState::Withdrawn
                 && needed.contains(other.slice_ref.as_str())
         })
-        .map(earlier_result)
         .collect();
+    for required in &task.requires_full_results {
+        if !matched
+            .iter()
+            .any(|other| other.slice_ref == *required && has_untruncated_work_result(other))
+        {
+            return None;
+        }
+    }
+    let earlier_results: Vec<EarlierResult> = matched.into_iter().map(earlier_result).collect();
     let any_truncated = earlier_results.iter().any(|item| item.truncated);
     let earlier = if earlier_results.is_empty() {
         String::new()
@@ -981,7 +990,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
     } else {
         String::new()
     };
-    format!(
+    Some(format!(
         "# {title}\n\n{work}{earlier}\n\n## 일하는 방법\n\
          - 이 세션은 작업 하나만 맡아요. 저장소 파일은 읽기만 하고 바꾸지 않아요.\n\
          - {finish}\n\
@@ -990,7 +999,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
          - 게시나 메일 발송은 `desk.session.work.request_send`로만 요청해요. 직접 보내지 않아요.\n\
          - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.{truncated_rule}",
         title = task.title.as_deref().unwrap_or(&task.slice_ref),
-    )
+    ))
 }
 
 pub async fn change_run_pause(

@@ -1487,6 +1487,9 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        if body.has_work_fields() {
+            check_dependencies(&body.slices)?;
+        }
         let settings = self.settings_json();
         for planned in &body.slices {
             super::pm_mcp::require_provider_for_slice(
@@ -3383,6 +3386,9 @@ fn build_batch_detail_view(
             slice_view["title"] = json!(planned.work.title);
             slice_view["completion"] = json!(planned.work.completion);
             slice_view["dependsOn"] = json!(planned.work.depends_on);
+            if !planned.work.requires_full_results.is_empty() {
+                slice_view["requiresFullResults"] = json!(planned.work.requires_full_results);
+            }
         }
         slice_views.push(slice_view);
     }

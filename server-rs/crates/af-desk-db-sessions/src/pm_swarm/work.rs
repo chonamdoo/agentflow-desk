@@ -19,6 +19,11 @@ pub const COMPOSITION_CHANGED: &str = "composition_changed";
 
 const CONTINUE_TEXT: &str = "멈췄던 작업을 이어서 진행해 주세요.";
 pub const STOPPED_BEFORE_SEND: &str = "비상 정지 때문에 보내지 않았어요.";
+pub const MISSING_FULL_RESULT_BEFORE_SEND: &str =
+    "필수 선행 작업의 원문 결과가 없거나 잘려서 보내지 않았어요.";
+pub const MAX_EARLIER_RESULT_CHARS: usize = 20_000;
+const MAX_REF_CHARS: usize = 64;
+const MAX_DEPENDENCIES: usize = 16;
 const SEND_SENT: &str = "sent";
 const SEND_NOT_SENT: &str = "not_sent";
 
@@ -170,6 +175,7 @@ pub struct PmWorkTask {
     pub kind: Option<String>,
     pub title: Option<String>,
     pub depends_on: Vec<String>,
+    pub requires_full_results: Vec<String>,
     pub parent_session_id: String,
     pub session_id: Option<String>,
     pub stopped_at: Option<String>,
@@ -270,7 +276,7 @@ fn work_columns() -> String {
         "{slice}, s.completion_kind, s.task_kind, s.title, s.depends_on_json, \
          s.parent_session_id, s.session_id, s.stopped_at, s.stop_reason, s.outbox_json, \
          s.request_json, s.result_json, s.accepted_at, s.failure_code, \
-         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at, s.failure_seen"
+         n.approved_at IS NOT NULL AND n.consumed_at IS NOT NULL, s.started_at, s.failure_seen, n.body_json"
     )
 }
 
@@ -293,8 +299,9 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
     let (slice_ref, attempt) = slice_attempt_for_plan(plan_id, &slice.request_id)
         .map(|(slice_ref, attempt)| (slice_ref.to_string(), attempt))
         .ok_or_else(|| bad_column(10, &slice.request_id))?;
-    Ok(PmWorkTask {
+    let mut task = PmWorkTask {
         slice_ref,
+        requires_full_results: Vec::new(),
         attempt,
         completion: parse_column(row, 18, WorkCompletion::parse)?,
         kind: row.get(19)?,
@@ -315,7 +322,13 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
         turn: None,
         owner_message: None,
         slice,
-    })
+    };
+    let plan = row.get_ref(34)?.as_str().map_err(|_| bad_column(34, "plan"))?;
+    if plan.contains("requiresFullResults") {
+        task.requires_full_results = parse_requires_full_results(plan, &task)
+            .map_err(|_| bad_column(34, "requiresFullResults"))?;
+    }
+    Ok(task)
 }
 
 fn session_is_deleted(conn: &Connection, session_id: &str) -> Result<bool, DbError> {
@@ -612,6 +625,115 @@ pub fn is_work_task_closed_on_conn(conn: &Connection, session_id: &str) -> Resul
         || attempts::is_prior_work_attempt_on_conn(conn, session_id)?)
 }
 
+pub fn chosen_work_result_content(result: &Value) -> Option<&str> {
+    let content = result.get("content")?;
+    let chosen = result.pointer("/choice/id").and_then(Value::as_str);
+    match (chosen, content.get("options").and_then(Value::as_array)) {
+        (Some(chosen), Some(options)) => options
+            .iter()
+            .find(|option| option["id"] == chosen)
+            .and_then(|option| option["content"].as_str()),
+        _ => content.get("content").and_then(Value::as_str),
+    }
+}
+
+pub fn has_untruncated_work_result(task: &PmWorkTask) -> bool {
+    if !task.runs_in_session() || !task.is_accepted() || task.slice.state == SliceState::Withdrawn {
+        return false;
+    }
+    let Some(raw) = task.result.as_ref().and_then(chosen_work_result_content) else {
+        return false;
+    };
+    !raw.trim().is_empty() && raw.char_indices().nth(MAX_EARLIER_RESULT_CHARS).is_none()
+}
+
+fn missing_full_result_error() -> DbError {
+    conflict(
+        "task_dependency_waiting",
+        "A required full result from an earlier work task is missing or truncated",
+    )
+}
+
+fn invalid_plan_error(message: &str) -> DbError {
+    conflict("invalid_plan", message)
+}
+
+fn parse_requires_full_results(body_json: &str, task: &PmWorkTask) -> Result<Vec<String>, DbError> {
+    let body: Value = serde_json::from_str(body_json)
+        .map_err(|_| invalid_plan_error("Stored plan JSON is invalid"))?;
+    let Some(slices_value) = body.get("slices") else {
+        return Ok(Vec::new());
+    };
+    let slices = slices_value
+        .as_array()
+        .ok_or_else(|| invalid_plan_error("Stored plan `slices` must be an array"))?;
+    let planned = slices
+        .iter()
+        .find(|entry| entry.get("ref").and_then(Value::as_str) == Some(task.slice_ref.as_str()))
+        .ok_or_else(|| invalid_plan_error("Stored plan is missing the work task slice"))?;
+    let Some(raw_required) = planned.get("requiresFullResults") else {
+        return Ok(Vec::new());
+    };
+    let items = raw_required
+        .as_array()
+        .filter(|items| items.len() <= MAX_DEPENDENCIES)
+        .ok_or_else(|| {
+            invalid_plan_error("Stored `requiresFullResults` must be a short array of slice refs")
+        })?;
+    if !task.runs_in_session() && !items.is_empty() {
+        return Err(invalid_plan_error(
+            "`requiresFullResults` is only supported for human_choice or human_approval tasks",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut required = Vec::with_capacity(items.len());
+    for item in items {
+        let reference = item
+            .as_str()
+            .map(str::trim)
+            .filter(|text| {
+                !text.is_empty()
+                    && text.chars().count() <= MAX_REF_CHARS
+                    && !text.chars().any(char::is_control)
+            })
+            .ok_or_else(|| {
+                invalid_plan_error("Stored `requiresFullResults` contains an invalid slice ref")
+            })?;
+        if !seen.insert(reference.to_string()) {
+            return Err(invalid_plan_error(
+                "Stored `requiresFullResults` contains duplicate slice refs",
+            ));
+        }
+        if !task.depends_on.iter().any(|dep| dep == reference) {
+            return Err(invalid_plan_error(
+                "Stored `requiresFullResults` must be a subset of `dependsOn`",
+            ));
+        }
+        required.push(reference.to_string());
+    }
+    Ok(required)
+}
+
+fn missing_full_results_on_conn(
+    conn: &Connection,
+    task: &PmWorkTask,
+) -> Result<Vec<String>, DbError> {
+    if !task.runs_in_session() || task.requires_full_results.is_empty() {
+        return Ok(Vec::new());
+    }
+    let siblings = list_on_conn(conn, &task.parent_session_id)?;
+    Ok(task.requires_full_results.iter()
+        .filter(|needed| {
+            !siblings.iter().any(|other| {
+                other.slice.plan_id == task.slice.plan_id
+                    && other.slice.project_id == task.slice.project_id
+                    && &other.slice_ref == *needed
+                    && has_untruncated_work_result(other)
+            })
+        })
+        .cloned().collect())
+}
+
 fn check_startable(
     conn: &Connection,
     task: &PmWorkTask,
@@ -625,6 +747,7 @@ fn check_startable(
     let waiting = task.depends_on.iter().any(|needed| {
         !siblings.iter().any(|other| {
             other.slice.plan_id == task.slice.plan_id
+                && other.slice.project_id == task.slice.project_id
                 && other.slice_ref == *needed
                 && (other.is_accepted()
                     || (other.completion == WorkCompletion::Checks
@@ -636,6 +759,9 @@ fn check_startable(
             "task_dependency_waiting",
             "An earlier work task is not complete",
         ));
+    }
+    if !missing_full_results_on_conn(conn, task)?.is_empty() {
+        return Err(missing_full_result_error());
     }
     Ok(())
 }
@@ -890,6 +1016,9 @@ pub fn apply_work_answer_on_conn(
         (WorkRequestType::Result, WorkAnswer::Choice(choice))
             if task.completion == WorkCompletion::HumanChoice =>
         {
+            if !missing_full_results_on_conn(conn, &task)?.is_empty() {
+                return Err(missing_full_result_error());
+            }
             let option = request
                 .options
                 .iter()
@@ -900,6 +1029,9 @@ pub fn apply_work_answer_on_conn(
         (WorkRequestType::Result, WorkAnswer::Allow)
             if task.completion == WorkCompletion::HumanApproval =>
         {
+            if !missing_full_results_on_conn(conn, &task)?.is_empty() {
+                return Err(missing_full_result_error());
+            }
             accept(conn, &task, &accepted_result(&request, None))
         }
         (WorkRequestType::Result, WorkAnswer::Feedback(text))
@@ -939,6 +1071,9 @@ pub fn apply_work_answer_on_conn(
         (WorkRequestType::Send, WorkAnswer::Allow) => {
             if is_estop_on_conn(conn)? {
                 return Err(conflict("estop_active", "Nara emergency stop is active"));
+            }
+            if !missing_full_results_on_conn(conn, &task)?.is_empty() {
+                return Err(missing_full_result_error());
             }
             let approved = WorkRequest {
                 phase: WorkRequestPhase::Approved,
@@ -1030,6 +1165,9 @@ fn require_resumable(conn: &Connection, task_id: &str) -> Result<PmWorkTask, DbE
         return Err(conflict("estop_active", "Nara emergency stop is active"));
     }
     check_place_on_conn(conn, &task)?;
+    if !missing_full_results_on_conn(conn, &task)?.is_empty() {
+        return Err(missing_full_result_error());
+    }
     Ok(task)
 }
 
@@ -2206,6 +2344,13 @@ impl SessionsDb<'_> {
                 ));
             }
             ensure_unfinished(&task)?;
+            if matches!(
+                input.request_type,
+                WorkRequestType::Result | WorkRequestType::Send
+            ) && !missing_full_results_on_conn(conn, &task)?.is_empty()
+            {
+                return Err(missing_full_result_error());
+            }
             if let Some(current) = &task.request {
                 let replaces = current.phase == WorkRequestPhase::Open
                     && current.request_type == WorkRequestType::Result
@@ -2245,6 +2390,17 @@ impl SessionsDb<'_> {
                     &task,
                     &WorkSendOutcome::NotSent {
                         reason: STOPPED_BEFORE_SEND.to_string(),
+                    },
+                    get_inbox,
+                )?;
+                return Ok(None);
+            }
+            if !missing_full_results_on_conn(conn, &task)?.is_empty() {
+                finish_send_on_conn(
+                    conn,
+                    &task,
+                    &WorkSendOutcome::NotSent {
+                        reason: MISSING_FULL_RESULT_BEFORE_SEND.to_string(),
                     },
                     get_inbox,
                 )?;

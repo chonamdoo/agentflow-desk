@@ -37,6 +37,7 @@ fn task(slice_ref: &str, completion: WorkCompletion) -> PmWorkTask {
         kind: None,
         title: Some(slice_ref.to_string()),
         depends_on: Vec::new(),
+        requires_full_results: Vec::new(),
         parent_session_id: "pm".to_string(),
         session_id: Some(format!("session-{slice_ref}")),
         stopped_at: None,
