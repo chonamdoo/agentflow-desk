@@ -577,16 +577,22 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       queryClient.removeQueries({ queryKey });
     }
   };
+  const clearAccountRecoveryQueries = () => {
+    void queryClient.cancelQueries({ queryKey: ["session-account-unconfirmed"] });
+    queryClient.removeQueries({ queryKey: ["session-account-unconfirmed"] });
+  };
   const offSuggestionAuthEpoch = useComposerDraftAuthEpoch.subscribe(() => {
     if (!stopped) {
       clearSuggestionQueries();
       clearPolicyScopeQueries();
+      clearAccountRecoveryQueries();
     }
   });
   const clearHostQueries = () => {
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
     clearPolicyScopeQueries();
+    clearAccountRecoveryQueries();
     void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
     void queryClient.cancelQueries({ queryKey: updatesKey });
     void queryClient.cancelQueries({ queryKey: ["about"] });

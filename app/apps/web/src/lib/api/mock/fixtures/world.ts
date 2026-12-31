@@ -313,6 +313,7 @@ export const providers: ProviderInfo[] = [
     displayName: "Codex",
     capabilities: {
       ...caps,
+      officialLogin: true,
       systemPrompt: true,
       mcpStatus: true,
       subagents: false,
@@ -482,6 +483,7 @@ export const providers: ProviderInfo[] = [
     displayName: "Antigravity (agy)",
     capabilities: {
       ...caps,
+      officialLogin: true,
       compact: false,
       steer: false,
       userQuestions: true,

@@ -1,22 +1,35 @@
 import type { Session, Snapshot } from "@codeden/contracts";
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { type CodeDenClient, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
+import { isViewingSession } from "@/lib/session-actions";
 import {
   type ConnectionResponseGuard,
   captureConnectionResponseGuard,
   isConnectionResponseGuardCurrent,
 } from "@/lib/snapshot-inbox";
 import { lastTurnId } from "@/lib/usage-limit";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 
 const unconfirmedKey = (id: string) => ["session-account-unconfirmed", id] as const;
-const inFlightAccountSwitches = new WeakMap<QueryClient, Map<string, AccountSwitchOrigin>>();
+const inFlightAccountSwitches = new WeakMap<QueryClient, Map<string, Set<AccountSwitchOrigin>>>();
+
+export interface AccountSwitchConnectionGuard extends ConnectionResponseGuard {
+  readonly connectionPeriod: number;
+}
 
 export interface AccountSwitchOrigin {
   readonly sessionId: string;
@@ -24,7 +37,8 @@ export interface AccountSwitchOrigin {
   readonly startedShellSessionId: string | null;
   readonly startedRightSessionId: string | null;
   readonly startedSideChatSessionId: string | null;
-  readonly connection: ConnectionResponseGuard;
+  readonly startedSideChatOnScreen: boolean;
+  readonly connection: AccountSwitchConnectionGuard;
 }
 
 interface AccountSwitchVars<M> {
@@ -33,61 +47,133 @@ interface AccountSwitchVars<M> {
   readonly meta: M;
 }
 
-function switchLockKey(sessionId: string, guard: ConnectionResponseGuard): string {
-  return JSON.stringify([guard.hostInstanceId, guard.accountScope, guard.authEpoch, sessionId]);
+function captureAccountSwitchConnectionGuard(): AccountSwitchConnectionGuard {
+  return {
+    ...captureConnectionResponseGuard(),
+    connectionPeriod: useConnectionStore.getState().connectionPeriod,
+  };
+}
+
+function isAccountSwitchConnectionCurrent(guard: AccountSwitchConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (guard.hostInstanceId === null) {
+    if (conn.connectionPeriod !== guard.connectionPeriod) return false;
+    const comparable =
+      conn.hostInstanceId !== null ? { ...guard, hostInstanceId: conn.hostInstanceId } : guard;
+    return isConnectionResponseGuardCurrent(comparable);
+  }
+  return isConnectionResponseGuardCurrent(guard);
+}
+
+function sameSwitchConnection(
+  a: AccountSwitchConnectionGuard,
+  b: AccountSwitchConnectionGuard,
+): boolean {
+  if (a.accountScope !== b.accountScope || a.authEpoch !== b.authEpoch) return false;
+  if (a.hostInstanceId === null || b.hostInstanceId === null) {
+    return a.connectionPeriod === b.connectionPeriod;
+  }
+  return a.hostInstanceId === b.hostInstanceId;
+}
+
+function comparableLocation(sessionId: string, shellSessionId: string | null): string {
+  if (typeof window === "undefined") return "";
+  const { pathname, search } = window.location;
+  if (
+    isViewingSession(pathname, sessionId) ||
+    (shellSessionId !== null && isViewingSession(pathname, shellSessionId))
+  ) {
+    return pathname;
+  }
+  return pathname + search;
+}
+
+function useConnectionGuardRevision(): void {
+  useConnectionStore(
+    (s) =>
+      `${s.hostInstanceId ?? ""}\0${s.accountScope ?? ""}\0${s.connectionPeriod}\0${s.auth}\0${s.hostOriginExpired}`,
+  );
+  useComposerDraftAuthEpoch();
+}
+
+export function sessionOptionsMutationScope(sessionId: string): { id: string } {
+  const { hostInstanceId, accountScope, authEpoch, connectionPeriod } =
+    captureAccountSwitchConnectionGuard();
+  const hostScope =
+    hostInstanceId === null ? `pending:${connectionPeriod}` : `host:${hostInstanceId}`;
+  return {
+    id: `session-options-${JSON.stringify([hostScope, accountScope, authEpoch, sessionId])}`,
+  };
+}
+
+export function useIsSwitchingAccount(sessionId: string): boolean {
+  useConnectionGuardRevision();
+  return (
+    useIsMutating({
+      mutationKey: ["session-account", sessionId],
+      predicate: (mutation) => {
+        const vars = mutation.state.variables as Partial<AccountSwitchVars<unknown>> | undefined;
+        return vars?.origin ? isAccountSwitchConnectionCurrent(vars.origin.connection) : true;
+      },
+    }) > 0
+  );
 }
 
 export function captureAccountSwitchOrigin(sessionId: string): AccountSwitchOrigin {
   const layout = useLayoutStore.getState();
   return {
     sessionId,
-    askedFrom:
-      typeof window !== "undefined" ? window.location.pathname + window.location.search : "",
+    askedFrom: comparableLocation(sessionId, layout.shellSessionId),
     startedShellSessionId: layout.shellSessionId,
     startedRightSessionId: layout.activeRightSessionId,
     startedSideChatSessionId: layout.sideChat?.sessionId ?? null,
-    connection: captureConnectionResponseGuard(),
+    startedSideChatOnScreen: layout.sideChatOnScreen,
+    connection: captureAccountSwitchConnectionGuard(),
   };
 }
 
 export function isAccountSwitchOriginCurrent(origin: AccountSwitchOrigin): boolean {
-  if (!isConnectionResponseGuardCurrent(origin.connection)) return false;
+  if (!isAccountSwitchConnectionCurrent(origin.connection)) return false;
   if (
     typeof window !== "undefined" &&
-    window.location.pathname + window.location.search !== origin.askedFrom
+    comparableLocation(origin.sessionId, origin.startedShellSessionId) !== origin.askedFrom
   ) {
     return false;
   }
   const layout = useLayoutStore.getState();
   if (layout.shellSessionId !== origin.startedShellSessionId) return false;
   if (layout.activeRightSessionId !== origin.startedRightSessionId) return false;
-  if (
-    origin.startedSideChatSessionId === origin.sessionId &&
-    (layout.sideChat?.sessionId ?? null) !== origin.startedSideChatSessionId
-  ) {
-    return false;
-  }
+  if ((layout.sideChat?.sessionId ?? null) !== origin.startedSideChatSessionId) return false;
+  if (layout.sideChatOnScreen !== origin.startedSideChatOnScreen) return false;
   return true;
 }
 
 function claimAccountSwitch(queryClient: QueryClient, origin: AccountSwitchOrigin): boolean {
-  let active = inFlightAccountSwitches.get(queryClient);
-  if (!active) {
-    active = new Map();
-    inFlightAccountSwitches.set(queryClient, active);
+  let bySession = inFlightAccountSwitches.get(queryClient);
+  if (!bySession) {
+    bySession = new Map();
+    inFlightAccountSwitches.set(queryClient, bySession);
   }
-  const key = switchLockKey(origin.sessionId, origin.connection);
-  if (active.has(key)) return false;
-  active.set(key, origin);
+  let entries = bySession.get(origin.sessionId);
+  if (!entries) {
+    entries = new Set();
+    bySession.set(origin.sessionId, entries);
+  }
+  for (const existing of entries) {
+    if (sameSwitchConnection(existing.connection, origin.connection)) return false;
+  }
+  entries.add(origin);
   return true;
 }
 
 function releaseAccountSwitch(queryClient: QueryClient, origin: AccountSwitchOrigin): void {
-  const active = inFlightAccountSwitches.get(queryClient);
-  if (!active) return;
-  const key = switchLockKey(origin.sessionId, origin.connection);
-  if (active.get(key) === origin) {
-    active.delete(key);
+  const bySession = inFlightAccountSwitches.get(queryClient);
+  if (!bySession) return;
+  const entries = bySession.get(origin.sessionId);
+  if (!entries) return;
+  entries.delete(origin);
+  if (entries.size === 0) {
+    bySession.delete(origin.sessionId);
   }
 }
 
@@ -125,16 +211,16 @@ export async function confirmAccount(
   client: CodeDenClient,
   queryClient: QueryClient,
   id: string,
-  guard: ConnectionResponseGuard = captureConnectionResponseGuard(),
+  guard: AccountSwitchConnectionGuard = captureAccountSwitchConnectionGuard(),
 ) {
   try {
     const [latest] = await client.getSessions([id]);
-    if (!isConnectionResponseGuardCurrent(guard)) return null;
+    if (!isAccountSwitchConnectionCurrent(guard)) return null;
     if (!latest || latest.id !== id) throw new Error("세션을 다시 열어 주세요.");
     applySession(queryClient, latest);
     return latest;
   } catch (error) {
-    if (isConnectionResponseGuardCurrent(guard)) {
+    if (isAccountSwitchConnectionCurrent(guard)) {
       queryClient.setQueryData(unconfirmedKey(id), true);
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: sessionRecordKey(id) });
@@ -154,12 +240,12 @@ export async function switchAccount(
   try {
     updated = await client.setSessionAccount(sessionId, accountId);
   } catch (error) {
-    if (isConnectionResponseGuardCurrent(origin.connection)) {
+    if (isAccountSwitchConnectionCurrent(origin.connection)) {
       await confirmAccount(client, queryClient, sessionId, origin.connection);
     }
     throw error;
   }
-  if (!isConnectionResponseGuardCurrent(origin.connection)) {
+  if (!isAccountSwitchConnectionCurrent(origin.connection)) {
     return updated;
   }
   if (updated.id === sessionId) {
@@ -190,20 +276,21 @@ export function useAccountSwitch<M = undefined>({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { t } = useI18n();
+  useConnectionGuardRevision();
   const mutation = useMutation({
-    scope: { id: `session-options-${sessionId}` },
+    scope: sessionOptionsMutationScope(sessionId),
     mutationKey: ["session-account", sessionId],
     networkMode: "always",
     retry: false,
     mutationFn: async ({ accountId, origin, meta }: AccountSwitchVars<M>) => {
-      if (!isConnectionResponseGuardCurrent(origin.connection)) {
+      if (!isAccountSwitchConnectionCurrent(origin.connection)) {
         throw new Error("Connection scope changed before account switch");
       }
       beforeSwitch?.(meta);
       return switchAccount(client, queryClient, origin.sessionId, accountId, origin);
     },
     onSuccess: (updated, { accountId, origin, meta }) => {
-      if (!isConnectionResponseGuardCurrent(origin.connection)) return;
+      if (!isAccountSwitchConnectionCurrent(origin.connection)) return;
       if (updated.id !== origin.sessionId) {
         if (!isAccountSwitchOriginCurrent(origin)) {
           toast.success(t("limit.started"), {
@@ -211,7 +298,7 @@ export function useAccountSwitch<M = undefined>({
             action: {
               label: t("limit.open"),
               onClick: () => {
-                if (!isConnectionResponseGuardCurrent(origin.connection)) return;
+                if (!isAccountSwitchConnectionCurrent(origin.connection)) return;
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
               },
             },
@@ -229,7 +316,7 @@ export function useAccountSwitch<M = undefined>({
       onSameSession(origin.sessionId, accountId, meta);
     },
     onError: (error, { origin, meta }) => {
-      if (!isConnectionResponseGuardCurrent(origin.connection)) return;
+      if (!isAccountSwitchConnectionCurrent(origin.connection)) return;
       onError(error, origin.sessionId, meta);
     },
   });
@@ -250,8 +337,11 @@ export function useAccountSwitch<M = undefined>({
       });
     return true;
   };
+  const pendingVars = mutation.variables as AccountSwitchVars<M> | undefined;
   return {
-    isPending: mutation.isPending,
+    isPending:
+      mutation.isPending &&
+      (!pendingVars || isAccountSwitchConnectionCurrent(pendingVars.origin.connection)),
     start,
   };
 }
@@ -266,9 +356,14 @@ export function useAccountRecovery(id: string) {
     retry: false,
     networkMode: "always",
     queryFn: async () => {
-      const guard = captureConnectionResponseGuard();
+      const guard = captureAccountSwitchConnectionGuard();
       const latest = await confirmAccount(client, queryClient, id, guard);
-      if (!latest) return queryClient.getQueryData<boolean>(unconfirmedKey(id)) === true;
+      if (!latest) {
+        throw new DOMException(
+          "Account confirmation cancelled due to connection change",
+          "AbortError",
+        );
+      }
       return false;
     },
   });

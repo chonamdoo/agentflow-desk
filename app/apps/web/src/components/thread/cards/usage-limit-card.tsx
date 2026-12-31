@@ -4,7 +4,7 @@ import {
   type ProviderAccountWithStatus,
   type Session,
 } from "@codeden/contracts";
-import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
@@ -13,6 +13,7 @@ import {
   isAccountUnconfirmed,
   useAccountRecovery,
   useAccountSwitch,
+  useIsSwitchingAccount,
 } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
@@ -175,7 +176,7 @@ export function UsageLimitCard({
       matchedResume.reason !== "reset_unknown");
   const own = Boolean(live) || ownLimitKnown || !calledBot;
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
-  const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
+  const switching = useIsSwitchingAccount(sessionId);
   const unconfirmed = useAccountRecovery(sessionId).data === true;
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
