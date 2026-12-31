@@ -896,14 +896,19 @@ fn inbox_notice_label(kind: &str, category: &str, over_budget: bool) -> (bool, &
 
 fn inbox_notice(seq: i64, item: &Value) -> Option<Notice> {
     let category = text_field(item, "notify")?;
+    let id = text_field(item, "id")?;
     let over_budget = item["resolution"]["factoryInboxKind"]["reason"] == "item_budget";
-    let (always, text) = inbox_notice_label(item["kind"].as_str()?, &category, over_budget);
+    let (always, text) = if id.starts_with(af_desk_db::limit_resume::LIMIT_RESET_INBOX_PREFIX) {
+        (false, "한도가 초기화되었어요")
+    } else {
+        inbox_notice_label(item["kind"].as_str()?, &category, over_budget)
+    };
     Some(Notice {
         category: (!always).then_some(category),
         text,
         project_id: text_field(item, "projectId"),
         session_id: text_field(item, "sessionId"),
-        delivery_id: event_delivery_id(seq, &text_field(item, "id")?),
+        delivery_id: event_delivery_id(seq, &id),
     })
 }
 

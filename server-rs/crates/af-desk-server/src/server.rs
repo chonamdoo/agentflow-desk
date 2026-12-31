@@ -545,7 +545,21 @@ impl ServerState {
                     }
                 }
                 let migrations_dir = config.migrations_dir.clone();
+                let install_origin_probe = match db_path.try_exists() {
+                    Ok(db_existed) => af_desk_db::settings::probe_limit_resume_install_origin(
+                        db_existed,
+                        false,
+                        Some(dir.as_path()),
+                    ),
+                    Err(_) => af_desk_db::settings::LimitResumeInstallOrigin::Unknown,
+                };
                 let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                if config.legacy_upstream.is_none() {
+                    let _ = opened.ensure_limit_resume_install_origin(install_origin_probe);
+                    if let Err(err) = opened.reconcile_after_legacy_rollback(dir) {
+                        eprintln!("Limit resume rollback reconciliation warning: {err}");
+                    }
+                }
                 opened.set_protected_login_dirs(
                     crate::policy_shadow::collect_protected_login_dirs_with_home,
                 );
@@ -585,7 +599,7 @@ impl ServerState {
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
-                        opened.seed_initial_provider_policy_before_clients(dir),
+                        opened.seed_initial_provider_policy_for_server(dir, false),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     crate::session_todos_fallback::cleanup_stale_fallback_todo_mcp_files(dir);
@@ -851,6 +865,9 @@ impl ServerState {
         }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
+        batch2_state.set_limit_resume_policy_lock(Some(Arc::clone(
+            &batch3_state.env.limit_resume_policy_lock,
+        )));
         batch3_state.set_live_browser(live_browser.clone());
         let live_surfaces_revoke = Arc::clone(&batch3_state.live_surfaces);
         batch2_state.set_mobile_revoke_hook(Arc::new(move |change| match change {

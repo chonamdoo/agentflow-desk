@@ -158,6 +158,8 @@ pub enum LimitResumeReason {
     Expired,
     AccountChanged,
     PolicyDenied,
+    NotifyOnly,
+    Cancelled,
 }
 
 impl LimitResumeReason {
@@ -170,8 +172,98 @@ impl LimitResumeReason {
             Self::Expired => "expired",
             Self::AccountChanged => "account_changed",
             Self::PolicyDenied => "policy_denied",
+            Self::NotifyOnly => "notify_only",
+            Self::Cancelled => "cancelled",
         }
     }
+
+    pub const fn to_notification_reason(self) -> LimitNotificationReason {
+        match self {
+            Self::SettingOff => LimitNotificationReason::SettingOff,
+            Self::ResetUnknown => LimitNotificationReason::ResetUnknown,
+            Self::Cancelled => LimitNotificationReason::Cancelled,
+            Self::Stopped => LimitNotificationReason::Stopped,
+            Self::Expired => LimitNotificationReason::Expired,
+            Self::AccountChanged => LimitNotificationReason::AccountChanged,
+            Self::PolicyDenied | Self::AttemptsExhausted | Self::NotifyOnly => {
+                LimitNotificationReason::PolicyDenied
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitNotificationReason {
+    SettingOff,
+    ResetUnknown,
+    Cancelled,
+    Stopped,
+    Expired,
+    AccountChanged,
+    PolicyDenied,
+    AutoResumeActive,
+}
+
+impl LimitNotificationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SettingOff => "setting_off",
+            Self::ResetUnknown => "reset_unknown",
+            Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
+            Self::Expired => "expired",
+            Self::AccountChanged => "account_changed",
+            Self::PolicyDenied => "policy_denied",
+            Self::AutoResumeActive => "auto_resume_active",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitResumeMode {
+    Manual,
+    Notify,
+    AutoResume,
+}
+
+impl LimitResumeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "manual" => Some(Self::Manual),
+            "notify" => Some(Self::Notify),
+            "auto_resume" => Some(Self::AutoResume),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitReservationTargetMode {
+    Notify,
+    AutoResume,
+}
+
+impl LimitReservationTargetMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitPolicyAccess {
+    Mode(LimitResumeMode),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

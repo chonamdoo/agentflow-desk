@@ -723,10 +723,14 @@ pub async fn handle(
                 }),
                 Some(_) => true,
             };
+        let modifies_owner_limit_resume_policy =
+            af_desk_db::settings::patch_requests_limit_resume_auto_resume(&body)
+                || body.get("sessions").is_some_and(|v| !v.is_object());
         if (modifies_owner_provider_policy
             || modifies_owner_registry_hosts
             || modifies_owner_mobile_policy
-            || modifies_owner_autonomy_policy)
+            || modifies_owner_autonomy_policy
+            || modifies_owner_limit_resume_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
         {
             return Some(json_error_opts(
@@ -783,6 +787,15 @@ pub async fn handle(
         let write_scope = scope.clone();
         let saves_usage = body.get("usage").is_some();
         let saves_budgets = body.pointer("/usage/budgets").is_some();
+        let limit_resume_policy_lock = ctx
+            .server_state
+            .as_ref()
+            .map(|srv| std::sync::Arc::clone(&srv.batch3_state.env.limit_resume_policy_lock))
+            .or_else(|| ctx.state.limit_resume_policy_lock());
+        let _limit_resume_policy_guard = match limit_resume_policy_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let res = run_db(ctx.db, move |db| {
             let mut body = body;
             let aliases = write_scope.aliases_in(db)?;
@@ -849,6 +862,7 @@ pub async fn handle(
                     crate::budget_alerts::check(ctx.db).await;
                 }
                 if let Some(ref srv) = ctx.server_state {
+                    srv.batch3_state.limit_resume_notify.notify_one();
                     crate::completion_checks::abort_running_checks_if_stopped(
                         ctx.db,
                         &srv.batch3_state.session,

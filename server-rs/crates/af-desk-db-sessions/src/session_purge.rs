@@ -12,8 +12,9 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 22] = [
+const SESSION_OWNED_TABLES: [&str; 23] = [
     "session_limit_resumes",
+    "session_limit_notifications",
     "session_cli_processes",
     "events",
     "queued_messages",
@@ -45,7 +46,7 @@ const SESSION_BACKGROUND_TABLES: [&str; 5] = [
     "approved_recall_injections",
 ];
 
-const SESSION_FLAG_NAMES: [&str; 9] = [
+const SESSION_FLAG_NAMES: [&str; 10] = [
     "session_resume_account",
     "session_resume_anchor",
     "session_account_reseed",
@@ -55,6 +56,7 @@ const SESSION_FLAG_NAMES: [&str; 9] = [
     "work_items_compact_pending",
     "session_fork_cutoff",
     "agy_session_identity",
+    "limit_resume_started",
 ];
 
 const SESSION_SCOPED_FLAG_NAMES: [&str; 7] = [
@@ -364,6 +366,9 @@ fn unfinished_session_reason(
             "SELECT EXISTS(
                  SELECT 1 FROM session_limit_resumes
                  WHERE session_id = ?1 AND resume_at IS NOT NULL
+             ) OR EXISTS(
+                 SELECT 1 FROM session_limit_notifications
+                 WHERE session_id = ?1 AND notify_at IS NOT NULL
              )",
         ),
     ];

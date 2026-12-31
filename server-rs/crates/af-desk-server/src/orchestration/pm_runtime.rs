@@ -5130,7 +5130,7 @@ mod tests {
                 data_dir.join("settings.json"),
                 json!({
                     "providers": { "agyReadOnlySandbox": true },
-                    "sessions": { "pmWorkTasks": true },
+                    "sessions": { "pmWorkTasks": true, "limitResumeMode": "auto_resume" },
                 })
                 .to_string(),
             )
@@ -5153,6 +5153,10 @@ mod tests {
                 .expect("chmod fake cli");
 
             let (db, work) = work_desk(&vec![provider; work_sessions]);
+            db.ensure_limit_resume_install_origin(
+                af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )
+            .expect("install origin");
             let cwd = work_dir.display().to_string();
             db.with_conn(|conn| {
                 conn.execute("UPDATE projects SET path = ?1", [&cwd])?;

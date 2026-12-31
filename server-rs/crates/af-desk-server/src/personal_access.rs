@@ -257,7 +257,7 @@ pub fn change_owner_settings(
         let Some(target) = af_desk_db::settings::parse_reply_style_patch(patch, is_owner)? else {
             let reply_style_available =
                 b2.personal.reply_style_state_locked(db) == State::Available;
-            return db.patch_settings_json_for_actor_with_reply_style(
+            return db.patch_settings_json_for_server_with_reply_style(
                 data_dir,
                 patch,
                 writer,

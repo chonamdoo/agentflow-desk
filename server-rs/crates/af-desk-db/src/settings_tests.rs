@@ -1177,3 +1177,479 @@ fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn limit_resume_mode_owner_guard_and_schema_validation_on_patch() {
+    let dir = temp_dir("limit-resume-owner-guard");
+    let file = dir.join("settings.json");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    let denied = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "sessions": { "limitResumeMode": "auto_resume" } }),
+            SettingsWriter::Other,
+        )
+        .expect_err("non-owner must not elevate to auto_resume");
+    assert!(matches!(
+        denied,
+        DbError::Forbidden {
+            code: "owner_required",
+            ..
+        }
+    ));
+    assert!(!file.exists());
+
+    for invalid in [
+        json!(null),
+        json!(true),
+        json!(1),
+        json!(""),
+        json!("MANUAL"),
+        json!("auto"),
+        json!("notify "),
+        json!([]),
+    ] {
+        let err = db
+            .patch_settings_json_for_actor(
+                &dir,
+                &json!({ "sessions": { "limitResumeMode": invalid } }),
+                SettingsWriter::LocalOwner,
+            )
+            .expect_err("invalid limitResumeMode must fail");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ),
+            "{invalid}: {err:?}"
+        );
+    }
+
+    let notify = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "sessions": { "limitResumeMode": "notify" } }),
+            SettingsWriter::Other,
+        )
+        .expect("non-owner may set notify");
+    assert_eq!(notify["sessions"]["limitResumeMode"], json!("notify"));
+
+    let manual = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "sessions": { "limitResumeMode": "manual" } }),
+            SettingsWriter::Other,
+        )
+        .expect("non-owner may set manual");
+    assert_eq!(manual["sessions"]["limitResumeMode"], json!("manual"));
+
+    let auto_owner = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } }),
+            SettingsWriter::OwnerApproval,
+        )
+        .expect("owner approval actor may set auto_resume");
+    assert_eq!(auto_owner["sessions"]["autoRetry"], json!(false));
+    assert_eq!(
+        auto_owner["sessions"]["limitResumeMode"],
+        json!("auto_resume")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn limit_resume_install_origin_persists_once_and_unknown_fails_closed() {
+    let dir = temp_dir("limit-resume-origin");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    db.with_conn(|conn| {
+        assert_eq!(
+            af_desk_db_base::write::read_limit_resume_install_origin_on_conn(conn)?,
+            LimitResumeInstallOrigin::Unknown
+        );
+        let withheld =
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(conn, &dir);
+        assert_eq!(
+            withheld,
+            EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::InstallOriginUnknown
+            )
+        );
+        assert!(!withheld.transient_auto_retry_enabled());
+        assert!(!withheld.allows_auto_resume());
+
+        let prev = try_read_persisted_settings_json(&dir)?;
+        let mut merged = prev.clone();
+        let err = af_desk_db_base::write::settle_sessions_limit_resume_patch_on_tx(
+            conn,
+            &prev,
+            &mut merged,
+            &json!({ "theme": "dark" }),
+            1_000,
+        )
+        .expect_err("unknown origin must block settings patch");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "install_origin_unknown",
+                ..
+            }
+        ));
+
+        let recorded = af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+            conn,
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )?;
+        assert_eq!(recorded, LimitResumeInstallOrigin::VerifiedNewInstall);
+
+        let unchanged = af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+            conn,
+            LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )?;
+        assert_eq!(unchanged, LimitResumeInstallOrigin::VerifiedNewInstall);
+
+        let policy =
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(conn, &dir);
+        assert_eq!(
+            policy,
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::Notify,
+                explicit_limit_resume_mode: false,
+            }
+        );
+        let view = af_desk_db_base::write::try_read_settings_json_for_limit_resume_on_conn(
+            conn, &dir, false,
+        )?;
+        assert_eq!(view["sessions"]["autoRetry"], json!(true));
+        assert_eq!(view["sessions"]["limitResumeMode"], json!("notify"));
+        assert!(!dir.join("settings.json").exists());
+
+        conn.execute(
+            "UPDATE desk_flags SET value = 'corrupted_marker' WHERE key = ?1",
+            [LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+        )?;
+        assert_eq!(
+            af_desk_db_base::write::read_limit_resume_install_origin_on_conn(conn)?,
+            LimitResumeInstallOrigin::Unknown
+        );
+        assert_eq!(
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(conn, &dir),
+            EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::InstallOriginUnknown
+            )
+        );
+        Ok(())
+    })
+    .expect("origin checks");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented_execution() {
+    let dir = temp_dir("limit-resume-rollback-new");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    db.with_conn(|conn| {
+        af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+            conn,
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )?;
+
+        let mut saw_global_auto_resume = None;
+        let report = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+            conn,
+            &dir,
+            |_tx, ok| {
+                saw_global_auto_resume = Some(ok);
+                Ok(2)
+            },
+        )?;
+        assert_eq!(saw_global_auto_resume, Some(false));
+        assert_eq!(report.closed_unconsented_exec_resumes, 2);
+        assert!(!report.record.combined_legacy_auto_retry);
+        assert_eq!(
+            report.record.pre_rollback_limit_resume_mode,
+            LimitResumeMode::Notify
+        );
+
+        let disk_after_rollback: Value =
+            serde_json::from_slice(&fs::read(dir.join("settings.json"))?)?;
+        assert_eq!(disk_after_rollback["version"], json!(1));
+        assert_eq!(disk_after_rollback["sessions"]["autoRetry"], json!(false));
+        assert!(
+            disk_after_rollback["sessions"]
+                .get("limitResumeMode")
+                .is_none()
+        );
+
+        assert_eq!(
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(conn, &dir),
+            EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::PendingRollbackReconciliation
+            )
+        );
+
+        let reconcile =
+            af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(conn, &dir, |_tx| {
+                Ok(99)
+            })?;
+        assert!(matches!(
+            reconcile,
+            LegacyRollbackReconcileReport::Reconciled {
+                outcome: LegacyRollbackReconcileOutcome::PreservedUnchanged,
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::Notify,
+                closed_pending_exec_resumes: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(conn, &dir),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::Notify,
+                explicit_limit_resume_mode: true,
+            }
+        );
+        Ok(())
+    })
+    .expect("new install rollback round-trip");
+    let _ = fs::remove_dir_all(&dir);
+
+    let dir_toggle = temp_dir("limit-resume-rollback-toggle");
+    let db_toggle =
+        DeskDb::open(&dir_toggle.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    fs::write(
+        dir_toggle.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" }
+        })
+        .to_string(),
+    )
+    .expect("seed auto_resume");
+
+    db_toggle
+        .with_conn(|conn| {
+            af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+                conn,
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )?;
+            let rollback = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+                conn,
+                &dir_toggle,
+                |_tx, global_ok| {
+                    assert!(global_ok);
+                    Ok(0)
+                },
+            )?;
+            assert!(rollback.record.combined_legacy_auto_retry);
+
+            let off_settings = json!({ "version": 1, "sessions": { "autoRetry": false } });
+            af_desk_db_base::write::persist_settings_on_conn(conn, &dir_toggle, &off_settings)?;
+            let on_settings = json!({ "version": 1, "sessions": { "autoRetry": true } });
+            af_desk_db_base::write::persist_settings_on_conn(conn, &dir_toggle, &on_settings)?;
+
+            let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
+                conn,
+                &dir_toggle,
+                |_tx| Ok(3),
+            )?;
+            assert!(matches!(
+                reconcile,
+                LegacyRollbackReconcileReport::Reconciled {
+                    outcome: LegacyRollbackReconcileOutcome::ClosedToManualAfterLegacyDisable,
+                    auto_retry: true,
+                    limit_resume_mode: LimitResumeMode::Manual,
+                    closed_pending_exec_resumes: 3,
+                    ..
+                }
+            ));
+            Ok(())
+        })
+        .expect("toggle off then on closes auto_resume");
+    let _ = fs::remove_dir_all(&dir_toggle);
+
+    let dir_tamper = temp_dir("limit-resume-rollback-tamper");
+    let db_tamper =
+        DeskDb::open(&dir_tamper.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    fs::write(
+        dir_tamper.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" }
+        })
+        .to_string(),
+    )
+    .expect("seed split auto_resume");
+
+    db_tamper
+        .with_conn(|conn| {
+            af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+                conn,
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )?;
+            let rollback = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+                conn,
+                &dir_tamper,
+                |_tx, global_ok| {
+                    assert!(global_ok);
+                    Ok(0)
+                },
+            )?;
+            assert!(!rollback.record.combined_legacy_auto_retry);
+
+            fs::write(
+                dir_tamper.join("settings.json"),
+                json!({
+                    "version": 1,
+                    "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" }
+                })
+                .to_string(),
+            )?;
+
+            let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
+                conn,
+                &dir_tamper,
+                |_tx| Ok(1),
+            )?;
+            assert!(matches!(
+                reconcile,
+                LegacyRollbackReconcileReport::Reconciled {
+                    outcome: LegacyRollbackReconcileOutcome::ClosedToManualUnverifiable,
+                    auto_retry: true,
+                    limit_resume_mode: LimitResumeMode::Manual,
+                    closed_pending_exec_resumes: 1,
+                    ..
+                }
+            ));
+            Ok(())
+        })
+        .expect("unlogged edit and leftover limitResumeMode close to manual");
+    let _ = fs::remove_dir_all(&dir_tamper);
+
+    let dir_corrupt = temp_dir("limit-resume-rollback-corrupt");
+    let db_corrupt =
+        DeskDb::open(&dir_corrupt.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let bad_raw = r#"{"version":1,"sessions":{"autoRetry":"bad"}}"#;
+    fs::write(dir_corrupt.join("settings.json"), bad_raw).expect("write corrupt");
+
+    db_corrupt
+        .with_conn(|conn| {
+            af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+                conn,
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )?;
+            let err = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+                conn,
+                &dir_corrupt,
+                |_tx, _| Ok(0),
+            )
+            .expect_err("corrupt settings must abort rollback");
+            assert!(matches!(err, DbError::Io(_)));
+            assert_eq!(
+                fs::read_to_string(dir_corrupt.join("settings.json"))?,
+                bad_raw
+            );
+            Ok(())
+        })
+        .expect("corrupt settings preserved on rollback abort");
+    let _ = fs::remove_dir_all(&dir_corrupt);
+
+    let dir_notify_on = temp_dir("limit-resume-rollback-notify-on");
+    let db_notify_on = DeskDb::open(&dir_notify_on.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open db");
+    db_notify_on
+        .with_conn(|conn| {
+            af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+                conn,
+                LimitResumeInstallOrigin::VerifiedNewInstall,
+            )?;
+            let rollback = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+                conn,
+                &dir_notify_on,
+                |_tx, global_ok| {
+                    assert!(!global_ok);
+                    Ok(1)
+                },
+            )?;
+            assert!(!rollback.record.combined_legacy_auto_retry);
+
+            let legacy_on = json!({ "version": 1, "sessions": { "autoRetry": true } });
+            af_desk_db_base::write::persist_settings_on_conn(conn, &dir_notify_on, &legacy_on)?;
+
+            let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
+                conn,
+                &dir_notify_on,
+                |_tx| Ok(2),
+            )?;
+            assert!(matches!(
+                reconcile,
+                LegacyRollbackReconcileReport::Reconciled {
+                    outcome: LegacyRollbackReconcileOutcome::AppliedVerifiedLegacyChanges,
+                    auto_retry: true,
+                    limit_resume_mode: LimitResumeMode::Notify,
+                    closed_pending_exec_resumes: 2,
+                    ..
+                }
+            ));
+            Ok(())
+        })
+        .expect("legacy autoRetry on does not elevate notify to auto_resume");
+    let _ = fs::remove_dir_all(&dir_notify_on);
+
+    let dir_pruned = temp_dir("limit-resume-rollback-pruned");
+    let db_pruned =
+        DeskDb::open(&dir_pruned.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    fs::write(
+        dir_pruned.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" }
+        })
+        .to_string(),
+    )
+    .expect("seed pruned");
+    db_pruned
+        .with_conn(|conn| {
+            af_desk_db_base::write::ensure_limit_resume_install_origin_on_conn(
+                conn,
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )?;
+            let rollback = af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+                conn,
+                &dir_pruned,
+                |_tx, _| Ok(0),
+            )?;
+            conn.execute(
+                "DELETE FROM events WHERE seq = ?1",
+                [rollback.record.baseline_events_max_seq],
+            )?;
+            let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
+                conn,
+                &dir_pruned,
+                |_tx| Ok(4),
+            )?;
+            assert!(matches!(
+                reconcile,
+                LegacyRollbackReconcileReport::Reconciled {
+                    outcome: LegacyRollbackReconcileOutcome::ClosedToManualUnverifiable,
+                    auto_retry: true,
+                    limit_resume_mode: LimitResumeMode::Manual,
+                    closed_pending_exec_resumes: 4,
+                    ..
+                }
+            ));
+            Ok(())
+        })
+        .expect("pruned event history fails closed to manual");
+    let _ = fs::remove_dir_all(&dir_pruned);
+}
