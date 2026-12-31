@@ -266,15 +266,21 @@ export const enSettings = {
   "settings.general.killSwitchOnHelp":
     "The stop setting is on for all projects. Check running jobs for their status.",
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
-  "settings.general.worktreesTitle": "Worktrees",
+  "settings.general.worktreesTitle": "Work folders",
   "settings.general.worktreesDesc":
-    "Archiving automatically removes only safe worktrees created by the app. Externally registered worktrees and those of unknown origin are kept.",
-  "settings.general.worktreesCleanup": "Automatically clean up inactive archived worktrees",
+    "Clean folders created by the app may be removed right away on archive. Externally registered folders and folders with changes are kept.",
+  "settings.general.worktreesImmediateTitle": "When archiving or permanently deleting a chat",
+  "settings.general.worktreesImmediateHelp":
+    "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
+  "settings.general.worktreesCleanup": "Re-clean archived work folders",
   "settings.general.worktreesCleanupHelp":
-    "Skips open pull requests, active work, open terminals, changed or ignored files, and locks. Branches and execution history are kept.",
-  "settings.general.inactiveFor": "Inactive for",
-  "settings.general.inactiveForHelp": "Days without activity before cleanup.",
-  "settings.general.daysBeforeCleanup": "Days before cleanup",
+    "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+  "settings.general.inactiveFor": "Period cleanup threshold",
+  "settings.general.inactiveForHelp":
+    "Calculated from the archived chat's last updated date. Choose 1–365 days. Default is 7 days.",
+  "settings.general.daysBeforeCleanup": "Days before archived folder cleanup",
+  "settings.general.daysDecrease": "Decrease by one day",
+  "settings.general.daysIncrease": "Increase by one day",
   "settings.general.days": "days",
   "settings.responseStyle.title": "Response style",
   "settings.responseStyle.desc":

@@ -477,7 +477,8 @@ pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
     SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
-    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
+    WorktreeCleanupStatus,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{

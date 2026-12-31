@@ -1252,7 +1252,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.archivedSuffix": " · 보관됨",
   "thread.base": "기준 브랜치: {branch}",
   "thread.worktreeCleaned":
-    "워크트리가 정리되었습니다. 메시지를 보내면 {branch}에서 다시 생성됩니다.",
+    "작업 폴더는 이미 정리됐어요. 대화를 복구해도 이전 폴더는 돌아오지 않으며, 메시지를 보내면 {branch}에서 새 작업 폴더를 만듭니다.",
   "thread.itsBranch": "해당 브랜치",
   "thread.anotherSession": "다른 세션",
   "thread.toggleRightPanel": "오른쪽 패널 토글",
@@ -1946,6 +1946,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "worktree.removal.failed":
     "워크트리 폴더를 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
   "worktree.removal.sessionNotFound": "세션을 찾을 수 없습니다.",
+  "worktree.removal.folderRemovedBadge": "작업 폴더는 정리됨",
+  "worktree.removal.outcomeUnknown": "대화를 보관했어요. 작업 폴더 정리 결과를 확인하지 못했어요.",
   "bots.workflows.predicate.stateKey": "상태 키",
   "bots.workflows.predicate.op": "연산자",
   "bots.workflows.predicate.valueType": "값 타입",
@@ -3079,9 +3081,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "checkRun.round": "{max}회 중 {round}회",
   "sessionMenu.delete": "영구 삭제…",
   "sessionMenu.deleteTitle": "이 대화를 영구 삭제할까요?",
-  "sessionMenu.deleteBody": "대화와 기록이 Nara에서 완전히 지워져요. 되돌릴 수 없어요.",
+  "sessionMenu.deleteBody":
+    "대화와 기록이 Nara에서 완전히 지워져요. 되돌릴 수 없어요. 남아 있는 작업 폴더는 디스크에 그대로 둬요.",
   "sessionMenu.deleteConfirm": "영구 삭제",
   "sessionMenu.deleteDone": "대화를 삭제했어요",
+  "sessionMenu.deleteWorktreeRemoved": "작업 폴더도 함께 정리했어요.",
+  "sessionMenu.deleteWorktreeKept": "작업 폴더는 디스크에 그대로 남겼어요.",
+  "sessionMenu.unarchiveRemovedWorktreeNote": "이미 삭제한 작업 폴더는 복원되지 않아요.",
   "sessionMenu.deleteFailed": "대화를 삭제하지 못했어요",
   "sessionMenu.deletedElsewhere": "다른 기기에서 이 대화가 삭제됐어요",
   "sessionMenu.deleteBusy": "답하는 중이에요. 멈춘 뒤 지울 수 있어요",

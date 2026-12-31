@@ -1,12 +1,11 @@
 import {
-  type ArchiveSessionResponse,
   describeUnpushedWork,
   type HandoffSessionRequest,
   type Session,
   type Snapshot,
   type UnpushedWork,
 } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { toast } from "sonner";
@@ -15,8 +14,19 @@ import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { useUiStore } from "@/stores/ui";
-import { useClient } from "./api";
+import {
+  type ArchiveSessionResult,
+  type ArchiveWorktreeCleanupOutcome,
+  type CodeDenClient,
+  useClient,
+} from "./api";
 import { ApiRequestError } from "./api/http";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+  hasArchiveAuthContextChanged,
+  hasArchiveServerSwitched,
+} from "./api/http-orchestration";
 import { isCapabilityAvailable } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveJson, saveMarkdown } from "./download";
@@ -131,8 +141,269 @@ const WIDE_ACTIONS = {
   actionButton: "ml-1.5!",
 };
 
+export type ArchiveErrorClass = "server_switched" | "uncertain" | "rejected";
+
+export type ArchiveExecutionOutcome =
+  | { readonly kind: "archived"; readonly result: ArchiveSessionResult }
+  | { readonly kind: "recovered_archived"; readonly result: ArchiveSessionResult }
+  | { readonly kind: "recovered_unarchived"; readonly error: unknown }
+  | { readonly kind: "status_unknown"; readonly error: unknown }
+  | { readonly kind: "server_switched" }
+  | { readonly kind: "rejected"; readonly error: unknown };
+
+function isZodError(error: unknown): boolean {
+  return error instanceof Error && error.name === "ZodError";
+}
+
+function isArchiveGuardStillValid(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  return (
+    !hasArchiveServerSwitched(guard) && conn.auth !== "unauthorized" && !conn.hostOriginExpired
+  );
+}
+
+export function classifyArchiveError(
+  error: unknown,
+  guard: ArchiveConnectionGuard,
+): ArchiveErrorClass {
+  if (error instanceof ApiRequestError && error.code === "archive_server_switched") {
+    return "server_switched";
+  }
+  if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
+    return hasArchiveAuthContextChanged(guard, error.status) ? "server_switched" : "rejected";
+  }
+  if (hasArchiveServerSwitched(guard)) {
+    return "server_switched";
+  }
+  if (isZodError(error) || error instanceof SyntaxError || error instanceof TypeError) {
+    return "uncertain";
+  }
+  if (error instanceof ApiRequestError) {
+    if (
+      error.code === "network" ||
+      error.code === "archive_response_interrupted" ||
+      error.code === "archive_response_invalid"
+    ) {
+      return "uncertain";
+    }
+    if (
+      (error.status === 502 || error.status === 503 || error.status === 504) &&
+      error.code !== "capability_unavailable"
+    ) {
+      return "uncertain";
+    }
+    return "rejected";
+  }
+  return "rejected";
+}
+
+export function formatArchiveErrorMessage(error: unknown): string {
+  if (isZodError(error) || error instanceof SyntaxError || error instanceof TypeError) {
+    return t("sidebar.archiveChatStatusUnknownDetail");
+  }
+  if (error instanceof ApiRequestError) {
+    if (error.code === "archive_server_switched") {
+      return t("sidebar.archiveChatServerSwitched");
+    }
+    if (
+      error.code === "archive_response_interrupted" ||
+      error.code === "archive_response_invalid"
+    ) {
+      return t("sidebar.archiveChatStatusUnknownDetail");
+    }
+    if (error.status === 0 && error.code === "network") {
+      return t("request.offline");
+    }
+    return error.message;
+  }
+  return message(error);
+}
+
+async function readSessionForArchiveRecheck(
+  client: CodeDenClient,
+  sessionId: string,
+  guard: ArchiveConnectionGuard,
+): Promise<{ readonly ok: true; readonly session: Session | null } | { readonly ok: false }> {
+  let sawSuccess = false;
+  try {
+    const sessions = await client.getSessions([sessionId]);
+    if (!isArchiveGuardStillValid(guard)) {
+      return { ok: false };
+    }
+    sawSuccess = true;
+    const matched = sessions.find((item) => item.id === sessionId);
+    if (matched) {
+      return { ok: true, session: matched };
+    }
+  } catch {
+    if (hasArchiveServerSwitched(guard)) {
+      return { ok: false };
+    }
+  }
+  try {
+    clearSnapshotCoalesce(client);
+    const snap = await client.getSnapshot();
+    if (!isArchiveGuardStillValid(guard)) {
+      return { ok: false };
+    }
+    sawSuccess = true;
+    const matched = snap.sessions.find((item) => item.id === sessionId) ?? null;
+    return { ok: true, session: matched };
+  } catch {
+    return sawSuccess ? { ok: true, session: null } : { ok: false };
+  }
+}
+
+export async function recheckArchivedSession({
+  client,
+  queryClient,
+  sessionId,
+  guard,
+  wasArchived,
+  error,
+}: {
+  readonly client: CodeDenClient;
+  readonly queryClient: QueryClient;
+  readonly sessionId: string;
+  readonly guard: ArchiveConnectionGuard;
+  readonly wasArchived: boolean;
+  readonly error?: unknown;
+}): Promise<Exclude<ArchiveExecutionOutcome, { readonly kind: "archived" | "rejected" }>> {
+  if (!isArchiveGuardStillValid(guard)) {
+    return { kind: "server_switched" };
+  }
+  const read = await readSessionForArchiveRecheck(client, sessionId, guard);
+  if (!isArchiveGuardStillValid(guard)) {
+    return { kind: "server_switched" };
+  }
+  if (!read.ok || !read.session) {
+    if (read.ok) {
+      clearSnapshotCoalesce(client);
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    }
+    return { kind: "status_unknown", error };
+  }
+  const found = read.session;
+  queryClient.setQueryData<Session>(sessionRecordKey(sessionId), found);
+  const archivedAt =
+    typeof found.archivedAt === "string" && found.archivedAt.trim().length > 0
+      ? found.archivedAt
+      : null;
+  if (archivedAt) {
+    queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+      s ? withArchivedSession(s, sessionId, { ...found, archivedAt }) : s,
+    );
+    clearSnapshotCoalesce(client);
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    const hasWorktreeRemovedAt =
+      typeof found.worktreeRemovedAt === "string" && found.worktreeRemovedAt.trim().length > 0;
+    const worktree: ArchiveWorktreeCleanupOutcome = hasWorktreeRemovedAt
+      ? { status: "removed", reason: null, message: null, unpushed: null }
+      : !wasArchived && !found.worktreePath
+        ? { status: "none", reason: null, message: null, unpushed: null }
+        : { status: "unknown", reason: null, message: null, unpushed: null };
+    return {
+      kind: "recovered_archived",
+      result: {
+        session: found,
+        worktree,
+      },
+    };
+  }
+  queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+    if (!s) return s;
+    return {
+      ...s,
+      sessions: s.sessions.map((item) => (item.id === found.id ? found : item)),
+    };
+  });
+  clearSnapshotCoalesce(client);
+  void queryClient.invalidateQueries({ queryKey: snapshotKey });
+  return { kind: "recovered_unarchived", error };
+}
+
+export async function runArchiveWithRecovery({
+  client,
+  queryClient,
+  sessionId,
+  opts,
+  guard,
+  wasArchived,
+}: {
+  readonly client: CodeDenClient;
+  readonly queryClient: QueryClient;
+  readonly sessionId: string;
+  readonly opts?: { force?: boolean; workTasks?: "stop" };
+  readonly guard: ArchiveConnectionGuard;
+  readonly wasArchived: boolean;
+}): Promise<ArchiveExecutionOutcome> {
+  try {
+    const result = await client.archiveSession(sessionId, opts);
+    if (!isArchiveGuardStillValid(guard)) {
+      return { kind: "server_switched" };
+    }
+    const missingConfirmedArchive =
+      result?.worktree?.status === "unknown" &&
+      !(
+        typeof result.session?.archivedAt === "string" &&
+        result.session.archivedAt.trim().length > 0
+      );
+    if ((result?.session && result.session.id !== sessionId) || missingConfirmedArchive) {
+      return recheckArchivedSession({
+        client,
+        queryClient,
+        sessionId,
+        guard,
+        wasArchived,
+        error: new ApiRequestError(
+          200,
+          "archive_response_invalid",
+          "Archive response could not be verified",
+        ),
+      });
+    }
+    return { kind: "archived", result };
+  } catch (error) {
+    const classification = classifyArchiveError(error, guard);
+    if (classification === "server_switched") {
+      return { kind: "server_switched" };
+    }
+    if (classification === "rejected") {
+      return { kind: "rejected", error };
+    }
+    return recheckArchivedSession({
+      client,
+      queryClient,
+      sessionId,
+      guard,
+      wasArchived,
+      error,
+    });
+  }
+}
+
+export function announceArchiveStatusUnknown(onRecheck: () => void): void {
+  let checking = false;
+  toast.warning(t("sidebar.archiveChatStatusUnknown"), {
+    description: t("sidebar.archiveChatStatusUnknownDetail"),
+    action: {
+      label: t("sidebar.archiveChatRecheck"),
+      onClick: () => {
+        if (checking) return;
+        if (isClientDisconnected()) {
+          toast.error(offlineActionErrorMessage());
+          return;
+        }
+        checking = true;
+        onRecheck();
+      },
+    },
+    duration: 10_000,
+  });
+}
+
 export function announceArchive(
-  result: ArchiveSessionResponse,
+  result: ArchiveSessionResult,
   actions: {
     undo: () => void;
     retry: () => void;
@@ -200,11 +471,17 @@ export function announceArchive(
       cancel: undo,
       duration: 10_000,
     });
-  } else {
+  } else if (status === "failed") {
     toast.warning("Session archived, but its worktree couldn't be removed yet", {
       description: brief(detail),
       action: { label: "Try again", onClick: actions.retry },
       cancel: undo,
+      duration: 10_000,
+    });
+  } else {
+    toast.warning(t("worktree.removal.outcomeUnknown"), {
+      description: brief(detail),
+      action: undo,
       duration: 10_000,
     });
   }
@@ -365,17 +642,22 @@ export function useSessionActions(session: Session) {
       }
       return client.unarchiveSession(session.id);
     },
-    onSuccess: () => {
+    onSuccess: (restored) => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
-      toast.success("Session restored to the sidebar");
+      toast.success(
+        "Session restored to the sidebar",
+        restored?.worktreeRemovedAt || session.worktreeRemovedAt
+          ? { description: t("sessionMenu.unarchiveRemovedWorktreeNote") }
+          : undefined,
+      );
     },
     onError,
     onSettled: () => {
       unarchiveInFlightRef.current = false;
     },
   });
-  const announce = (result: ArchiveSessionResponse) => {
+  const announce = (result: ArchiveSessionResult) => {
     if (result?.session) {
       const archivedAt = result.session.archivedAt ?? new Date().toISOString();
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
@@ -399,10 +681,71 @@ export function useSessionActions(session: Session) {
       push: () => pushThenArchive.mutate(result.worktree?.unpushed?.current),
     });
   };
+  const handleArchiveOutcome = (
+    outcome: ArchiveExecutionOutcome,
+    guard: ArchiveConnectionGuard,
+    wasArchived: boolean,
+  ) => {
+    switch (outcome.kind) {
+      case "archived":
+      case "recovered_archived":
+        announce(outcome.result);
+        return;
+      case "server_switched":
+        toast.warning(t("sidebar.archiveChatServerSwitched"));
+        return;
+      case "status_unknown":
+        announceArchiveStatusUnknown(() => {
+          void recheckArchivedSession({
+            client,
+            queryClient,
+            sessionId: session.id,
+            guard,
+            wasArchived,
+            error: outcome.error,
+          }).then((rechecked) => {
+            if (rechecked.kind === "recovered_unarchived") {
+              toast(t("sidebar.archiveChatNotArchived"));
+              return;
+            }
+            handleArchiveOutcome(rechecked, guard, wasArchived);
+          });
+        });
+        return;
+      case "recovered_unarchived":
+        toast.error(t("sidebar.archiveChatFailed"), {
+          description: formatArchiveErrorMessage(outcome.error),
+        });
+        return;
+      case "rejected":
+        toast.error(formatArchiveErrorMessage(outcome.error));
+        return;
+    }
+  };
   const archive = useMutation({
-    mutationFn: (force: boolean) => client.archiveSession(session.id, { force }),
-    onSuccess: announce,
-    onError,
+    retry: false,
+    mutationFn: async (force: boolean) => {
+      const guard = captureArchiveConnectionGuard();
+      const cachedSession =
+        queryClient
+          .getQueryData<Snapshot>(snapshotKey)
+          ?.sessions.find((item) => item.id === session.id) ??
+        queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      const wasArchived = Boolean(cachedSession?.archivedAt ?? session.archivedAt);
+      const outcome = await runArchiveWithRecovery({
+        client,
+        queryClient,
+        sessionId: session.id,
+        opts: { force },
+        guard,
+        wasArchived,
+      });
+      return { outcome, guard, wasArchived };
+    },
+    onSuccess: ({ outcome, guard, wasArchived }) => {
+      handleArchiveOutcome(outcome, guard, wasArchived);
+    },
+    onError: (error) => toast.error(formatArchiveErrorMessage(error)),
   });
   const deleteMutation = useMutation({
     networkMode: "always",
@@ -416,7 +759,7 @@ export function useSessionActions(session: Session) {
       }
       return client.deleteSession(session.id);
     },
-    onSuccess: () => {
+    onSuccess: (deleted) => {
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
         s ? withDeletedSession(s, session.id) : s,
       );
@@ -428,7 +771,15 @@ export function useSessionActions(session: Session) {
       queryClient.removeQueries({ queryKey: usageKeys.session(session.id) });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
-      toast.success(t("sessionMenu.deleteDone"));
+      const worktreeNote = deleted?.worktree?.path
+        ? deleted.worktree.removed
+          ? t("sessionMenu.deleteWorktreeRemoved")
+          : t("sessionMenu.deleteWorktreeKept")
+        : undefined;
+      toast.success(
+        t("sessionMenu.deleteDone"),
+        worktreeNote ? { description: worktreeNote } : undefined,
+      );
       const pathname = router?.state.location.pathname;
       if (pathname && isViewingSession(pathname, session.id)) {
         if (session.projectId) {
@@ -449,12 +800,28 @@ export function useSessionActions(session: Session) {
   // A container kept for unpushed commits (#337): push its branch (with the brokered GitHub
   // credential), then archive again, which removes the container when nothing else is left.
   const pushThenArchive = useMutation({
+    retry: false,
     mutationFn: async (branch: string | null | undefined) => {
       await client.gitPush(session.id, branch ? { branch } : {});
-      return client.archiveSession(session.id, { force: false });
+      const guard = captureArchiveConnectionGuard();
+      const wasArchived = true;
+      const outcome = await runArchiveWithRecovery({
+        client,
+        queryClient,
+        sessionId: session.id,
+        opts: { force: false },
+        guard,
+        wasArchived,
+      });
+      return { outcome, guard, wasArchived };
     },
-    onSuccess: (result) => announce(result),
-    onError: (error) => toast.error("Couldn't push the branch", { description: message(error) }),
+    onSuccess: ({ outcome, guard, wasArchived }) => {
+      handleArchiveOutcome(outcome, guard, wasArchived);
+    },
+    onError: (error) =>
+      toast.error("Couldn't push the branch", {
+        description: formatArchiveErrorMessage(error),
+      }),
   });
   const rename = useMutation({
     mutationFn: (title: string) => client.updateSession(session.id, { title }),
@@ -490,7 +857,8 @@ export function useSessionActions(session: Session) {
     },
     onMutate: async (nextPinned) => {
       const flight = getOrCreatePinFlight(session.id);
-      const gen = (flight.latestGen += 1);
+      flight.latestGen += 1;
+      const gen = flight.latestGen;
       flight.pendingCount += 1;
       const snapshotSession = queryClient
         .getQueryData<Snapshot>(snapshotKey)

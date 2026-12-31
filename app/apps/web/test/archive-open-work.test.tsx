@@ -9,6 +9,7 @@ import {
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
+import { GeneralSettings } from "@/components/settings/sections-core";
 import {
   ArchiveSessionDialog,
   workTaskStatusLabel,
@@ -19,8 +20,10 @@ import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiRequestError, ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { t } from "@/lib/i18n";
 import { snapshotKey } from "@/lib/queries";
 import type { SessionActions } from "@/lib/session-actions";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 function makeWorkTasksView(
@@ -57,6 +60,35 @@ async function createWorkTasksClient() {
   };
   return { client, snapshot, project, baseSession };
 }
+
+it("keeps every day step when the previous cleanup save has not returned", async () => {
+  const client = createMockClient();
+  await client.updateSettings({ worktrees: { cleanup: true, afterDays: 7 } });
+  const first = Promise.withResolvers<void>();
+  const save = client.updateSettings.bind(client);
+  const writes = vi.spyOn(client, "updateSettings").mockImplementationOnce(async (patch) => {
+    await first.promise;
+    return save(patch);
+  });
+  renderWithClient(<GeneralSettings />, client, { withRouter: true });
+  const field = await screen.findByRole("textbox", {
+    name: t("settings.general.daysBeforeCleanup"),
+  });
+  await waitFor(() => expect((field as HTMLInputElement).value).toBe("7"));
+  const plus = screen.getByRole("button", { name: t("settings.general.daysIncrease") });
+  try {
+    for (let i = 0; i < 5; i++) fireEvent.click(plus);
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    expect((field as HTMLInputElement).value).toBe("12");
+  } finally {
+    first.resolve();
+  }
+  await waitFor(async () =>
+    expect((await client.getSnapshot()).settings.worktrees.afterDays).toBe(12),
+  );
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect((field as HTMLInputElement).value).toBe("12");
+});
 
 describe("archive and project removal with open work tasks (#2778)", () => {
   it("offers stop-and-archive, keep-and-archive, and cancel when archiving a session with open tasks and uses Korean labels", async () => {
@@ -863,6 +895,132 @@ describe("archive and project removal with open work tasks (#2778)", () => {
       second.unmount();
     } finally {
       successSpy.mockRestore();
+    }
+  });
+
+  it("recovers already-archived dialog request on disconnect without resending and distinguishes server switch", async () => {
+    const prevConnection = useConnectionStore.getState();
+    const warnSpy = vi.spyOn(toast, "warning");
+    const errorSpy = vi.spyOn(toast, "error");
+    const successSpy = vi.spyOn(toast, "success");
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+        disconnected: false,
+      });
+      const { client, snapshot, project, baseSession } = await createWorkTasksClient();
+      const targetSession: Session = {
+        ...baseSession,
+        id: "dialog-disconnect-recover",
+        role: "agent",
+        title: "Recover dialog chat",
+        status: "idle",
+        archivedAt: null,
+        worktreePath: "/tmp/wt/dialog-recover",
+        worktreeRemovedAt: null,
+      };
+      const archivedSession: Session = {
+        ...targetSession,
+        archivedAt: "2026-12-31T01:10:00.000Z",
+      };
+      const nextSnapshot = { ...snapshot, sessions: [targetSession] };
+      client.getSnapshot = vi.fn().mockResolvedValue(nextSnapshot);
+      client.getSessionWorkTasks = vi.fn().mockResolvedValue(null);
+      client.getSessions = vi.fn().mockResolvedValue([archivedSession]);
+      const archiveSession = vi
+        .fn()
+        .mockRejectedValueOnce(new ApiRequestError(0, "network", "Can't reach the Nara server"));
+      client.archiveSession = archiveSession;
+
+      const onOpenChange = vi.fn();
+      const view = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={targetSession.id}
+          projectId={project.id}
+          title={targetSession.title ?? targetSession.purpose}
+          session={targetSession}
+          open
+          onOpenChange={onOpenChange}
+        />,
+        client,
+        { withRouter: true },
+      );
+      view.queryClient.setQueryData(snapshotKey, nextSnapshot);
+      const confirmBtn = (await screen.findByTestId(
+        "confirm-task-delete-btn",
+      )) as HTMLButtonElement;
+      await waitFor(() => expect(confirmBtn.disabled).toBe(false));
+      fireEvent.click(confirmBtn);
+
+      await waitFor(() => {
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringMatching(
+            /작업 폴더 정리 결과를 확인하지 못했어요|cleanup result could not be confirmed/,
+          ),
+          expect.objectContaining({
+            action: expect.objectContaining({ label: "Undo" }),
+          }),
+        );
+      });
+      expect(archiveSession).toHaveBeenCalledTimes(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      view.unmount();
+
+      warnSpy.mockClear();
+      errorSpy.mockClear();
+      successSpy.mockClear();
+      const switchArchive = vi.fn().mockImplementationOnce(async () => {
+        useConnectionStore.setState({ hostInstanceId: "host-b" });
+        throw new ApiRequestError(0, "network", "Can't reach the Nara server");
+      });
+      const switchGetSessions = vi.fn();
+      client.archiveSession = switchArchive;
+      client.getSessions = switchGetSessions;
+      const switchOpenChange = vi.fn();
+      const view2 = renderWithClient(
+        <ArchiveSessionDialog
+          sessionId={targetSession.id}
+          projectId={project.id}
+          title={targetSession.title ?? targetSession.purpose}
+          session={targetSession}
+          open
+          onOpenChange={switchOpenChange}
+        />,
+        client,
+        { withRouter: true },
+      );
+      view2.queryClient.setQueryData(snapshotKey, nextSnapshot);
+      const confirmBtn2 = (await screen.findByTestId(
+        "confirm-task-delete-btn",
+      )) as HTMLButtonElement;
+      await waitFor(() => expect(confirmBtn2.disabled).toBe(false));
+      fireEvent.click(confirmBtn2);
+
+      await waitFor(() => {
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringMatching(/연결된 서버가 바뀌어|connected server changed/),
+        );
+      });
+      expect(switchArchive).toHaveBeenCalledTimes(1);
+      expect(switchGetSessions).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(successSpy).not.toHaveBeenCalled();
+      view2.unmount();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      successSpy.mockRestore();
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        disconnected: prevConnection.disconnected,
+      });
     }
   });
 });

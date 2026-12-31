@@ -3794,9 +3794,21 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_action_button_with_disabled(id, label, primary, false, palette, on_click, cx)
+    }
+
+    fn render_action_button_with_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let id_shared: SharedString = id.into();
         let (p_bg, p_fg) = primary_action_style(palette, true);
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -3810,14 +3822,18 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if primary { p_fg } else { rgb(palette.fg) })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(label.into())
+            .child(label.into());
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
@@ -5185,43 +5201,73 @@ this.spawn_computer_action(cx, async move {
             ))
             .child(Self::render_setting_row(
                 palette,
-                ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
-                Some(match ui_lang {
-                    NaraDisplayLang::Ko => {
-                        format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")
-                    }
-                    NaraDisplayLang::En => {
-                        format!(
-                            "Remove after {after_days} idle days (skips open PRs & dirty trees)"
+                ui_lang.text(
+                    "대화를 보관하거나 영구 삭제할 때",
+                    "When archiving or permanently deleting a chat",
+                ),
+                Some(
+                    ui_lang
+                        .text(
+                            "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+                            "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
                         )
-                    }
-                }),
+                        .to_string(),
+                ),
+                div(),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("보관한 작업 폴더 다시 정리", "Re-clean archived work folders"),
+                Some(
+                    ui_lang
+                        .text(
+                            "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+                            "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+                        )
+                        .to_string(),
+                ),
+                Self::render_toggle_button(
+                    "settings-worktree-cleanup",
+                    cleanup,
+                    on_lbl,
+                    off_lbl,
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.worktrees.cleanup;
+                        this.settings.worktrees.cleanup = next;
+                        this.dispatch_settings_patch(json!({ "worktrees": { "cleanup": next } }));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("기간 정리 기준", "Period cleanup threshold"),
+                Some(
+                    ui_lang
+                        .text(
+                            "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+                            "Calculated from the archived chat's last updated date. Choose 1-365 days. Default is 7 days.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(Self::render_toggle_button(
-                        "settings-worktree-cleanup",
-                        cleanup,
-                        on_lbl,
-                        off_lbl,
-                        palette,
-                        |this, _, cx| {
-                            let next = !this.settings.worktrees.cleanup;
-                            this.settings.worktrees.cleanup = next;
-                            this.dispatch_settings_patch(
-                                json!({ "worktrees": { "cleanup": next } }),
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-dec",
                         "-",
                         false,
+                        !cleanup || after_days <= 1,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days <= 1
+                            {
+                                return;
+                            }
                             let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5236,18 +5282,24 @@ this.spawn_computer_action(cx, async move {
                             .px(px(space::S2U))
                             .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(if cleanup { palette.fg } else { palette.fg3 }))
                             .child(match ui_lang {
                                 NaraDisplayLang::Ko => format!("{after_days}일"),
                                 NaraDisplayLang::En => format!("{after_days}d"),
                             }),
                     )
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-inc",
                         "+",
                         false,
+                        !cleanup || after_days >= 365,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days >= 365
+                            {
+                                return;
+                            }
                             let next = (this.settings.worktrees.after_days + 1).min(365);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(

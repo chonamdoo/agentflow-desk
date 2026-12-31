@@ -135,10 +135,17 @@ export const enShell = {
   "sidebar.archiveChat": "Archive chat",
   "sidebar.archiveChatNamed": "Archive {title}",
   "sidebar.archiveChatBody":
-    "This chat moves to the archive. A reply in progress stops, and a work folder only this chat used may be cleaned up.",
+    "This chat moves to the archive. A reply in progress stops, and a clean work folder created by the app may be removed right away even if period cleanup is off. Restoring the chat does not bring back a removed folder.",
   "sidebar.archiveChatConfirm": "Archive",
   "sidebar.archiveChatDone": "Chat archived",
   "sidebar.archiveChatFailed": "Couldn't archive the chat",
+  "sidebar.archiveChatStatusUnknown": "Couldn't confirm whether the chat was archived",
+  "sidebar.archiveChatStatusUnknownDetail":
+    "The response was interrupted. Check the latest status instead of sending the archive request again.",
+  "sidebar.archiveChatRecheck": "Check again",
+  "sidebar.archiveChatNotArchived": "This chat has not been archived yet.",
+  "sidebar.archiveChatServerSwitched":
+    "The connected server changed, so the archive result could not be confirmed.",
   "sidebar.openArchive": "Open the archive",
   "footer.more": "More actions",
   "footer.search": "Search all",

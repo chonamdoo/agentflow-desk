@@ -854,6 +854,7 @@ pub enum BackendMsg {
     SessionUnarchived {
         session_id: String,
         session_title: Option<String>,
+        worktree_removed: bool,
         result: Result<(), &'static str>,
         queued: UnarchiveQueueState,
     },

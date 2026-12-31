@@ -26,8 +26,10 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { resolveClientMessageId } from "@/lib/client-message-id";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { resolveHomeProjectChoiceSurface } from "../home-project-choice";
-import type { CodeDenClient } from "./client";
+import type { ArchiveSessionResult, CodeDenClient } from "./client";
 import type {
   ConfirmHomeProjectRequestInput,
   GithubApi,
@@ -39,7 +41,7 @@ import type {
   OrchestrationRole,
   SwarmBatchRetrySliceOutcome,
 } from "./feature-apis";
-import type { Fetcher } from "./http";
+import { ApiRequestError, type Fetcher } from "./http";
 import { qs } from "./http-features";
 
 export type {
@@ -408,6 +410,141 @@ const ConflictListResponse = z.union([
   z.object({ conflicts: ConflictRecord.array() }).transform((value) => value.conflicts),
 ]);
 
+export interface ArchiveConnectionGuard {
+  readonly hostInstanceId: string | null;
+  readonly accountScope: string | null;
+  readonly authEpoch: number;
+  readonly origin: string | null;
+  readonly connectionPeriod: number;
+}
+
+export function captureArchiveConnectionGuard(): ArchiveConnectionGuard {
+  const conn = useConnectionStore.getState();
+  return {
+    hostInstanceId: conn.hostInstanceId,
+    accountScope: conn.accountScope,
+    authEpoch: getComposerDraftAuthEpoch(),
+    origin: conn.draftScope?.origin ?? null,
+    connectionPeriod: conn.connectionPeriod,
+  };
+}
+
+function hasArchiveHostOrEpochChanged(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  return (
+    conn.hostInstanceId !== guard.hostInstanceId || getComposerDraftAuthEpoch() !== guard.authEpoch
+  );
+}
+
+export function hasArchiveServerSwitched(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  return (
+    hasArchiveHostOrEpochChanged(guard) ||
+    conn.accountScope !== guard.accountScope ||
+    (guard.origin !== null && (conn.draftScope === null || conn.draftScope.origin !== guard.origin))
+  );
+}
+
+export function hasArchiveAuthContextChanged(
+  guard: ArchiveConnectionGuard,
+  status: number,
+): boolean {
+  const conn = useConnectionStore.getState();
+  if (
+    status === 401 &&
+    conn.auth === "unauthorized" &&
+    conn.hostInstanceId === guard.hostInstanceId &&
+    conn.connectionPeriod === guard.connectionPeriod &&
+    conn.accountScope === null &&
+    conn.draftScope === null &&
+    getComposerDraftAuthEpoch() === guard.authEpoch + 1
+  ) {
+    return false;
+  }
+  return hasArchiveServerSwitched(guard);
+}
+
+export function isArchiveServerIdentityCertain(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (hasArchiveServerSwitched(guard)) return false;
+  if (conn.auth === "unauthorized" || conn.hostOriginExpired) return false;
+  if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
+    return false;
+  }
+  return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parseArchiveSessionResponse(
+  sessionId: string,
+  raw: unknown,
+  guard: ArchiveConnectionGuard,
+): ArchiveSessionResult {
+  const conn = useConnectionStore.getState();
+  if (hasArchiveServerSwitched(guard) || conn.auth === "unauthorized" || conn.hostOriginExpired) {
+    throw new ApiRequestError(
+      0,
+      "archive_server_switched",
+      "Server connection changed during archive",
+    );
+  }
+  const strict = ArchiveSessionResponse.safeParse(raw);
+  if (strict.success) {
+    if (strict.data.session.id !== sessionId) {
+      throw new ApiRequestError(
+        200,
+        "archive_response_invalid",
+        "Archive response session did not match",
+      );
+    }
+    return strict.data;
+  }
+  if (!isArchiveServerIdentityCertain(guard) || !isPlainRecord(raw)) {
+    throw new ApiRequestError(
+      200,
+      "archive_response_invalid",
+      "Archive response could not be verified",
+    );
+  }
+  const parsedSession = Session.safeParse(raw.session);
+  const rawWorktree = raw.worktree;
+  const hasArchivedTimestamp =
+    parsedSession.success &&
+    parsedSession.data.id === sessionId &&
+    typeof parsedSession.data.archivedAt === "string" &&
+    parsedSession.data.archivedAt.trim().length > 0;
+  const hasWorktreeStatus =
+    isPlainRecord(rawWorktree) &&
+    typeof rawWorktree.status === "string" &&
+    rawWorktree.status.trim().length > 0;
+  const validSeq =
+    raw.seq === undefined || (typeof raw.seq === "number" && Number.isInteger(raw.seq));
+  if (!hasArchivedTimestamp || !hasWorktreeStatus || !validSeq) {
+    throw new ApiRequestError(
+      200,
+      "archive_response_invalid",
+      "Archive response could not be verified",
+    );
+  }
+  const detail =
+    typeof rawWorktree.message === "string" && rawWorktree.message.trim().length > 0
+      ? rawWorktree.message
+      : null;
+  return {
+    session: parsedSession.data,
+    worktree: {
+      status: "unknown",
+      reason: null,
+      message: detail,
+      unpushed: null,
+    },
+    ...(typeof raw.seq === "number" ? { seq: raw.seq } : {}),
+  };
+}
+
 /** `PATCH /api/sessions/:id` and `/api/conflicts` (§8.4). */
 export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
   return {
@@ -433,8 +570,60 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
       }
       return result.session;
     },
-    archiveSession: (id, opts) =>
-      http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),
+    archiveSession: async (id, opts) => {
+      const guard = captureArchiveConnectionGuard();
+      try {
+        const result = await http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) =>
+          parseArchiveSessionResponse(id, v, guard),
+        );
+        if (!result) {
+          const conn = useConnectionStore.getState();
+          if (
+            hasArchiveServerSwitched(guard) ||
+            conn.auth === "unauthorized" ||
+            conn.hostOriginExpired
+          ) {
+            throw new ApiRequestError(
+              0,
+              "archive_server_switched",
+              "Server connection changed during archive",
+            );
+          }
+          throw new ApiRequestError(
+            204,
+            "archive_response_invalid",
+            "Archive response body was empty",
+          );
+        }
+        return result;
+      } catch (error) {
+        if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
+          if (hasArchiveAuthContextChanged(guard, error.status)) {
+            throw new ApiRequestError(
+              0,
+              "archive_server_switched",
+              "Server connection changed during archive",
+            );
+          }
+          throw error;
+        }
+        if (hasArchiveServerSwitched(guard)) {
+          throw new ApiRequestError(
+            0,
+            "archive_server_switched",
+            "Server connection changed during archive",
+          );
+        }
+        if (error instanceof ApiRequestError) {
+          throw error;
+        }
+        throw new ApiRequestError(
+          0,
+          "archive_response_interrupted",
+          "Archive response was interrupted",
+        );
+      }
+    },
     unarchiveSession: (id) =>
       http.post(`/sessions/${enc(id)}/unarchive`, {}, (v) => UnarchiveSessionResponse.parse(v)),
     deleteSession: (id) =>

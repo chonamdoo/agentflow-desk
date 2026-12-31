@@ -259,15 +259,21 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.killSwitchOnHelp":
     "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
-  "settings.general.worktreesTitle": "워크트리",
+  "settings.general.worktreesTitle": "작업 폴더",
   "settings.general.worktreesDesc":
-    "세션을 보관하면 앱이 만든 안전한 워크트리만 자동으로 정리합니다. 외부에서 등록했거나 생성 출처를 확인할 수 없는 폴더는 보존합니다.",
-  "settings.general.worktreesCleanup": "보관된 비활성 워크트리 자동 정리",
+    "앱에서 만든 폴더에 변경 사항이 없으면 보관할 때 바로 정리할 수 있어요. 외부에서 등록했거나 변경 사항이 있는 폴더는 보존해요.",
+  "settings.general.worktreesImmediateTitle": "대화를 보관하거나 영구 삭제할 때",
+  "settings.general.worktreesImmediateHelp":
+    "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+  "settings.general.worktreesCleanup": "보관한 작업 폴더 다시 정리",
   "settings.general.worktreesCleanupHelp":
-    "열린 PR, 실행 중인 작업, 열린 터미널, 변경 파일, Git이 무시하는 파일 또는 잠금이 있으면 건너뜁니다. 브랜치와 실행 기록은 유지됩니다.",
-  "settings.general.inactiveFor": "비활성 기준 기간",
-  "settings.general.inactiveForHelp": "정리 전 활동이 없는 일수입니다.",
-  "settings.general.daysBeforeCleanup": "정리 전 일수",
+    "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+  "settings.general.inactiveFor": "기간 정리 기준",
+  "settings.general.inactiveForHelp":
+    "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+  "settings.general.daysBeforeCleanup": "보관 폴더 정리 기준 일수",
+  "settings.general.daysDecrease": "하루 줄이기",
+  "settings.general.daysIncrease": "하루 늘리기",
   "settings.general.days": "일",
   "settings.responseStyle.title": "응답 말투",
   "settings.responseStyle.desc":

@@ -258,9 +258,10 @@ export function SettingRow({
 }: {
   label: string;
   help?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
   stacked?: boolean;
 }) {
+  const hasControl = children !== undefined && children !== null && children !== false;
   return (
     <div
       className={cn(
@@ -280,7 +281,7 @@ export function SettingRow({
           </div>
         )}
       </div>
-      <div className={cn(!stacked && "max-w-full shrink-0")}>{children}</div>
+      {hasControl && <div className={cn(!stacked && "max-w-full shrink-0")}>{children}</div>}
     </div>
   );
 }

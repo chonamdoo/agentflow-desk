@@ -3,11 +3,13 @@ import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { ThreadHeader } from "@/components/thread/thread-header";
-import { createFetcher } from "@/lib/api/http";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi, httpSessionConflictApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
+import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { foldDigest, useProjectStatus } from "@/lib/orchestration";
 import { activeSessions, isWorkSession } from "@/lib/session-filter";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -79,6 +81,154 @@ describe("http orchestration api", () => {
       whenBusy: "steer",
       clientMessageId: expect.any(String),
     });
+  });
+
+  it("normalizes unsupported archive worktree status only when server and session identity match, without exposing Zod JSON", async () => {
+    const baseSession = fixtureSessions[0];
+    if (!baseSession) throw new Error("expected fixture session");
+    const archivedSession: Session = {
+      ...baseSession,
+      archivedAt: "2026-12-31T01:00:00.000Z",
+    };
+    const prevConnection = useConnectionStore.getState();
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: archivedSession,
+                worktree: { status: "deferred_gc", message: "Cleanup queued" },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      const http = createFetcher("http://127.0.0.1:1", () => {});
+      const normalized = await httpSessionConflictApi(http).archiveSession(archivedSession.id);
+      expect(normalized.session.id).toBe(archivedSession.id);
+      expect(normalized.worktree).toEqual({
+        status: "unknown",
+        reason: null,
+        message: "Cleanup queued",
+        unpushed: null,
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: { ...archivedSession, id: "different-session" },
+                worktree: { status: "deferred_gc", message: null },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_response_invalid",
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: { ...archivedSession, archivedAt: null },
+                worktree: { status: "deferred_gc", message: null },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      let unconfirmedErr: unknown;
+      try {
+        await httpSessionConflictApi(http).archiveSession(archivedSession.id);
+      } catch (err) {
+        unconfirmedErr = err;
+      }
+      expect(unconfirmedErr).toBeInstanceOf(ApiRequestError);
+      expect((unconfirmedErr as ApiRequestError).code).toBe("archive_response_invalid");
+      expect((unconfirmedErr as ApiRequestError).message).not.toContain("invalid_value");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({ hostInstanceId: "host-b" });
+          return new Response(
+            JSON.stringify({
+              session: archivedSession,
+              worktree: { status: "deferred_gc", message: null },
+            }),
+            { status: 200 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_server_switched",
+      });
+
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ error: { code: "unauthorized", message: "Sign in required" } }),
+              { status: 401 },
+            ),
+        ),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("{truncated", { status: 200 })),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_response_interrupted",
+      });
+    } finally {
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+      });
+    }
   });
 });
 

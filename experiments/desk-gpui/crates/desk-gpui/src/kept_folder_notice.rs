@@ -1,7 +1,10 @@
 use desk_protocol::{WorktreeCleanupOutcome, WorktreeCleanupStatus};
 
 const ARCHIVED: &str = "대화를 보관했어요.";
+const REMOVED_NOW: &str =
+    "작업 폴더를 바로 정리했어요. 대화를 복구해도 삭제한 폴더는 돌아오지 않아요.";
 const REMOVE_FAILED: &str = "작업 폴더는 아직 지우지 못했어요.";
+const OUTCOME_UNKNOWN: &str = "작업 폴더 정리 결과를 확인하지 못했어요.";
 const EXTERNAL: &str = "외부에서 등록한 폴더를 보존했습니다.";
 const DIRTY: &str = "커밋되지 않은 변경이나 추적되지 않은 파일이 있어 삭제할 수 없습니다.";
 const PRESERVED_SAFE: &str = "안전상 워크트리 폴더를 보존했습니다.";
@@ -51,6 +54,13 @@ pub(crate) fn kept_folder_notice(outcome: &WorktreeCleanupOutcome) -> Option<(St
         .map(str::trim)
         .filter(|text| !text.is_empty());
     match outcome.status {
+        WorktreeCleanupStatus::Removed => {
+            let text = match detail {
+                Some(detail) => format!("{ARCHIVED} {REMOVED_NOW} {detail}"),
+                None => format!("{ARCHIVED} {REMOVED_NOW}"),
+            };
+            Some((text, false))
+        }
         WorktreeCleanupStatus::KeptChanges | WorktreeCleanupStatus::SkippedExternal => Some((
             format!("{ARCHIVED} {}", kept_reason(outcome, detail)),
             false,
@@ -62,9 +72,14 @@ pub(crate) fn kept_folder_notice(outcome: &WorktreeCleanupOutcome) -> Option<(St
             };
             Some((text, true))
         }
-        WorktreeCleanupStatus::Removed
-        | WorktreeCleanupStatus::None
-        | WorktreeCleanupStatus::Unknown => None,
+        WorktreeCleanupStatus::Unknown => {
+            let text = match detail {
+                Some(detail) => format!("{ARCHIVED} {OUTCOME_UNKNOWN} {detail}"),
+                None => format!("{ARCHIVED} {OUTCOME_UNKNOWN}"),
+            };
+            Some((text, true))
+        }
+        WorktreeCleanupStatus::None => None,
     }
 }
 
@@ -158,9 +173,23 @@ mod tests {
     }
 
     #[test]
-    fn nothing_kept_says_nothing() {
-        for status in ["removed", "none", "a_later_status"] {
-            assert_eq!(notice(json!({ "status": status })), None, "{status}");
-        }
+    fn removed_none_and_unknown_outcomes_match_server_state() {
+        assert_eq!(notice(json!({ "status": "none" })), None);
+        assert_eq!(
+            notice(json!({ "status": "removed" })),
+            Some((format!("{ARCHIVED} {REMOVED_NOW}"), false))
+        );
+        assert_eq!(
+            notice(json!({ "status": "removed", "message": "extra detail" })),
+            Some((format!("{ARCHIVED} {REMOVED_NOW} extra detail"), false))
+        );
+        assert_eq!(
+            notice(json!({ "status": "a_later_status" })),
+            Some((format!("{ARCHIVED} {OUTCOME_UNKNOWN}"), true))
+        );
+        assert_eq!(
+            notice(json!({ "status": "a_later_status", "message": "not confirmed" })),
+            Some((format!("{ARCHIVED} {OUTCOME_UNKNOWN} not confirmed"), true))
+        );
     }
 }

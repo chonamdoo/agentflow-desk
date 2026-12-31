@@ -10,6 +10,7 @@ import {
 } from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { forkableTurn } from "@/components/thread/fork-from-here";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { compactBlocked, compactSupported } from "@/lib/compact-session";
@@ -27,6 +28,7 @@ import {
   useSessionActions,
 } from "@/lib/session-actions";
 import { activeSessions, sessionCounts } from "@/lib/session-filter";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -81,6 +83,11 @@ async function actionsFor(target: Session, client = createMockClient()) {
   await screen.findByText("ready");
   if (!latest) throw new Error("not rendered");
   return { actions: latest, client, unmount: view.unmount };
+}
+
+function SessionMenuHarness({ entries }: { entries: RowMenuEntry[] }) {
+  const menu = useRowMenu();
+  return <RowMenuButton menu={menu} label="Session actions" entries={entries} />;
 }
 
 const labels = (entries: RowMenuEntry[]) => entries.map((e) => (e === "separator" ? "—" : e.label));
@@ -623,11 +630,7 @@ describe("session row menu", () => {
   it("opens the Export submenu with keyboard, selects an item with Enter, and closes with Escape", async () => {
     const actions = fake({});
     const entries = sessionMenuEntries(actions, vi.fn());
-    function Harness() {
-      const menu = useRowMenu();
-      return <RowMenuButton menu={menu} label="Session actions" entries={entries} />;
-    }
-    renderWithClient(<Harness />);
+    renderWithClient(<SessionMenuHarness entries={entries} />);
     const trigger = screen.getByRole("button", { name: "Session actions" });
     trigger.focus();
     fireEvent.keyDown(trigger, { key: "Enter" });
@@ -815,6 +818,232 @@ describe("archived sessions", () => {
       expect(screen.getAllByText("읽기 전용")).toHaveLength(2);
     } finally {
       useLocaleStore.getState().setLanguage("en");
+    }
+  });
+
+  it("clarifies that restoring a chat does not restore an already-removed folder and reports delete worktree status", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    toast.success.mockClear();
+    try {
+      const client = createMockClient();
+      const removedSession: Session = {
+        ...session("s-deps"),
+        archivedAt: new Date().toISOString(),
+        worktreePath: "/tmp/wt/removed",
+        worktreeRemovedAt: new Date().toISOString(),
+      };
+      vi.spyOn(client, "unarchiveSession").mockResolvedValueOnce({
+        ...removedSession,
+        archivedAt: null,
+      });
+      const { actions } = await actionsFor(removedSession, client);
+      actions.unarchive();
+      await waitFor(() => expect(toast.success).toHaveBeenCalled());
+      expect(toast.success).toHaveBeenLastCalledWith("Session restored to the sidebar", {
+        description: "이미 삭제한 작업 폴더는 복원되지 않아요.",
+      });
+
+      toast.success.mockClear();
+      vi.spyOn(client, "deleteSession").mockResolvedValueOnce({
+        ok: true,
+        sessionId: removedSession.id,
+        worktree: { removed: false, reason: "kept_on_delete", path: "/tmp/wt/removed" },
+      });
+      const err = await actions.deleteSession();
+      expect(err).toBeNull();
+      expect(toast.success).toHaveBeenLastCalledWith("대화를 삭제했어요", {
+        description: "작업 폴더는 디스크에 그대로 남겼어요.",
+      });
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+    }
+  });
+
+  it("recovers already-archived session on response disconnect via re-fetch without resending and handles unknown cleanup outcome", async () => {
+    const prevConnection = useConnectionStore.getState();
+    useLocaleStore.getState().setLanguage("en");
+    toast.mockClear();
+    toast.success.mockClear();
+    toast.warning.mockClear();
+    toast.error.mockClear();
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+        disconnected: false,
+      });
+      const target: Session = {
+        ...session("s-deps"),
+        archivedAt: null,
+        worktreePath: "/tmp/wt/deps",
+        worktreeRemovedAt: null,
+      };
+      const archivedOnServer: Session = {
+        ...target,
+        archivedAt: "2026-12-31T01:05:00.000Z",
+      };
+      const client = createMockClient();
+      const archiveSpy = vi
+        .spyOn(client, "archiveSession")
+        .mockRejectedValueOnce(new ApiRequestError(0, "network", "Can't reach the Nara server"));
+      const getSessionsSpy = vi
+        .spyOn(client, "getSessions")
+        .mockResolvedValueOnce([archivedOnServer]);
+
+      const { actions } = await actionsFor(target, client);
+      actions.archive();
+
+      await waitFor(() => expect(toast.warning).toHaveBeenCalled());
+      expect(archiveSpy).toHaveBeenCalledTimes(1);
+      expect(getSessionsSpy).toHaveBeenCalledWith([target.id]);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(toast.warning).toHaveBeenLastCalledWith(
+        "Session archived, but the work folder cleanup result could not be confirmed.",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Undo" }),
+        }),
+      );
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        disconnected: prevConnection.disconnected,
+      });
+    }
+  });
+
+  it("does not assert archived or failed when response and re-fetch both fail, and recovers on Check again without resending", async () => {
+    const prevConnection = useConnectionStore.getState();
+    useLocaleStore.getState().setLanguage("en");
+    toast.mockClear();
+    toast.success.mockClear();
+    toast.warning.mockClear();
+    toast.error.mockClear();
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+        disconnected: false,
+      });
+      const target: Session = {
+        ...session("s-deps"),
+        archivedAt: null,
+        worktreePath: "/tmp/wt/deps",
+        worktreeRemovedAt: null,
+      };
+      const archivedRemoved: Session = {
+        ...target,
+        archivedAt: "2026-12-31T01:06:00.000Z",
+        worktreeRemovedAt: "2026-12-31T01:06:01.000Z",
+      };
+      const client = createMockClient();
+      const zodErr = new Error('[{"code":"invalid_value","path":["worktree","status"]}]');
+      zodErr.name = "ZodError";
+      const archiveSpy = vi.spyOn(client, "archiveSession").mockRejectedValueOnce(zodErr);
+      const getSessionsSpy = vi
+        .spyOn(client, "getSessions")
+        .mockRejectedValueOnce(new ApiRequestError(0, "network", "offline"))
+        .mockResolvedValueOnce([archivedRemoved]);
+      const { actions } = await actionsFor(target, client);
+      vi.spyOn(client, "getSnapshot").mockRejectedValueOnce(
+        new ApiRequestError(0, "network", "offline"),
+      );
+      actions.archive();
+
+      await waitFor(() => expect(toast.warning).toHaveBeenCalled());
+      expect(archiveSpy).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+      const [title, options] = toast.warning.mock.calls[0] ?? [];
+      expect(title).toBe("Couldn't confirm whether the chat was archived");
+      expect(options.description).not.toContain("invalid_value");
+      expect(options.action.label).toBe("Check again");
+
+      options.action.onClick();
+      await waitFor(() => expect(toast.success).toHaveBeenCalled());
+      expect(archiveSpy).toHaveBeenCalledTimes(1);
+      expect(getSessionsSpy).toHaveBeenCalledTimes(2);
+      expect(toast.success).toHaveBeenLastCalledWith(
+        "Session archived and its worktree removed",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Undo" }),
+        }),
+      );
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        disconnected: prevConnection.disconnected,
+      });
+    }
+  });
+
+  it("distinguishes server switch from actual server rejection during archive", async () => {
+    const prevConnection = useConnectionStore.getState();
+    useLocaleStore.getState().setLanguage("en");
+    toast.mockClear();
+    toast.success.mockClear();
+    toast.warning.mockClear();
+    toast.error.mockClear();
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+        disconnected: false,
+      });
+      const target: Session = { ...session("s-deps"), archivedAt: null };
+      const client = createMockClient();
+      const getSessionsSpy = vi.spyOn(client, "getSessions");
+      const archiveSpy = vi
+        .spyOn(client, "archiveSession")
+        .mockImplementationOnce(async () => {
+          useConnectionStore.setState({ hostInstanceId: "host-b" });
+          return {
+            session: { ...target, archivedAt: "2026-12-31T01:07:00.000Z" },
+            worktree: { status: "unknown" as const, reason: null, message: null, unpushed: null },
+          };
+        })
+        .mockRejectedValueOnce(new ApiRequestError(409, "turn_running", "A turn is running"));
+
+      const { actions } = await actionsFor(target, client);
+      actions.archive();
+
+      await waitFor(() => expect(toast.warning).toHaveBeenCalled());
+      expect(toast.warning).toHaveBeenLastCalledWith(
+        "The connected server changed, so the archive result could not be confirmed.",
+      );
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(getSessionsSpy).not.toHaveBeenCalled();
+
+      toast.warning.mockClear();
+      actions.archive();
+      await waitFor(() => expect(toast.error).toHaveBeenCalled());
+      expect(toast.error).toHaveBeenLastCalledWith("A turn is running");
+      expect(toast.warning).not.toHaveBeenCalled();
+      expect(getSessionsSpy).not.toHaveBeenCalled();
+      expect(archiveSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        disconnected: prevConnection.disconnected,
+      });
     }
   });
 });
