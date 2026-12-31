@@ -893,6 +893,7 @@ struct BotTurnModelOverride {
     pinned_skills: Vec<(String, String)>,
     improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
     target_project_id: Option<String>,
+    requester_project_scope: Option<crate::recall_scope::RecallProjectScope>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -912,6 +913,7 @@ impl Default for BotTurnModelOverride {
             pinned_skills: Vec::new(),
             improvement_phase: None,
             target_project_id: None,
+            requester_project_scope: None,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Unknown,
         }
@@ -978,6 +980,7 @@ pub struct BotChatTurn {
     pub(crate) pinned_skills: Vec<(String, String)>,
     pub(crate) improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
     pub(crate) target_project_id: Option<String>,
+    requester_project_scope: Option<crate::recall_scope::RecallProjectScope>,
     pub elevation_grant: af_protocol::policy::ElevationGrant,
     pub initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
@@ -1041,6 +1044,15 @@ impl BotChatTurn {
         self.improvement_phase = phase;
     }
 
+    pub fn set_requester_project_scope(
+        &mut self,
+        scope: crate::recall_scope::RecallProjectScope,
+    ) {
+        if matches!(self.origin, BotChatOrigin::Direct) {
+            self.requester_project_scope = Some(scope);
+        }
+    }
+
     pub(crate) fn run_project_id(&self) -> Option<&str> {
         matches!(self.origin, BotChatOrigin::Direct)
             .then_some(self.target_project_id.as_deref())
@@ -1064,6 +1076,7 @@ impl BotChatTurn {
             pinned_skills: self.pinned_skills.clone(),
             improvement_phase: self.improvement_phase,
             target_project_id: self.target_project_id.clone(),
+            requester_project_scope: None,
             direct_cwd: self.direct_cwd.clone(),
             memory_boundary: MemoryInjectionBoundary::Forbidden,
             bot: self.bot.clone(),
@@ -1515,6 +1528,7 @@ fn prepare_chat_turn(
         pinned_skills: Vec::new(),
         improvement_phase,
         target_project_id,
+        requester_project_scope: None,
         elevation_grant,
         initiator_kind,
         direct_cwd,
@@ -2569,6 +2583,7 @@ struct BotCliTurn {
     improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
     doc_scratch_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedDocScratchDir>>,
     code_scope_cwd: Option<Arc<crate::providers::improvement_scope::IsolatedCodeScopeDir>>,
+    project_skill_scope: Option<crate::skill_mcp::BotProjectSkillScope>,
 }
 
 impl Drop for BotCliTurn {
@@ -2746,6 +2761,7 @@ struct BotCliSpec<'a> {
     file_sink: Option<FileEvidenceSink>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhasePlan>,
+    requester_project_scope: Option<crate::recall_scope::RecallProjectScope>,
 }
 
 impl BotCliTurn {
@@ -2996,6 +3012,49 @@ impl BotCliTurn {
         } else {
             spec.extra_readable_dirs
         };
+        let bot_bound_pid = spec.bot["projectId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let req_pid = effective_project_id.map(str::to_string);
+        let project_skill_scope = match (spec.requester_project_scope, bot_bound_pid) {
+            (Some(requester_scope), Some(bound_pid)) => run_db(&runtime.db, move |db| {
+                let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                if let Some(ref requested) = req_pid
+                    && !crate::recall_scope::RecallProjectScope::same_project_id(
+                        requested, &bound_pid, &aliases,
+                    )
+                {
+                    return Ok(None);
+                }
+                if !requester_scope.allows(Some(&bound_pid), &aliases) {
+                    return Ok(None);
+                }
+                let Ok(proj) = db.get_project(&bound_pid) else {
+                    return Ok(None);
+                };
+                if proj.archived_at.is_some()
+                    || proj.path.trim().is_empty()
+                    || !requester_scope.allows(Some(&proj.id), &aliases)
+                {
+                    return Ok(None);
+                }
+                let project_root = PathBuf::from(&proj.path);
+                if !project_root.is_dir() {
+                    return Ok(None);
+                }
+                Ok(Some(crate::skill_mcp::BotProjectSkillScope {
+                    project_id: proj.id,
+                    project_root,
+                    requester_scope,
+                }))
+            })
+            .await
+            .ok()
+            .flatten(),
+            _ => None,
+        };
         Ok(Self {
             db: Arc::clone(&runtime.db),
             decision: None,
@@ -3035,6 +3094,7 @@ impl BotCliTurn {
             improvement_phase,
             doc_scratch_cwd,
             code_scope_cwd,
+            project_skill_scope,
         })
     }
 
@@ -3067,6 +3127,9 @@ impl BotCliTurn {
             .map(str::to_string)
             .or_else(|| origin.run_project_id(bot).map(str::to_string));
         let run_project_id_for_scope = run_project_id_owned.clone();
+        let requester_project_scope = matches!(origin, BotChatOrigin::Direct)
+            .then_some(model_override.requester_project_scope)
+            .flatten();
         let caller_grant = model_override.elevation_grant;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
@@ -3291,6 +3354,7 @@ impl BotCliTurn {
                 file_sink,
                 elevation_grant: caller_grant,
                 improvement_phase,
+                requester_project_scope,
             },
         )
         .await
@@ -3340,6 +3404,7 @@ impl BotCliTurn {
                 pinned_skills: turn.pinned_skills.clone(),
                 improvement_phase: turn.improvement_phase,
                 target_project_id: turn.target_project_id.clone(),
+                requester_project_scope: turn.requester_project_scope.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -3372,6 +3437,7 @@ impl BotCliTurn {
                 pinned_skills: turn.pinned_skills.clone(),
                 improvement_phase: turn.improvement_phase,
                 target_project_id: turn.target_project_id.clone(),
+                requester_project_scope: turn.requester_project_scope.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
             },
@@ -3969,20 +4035,22 @@ impl BotCliTurn {
             .as_ref()
             .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
             .unwrap_or_else(crate::providers::improvement_scope::GardenerSkillFilter::block_all);
-        let mut skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
-            Arc::clone(&self.db),
-            cancel_ctx.runtime.data_dir.clone(),
-            &self.bot_id,
-            transport.filter(|_| self.decision.is_none()),
-            effective_permission,
-            pass.pass_context,
-            (
-                &effective_prompt,
-                cancel_ctx.skill_request,
-                Some(gardener_filter),
-            ),
-        )
-        .await;
+        let mut skill_context =
+            crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter_and_project_scope(
+                Arc::clone(&self.db),
+                cancel_ctx.runtime.data_dir.clone(),
+                &self.bot_id,
+                transport.filter(|_| self.decision.is_none()),
+                effective_permission,
+                pass.pass_context,
+                (
+                    &effective_prompt,
+                    cancel_ctx.skill_request,
+                    Some(gardener_filter),
+                    self.project_skill_scope.clone(),
+                ),
+            )
+            .await;
         let conversation_id = cancel_ctx.conversation_id.to_owned();
         let holds_device_answer = run_db(&self.db, move |db| {
             db.conversation_holds_device_answer(&conversation_id)
@@ -6213,6 +6281,7 @@ async fn resolve_cli_for_slot(
             file_sink: Some(Arc::clone(&turn.file_sink)),
             elevation_grant: turn.elevation_grant,
             improvement_phase: slot_improvement_phase,
+            requester_project_scope: None,
         },
     )
     .await
@@ -6669,6 +6738,7 @@ async fn run_pass_with_failover_and_evidence(
                 improvement_phase: primary_cli.improvement_phase.clone(),
                 doc_scratch_cwd: primary_cli.doc_scratch_cwd.clone(),
                 code_scope_cwd: primary_cli.code_scope_cwd.clone(),
+                project_skill_scope: primary_cli.project_skill_scope.clone(),
             };
             attempted_account_ids.push(cand_id.clone());
             current_cursor_account = Some(cand_id);

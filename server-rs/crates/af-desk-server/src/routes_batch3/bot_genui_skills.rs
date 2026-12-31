@@ -1156,6 +1156,7 @@ pub async fn handle_pinned_release_skill_turn(
         let effort_override = input.effort_override;
         let attachment_context = input.attachment_context;
         let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+        let requester_scope = crate::routes_batch3::request_read_scope(ctx);
         let res = run_db(ctx.db, move |db| {
             let (mut payload, mut turn) =
                 prepare_direct_chat_turn(db, &bid_turn, &body_owned, uploads, actor_grant)?;
@@ -1168,6 +1169,7 @@ pub async fn handle_pinned_release_skill_turn(
             );
             if let Some(t) = turn.as_mut() {
                 t.set_improvement_phase(improvement_phase);
+                t.set_requester_project_scope(requester_scope);
             }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));

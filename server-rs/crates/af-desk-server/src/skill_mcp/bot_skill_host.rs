@@ -501,6 +501,32 @@ impl BotSkillContext {
             Option<crate::providers::improvement_scope::GardenerSkillFilter>,
         ),
     ) -> Self {
+        Self::prepare_with_gardener_filter_and_project_scope(
+            db,
+            data_dir,
+            bot_id,
+            transport,
+            permission,
+            turn,
+            (prompt, request, gardener_filter, None),
+        )
+        .await
+    }
+
+    pub async fn prepare_with_gardener_filter_and_project_scope(
+        db: std::sync::Arc<af_desk_db::DeskDb>,
+        data_dir: std::path::PathBuf,
+        bot_id: &str,
+        transport: Option<SkillTransport>,
+        permission: ResolvedPermission,
+        turn: BotTurnContext,
+        (prompt, request, gardener_filter, project_scope): (
+            &str,
+            &str,
+            Option<crate::providers::improvement_scope::GardenerSkillFilter>,
+            Option<super::BotProjectSkillScope>,
+        ),
+    ) -> Self {
         let mut ctx = Self {
             prompt: prompt.to_owned(),
             ..Self::default()
@@ -512,18 +538,22 @@ impl BotSkillContext {
         if !permission.allows_skill_mcp(IsolationScope::Bot) {
             return ctx;
         }
-        let (active, skipped_pins) = super::prepare_bot_catalog_with_skipped(
+        let (active, skipped_pins) = super::prepare_bot_catalog_with_skipped_for_project(
             db,
             data_dir,
             bot_id,
             transport,
             &query,
             gardener_filter,
+            project_scope,
         )
         .await;
         let Some(active) = active else {
             if !matches!(turn, BotTurnContext::DeepDrillPass1) {
                 ctx.apply_skipped_notice(&skipped_pins, &query);
+                if has_undelivered_host_skipped(&skipped_pins, transport, &query) {
+                    ctx.prepend_host_transport_unsupported_notice();
+                }
             }
             return ctx;
         };
@@ -531,17 +561,21 @@ impl BotSkillContext {
         ctx
     }
 
+    fn prepend_host_transport_unsupported_notice(&mut self) {
+        eprintln!("bot_skill_catalog_unsupported transport=host reason=on_demand_mcp_unsupported");
+        let prompt = &self.prompt;
+        self.prompt = format!(
+            "Skill catalog unavailable (reason=skill_transport_unsupported): provider does not support isolated skill catalog transport. Continuing without optional skill catalog.\n\n{prompt}"
+        );
+    }
+
     async fn attach(&mut self, active: ActiveSkillMcpSession, turn: BotTurnContext, query: &str) {
         if !matches!(turn, BotTurnContext::DeepDrillPass1) {
             self.resolve(&active, query).await;
-            if has_undelivered_host_catalog(&active, query) {
-                eprintln!(
-                    "bot_skill_catalog_unsupported transport=host reason=on_demand_mcp_unsupported"
-                );
-                let prompt = &self.prompt;
-                self.prompt = format!(
-                    "Skill catalog unavailable (reason=skill_transport_unsupported): provider does not support isolated skill catalog transport. Continuing without optional skill catalog.\n\n{prompt}"
-                );
+            if has_undelivered_host_catalog(&active, query)
+                || has_undelivered_host_skipped(&active.skipped_pins, active.transport, query)
+            {
+                self.prepend_host_transport_unsupported_notice();
             }
         }
         if active.transport != SkillTransport::Host {
@@ -783,6 +817,17 @@ fn skill_name_part(c: char) -> bool {
 fn has_undelivered_host_catalog(active: &ActiveSkillMcpSession, query: &str) -> bool {
     active.transport == SkillTransport::Host
         && active.pins.iter().any(|pin| !named_request(query, &pin.name))
+}
+
+fn has_undelivered_host_skipped(
+    skipped_pins: &[SkippedPin],
+    transport: SkillTransport,
+    query: &str,
+) -> bool {
+    transport == SkillTransport::Host
+        && skipped_pins.iter().any(|pin| {
+            pin.reason_code == "transport_unsupported" && !named_request(query, &pin.name)
+        })
 }
 
 fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'a Pin> {
