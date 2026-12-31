@@ -794,7 +794,7 @@ navigation_table!(SettingsTab, SETTINGS_TABS, settings_tab_screens, {
     Media => [],
     UpdatesNetwork => [SettingsUpdates],
     Shortcuts => [],
-    About => [],
+    About => [SettingsGeneral],
 });
 
 pub struct NavigationCoverage {

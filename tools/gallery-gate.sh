@@ -34,7 +34,7 @@ BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
-CACHE_SCHEMA_SALT="tree-v5"
+CACHE_SCHEMA_SALT="tree-v6"
 DESIGN_INPUTS="design/tokens design/ui/agentflow/assets/brands design/ui/agentflow/assets/profiles design/ui/agentflow/icons/web"
 SOURCE_INPUTS="experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy $DESIGN_INPUTS"
 TRACKED_INPUTS="$SOURCE_INPUTS tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh"
@@ -53,7 +53,7 @@ while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
     --base) BASE_REF=$2 ;;
-    --only) ONLY=$2 ;;
+    --only) [ -n "$2" ] || usage; ONLY=$2 ;;
     --viewport) VIEWPORT=$2 ;;
     --theme) THEME=$2 ;;
     *) usage ;;
@@ -133,14 +133,6 @@ fi
 
 SHEET_DIR="$TARGET/$HEAD_SHA/sheet"
 
-set -- --gallery check --only "$ONLY"
-if [ -n "$VIEWPORT" ]; then
-  set -- "$@" --viewport "$VIEWPORT"
-fi
-if [ -n "$THEME" ]; then
-  set -- "$@" --theme "$THEME"
-fi
-
 mkdir -p "$OUT" "$CACHE_ROOT"
 cleanup_tmp() {
   if [ -n "${CACHE_TMP:-}" ]; then
@@ -158,7 +150,23 @@ trap 'trap - EXIT; cleanup_tmp; exit 130' INT
 trap 'trap - EXIT; cleanup_tmp; exit 143' TERM
 trap 'trap - EXIT; cleanup_tmp; exit 129' HUP
 lock_sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+text_sha() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
 gpui_version_of() { awk '/^name = "gpui"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$1"; }
+check_items_of() { sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$1" 2>/dev/null; }
+check_scale_of() { sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$1" 2>/dev/null; }
+run_with_filter() {
+  _bin=$1
+  _log=$2
+  shift 2
+  set -- "$@" --only "$ONLY"
+  if [ -n "$VIEWPORT" ]; then
+    set -- "$@" --viewport "$VIEWPORT"
+  fi
+  if [ -n "$THEME" ]; then
+    set -- "$@" --theme "$THEME"
+  fi
+  "$_bin" "$@" > "$_log" 2>&1
+}
 check_copy_lock_gpui_only() {
   _orig_lock=$1
   _copy_lock=$2
@@ -286,10 +294,10 @@ SELFTEST_RC=$?
 rm -f "$OUT/tree-1.json" "$OUT/tree-2.json" "$OUT/check.log" "$OUT/check-2.log" "$OUT/diff.log" \
   "$SHEET_DIR/sheet.json" "$SHEET_DIR/index.html"
 RUN_START=$(date +%s)
-"$BIN" "$@" --json "$OUT/tree-1.json" > "$OUT/check.log" 2>&1
+run_with_filter "$BIN" "$OUT/check.log" --gallery check --json "$OUT/tree-1.json"
 CHECK_RC=$?
 RUN_S=$(($(date +%s) - RUN_START))
-"$BIN" "$@" --json "$OUT/tree-2.json" > "$OUT/check-2.log" 2>&1
+run_with_filter "$BIN" "$OUT/check-2.log" --gallery check --json "$OUT/tree-2.json"
 CHECK2_RC=$?
 
 tree_sha() { [ -s "$1" ] && shasum -a 256 "$1" | cut -d' ' -f1 || echo none; }
@@ -301,9 +309,9 @@ if [ "$SHA1" = none ] || [ "$SHA1" != "$SHA2" ]; then
   SAME_RC=1
 fi
 
-ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check.log")
-ITEMS2=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check-2.log")
-SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/check.log")
+ITEMS=$(check_items_of "$OUT/check.log")
+ITEMS2=$(check_items_of "$OUT/check-2.log")
+SCALE=$(check_scale_of "$OUT/check.log")
 MACOS_VER=$(sw_vers -productVersion)
 HOST_ARCH=$(uname -m 2>/dev/null || echo unknown)
 RUSTC_VER=$(rustc -V 2>/dev/null || echo unknown)
@@ -331,6 +339,7 @@ CACHE_STATUS="skip"
 VERDICT="fail"
 SHEET_DIGEST="none"
 BASE_TREE_JSON=""
+BASE_INPUT=--base-tree
 
 if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]; then
   if [ -z "$SCALE" ]; then
@@ -341,17 +350,19 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
     SAFE_ARCH=$(printf '%s' "$HOST_ARCH" | tr -cs 'A-Za-z0-9._-' '_')
     SAFE_RUSTC=$(printf '%s' "$RUSTC_VER" | tr -cs 'A-Za-z0-9._-' '_')
     SAFE_SCALE=$(printf '%s' "$SCALE" | tr -cs 'A-Za-z0-9._-' '_')
-    CACHE_KEY_RAW="${CACHE_SCHEMA_SALT}-repo-${REPO_ROOT_COMMIT:-none}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-arch-${SAFE_ARCH}-rustc-${SAFE_RUSTC}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}"
-    CACHE_KEY="${CACHE_SCHEMA_SALT}-$(printf '%s' "$CACHE_KEY_RAW" | shasum -a 256 | cut -d' ' -f1)"
+    FILTER_KEY="only-$(text_sha "$ONLY")-viewport-$(text_sha "$VIEWPORT")-theme-$(text_sha "$THEME")"
+    CACHE_KEY_RAW="${CACHE_SCHEMA_SALT}-repo-${REPO_ROOT_COMMIT:-none}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-arch-${SAFE_ARCH}-rustc-${SAFE_RUSTC}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}-${FILTER_KEY}"
+    CACHE_KEY="${CACHE_SCHEMA_SALT}-$(text_sha "$CACHE_KEY_RAW")"
     CACHE_FILE="$CACHE_ROOT/${CACHE_KEY}.json"
     CACHE_TMP=""
 
     if [ -s "$CACHE_FILE" ]; then
       CACHE_STATUS="hit"
       BASE_TREE_JSON="$CACHE_FILE"
-    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$ONLY" = '*' ] && [ -z "$VIEWPORT" ] && [ -z "$THEME" ] && [ "$CHECK_RC" -eq 0 ]; then
+    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ] && [ "$CHECK2_RC" -eq 0 ] \
+      && [ "$COPY_LOCK_RC" -eq 0 ] && [ "$STATIC_RC" -eq 0 ] && [ "$SELFTEST_RC" -eq 0 ]; then
       CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
-      if [ -n "$CACHE_TMP" ] && cp "$OUT/tree-1.json" "$CACHE_TMP" && mv "$CACHE_TMP" "$CACHE_FILE"; then
+      if [ -n "$CACHE_TMP" ] && cp "$OUT/tree-1.json" "$CACHE_TMP" && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
         CACHE_TMP=""
         CACHE_STATUS="seeded"
         BASE_TREE_JSON="$CACHE_FILE"
@@ -359,27 +370,6 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
         [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
         CACHE_TMP=""
         echo "gallery-gate: FAIL could not write baseline cache $CACHE_FILE" >&2
-        BASE_RC=1
-      fi
-    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ]; then
-      CACHE_STATUS="miss"
-      rm -f "$OUT/base-check.log"
-      CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
-      if [ -n "$CACHE_TMP" ]; then
-        "$BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
-        BASE_CHECK_RC=$?
-      else
-        BASE_CHECK_RC=1
-      fi
-      BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
-      BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
-      if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
-        CACHE_TMP=""
-        BASE_TREE_JSON="$CACHE_FILE"
-      else
-        [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
-        CACHE_TMP=""
-        echo "gallery-gate: FAIL baseline full render failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none})" >&2
         BASE_RC=1
       fi
     else
@@ -431,19 +421,37 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
       if [ "$BASE_RC" -eq 0 ]; then
         CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
         if [ -n "$CACHE_TMP" ]; then
-          "$BASE_BIN" --gallery check --only '*' --json "$CACHE_TMP" > "$OUT/base-check.log" 2>&1
+          run_with_filter "$BASE_BIN" "$OUT/base-check.log" --gallery check --json "$CACHE_TMP"
           BASE_CHECK_RC=$?
         else
           BASE_CHECK_RC=1
         fi
-        BASE_ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
-        BASE_SCALE=$(sed -n 's/^gallery check: .* scale=\([^ ]*\).*/\1/p' "$OUT/base-check.log" 2>/dev/null)
+        BASE_ITEMS=$(check_items_of "$OUT/base-check.log")
+        BASE_SCALE=$(check_scale_of "$OUT/base-check.log")
+        case "${BASE_ITEMS:-0}" in
+          ''|*[!0-9]*) BASE_ITEMS=0 ;;
+        esac
         if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
           CACHE_TMP=""
           BASE_TREE_JSON="$CACHE_FILE"
+        elif [ -n "$CACHE_TMP" ] && [ "$BASE_CHECK_RC" -eq 1 ] && [ ! -s "$CACHE_TMP" ] \
+          && [ "$(cat "$OUT/base-check.log")" = 'FAIL no-items no gallery item matches the selection' ] \
+          && { [ "$ONLY" != '*' ] || [ -n "$VIEWPORT$THEME" ]; }; then
+          rm -f "$CACHE_TMP"
+          CACHE_TMP=""
+          run_with_filter "$BASE_BIN" "$OUT/base-list.log" --gallery list
+          if [ "$?" -eq 1 ] && [ "$(cat "$OUT/base-list.log")" = 'gallery list: items=0' ]; then
+            BASE_INPUT=--empty-base-list
+            BASE_TREE_JSON="$OUT/base-list.log"
+            CACHE_STATUS=unmatched
+          else
+            echo "gallery-gate: FAIL baseline list did not confirm an empty selection" >&2
+            BASE_RC=1
+          fi
         else
           [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
           CACHE_TMP=""
+          [ -s "$OUT/base-check.log" ] && grep '^FAIL ' "$OUT/base-check.log" | head -n 10 >&2 || true
           echo "gallery-gate: FAIL baseline render at $BASE_SHA failed (rc=$BASE_CHECK_RC items=${BASE_ITEMS:-0} scale=${BASE_SCALE:-none}, see $OUT/base-check.log)" >&2
           BASE_RC=1
         fi
@@ -469,7 +477,7 @@ if [ "$BASE_RC" -eq 0 ] && [ -n "$BASE_TREE_JSON" ] && [ -s "$OUT/tree-1.json" ]
   [ "$LOCK_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
 
   set -- --gallery diff \
-    --base-tree "$BASE_TREE_JSON" \
+    "$BASE_INPUT" "$BASE_TREE_JSON" \
     --head-tree "$OUT/tree-1.json" \
     --base-sha "$BASE_SHA" \
     --head-sha "$HEAD_SHA" \
@@ -477,19 +485,12 @@ if [ "$BASE_RC" -eq 0 ] && [ -n "$BASE_TREE_JSON" ] && [ -s "$OUT/tree-1.json" ]
     --scale "$SCALE" \
     --gpui "${GPUI_VER:-unknown}" \
     --sheet-dir "$SHEET_DIR" \
-    --hard-failures "$HARD_FAILURES" \
-    --only "$ONLY"
-  if [ -n "$VIEWPORT" ]; then
-    set -- "$@" --viewport "$VIEWPORT"
-  fi
-  if [ -n "$THEME" ]; then
-    set -- "$@" --theme "$THEME"
-  fi
+    --hard-failures "$HARD_FAILURES"
   if [ "$HEAD_DIRTY" -eq 1 ]; then
     set -- "$@" --head-dirty
   fi
 
-  "$BIN" "$@" > "$OUT/diff.log" 2>&1
+  run_with_filter "$BIN" "$OUT/diff.log" "$@"
   DIFF_RC=$?
   VERDICT=$(sed -n 's/^gallery diff: verdict=\([^ ]*\).*/\1/p' "$OUT/diff.log")
   SHEET_DIGEST=$(sed -n 's/^gallery diff: .* sheet_digest=\([^ ]*\).*/\1/p' "$OUT/diff.log")
