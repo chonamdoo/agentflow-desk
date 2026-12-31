@@ -1245,13 +1245,17 @@ private suspend fun dispatchSessionTurn(
             )
         }
         if (response.code() == 403) {
-            throw IllegalStateException(
-                err?.message?.takeIf { it.isNotBlank() }
+            throw com.agentflow.mobile.core.model.SessionSendException(
+                httpStatus = 403,
+                errorCode = err?.code,
+                message = err?.message?.takeIf { it.isNotBlank() }
                     ?: "거부 — 읽기 전용 세션에서는 메시지를 보낼 수 없습니다 (HTTP 403)",
             )
         }
-        throw IllegalStateException(
-            err?.message?.takeIf { it.isNotBlank() }
+        throw com.agentflow.mobile.core.model.SessionSendException(
+            httpStatus = response.code(),
+            errorCode = err?.code,
+            message = err?.message?.takeIf { it.isNotBlank() }
                 ?: "메시지를 보내지 못했습니다 (HTTP ${response.code()})",
         )
     }

@@ -85,6 +85,8 @@ object NaraQuestionDockCopy {
     const val PREVIOUS_ACTION = "이전"
     const val SUBMIT_ACTION = "답변 보내기"
     const val RETRY_ACTION = "답변 다시 보내기"
+    const val CHECK_FIRST_ACTION = "먼저 확인하기"
+    const val CHECKING_ACTION = "확인 중…"
     const val TYPED_BLOCKS_SELECT = "적은 글을 지우면 고를 수 있어요"
     const val OTHER_ANSWER_LABEL = "기타 답변"
     const val PLACEHOLDER_FREE_TEXT_WITH_OPTIONS = "기타 답변"
@@ -96,6 +98,11 @@ object NaraQuestionDockCopy {
     const val MULTI_OTHER_HINT = "선택에 추가"
     const val CLOSED_NOTICE = "질문이 닫혔어요. 이어서 하려면 대화로 답해 주세요."
     const val SENT_NOTICE = "답변을 보냈습니다. 에이전트가 이어서 진행합니다."
+    const val UNKNOWN_OUTCOME_NOTICE = "답이 전달됐는지 확인하지 못했어요. 다시 보내지 말고 먼저 확인해 주세요."
+    const val CHECKING_NOTICE = "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요."
+    const val STILL_OPEN_NOTICE = "확인했어요. 아직 답이 반영되지 않았어요. 내용을 확인한 뒤 다시 보내 주세요."
+    const val CHECK_FAILED_NOTICE = "처리 결과를 확인하지 못했어요. 다시 확인해 주세요."
+    const val MISSING_OUTCOME_NOTICE = "이 질문을 다시 찾지 못했어요. 새로 고친 뒤 상태를 확인해 주세요."
 
     fun selectionMode(multiSelect: Boolean): String =
         if (multiSelect) MULTI_SELECT_MODE else SINGLE_SELECT_MODE
@@ -130,6 +137,18 @@ fun formatQuestionSideChatPrompt(state: NaraQuestionDockState, followUpText: Str
     }
     return lines.joinToString("\n")
 }
+
+enum class NaraQuestionCheckFirstState {
+    IDLE,
+    CHECKING,
+    ERROR,
+}
+
+@Immutable
+data class NaraQuestionOutcomeState(
+    val state: NaraQuestionCheckFirstState = NaraQuestionCheckFirstState.IDLE,
+    val message: String? = null,
+)
 
 @Immutable
 data class NaraQuestionSubmitOutcome(
@@ -289,6 +308,9 @@ fun NaraQuestionDock(
     isSending: Boolean = false,
     disabledReason: String? = null,
     errorMessage: String? = null,
+    outcomeState: NaraQuestionOutcomeState? = null,
+    outcomeNoticeMessage: String? = null,
+    onCheckOutcome: (() -> Unit)? = null,
     onStop: (() -> Unit)? = null,
     applyNavigationBarsPadding: Boolean = true,
 ) {
@@ -297,8 +319,11 @@ fun NaraQuestionDock(
     val question = state.currentQuestion
     val horizontalPad = if (isPhone) NaraQuestionDockMetrics.phoneHorizontalPadding else NaraQuestionDockMetrics.desktopHorizontalPadding
 
+    val unknownOutcome = outcomeState != null
+    val isCheckingOutcome = outcomeState?.state == NaraQuestionCheckFirstState.CHECKING
     val controlsEnabled = enabled && !isSending && disabledReason == null
-    val canAdvanceOrSubmit = controlsEnabled && state.canAdvanceOrSubmit && (!offline || !state.isLastQuestion)
+    val editEnabled = controlsEnabled && !unknownOutcome
+    val canAdvanceOrSubmit = controlsEnabled && !unknownOutcome && state.canAdvanceOrSubmit && (!offline || !state.isLastQuestion)
     val cardShape = RoundedCornerShape(AgentFlowRadius.xl)
     val keyPrefix = source.requestId ?: source.blockId ?: source.key
 
@@ -337,7 +362,7 @@ fun NaraQuestionDock(
         val notice = state.noticeMessage
         val hasOtherText = question.allowFreeText && state.currentTypedText.trim().isNotEmpty()
         val triggerAdvanceOrSubmit = {
-            if (canAdvanceOrSubmit) {
+            if (!unknownOutcome && canAdvanceOrSubmit) {
                 val (nextState, outcome) = state.advanceOrSubmit()
                 onStateChange(nextState)
                 if (outcome != null && !offline) onSubmit(outcome)
@@ -471,7 +496,7 @@ fun NaraQuestionDock(
                             option = option,
                             checked = option.id in effectiveSelected,
                             multiSelect = question.multiSelect,
-                            enabled = controlsEnabled,
+                            enabled = editEnabled,
                             dimmed = dimmedByText,
                             onClick = {
                                 onStateChange(state.toggleOption(option.id))
@@ -487,7 +512,12 @@ fun NaraQuestionDock(
                     }
                 }
 
-                if (!notice.isNullOrBlank() || !disabledReason.isNullOrBlank() || !errorMessage.isNullOrBlank()) {
+                if (!notice.isNullOrBlank() ||
+                    !disabledReason.isNullOrBlank() ||
+                    outcomeState != null ||
+                    !outcomeNoticeMessage.isNullOrBlank() ||
+                    !errorMessage.isNullOrBlank()
+                ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -518,7 +548,23 @@ fun NaraQuestionDock(
                                 modifier = Modifier.testTag("nara-question-disabled-$keyPrefix"),
                             )
                         }
-                        if (!errorMessage.isNullOrBlank()) {
+                        if (disabledReason.isNullOrBlank() && outcomeState != null) {
+                            val outcomeText = when (outcomeState.state) {
+                                NaraQuestionCheckFirstState.CHECKING -> NaraQuestionDockCopy.CHECKING_NOTICE
+                                NaraQuestionCheckFirstState.ERROR ->
+                                    outcomeState.message?.takeIf { it.isNotBlank() } ?: NaraQuestionDockCopy.CHECK_FAILED_NOTICE
+                                NaraQuestionCheckFirstState.IDLE ->
+                                    outcomeState.message?.takeIf { it.isNotBlank() } ?: NaraQuestionDockCopy.UNKNOWN_OUTCOME_NOTICE
+                            }
+                            Text(
+                                text = outcomeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (outcomeState.state == NaraQuestionCheckFirstState.ERROR) tokens.failed else tokens.fg2,
+                                maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("nara-question-outcome-notice-$keyPrefix"),
+                            )
+                        } else if (disabledReason.isNullOrBlank() && !errorMessage.isNullOrBlank()) {
                             Text(
                                 text = errorMessage,
                                 style = MaterialTheme.typography.labelMedium,
@@ -526,6 +572,15 @@ fun NaraQuestionDock(
                                 maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.testTag("nara-question-error-$keyPrefix"),
+                            )
+                        } else if (disabledReason.isNullOrBlank() && !outcomeNoticeMessage.isNullOrBlank()) {
+                            Text(
+                                text = outcomeNoticeMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                                maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("nara-question-outcome-notice-$keyPrefix"),
                             )
                         }
                     }
@@ -540,7 +595,7 @@ fun NaraQuestionDock(
                 }
                 val renderInputBox: @Composable (Modifier) -> Unit = { boxModifier ->
                     val inputBorder = when {
-                        isInputFocused && controlsEnabled -> Modifier.border(AgentFlowBorder.focus, tokens.ring, inputShape)
+                        isInputFocused && editEnabled -> Modifier.border(AgentFlowBorder.focus, tokens.ring, inputShape)
                         !tokens.isDark -> Modifier.border(AgentFlowBorder.hairline, tokens.line2, inputShape)
                         else -> Modifier
                     }
@@ -551,8 +606,8 @@ fun NaraQuestionDock(
                             .clip(inputShape)
                             .background(inputWellBg, inputShape)
                             .then(inputBorder)
-                            .pointerInput(controlsEnabled, inputFocusRequester) {
-                                if (controlsEnabled) {
+                            .pointerInput(editEnabled, inputFocusRequester) {
+                                if (editEnabled) {
                                     awaitEachGesture {
                                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                                         val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
@@ -568,11 +623,11 @@ fun NaraQuestionDock(
                             BasicTextField(
                                 value = state.currentTypedText,
                                 onValueChange = { onStateChange(state.updateTypedText(it)) },
-                                enabled = controlsEnabled,
+                                enabled = editEnabled,
                                 singleLine = false,
                                 maxLines = if (isTightLandscape) 1 else if (isCompactNow) 2 else 4,
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = if (controlsEnabled) tokens.fg else tokens.fg4,
+                                    color = if (editEnabled) tokens.fg else tokens.fg4,
                                 ),
                                 cursorBrush = SolidColor(tokens.fg),
                                 keyboardOptions = KeyboardOptions(
@@ -618,11 +673,13 @@ fun NaraQuestionDock(
                     }
                 }
                 val renderPrevButton: @Composable () -> Unit = {
+                    val prevEnabled = controlsEnabled && !unknownOutcome
+                    val prevColor = if (prevEnabled) tokens.fg2 else tokens.fg4
                     Row(
                         modifier = Modifier
                             .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .clickable(role = Role.Button) {
+                            .clickable(enabled = prevEnabled, role = Role.Button) {
                                 onStateChange(state.stepBy(-1))
                             }
                             .padding(horizontal = if (isTightLandscape) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u)
@@ -633,7 +690,7 @@ fun NaraQuestionDock(
                         Icon(
                             imageVector = DsIcons.Chevron,
                             contentDescription = null,
-                            tint = tokens.fg2,
+                            tint = prevColor,
                             modifier = Modifier
                                 .size(AgentFlowComponentSize.iconSm)
                                 .graphicsLayer { rotationZ = 180f },
@@ -641,7 +698,7 @@ fun NaraQuestionDock(
                         Text(
                             text = NaraQuestionDockCopy.PREVIOUS_ACTION,
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = tokens.fg2,
+                            color = prevColor,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
@@ -684,6 +741,17 @@ fun NaraQuestionDock(
                     )
                 }
 
+                val renderCheckFirstButton: @Composable () -> Unit = {
+                    NaraQuestionDockActionButton(
+                        label = if (isCheckingOutcome) NaraQuestionDockCopy.CHECKING_ACTION else NaraQuestionDockCopy.CHECK_FIRST_ACTION,
+                        showNextArrow = false,
+                        enabled = onCheckOutcome != null && !isCheckingOutcome,
+                        onClick = { onCheckOutcome?.invoke() },
+                        modifier = Modifier.testTag("nara-question-check-first-$keyPrefix"),
+                        backgroundTestTag = "nara-question-check-first-bg-$keyPrefix",
+                    )
+                }
+
                 val actionsRow: @Composable () -> Unit = {
                     Row(
                         modifier = if (isTightLandscape && question.allowFreeText) {
@@ -709,7 +777,7 @@ fun NaraQuestionDock(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                controlsEnabled && !isSending && !state.canAdvanceOrSubmit -> Text(
+                                controlsEnabled && !unknownOutcome && !isSending && !state.canAdvanceOrSubmit -> Text(
                                     text = if (state.isMultiQuestion) {
                                         "모든 질문에 답하면 보낼 수 있습니다."
                                     } else {
@@ -726,10 +794,14 @@ fun NaraQuestionDock(
                                 else -> Spacer(Modifier.weight(1f))
                             }
                         }
-                        if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
-                            renderStopButton()
+                        if (unknownOutcome) {
+                            renderCheckFirstButton()
+                        } else {
+                            if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
+                                renderStopButton()
+                            }
+                            renderSubmitButton()
                         }
-                        renderSubmitButton()
                     }
                 }
 

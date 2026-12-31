@@ -114,10 +114,10 @@ class SessionQuestionFlowTest {
         )
         vm.bind(host, "s1")
         questionStatus = status
-        fun messages(status: String) = DeskMappers.mapSessionDetail(
+        fun detail(status: String) = DeskMappers.mapSessionDetail(
             SessionDetailResponseDto(items = listOf(SessionItemDto(sessionId = "s1", turnId = "t1", item = item(status, allowFreeText)))),
             "s1",
-        ).messages
+        )
         composeRule.setContent {
             val parity by vm.state.collectAsState()
             AgentFlowTheme(darkTheme = darkTheme) {
@@ -132,7 +132,7 @@ class SessionQuestionFlowTest {
                             provider = "unseen-provider",
                             model = "unseen-model-1",
                         ),
-                        messages = remember(questionStatus) { messages(questionStatus) },
+                        messages = remember(questionStatus) { detail(questionStatus).messages },
                     ),
                     scope = scope,
                     estopActive = false,
@@ -145,6 +145,9 @@ class SessionQuestionFlowTest {
                     onRetry = {},
                     onBack = {},
                     parityState = parity,
+                    onCheckQuestionOutcome = { requestId, _ ->
+                        vm.checkQuestionOutcome(requestId, { Result.success(detail(questionStatus)) }) { refreshes += 1 }
+                    },
                     onAnswerQuestion = { requestId, values -> vm.answerQuestion(requestId, values) { refreshes += 1 } },
                 )
             }
@@ -206,8 +209,10 @@ class SessionQuestionFlowTest {
         awaitText("이 프로젝트에 답할 권한이 없습니다")
         assertEquals(0, refreshes)
         composeRule.onNodeWithText("답변 다시 보내기").performClick()
-        awaitText("연결이 끊겼습니다")
-        composeRule.onNodeWithText("답변 다시 보내기").performClick()
+        awaitText("답이 전달됐는지 확인하지 못했어요")
+        composeRule.onNodeWithText("먼저 확인하기").performClick()
+        awaitText("아직 답이 반영되지 않았어요")
+        submit().performClick()
         awaitText("답변을 보냈습니다")
         assertEquals(3, answers.size)
         assertEquals(setOf("""{"requestId":"r1","response":{"kind":"answer","answers":{"q0":["스테이징"]}}}"""), answers.toSet())

@@ -3,15 +3,23 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionCheckFirstState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionOutcomeState
 import com.agentflow.mobile.core.model.A2UiExpressBlockKey
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionParityRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.io.IOException
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -49,6 +57,8 @@ data class SessionParityUiState(
     val answeredRequestIds: ImmutableSet<String> = persistentSetOf(),
     val settledRequestIds: ImmutableSet<String> = persistentSetOf(),
     val questionErrors: ImmutableMap<String, String> = persistentMapOf(),
+    val questionOutcomeStates: ImmutableMap<String, NaraQuestionOutcomeState> = persistentMapOf(),
+    val questionOutcomeNotices: ImmutableMap<String, String> = persistentMapOf(),
     val questionDockStates: ImmutableMap<String, NaraQuestionDockState> = persistentMapOf(),
     val submittedExpressBlockKeys: ImmutableSet<A2UiExpressBlockKey> = persistentSetOf(),
     val savingCompactionPolicy: Boolean = false,
@@ -534,12 +544,21 @@ class SessionParityViewModel @Inject constructor(
         val host = boundHost ?: return
         val sessionId = boundSessionId ?: return
         val current = _state.value
-        if (!current.writable || requestId in current.answeringRequestIds || requestId in current.answeredRequestIds || requestId in current.settledRequestIds) return
+        if (
+            !current.writable ||
+            requestId in current.answeringRequestIds ||
+            requestId in current.answeredRequestIds ||
+            requestId in current.settledRequestIds ||
+            requestId in current.questionOutcomeStates
+        ) {
+            return
+        }
         val expectedGen = generation
         _state.update {
             it.copy(
                 answeringRequestIds = (it.answeringRequestIds + requestId).toImmutableSet(),
                 questionErrors = (it.questionErrors - requestId).toImmutableMap(),
+                questionOutcomeNotices = (it.questionOutcomeNotices - requestId).toImmutableMap(),
             )
         }
         viewModelScope.launch {
@@ -551,6 +570,10 @@ class SessionParityViewModel @Inject constructor(
                 failure.httpStatus in SETTLED_STATUSES ||
                     failure.code in SETTLED_ERROR_CODES
                 )
+            val outcomeUncertain = error != null &&
+                !settledByServer &&
+                error !is UnauthorizedSessionException &&
+                isUncertainParityOutcome(failure)
             _state.update {
                 it.copy(
                     answeringRequestIds = (it.answeringRequestIds - requestId).toImmutableSet(),
@@ -564,10 +587,20 @@ class SessionParityViewModel @Inject constructor(
                     } else {
                         it.settledRequestIds
                     },
-                    questionErrors = if (error == null) {
-                        it.questionErrors
+                    questionErrors = if (error == null || outcomeUncertain) {
+                        it.questionErrors - requestId
                     } else {
-                        (it.questionErrors + (requestId to error.message.orEmpty())).toImmutableMap()
+                        it.questionErrors + (requestId to error.message.orEmpty())
+                    }.toImmutableMap(),
+                    questionOutcomeStates = if (outcomeUncertain) {
+                        (it.questionOutcomeStates + (
+                            requestId to NaraQuestionOutcomeState(
+                                state = NaraQuestionCheckFirstState.IDLE,
+                                message = NaraQuestionDockCopy.UNKNOWN_OUTCOME_NOTICE,
+                            )
+                            )).toImmutableMap()
+                    } else {
+                        it.questionOutcomeStates
                     },
                 )
             }
@@ -575,9 +608,124 @@ class SessionParityViewModel @Inject constructor(
         }
     }
 
+    fun checkQuestionOutcome(
+        requestId: String,
+        loadSession: suspend () -> Result<ProjectSessionDetail>,
+        onSettled: () -> Unit,
+    ) {
+        val host = boundHost ?: return
+        val sessionId = boundSessionId ?: return
+        val current = _state.value
+        if (current.questionOutcomeStates[requestId]?.state == NaraQuestionCheckFirstState.CHECKING) return
+        val expectedGen = generation
+        _state.update {
+            it.copy(
+                questionOutcomeStates = (it.questionOutcomeStates + (
+                    requestId to NaraQuestionOutcomeState(
+                        state = NaraQuestionCheckFirstState.CHECKING,
+                        message = null,
+                    )
+                    )).toImmutableMap(),
+            )
+        }
+        viewModelScope.launch {
+            val result = try {
+                loadSession()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
+            }
+            if (!isCurrent(expectedGen, host, sessionId)) return@launch
+            val detail = result.getOrNull()
+            if (detail == null) {
+                val err = result.exceptionOrNull()
+                val raw = err?.message?.takeIf { it.isNotBlank() }
+                val errMessage = if (err is IOException) {
+                    val formatted = raw?.let(::formatUserFacingNetworkError)
+                    if (formatted != null && formatted != raw && formatted.isNotBlank()) {
+                        formatted
+                    } else if (raw != null && HomeBriefingHelpers.isConnectivityError(raw)) {
+                        HomeBriefingHelpers.formatUserFacingError(raw)
+                    } else {
+                        formatUserFacingNetworkError("")
+                    }
+                } else {
+                    raw?.let { HomeBriefingHelpers.formatUserFacingError(formatUserFacingNetworkError(it)) }
+                        ?: NaraQuestionDockCopy.CHECK_FAILED_NOTICE
+                }
+                _state.update {
+                    it.copy(
+                        questionOutcomeStates = (it.questionOutcomeStates + (
+                            requestId to NaraQuestionOutcomeState(
+                                state = NaraQuestionCheckFirstState.ERROR,
+                                message = errMessage,
+                            )
+                            )).toImmutableMap(),
+                    )
+                }
+                return@launch
+            }
+            val matched = detail.messages
+                .mapNotNull { it.userQuestion }
+                .firstOrNull { it.requestId == requestId }
+            when {
+                matched == null -> {
+                    _state.update {
+                        it.copy(
+                            questionOutcomeStates = (it.questionOutcomeStates + (
+                                requestId to NaraQuestionOutcomeState(
+                                    state = NaraQuestionCheckFirstState.ERROR,
+                                    message = NaraQuestionDockCopy.MISSING_OUTCOME_NOTICE,
+                                )
+                                )).toImmutableMap(),
+                        )
+                    }
+                }
+                !matched.isPending -> {
+                    _state.update {
+                        it.copy(
+                            questionOutcomeStates = (it.questionOutcomeStates - requestId).toImmutableMap(),
+                            questionOutcomeNotices = (it.questionOutcomeNotices - requestId).toImmutableMap(),
+                            questionErrors = (it.questionErrors - requestId).toImmutableMap(),
+                            settledRequestIds = (it.settledRequestIds + requestId).toImmutableSet(),
+                        )
+                    }
+                    onSettled()
+                }
+                else -> {
+                    _state.update {
+                        it.copy(
+                            questionOutcomeStates = (it.questionOutcomeStates - requestId).toImmutableMap(),
+                            questionOutcomeNotices = (it.questionOutcomeNotices + (
+                                requestId to NaraQuestionDockCopy.STILL_OPEN_NOTICE
+                                )).toImmutableMap(),
+                            questionErrors = (it.questionErrors - requestId).toImmutableMap(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isUncertainParityOutcome(failure: ParityFailureException?): Boolean {
+        if (failure == null) return true
+        if (failure.code in DEFINITE_REFUSAL_CODES) return false
+        if (failure.code in UNCERTAIN_ERROR_CODES) return true
+        val status = failure.httpStatus
+        if (status != null) {
+            return status == 0 || status in HTTP_SUCCESS_RANGE || status == REQUEST_TIMEOUT_STATUS || status >= SERVER_ERROR
+        }
+        return true
+    }
+
     private companion object {
         val SETTLED_STATUSES = setOf(404, 409)
         val SETTLED_ERROR_CODES = setOf("request_already_settled", "turn_not_active")
+        val DEFINITE_REFUSAL_CODES = setOf("host_changed", "readonly_forbidden", "forbidden", "invalid_id")
+        val UNCERTAIN_ERROR_CODES = setOf("empty_response", "invalid_response", "network_error", "timeout", "af_timeout")
+        val HTTP_SUCCESS_RANGE = 200..299
+        const val REQUEST_TIMEOUT_STATUS = 408
         const val SERVER_ERROR = 500
     }
 }

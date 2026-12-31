@@ -1385,6 +1385,12 @@ class SessionDetailFetchException(
     message: String,
 ) : IllegalStateException(message)
 
+class SessionSendException(
+    val httpStatus: Int,
+    val errorCode: String? = null,
+    message: String,
+) : IllegalStateException(message)
+
 @Immutable
 data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
