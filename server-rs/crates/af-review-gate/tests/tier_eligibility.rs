@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_adr_lint::diff::FileStatus;
+use af_diff_text::diff::FileStatus;
 use af_review_gate::eligibility::{
     EligibilityGuards, EligibilityInput, EligibilityReason, EligibilityReport, HumanSlotEvidence,
     MergeEligibility, Principal, check_eligibility_invariants, evaluate_eligibility,

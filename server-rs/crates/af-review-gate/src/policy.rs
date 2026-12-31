@@ -1,4 +1,4 @@
-use af_arch_lint::glob::{glob_matches, matches_any_glob, normalize_posix_path};
+use af_diff_text::glob::{glob_matches, matches_any_glob, normalize_posix_path};
 use serde::{Deserialize, Serialize};
 
 use crate::breaker::BreakerThresholds;
@@ -46,7 +46,7 @@ const DEFAULT_ALWAYS_REVIEWABLE_GLOBS: [&str; 13] = [
     "**/tests/**/*.swift",
 ];
 
-const DEFAULT_POLICY_PATHS: [&str; 11] = [
+const DEFAULT_POLICY_PATHS: [&str; 12] = [
     "REVIEW.md",
     "AGENTS.md",
     "CLAUDE.md",
@@ -57,6 +57,7 @@ const DEFAULT_POLICY_PATHS: [&str; 11] = [
     "**/.gitattributes",
     "server-rs/crates/af-adr-lint/**",
     "server-rs/crates/af-arch-lint/**",
+    "server-rs/crates/af-diff-text/**",
     "server-rs/crates/af-review-gate/**",
 ];
 

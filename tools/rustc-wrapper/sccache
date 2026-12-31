@@ -1,0 +1,8 @@
+#!/bin/sh
+[ -n "${AF_RUSTC_WORKSPACE:-}" ] && [ -n "${AF_SCCACHE_BIN:-}" ] || exec "$@"
+case "${CARGO_MANIFEST_DIR:-}/:${1##*/}:$*" in
+*:rustc:*" --print"*) ;;
+"$AF_RUSTC_WORKSPACE"/*:rustc:*" --crate-name "*) RUSTC_BOOTSTRAP=1 exec "$@" "-Zthreads=${AF_RUSTC_THREADS:-1}" ;;
+*:rustc:*" --crate-type proc-macro "*) [ -z "${OUT_DIR:-}" ] || exec "$@" "--remap-path-prefix=$OUT_DIR=/out" ;;
+esac
+exec "$AF_SCCACHE_BIN" "$@"

@@ -10,6 +10,7 @@ pub mod manifests;
 pub mod rejection_pairing;
 pub mod repo_guards;
 pub mod rules;
+pub mod secret_names;
 pub mod spacing_values;
 pub mod text;
 pub mod token_baseline;

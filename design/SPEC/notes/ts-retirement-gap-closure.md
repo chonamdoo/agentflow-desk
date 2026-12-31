@@ -208,7 +208,7 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | # | 내용 | 수락 명령 |
 |---|---|---|
 | C1 웹 | snapshot의 표지 읽기와 공용 "쓸 수 없음" 컴포넌트(`web:components/ui/`, `design-system.ts`로 내보냄), §1의 진입점 숨김·사유 표시, 비밀번호 화면 삭제, B5 상태 이름, G13·G18 삭제, G3(§6 V4 뒤) | `pnpm --dir app --filter ./apps/web typecheck && pnpm --dir app --filter ./apps/web test` (T15, T16) |
-| C2 GPUI | `Snapshot.capabilities`, `DeskError`의 표지 오류, `ui_components.rs`의 공용 줄(토큰만 쓴다), 낙관 문구 넷 수정("병합 요청됨", "연결 확인 성공", "동기화 완료", "업데이트 설치를 요청했습니다"), G21 삭제 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests` 와 `-p desk-gpui --test pane_layout_audit` (T17, T18) |
+| C2 GPUI | `Snapshot.capabilities`, `DeskError`의 표지 오류, `ui_components.rs`의 공용 줄(토큰만 쓴다), 낙관 문구 넷 수정("병합 요청됨", "연결 확인 성공", "동기화 완료", "업데이트 설치를 요청했습니다"), G21 삭제 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests` 와 `-p desk-gpui --features desk-gpui/test-support --test pane_layout_audit` (T17, T18) |
 | C3 iOS | snapshot DTO, `ApiClient`의 표지 오류, 공용 뷰, 푸시·티켓·생체·벽 카드 진입점, G20 경로 | `(cd mobile/ios/Packages/AgentFlowKit && swift test)` (T19) |
 | C4 Android | snapshot DTO, `ApiErrors.kt`, 디자인시스템 컴포저블, 같은 진입점 | `./mobile/android/gradlew -p mobile/android :app:testDebugUnitTest` (T20) |
 

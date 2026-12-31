@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use af_arch_lint::glob::normalize_posix_path;
+use af_diff_text::glob::normalize_posix_path;
 
 use crate::policy::{GatePolicy, parse_policy_json};
 use crate::sha256_hex;
