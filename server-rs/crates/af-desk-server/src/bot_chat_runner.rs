@@ -1044,10 +1044,7 @@ impl BotChatTurn {
         self.improvement_phase = phase;
     }
 
-    pub fn set_requester_project_scope(
-        &mut self,
-        scope: crate::recall_scope::RecallProjectScope,
-    ) {
+    pub fn set_requester_project_scope(&mut self, scope: crate::recall_scope::RecallProjectScope) {
         if matches!(self.origin, BotChatOrigin::Direct) {
             self.requester_project_scope = Some(scope);
         }
@@ -1076,7 +1073,9 @@ impl BotChatTurn {
             pinned_skills: self.pinned_skills.clone(),
             improvement_phase: self.improvement_phase,
             target_project_id: self.target_project_id.clone(),
-            requester_project_scope: None,
+            requester_project_scope: matches!(self.origin, BotChatOrigin::Direct)
+                .then(|| self.requester_project_scope.clone())
+                .flatten(),
             direct_cwd: self.direct_cwd.clone(),
             memory_boundary: MemoryInjectionBoundary::Forbidden,
             bot: self.bot.clone(),
@@ -4051,6 +4050,19 @@ impl BotCliTurn {
                 ),
             )
             .await;
+        let has_project_catalog = skill_context.has_project_catalog();
+        if has_project_catalog && resume_requested {
+            if let Ok(mut guard) = self.pending_usage.lock() {
+                *guard = None;
+            }
+            return Err(Box::new((
+                CliTurnError::new(
+                    "bot_resume_scope_changed",
+                    "봇의 프로젝트 스킬 범위가 바뀌었습니다.",
+                ),
+                snapshot_evidence(&evidence_sink),
+            )));
+        }
         let conversation_id = cancel_ctx.conversation_id.to_owned();
         let holds_device_answer = run_db(&self.db, move |db| {
             db.conversation_holds_device_answer(&conversation_id)
@@ -4605,8 +4617,12 @@ impl BotCliTurn {
                     Ok(BotPassOutput {
                         text: output.parsed.text,
                         resume_token: output.parsed.resume_token.filter(|_| {
-                            memory.is_none()
-                                || matches!(self.bound_memory, BoundDirectMemory::DirectLoaded(_))
+                            !has_project_catalog
+                                && (memory.is_none()
+                                    || matches!(
+                                        self.bound_memory,
+                                        BoundDirectMemory::DirectLoaded(_)
+                                    ))
                         }),
                         tool_events: output.parsed.tool_events,
                         routing_call: output.routing_call.map(|call| *call),
@@ -6281,7 +6297,9 @@ async fn resolve_cli_for_slot(
             file_sink: Some(Arc::clone(&turn.file_sink)),
             elevation_grant: turn.elevation_grant,
             improvement_phase: slot_improvement_phase,
-            requester_project_scope: None,
+            requester_project_scope: matches!(turn.origin, BotChatOrigin::Direct)
+                .then(|| turn.requester_project_scope.clone())
+                .flatten(),
         },
     )
     .await
@@ -8788,14 +8806,22 @@ async fn run_bot_passes(
                 })
                 .await
                 .unwrap_or(true);
-                if let Some(pe) = provider_err
-                    && should_retry_bot_session_not_found(
-                        &evidence,
-                        &pe,
-                        cancelled,
-                        estop_active,
-                        0,
-                    )
+                let scope_changed_before_launch = err.code == "bot_resume_scope_changed"
+                    && evidence.resume_requested
+                    && !evidence.prompt_dispatched
+                    && evidence.is_side_effect_free()
+                    && !cancelled
+                    && !estop_active;
+                if scope_changed_before_launch
+                    || provider_err.is_some_and(|pe| {
+                        should_retry_bot_session_not_found(
+                            &evidence,
+                            &pe,
+                            cancelled,
+                            estop_active,
+                            0,
+                        )
+                    })
                 {
                     check_bot_active(runtime, turn).await?;
                     let fresh_handoff = load_turn_context(runtime, turn).await?;

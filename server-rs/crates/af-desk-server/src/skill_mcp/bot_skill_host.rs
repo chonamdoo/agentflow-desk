@@ -456,6 +456,12 @@ impl BotSkillContext {
         self.native = None;
     }
 
+    pub fn has_project_catalog(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(ActiveSkillMcpSession::has_project_catalog)
+    }
+
     pub fn instructions(&self, base: &TurnInstructions) -> TurnInstructions {
         match &self.native {
             Some(session) => base.with_section(&session.compact_index_section),
@@ -571,7 +577,11 @@ impl BotSkillContext {
 
     async fn attach(&mut self, active: ActiveSkillMcpSession, turn: BotTurnContext, query: &str) {
         if !matches!(turn, BotTurnContext::DeepDrillPass1) {
-            self.resolve(&active, query).await;
+            if active.has_product_catalog() {
+                self.apply_skipped_notice(&active.skipped_pins, query);
+            } else {
+                self.resolve(&active, query).await;
+            }
             if has_undelivered_host_catalog(&active, query)
                 || has_undelivered_host_skipped(&active.skipped_pins, active.transport, query)
             {

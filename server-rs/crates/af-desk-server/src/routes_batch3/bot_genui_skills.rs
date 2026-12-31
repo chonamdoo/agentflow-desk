@@ -649,11 +649,13 @@ pub async fn handle_genui_approval_outcome(
     }
     let delivery_bot_id = delivery.bot_id;
     let delivery_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+    let requester_scope = crate::routes_batch3::request_read_scope(ctx);
     let (_payload, maybe_turn) = run_db(ctx.db, move |db| {
         let (p, mut t) = prepare_bot_chat_turn(db, &delivery_bot_id, &body, BotChatOrigin::Direct)?;
         if let Some(turn) = t.as_mut() {
             turn.elevation_grant = delivery_grant;
             turn.initiator_kind = af_desk_db::UsageInitiatorKind::from_grant(delivery_grant);
+            turn.set_requester_project_scope(requester_scope);
         }
         Ok((p, t))
     })

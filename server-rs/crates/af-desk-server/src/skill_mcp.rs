@@ -209,7 +209,16 @@ impl ProductSkillReadState {
     }
 }
 
-struct ProjectActiveChecker(Arc<af_desk_db::DeskDb>);
+struct BotRuntimeBindingCheck {
+    bot_id: String,
+    expected_project_id: String,
+    expected_project_root: PathBuf,
+}
+
+struct ProjectActiveChecker {
+    db: Arc<af_desk_db::DeskDb>,
+    bot_binding: Option<BotRuntimeBindingCheck>,
+}
 
 impl std::fmt::Debug for ProjectActiveChecker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -219,9 +228,62 @@ impl std::fmt::Debug for ProjectActiveChecker {
 
 impl ProjectActiveChecker {
     fn is_active(&self, project_id: &str) -> bool {
-        self.0
-            .get_project(project_id)
-            .is_ok_and(|proj| proj.archived_at.is_none())
+        let Ok(proj) = self.db.get_project(project_id) else {
+            return false;
+        };
+        if proj.archived_at.is_some() {
+            return false;
+        }
+        let Some(binding) = self.bot_binding.as_ref() else {
+            return true;
+        };
+        if proj.path.trim().is_empty() || PathBuf::from(&proj.path) != binding.expected_project_root
+        {
+            return false;
+        }
+        let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(&self.db) else {
+            return false;
+        };
+        let Ok(bot) = self.db.get_bot(&binding.bot_id) else {
+            return false;
+        };
+        let Some(bot_bound_pid) = bot
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        crate::recall_scope::RecallProjectScope::same_project_id(
+            bot_bound_pid,
+            &binding.expected_project_id,
+            &aliases,
+        ) && crate::recall_scope::RecallProjectScope::same_project_id(
+            &proj.id,
+            &binding.expected_project_id,
+            &aliases,
+        )
+    }
+
+    fn is_bot_skill_still_pinned(&self, skill_id: &str) -> bool {
+        let Some(binding) = self.bot_binding.as_ref() else {
+            return true;
+        };
+        let Ok(listed) = self.db.list_bot_skills(&binding.bot_id) else {
+            return false;
+        };
+        listed.iter().any(|item| {
+            item.get("skillId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| s == skill_id)
+                || item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| s == skill_id)
+        })
     }
 }
 
@@ -2218,6 +2280,12 @@ impl ProductSkillCatalogState {
             .is_none_or(|checker| checker.is_active(project_id))
     }
 
+    fn is_bot_skill_still_pinned(&self, skill_id: &str) -> bool {
+        self.project_active_check
+            .as_ref()
+            .is_none_or(|checker| checker.is_bot_skill_still_pinned(skill_id))
+    }
+
     fn has_project_entries(&self) -> bool {
         self.project_binding.is_some()
     }
@@ -2306,6 +2374,9 @@ impl ProductSkillCatalogState {
                 .is_none_or(|binding| !self.is_project_active(&binding.project_id))
         {
             state.revoke_project();
+            return false;
+        }
+        if !self.is_bot_skill_still_pinned(name) {
             return false;
         }
         true
@@ -2695,6 +2766,9 @@ impl ProductSkillCatalogState {
             })?;
             if !self.is_project_active(&binding.project_id) {
                 state.revoke_project();
+                return Err(ProductSkillCatalogError::Revoked);
+            }
+            if !self.is_bot_skill_still_pinned(id) {
                 return Err(ProductSkillCatalogError::Revoked);
             }
             let pin = item
@@ -3267,6 +3341,23 @@ impl ProductSkillCatalogState {
                 });
                 return Err(ProductSkillCatalogError::Revoked);
             }
+            if !self.is_bot_skill_still_pinned(&item.id) {
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: Some(source),
+                    version: Some(version),
+                    bytes: Some(bytes),
+                    sha256: Some(sha256),
+                    approval_version,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            }
             let (expected_sha, expected_bytes) = if rel_path == "SKILL.md" {
                 (item.skill_md_sha256.as_str(), item.skill_md_bytes)
             } else {
@@ -3586,6 +3677,12 @@ impl ActiveSkillMcpSession {
         self.product_catalog.is_some()
     }
 
+    pub fn has_project_catalog(&self) -> bool {
+        self.product_catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.has_project_entries())
+    }
+
     pub fn project_skills_dropped(&self) -> bool {
         self.project_skills_dropped
     }
@@ -3746,6 +3843,7 @@ fn prepare_product_catalog_skill_mcp_inner(
     mandatory_ids: &[String],
     project_db: Option<Arc<af_desk_db::DeskDb>>,
 ) -> Option<ActiveSkillMcpSession> {
+    let empty_ref_allowlists = BTreeMap::new();
     prepare_product_catalog_skill_mcp_for_transport(
         data_dir,
         af_bin,
@@ -3754,7 +3852,9 @@ fn prepare_product_catalog_skill_mcp_inner(
         read_budget_bytes,
         mandatory_ids,
         project_db,
+        None,
         &[],
+        &empty_ref_allowlists,
     )
 }
 
@@ -3766,7 +3866,9 @@ fn prepare_product_catalog_skill_mcp_for_transport(
     read_budget_bytes: u64,
     mandatory_ids: &[String],
     project_db: Option<Arc<af_desk_db::DeskDb>>,
+    bot_binding: Option<BotRuntimeBindingCheck>,
     bot_pins: &[MaterializedSkillInput],
+    reviewed_ref_allowlists: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<ActiveSkillMcpSession> {
     let allow_bot_pins = !bot_pins.is_empty();
     if transport == SkillTransport::Host
@@ -3785,7 +3887,8 @@ fn prepare_product_catalog_skill_mcp_for_transport(
     if expected_snapshot_sha256 != snapshot.snapshot_sha256 {
         return None;
     }
-    let project_active_check = project_db.map(|db| Arc::new(ProjectActiveChecker(db)));
+    let project_active_check =
+        project_db.map(|db| Arc::new(ProjectActiveChecker { db, bot_binding }));
     let has_project_entries = snapshot
         .entries
         .iter()
@@ -3885,8 +3988,14 @@ fn prepare_product_catalog_skill_mcp_for_transport(
                 if !is_lower_hex(&skill_md_meta.sha256, 64) {
                     return Err(format!("invalid SKILL.md sha256 for {:?}", entry.id));
                 }
+                let allowed_refs = reviewed_ref_allowlists.get(&entry.id);
                 for locked in &release.release.files {
                     if locked.rel_path == "SKILL.md" {
+                        continue;
+                    }
+                    if let Some(allowed) = allowed_refs
+                        && !allowed.contains(&locked.rel_path)
+                    {
                         continue;
                     }
                     if !is_safe_skill_rel_path(&locked.rel_path)
@@ -4181,8 +4290,25 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             mcp_config_path,
         };
         #[cfg(unix)]
-        let compact_index_section =
-            format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256);
+        let compact_index_section = if allow_bot_pins {
+            let mut section =
+                format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256);
+            let bot_pin_names: BTreeSet<&str> = snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.source == BOT_PIN_CATALOG_SOURCE)
+                .map(|entry| entry.id.as_str())
+                .collect();
+            for bot_pin in bot_pins {
+                if bot_pin_names.contains(bot_pin.name.as_str()) {
+                    let desc = sanitize_mcp_description(&bot_pin.description);
+                    section.push_str(&format!("- {}: {}\n", bot_pin.name, desc));
+                }
+            }
+            section
+        } else {
+            format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256)
+        };
 
         #[cfg(unix)]
         Ok(ActiveSkillMcpSession {
@@ -4511,19 +4637,43 @@ fn matching_project_skill_pin<'a>(
     }
 }
 
+enum BotProjectSnapshotOutcome {
+    UnboundOrUnauthorized,
+    Approved(ProjectSkillCatalogSnapshot),
+    SnapshotError(&'static str),
+}
+
+fn project_verify_error_reason(err: ProjectSkillVerifyError) -> &'static str {
+    match err {
+        ProjectSkillVerifyError::RootUnavailable => "project_skills_root_unavailable",
+        ProjectSkillVerifyError::Excluded(_) => "project_skills_excluded",
+        ProjectSkillVerifyError::Revoked
+        | ProjectSkillVerifyError::VersionChanged
+        | ProjectSkillVerifyError::IntegrityMismatch
+        | ProjectSkillVerifyError::UnknownFile => "project_skills_reapproval_required",
+    }
+}
+
 fn verified_bot_project_snapshot(
     db: &DeskDb,
     data_dir: &Path,
     bot_id: &str,
     scope: &BotProjectSkillScope,
-) -> Option<ProjectSkillCatalogSnapshot> {
-    let aliases = crate::features::read_api::registry::Registry::aliases(db).ok()?;
-    let bot = db.get_bot(bot_id).ok()?;
-    let bot_bound_pid = bot
+) -> BotProjectSnapshotOutcome {
+    let Ok(aliases) = crate::features::read_api::registry::Registry::aliases(db) else {
+        return BotProjectSnapshotOutcome::SnapshotError("project_skills_unavailable");
+    };
+    let Ok(bot) = db.get_bot(bot_id) else {
+        return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
+    };
+    let Some(bot_bound_pid) = bot
         .get("projectId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+    else {
+        return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
+    };
     if !crate::recall_scope::RecallProjectScope::same_project_id(
         bot_bound_pid,
         &scope.project_id,
@@ -4532,22 +4682,29 @@ fn verified_bot_project_snapshot(
         .requester_scope
         .allows(Some(&scope.project_id), &aliases)
     {
-        return None;
+        return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
     }
-    let proj = db.get_project(&scope.project_id).ok()?;
+    let Ok(proj) = db.get_project(&scope.project_id) else {
+        return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
+    };
     if proj.archived_at.is_some()
         || proj.path.trim().is_empty()
         || PathBuf::from(&proj.path) != scope.project_root
         || !scope.requester_scope.allows(Some(&proj.id), &aliases)
     {
-        return None;
+        return BotProjectSnapshotOutcome::UnboundOrUnauthorized;
     }
-    allowed_catalog_snapshot(data_dir, &proj.id, &scope.project_root).ok()
+    match allowed_catalog_snapshot(data_dir, &proj.id, &scope.project_root) {
+        Ok(snapshot) => BotProjectSnapshotOutcome::Approved(snapshot),
+        Err(err) => BotProjectSnapshotOutcome::SnapshotError(project_verify_error_reason(err)),
+    }
 }
 
 struct PreparedBotCatalogV3 {
     snapshot: WorkerSkillCatalogSnapshot,
+    bot_binding: BotRuntimeBindingCheck,
     bot_pins: Vec<MaterializedSkillInput>,
+    reviewed_ref_allowlists: BTreeMap<String, BTreeSet<String>>,
     project_pin_names: Vec<String>,
     dropped_names: Vec<String>,
 }
@@ -4599,9 +4756,17 @@ async fn prepare_pins_with_skipped_for_project(
     let data_dir_for_project = data_dir.clone();
     let db_for_v3 = Arc::clone(&db);
     let Ok((resolved_inputs, mut skipped_pins, prepared_v3)) = run_db(&db, move |conn_db| {
-        let project_snapshot = project_scope.as_ref().and_then(|scope| {
-            verified_bot_project_snapshot(conn_db, &data_dir_for_project, &bid, scope)
-        });
+        let project_snapshot = match project_scope
+            .as_ref()
+            .map(|scope| verified_bot_project_snapshot(conn_db, &data_dir_for_project, &bid, scope))
+        {
+            Some(BotProjectSnapshotOutcome::Approved(snapshot)) => Some(snapshot),
+            Some(BotProjectSnapshotOutcome::SnapshotError(reason)) => {
+                eprintln!("bot_skill_project_snapshot_unavailable reason={reason}");
+                None
+            }
+            Some(BotProjectSnapshotOutcome::UnboundOrUnauthorized) | None => None,
+        };
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
         let mut skipped = Vec::new();
@@ -4614,7 +4779,7 @@ async fn prepare_pins_with_skipped_for_project(
             String,
         )> = Vec::new();
         let mut v3_project_slugs = BTreeSet::new();
-        let mut v3_blocked_reviewed_names = Vec::new();
+        let mut v3_reviewed_ref_allowlists: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut v3_bot_pin_inputs: Vec<MaterializedSkillInput> = Vec::new();
         let entries: Vec<(&str, Option<&str>, Option<&str>, Option<&Value>)> = listed
             .iter()
@@ -4718,7 +4883,7 @@ async fn prepare_pins_with_skipped_for_project(
                         find_reviewed_release(&binding.skill_id, &binding.version)
                     && !rel.release.revoked
                 {
-                    let companions = rel
+                    let companions: Vec<(String, Vec<u8>)> = rel
                         .files
                         .iter()
                         .filter(|(p, _)| *p != "SKILL.md" && is_safe_skill_rel_path(p))
@@ -4731,25 +4896,16 @@ async fn prepare_pins_with_skipped_for_project(
                         })
                         .map(|(p, b)| ((*p).to_string(), b.to_vec()))
                         .collect();
-                    let all_refs_allowed = !is_gardener
-                        || gardener_filter.is_none_or(|filter| {
-                            rel.release
-                                .files
-                                .iter()
-                                .filter(|f| f.rel_path != "SKILL.md")
-                                .all(|f| filter.allows_ref(&f.rel_path))
-                        });
-                    if binding.skill_id == resolved.name
-                        && all_refs_allowed
+                    let as_reviewed = binding.skill_id == resolved.name
                         && !rel.release.provenance.origin.trim().is_empty()
-                        && v3_reviewed_ids.insert(rel.id.to_ascii_lowercase())
-                    {
-                        let reference_count = rel
-                            .release
-                            .files
-                            .iter()
-                            .filter(|file| file.rel_path != "SKILL.md")
-                            .count();
+                        && v3_reviewed_ids.insert(rel.id.to_ascii_lowercase());
+                    if as_reviewed {
+                        if is_gardener && gardener_filter.is_some() {
+                            v3_reviewed_ref_allowlists.insert(
+                                rel.id.clone(),
+                                companions.iter().map(|(p, _)| p.clone()).collect(),
+                            );
+                        }
                         v3_reviewed_entries.push(SkillCatalogEntry {
                             source: EMBEDDED_REVIEWED_CATALOG_SOURCE.to_string(),
                             id: rel.id.clone(),
@@ -4759,10 +4915,18 @@ async fn prepare_pins_with_skipped_for_project(
                             sha256: rel.release.tree.sha256.clone(),
                             origin: Some(rel.release.provenance.origin.clone()),
                             body_bytes: Some(rel.release.body.bytes),
-                            reference_count: Some(reference_count),
+                            reference_count: Some(companions.len()),
                         });
                     } else {
-                        v3_blocked_reviewed_names.push(resolved.name.clone());
+                        v3_bot_pin_inputs.push(MaterializedSkillInput {
+                            reviewed: false,
+                            name: resolved.name.clone(),
+                            version: Some(binding.version.clone()),
+                            description: rel.parsed.description.clone(),
+                            mandatory: false,
+                            skill_md_bytes: rel.raw_skill_md.to_vec(),
+                            companion_files: companions.clone(),
+                        });
                     }
                     (
                         rel.raw_skill_md.to_vec(),
@@ -4898,7 +5062,7 @@ async fn prepare_pins_with_skipped_for_project(
                 combined.extend(project_entries);
                 let mut kept_bot_pins = Vec::new();
                 let mut bot_pin_ids_lower = BTreeSet::new();
-                let mut dropped_names = v3_blocked_reviewed_names;
+                let mut dropped_names = Vec::new();
                 for bot_pin in v3_bot_pin_inputs {
                     let key = bot_pin.name.to_ascii_lowercase();
                     if v3_reviewed_ids.contains(&key)
@@ -4940,6 +5104,11 @@ async fn prepare_pins_with_skipped_for_project(
                 if let Ok(catalog) = RegisteredSkillCatalog::from_entries(combined)
                     && let Ok(page) = catalog.list_all(&scope_key)
                 {
+                    let bot_binding = BotRuntimeBindingCheck {
+                        bot_id: bid.clone(),
+                        expected_project_id: proj_snap.binding.project_id.clone(),
+                        expected_project_root: proj_snap.binding.project_root.clone(),
+                    };
                     Some(PreparedBotCatalogV3 {
                         snapshot: WorkerSkillCatalogSnapshot {
                             scope_key: page.scope_key,
@@ -4953,7 +5122,9 @@ async fn prepare_pins_with_skipped_for_project(
                             }),
                             project_catalog_unavailable_reason: None,
                         },
+                        bot_binding,
                         bot_pins: kept_bot_pins,
+                        reviewed_ref_allowlists: v3_reviewed_ref_allowlists,
                         project_pin_names,
                         dropped_names,
                     })
@@ -4989,7 +5160,9 @@ async fn prepare_pins_with_skipped_for_project(
             let af_bin_v3 = af_bin_ref.clone();
             let data_dir_v3 = data_dir.clone();
             let snapshot_v3 = v3.snapshot;
+            let bot_binding_v3 = v3.bot_binding;
             let bot_pins_v3 = v3.bot_pins;
+            let ref_allowlists_v3 = v3.reviewed_ref_allowlists;
             let v3_result = tokio::task::spawn_blocking(move || {
                 if !probe_af_supports_skill_mcp_v2(&af_bin_v3) {
                     return Err("skill_mcp_v2_unsupported");
@@ -5002,7 +5175,9 @@ async fn prepare_pins_with_skipped_for_project(
                     af_skill_bundle::auto_resolve::DEFAULT_AUTO_SKILLS_BYTE_BUDGET as u64,
                     &[],
                     Some(db_for_v3),
+                    Some(bot_binding_v3),
                     &bot_pins_v3,
+                    &ref_allowlists_v3,
                 )
                 .ok_or("manifest_prepare_failed")
             })
@@ -5010,6 +5185,15 @@ async fn prepare_pins_with_skipped_for_project(
             .unwrap_or(Err("manifest_prepare_failed"));
             match v3_result {
                 Ok(mut session) => {
+                    if session.project_skills_dropped {
+                        for name in v3.project_pin_names {
+                            eprintln!("bot_skill_skipped reason=project_skills_unavailable");
+                            skipped_pins.push(bot_skill_host::SkippedPin {
+                                name,
+                                reason_code: "project_skills_unavailable",
+                            });
+                        }
+                    }
                     for name in v3.dropped_names {
                         eprintln!("bot_skill_skipped reason=skill_scope_unsupported");
                         skipped_pins.push(bot_skill_host::SkippedPin {
