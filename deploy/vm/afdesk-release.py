@@ -438,11 +438,48 @@ def check_legacy_running_state(home):
         if "events" not in tables:
             return "invalid"
         baseline = record["baselineEventsMaxSeq"]
-        if db.execute("SELECT 1 FROM events WHERE seq = ? LIMIT 1", (baseline,)).fetchone() is None:
-            return "invalid"
-        max_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
-        if max_seq < baseline:
-            return "invalid"
+        baseline_row = db.execute(
+            "SELECT type FROM events WHERE seq = ? LIMIT 1",
+            (baseline,),
+        ).fetchone()
+        has_seq_table = "sqlite_sequence" in tables
+        seq_val = None
+        if has_seq_table:
+            seq_row = db.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'events' LIMIT 1"
+            ).fetchone()
+            if seq_row is None or not is_count(seq_row[0]) or seq_row[0] < baseline:
+                return "invalid"
+            seq_val = seq_row[0]
+        if baseline_row is not None:
+            if baseline_row[0] != "settings.updated":
+                return "invalid"
+        else:
+            if seq_val is None:
+                return "invalid"
+            min_row = db.execute(
+                "SELECT seq FROM events ORDER BY seq ASC LIMIT 1"
+            ).fetchone()
+            if min_row is None:
+                if seq_val != baseline:
+                    return "invalid"
+            elif min_row[0] <= baseline:
+                return "invalid"
+            elif (
+                record["preRollbackLimitResumeMode"] == "auto_resume"
+                and min_row[0] > baseline + 1
+            ):
+                return "invalid"
+        if baseline_row is not None or min_row is not None:
+            max_row = db.execute(
+                "SELECT seq FROM events ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if (
+                max_row is None
+                or max_row[0] < baseline
+                or (seq_val is not None and seq_val != max_row[0])
+            ):
+                return "invalid"
         event_rows = db.execute(
             "SELECT payload FROM events WHERE seq > ? AND type = 'settings.updated' ORDER BY seq ASC",
             (baseline,),
@@ -519,6 +556,9 @@ def is_valid_rollback_plan(plan):
         and plan.get("preRollbackLimitResumeMode") in ("manual", "notify", "auto_resume")
         and isinstance(plan.get("preRollbackLimitResumeModeExplicit"), bool)
         and isinstance(plan.get("combinedLegacyAutoRetry"), bool)
+        and plan["combinedLegacyAutoRetry"] == (
+            plan["preRollbackAutoRetry"] and plan["preRollbackLimitResumeMode"] == "auto_resume"
+        )
         and isinstance(plan.get("expectedLegacySettingsSha256"), str)
         and HEX64.fullmatch(plan["expectedLegacySettingsSha256"]) is not None
     )

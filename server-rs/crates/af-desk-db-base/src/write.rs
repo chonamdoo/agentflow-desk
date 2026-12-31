@@ -933,12 +933,19 @@ fn validate_legacy_rollback_plan(
 fn rollback_record_matches_plan(
     record: &crate::settings::LegacyServerRollbackRecord,
     plan: &LegacyServerRollbackPlan,
+    allow_explicit_upgrade: bool,
 ) -> bool {
+    let explicit_ok = if allow_explicit_upgrade {
+        !record.pre_rollback_limit_resume_mode_explicit
+            || plan.pre_rollback_limit_resume_mode_explicit
+    } else {
+        record.pre_rollback_limit_resume_mode_explicit
+            == plan.pre_rollback_limit_resume_mode_explicit
+    };
     record.origin == plan.origin
         && record.pre_rollback_auto_retry == plan.pre_rollback_auto_retry
         && record.pre_rollback_limit_resume_mode == plan.pre_rollback_limit_resume_mode
-        && record.pre_rollback_limit_resume_mode_explicit
-            == plan.pre_rollback_limit_resume_mode_explicit
+        && explicit_ok
         && record.combined_legacy_auto_retry == plan.combined_legacy_auto_retry
         && record.expected_legacy_settings_sha256 == plan.expected_legacy_settings_sha256
 }
@@ -1147,23 +1154,222 @@ pub fn inspect_legacy_server_rollback_on_conn(
     Ok(plan)
 }
 
-fn restored_after_legacy_use(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackEventHistory {
+    BaselinePresent,
+    BaselinePruned { post_baseline_gap: bool },
+    Invalid,
+}
+
+fn check_rollback_event_history(
+    conn: &Connection,
+    baseline_seq: i64,
+) -> Result<RollbackEventHistory, DbError> {
+    if baseline_seq <= 0 {
+        return Ok(RollbackEventHistory::Invalid);
+    }
+    let baseline_type: Option<String> = conn
+        .query_row(
+            "SELECT type FROM events WHERE seq = ?1 LIMIT 1",
+            [baseline_seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let has_seq_table = af_desk_db_core::has_table(conn, "sqlite_sequence")?;
+    let seq_val: Option<i64> = if has_seq_table {
+        conn.query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'events' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    if has_seq_table && seq_val.is_none_or(|v| v < baseline_seq) {
+        return Ok(RollbackEventHistory::Invalid);
+    }
+    let post_baseline_gap = match baseline_type {
+        Some(ty) if ty == "settings.updated" => None,
+        Some(_) => return Ok(RollbackEventHistory::Invalid),
+        None => {
+            if seq_val.is_none() {
+                return Ok(RollbackEventHistory::Invalid);
+            }
+            let min_seq: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM events ORDER BY seq ASC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match min_seq {
+                None => {
+                    return Ok(if seq_val == Some(baseline_seq) {
+                        RollbackEventHistory::BaselinePruned {
+                            post_baseline_gap: false,
+                        }
+                    } else {
+                        RollbackEventHistory::Invalid
+                    });
+                }
+                Some(min) if min <= baseline_seq => return Ok(RollbackEventHistory::Invalid),
+                Some(min) => Some(min > baseline_seq + 1),
+            }
+        }
+    };
+    let max_seq: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if max_seq.is_none_or(|m| m < baseline_seq) || seq_val.is_some_and(|v| Some(v) != max_seq) {
+        return Ok(RollbackEventHistory::Invalid);
+    }
+    Ok(match post_baseline_gap {
+        None => RollbackEventHistory::BaselinePresent,
+        Some(gap) => RollbackEventHistory::BaselinePruned {
+            post_baseline_gap: gap,
+        },
+    })
+}
+
+fn validate_plan_against_active_rollback(
     conn: &Connection,
     record: &crate::settings::LegacyServerRollbackRecord,
-) -> Result<bool, DbError> {
-    if record.baseline_events_max_seq <= 0
+    plan: &LegacyServerRollbackPlan,
+    legacy_settings: &Value,
+    disk_matches_record_legacy_sha: bool,
+) -> Result<(), DbError> {
+    use crate::settings::LimitResumeMode as Mode;
+    let fail = |msg: &str| DbError::Conflict {
+        code: "rollback_verification_failed",
+        message: msg.to_string(),
+    };
+    let expected_combined =
+        record.pre_rollback_auto_retry && record.pre_rollback_limit_resume_mode == Mode::AutoResume;
+    if !record.active
+        || record.origin != plan.origin
+        || record.baseline_events_max_seq <= 0
+        || record.settings_generation == 0
+        || !is_lower_hex_64(&record.expected_legacy_settings_sha256)
+        || record.combined_legacy_auto_retry != expected_combined
         || read_limit_resume_install_origin_on_conn(conn)?.as_flag_value()
             != Some(record.origin.as_str())
         || read_limit_resume_settings_generation_on_conn(conn)? != record.settings_generation
     {
-        return Ok(false);
+        return Err(fail(
+            "Existing legacy server rollback record is inconsistent with rollback plan",
+        ));
     }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE seq = ?1 AND type = 'settings.updated')
-            AND EXISTS(SELECT 1 FROM events WHERE seq > ?1)",
-        [record.baseline_events_max_seq],
-        |row| row.get(0),
-    )?)
+    let (baseline_pruned, post_baseline_gap) =
+        match check_rollback_event_history(conn, record.baseline_events_max_seq)? {
+            RollbackEventHistory::BaselinePresent => (false, false),
+            RollbackEventHistory::BaselinePruned { post_baseline_gap } => (true, post_baseline_gap),
+            RollbackEventHistory::Invalid => {
+                return Err(fail(
+                    "Event log baseline does not match legacy server rollback record",
+                ));
+            }
+        };
+
+    let mut event_count = 0usize;
+    let mut saw_auto_retry_false = false;
+    let mut saw_auto_retry_change = false;
+    let mut last_event_auto_retry: Option<bool> = None;
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM events
+         WHERE seq > ?1 AND type = 'settings.updated'
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map([record.baseline_events_max_seq], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let payload = row?;
+        event_count += 1;
+        let Some(ev_auto) = parse_settings_updated_event_auto_retry(&payload) else {
+            return Err(fail(
+                "Post-rollback settings.updated event payload is malformed",
+            ));
+        };
+        saw_auto_retry_change |= ev_auto != record.combined_legacy_auto_retry;
+        saw_auto_retry_false |= !ev_auto;
+        last_event_auto_retry = Some(ev_auto);
+    }
+
+    let matches_reapply = rollback_record_matches_plan(record, plan, true);
+    let wants_auto_resume =
+        plan.pre_rollback_limit_resume_mode == Mode::AutoResume || plan.combined_legacy_auto_retry;
+    if baseline_pruned
+        && wants_auto_resume
+        && (post_baseline_gap
+            || event_count > 0
+            || saw_auto_retry_false
+            || !record.combined_legacy_auto_retry
+            || record.pre_rollback_limit_resume_mode != Mode::AutoResume
+            || !disk_matches_record_legacy_sha
+            || !matches_reapply)
+    {
+        return Err(fail(
+            "Cannot preserve auto_resume plan after baseline settings event was pruned",
+        ));
+    }
+
+    let mode_allowed = match (
+        record.pre_rollback_limit_resume_mode,
+        plan.pre_rollback_limit_resume_mode,
+    ) {
+        (_, Mode::Manual) => !plan.combined_legacy_auto_retry,
+        (Mode::Notify, Mode::Notify) => !plan.combined_legacy_auto_retry,
+        (Mode::AutoResume, Mode::AutoResume) => {
+            record.combined_legacy_auto_retry && !saw_auto_retry_false
+        }
+        _ => false,
+    };
+    if !mode_allowed {
+        return Err(fail(
+            "Rollback plan would expand limit resume permission beyond rollback record",
+        ));
+    }
+
+    if event_count == 0 {
+        if matches_reapply {
+            return Ok(());
+        }
+        if baseline_pruned
+            && plan.pre_rollback_limit_resume_mode == Mode::Manual
+            && !plan.combined_legacy_auto_retry
+            && plan.pre_rollback_auto_retry == record.combined_legacy_auto_retry
+        {
+            let base = build_legacy_rollback_settings(
+                Some(legacy_settings.clone()),
+                record.combined_legacy_auto_retry,
+            )?;
+            crate::settings::validate_merged_settings(&base)?;
+            if af_desk_db_core::sha256_lower_hex(&serde_json::to_vec_pretty(&base)?)
+                == record.expected_legacy_settings_sha256
+            {
+                return Ok(());
+            }
+        }
+        return Err(fail(
+            "Rollback plan does not match active legacy rollback record",
+        ));
+    }
+
+    if last_event_auto_retry == Some(false)
+        && (plan.combined_legacy_auto_retry
+            || (plan.pre_rollback_auto_retry
+                && (saw_auto_retry_change || !record.pre_rollback_auto_retry)))
+    {
+        return Err(fail(
+            "Rollback plan enables autoRetry despite legacy settings disabling it",
+        ));
+    }
+    Ok(())
 }
 
 pub fn execute_legacy_server_rollback_with_plan_on_conn<F>(
@@ -1176,12 +1382,11 @@ where
     F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
 {
     let origin = validate_legacy_rollback_plan(plan)?;
-    if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
-        && existing.active
-        && !restored_after_legacy_use(conn, &existing)?
+    let existing_active = read_legacy_server_rollback_record_on_conn(conn)?.filter(|r| r.active);
+    if existing_active.is_some()
+        && let Ok(verified) = verify_legacy_server_rollback_on_conn(conn, data_dir)
     {
-        let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
-        if !rollback_record_matches_plan(&verified, plan) {
+        if !rollback_record_matches_plan(&verified, plan, false) {
             return Err(DbError::Conflict {
                 code: "rollback_verification_failed",
                 message: "Existing legacy server rollback record does not match rollback plan"
@@ -1230,6 +1435,21 @@ where
         }
         (legacy_settings, Some(legacy_bytes))
     };
+    let allow_seed_origin = if let Some(existing) = existing_active.as_ref() {
+        let disk_matches_record_legacy_sha = raw_bytes.as_deref().is_some_and(|bytes| {
+            af_desk_db_core::sha256_lower_hex(bytes) == existing.expected_legacy_settings_sha256
+        });
+        validate_plan_against_active_rollback(
+            conn,
+            existing,
+            plan,
+            &legacy_settings,
+            disk_matches_record_legacy_sha,
+        )?;
+        false
+    } else {
+        true
+    };
 
     commit_and_verify_legacy_server_rollback_on_conn(
         conn,
@@ -1239,7 +1459,7 @@ where
             plan,
             legacy_settings: &legacy_settings,
             legacy_bytes_to_write: legacy_bytes_to_write.as_deref(),
-            allow_seed_origin: true,
+            allow_seed_origin,
         },
         close_unconsented_exec_resumes,
     )

@@ -57,12 +57,21 @@ if traits.get("writeSettings") is not None:
     if not os.path.exists(settings_path):
         with open(settings_path, "w", encoding="utf-8") as sf:
             json.dump(traits["writeSettings"], sf)
-if traits.get("emitEvent") or os.path.exists(f"{root}/emit-event-on-start"):
+if traits.get("reconcileSettings") is not None:
+    with open(f"{home}/settings.json", "w", encoding="utf-8") as sf:
+        json.dump(traits["reconcileSettings"], sf)
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "events" in tables:
+    if "desk_flags" in tables:
+        row = db.execute(
+            "SELECT value FROM desk_flags WHERE key = 'sessions_limit_resume_settings_generation_v1'"
+        ).fetchone()
+        next_gen = int(row[0]) + 1 if row and row[0].isdigit() else 1
         db.execute(
-            "INSERT INTO events(session_id, type, payload, ts) VALUES (NULL, 'server.started', '{}', '2026-12-31T00:00:01Z')"
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES ('sessions_limit_resume_settings_generation_v1', ?, 1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(next_gen),),
         )
+        db.execute("DELETE FROM desk_flags WHERE key = 'sessions_limit_resume_rollback_v1'")
 db.execute("INSERT INTO notes(body) VALUES (?)", (traits["name"],))
 db.close()
 if traits.get("crash"):
@@ -200,8 +209,13 @@ elif args[:2] == ["host", "prepare-legacy-rollback"]:
             raise RuntimeError("origin mismatch")
         if int(read_flag(conn, GEN_KEY) or "0") != rec["settingsGeneration"]:
             raise RuntimeError("generation mismatch")
+        baseline = rec["baselineEventsMaxSeq"]
+        baseline_exists = (
+            baseline > 0
+            and conn.execute("SELECT 1 FROM events WHERE seq = ? LIMIT 1", (baseline,)).fetchone() is not None
+        )
         max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
-        if max_seq != rec["baselineEventsMaxSeq"] or max_seq <= 0:
+        if not baseline_exists or max_seq != baseline:
             raise RuntimeError("event baseline mismatch")
         data = open(settings_path, "rb").read()
         if hashlib.sha256(data).hexdigest() != rec["expectedLegacySettingsSha256"]:
@@ -242,8 +256,43 @@ elif args[:2] == ["host", "prepare-legacy-rollback"]:
             print(json.dumps(plan))
         else:
             existing = read_flag(conn, REC_KEY)
-            if existing and json.loads(existing).get("active"):
+            existing_rec = json.loads(existing) if existing else None
+            record_matches = lambda rec, plan: (
+                rec.get("origin") == plan.get("origin")
+                and rec.get("preRollbackAutoRetry") is plan.get("preRollbackAutoRetry")
+                and rec.get("preRollbackLimitResumeMode") == plan.get("preRollbackLimitResumeMode")
+                and rec.get("preRollbackLimitResumeModeExplicit") is plan.get("preRollbackLimitResumeModeExplicit")
+                and rec.get("combinedLegacyAutoRetry") is plan.get("combinedLegacyAutoRetry")
+                and rec.get("expectedLegacySettingsSha256") == plan.get("expectedLegacySettingsSha256")
+            )
+            needs_reprepare = False
+            if isinstance(existing_rec, dict) and existing_rec.get("active") is True and plan_arg is not None:
+                raw_gen = read_flag(conn, GEN_KEY) or ""
+                origin_ok = read_flag(conn, ORIGIN_KEY) == existing_rec.get("origin")
+                gen_ok = raw_gen.isdigit() and int(raw_gen) == existing_rec.get("settingsGeneration")
+                baseline = existing_rec.get("baselineEventsMaxSeq", 0)
+                baseline_exists = (
+                    isinstance(baseline, int)
+                    and not isinstance(baseline, bool)
+                    and baseline > 0
+                    and conn.execute("SELECT 1 FROM events WHERE seq = ? LIMIT 1", (baseline,)).fetchone() is not None
+                )
+                max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+                disk_bytes = open(settings_path, "rb").read() if os.path.exists(settings_path) else None
+                disk_matches = (
+                    disk_bytes is not None
+                    and hashlib.sha256(disk_bytes).hexdigest() == existing_rec.get("expectedLegacySettingsSha256")
+                )
+                needs_reprepare = (
+                    origin_ok
+                    and gen_ok
+                    and record_matches(existing_rec, plan_arg)
+                    and (not baseline_exists or max_seq > baseline or not disk_matches)
+                )
+            if isinstance(existing_rec, dict) and existing_rec.get("active") is True and not needs_reprepare:
                 rec = verify_db(conn)
+                if plan_arg is not None and not record_matches(rec, plan_arg):
+                    raise RuntimeError("existing rollback record does not match plan")
                 print(json.dumps({"ok": True, "verified": True, "closedUnconsentedExecResumes": 0, "record": rec}))
             else:
                 if plan_arg is not None:
@@ -1362,13 +1411,13 @@ def max_event_seq(desk):
 
 def post_start_return_recovery_and_subsequent_failed_deploy_succeed(desk):
     seed_limit_resume_tables(desk, with_pending=True)
-    write(f"{desk.root}/emit-event-on-start", "")
+    split_settings = {"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}}
     v2 = desk.bundle(
         "v2",
         2,
         legacyRollbackCli=True,
         installOrigin="new_install",
-        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+        writeSettings=split_settings,
     )
     expect(desk.deploy(v2).returncode, 0)
 
@@ -1381,7 +1430,7 @@ def post_start_return_recovery_and_subsequent_failed_deploy_succeed(desk):
     expect(desk.record["phase"], "returning")
     expect(desk.running, desk.v1)
     rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
-    expect(max_event_seq(desk) > rec["baselineEventsMaxSeq"], True)
+    expect(max_event_seq(desk), rec["baselineEventsMaxSeq"])
     done = desk.hostctl("deploy-recover")
     expect(done.returncode, 0, done.stderr)
     expect_ended(desk, "settled", "rolled_back", None, desk.v1)
@@ -1395,10 +1444,64 @@ def post_start_return_recovery_and_subsequent_failed_deploy_succeed(desk):
     rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
     expect((rec["active"], rec["combinedLegacyAutoRetry"]), (True, False))
 
+    v4 = desk.bundle(
+        "v4",
+        4,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crash=True,
+        legacyRollbackCli=True,
+        reconcileSettings=split_settings,
+    )
+    expect(desk.deploy(v4).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v4))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    next_rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((next_rec["active"], next_rec["combinedLegacyAutoRetry"]), (True, False))
+    expect(next_rec["baselineEventsMaxSeq"] > rec["baselineEventsMaxSeq"], True)
+    expect(desk.hostctl("resume").returncode, 0)
+
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        db.execute("DELETE FROM events WHERE seq <= ?", (next_rec["baselineEventsMaxSeq"],))
+    finally:
+        db.close()
+
+    v5 = desk.bundle(
+        "v5",
+        5,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crash=True,
+        legacyRollbackCli=True,
+        reconcileSettings=split_settings,
+    )
+    expect(desk.deploy(v5).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v5))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    pruned_rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((pruned_rec["active"], pruned_rec["combinedLegacyAutoRetry"]), (True, False))
+    expect(pruned_rec["baselineEventsMaxSeq"] > next_rec["baselineEventsMaxSeq"], True)
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        row = db.execute("SELECT resume_at, reason FROM session_limit_resumes WHERE session_id='sess-1'").fetchone()
+    finally:
+        db.close()
+    expect(row, (None, "setting_off"))
+
 
 def post_start_return_reboot_after_legacy_events_recovers(desk):
     seed_limit_resume_tables(desk, with_pending=True)
-    write(f"{desk.root}/emit-event-on-start", "")
     v2 = desk.bundle(
         "v2",
         2,
@@ -1417,7 +1520,7 @@ def post_start_return_reboot_after_legacy_events_recovers(desk):
     expect(desk.record["phase"], "returning")
     expect(desk.running, desk.v1)
     rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
-    expect(max_event_seq(desk) > rec["baselineEventsMaxSeq"], True)
+    expect(max_event_seq(desk), rec["baselineEventsMaxSeq"])
     done = desk.reboot()
     expect(done.returncode, 0, done.stderr)
     expect_ended(desk, "settled", "rolled_back", None, desk.v1)

@@ -8580,18 +8580,15 @@ mod automation_actor_tests {
             crate::settings::LimitResumeInstallOrigin::VerifiedNewInstall,
         )
         .expect("seed new install origin");
-        fs::write(
-            dir.join("settings.json"),
-            json!({
-                "version": 1,
-                "sessions": {
-                    "autoRetry": true,
-                    "limitResumeMode": "notify"
-                }
-            })
-            .to_string(),
-        )
-        .expect("seed settings");
+        let pre_rollback_settings = json!({
+            "version": 1,
+            "sessions": {
+                "autoRetry": true,
+                "limitResumeMode": "notify"
+            }
+        })
+        .to_string();
+        fs::write(dir.join("settings.json"), &pre_rollback_settings).expect("seed settings");
         live.close().expect("close live db");
         drop(live);
 
@@ -8664,24 +8661,68 @@ mod automation_actor_tests {
         assert_eq!(replay.record, report.record);
         assert_eq!(replay.closed_unconsented_exec_resumes, 0);
 
-        let legacy = Connection::open(&restored_db_path).expect("open old server backup");
-        let after_legacy_start = af_desk_db_core::append_serialized_event_on_conn(
-            &legacy,
-            None,
-            "server.started",
-            &json!({}),
-        )
-        .expect("record legacy start");
-        drop(legacy);
+        let verified_backup_path = dir.join("verified-legacy.db");
+        fs::copy(&restored_db_path, &verified_backup_path).expect("snapshot verified backup");
+        fs::write(dir.join("settings.json"), &pre_rollback_settings)
+            .expect("simulate new release settings conversion");
+        let max_seq_before: i64 = Connection::open(&restored_db_path)
+            .expect("open old server backup")
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })
+            .expect("read max event seq");
+        assert_eq!(max_seq_before, report.record.baseline_events_max_seq);
         assert!(verify_legacy_server_rollback_offline(&restored_db_path, &dir).is_err());
         assert!(execute_legacy_server_rollback_offline(&restored_db_path, &dir, None).is_err());
+
+        let bad_backup_path = dir.join("bad-legacy.db");
+        fs::copy(&verified_backup_path, &bad_backup_path).expect("copy bad backup");
+        let bad_conn = Connection::open(&bad_backup_path).expect("open bad backup");
+        bad_conn
+            .execute(
+                "UPDATE desk_flags SET value = '999' WHERE key = ?1",
+                [crate::settings::LIMIT_RESUME_SETTINGS_GENERATION_KEY],
+            )
+            .expect("tamper settings generation");
+        drop(bad_conn);
+        assert!(
+            execute_legacy_server_rollback_offline(&bad_backup_path, &dir, Some(&plan)).is_err()
+        );
+
         let next = execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
-            .expect("prepare the restored backup after a later upgrade failed");
-        assert!(next.record.baseline_events_max_seq > after_legacy_start);
+            .expect("prepare verified backup after settings conversion without extra events");
+        assert!(next.record.baseline_events_max_seq > report.record.baseline_events_max_seq);
         assert!(!next.record.combined_legacy_auto_retry);
+        assert_eq!(next.closed_unconsented_exec_resumes, 0);
         assert_eq!(
             verify_legacy_server_rollback_offline(&restored_db_path, &dir).unwrap(),
             next.record
+        );
+        let next_replay =
+            execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
+                .expect("idempotent re-apply after settings conversion must succeed");
+        assert_eq!(next_replay.record, next.record);
+        assert_eq!(next_replay.closed_unconsented_exec_resumes, 0);
+
+        let pruned = Connection::open(&restored_db_path).expect("open db for retention prune");
+        pruned
+            .execute(
+                "DELETE FROM events WHERE seq <= ?1",
+                [next.record.baseline_events_max_seq],
+            )
+            .expect("prune expired baseline settings.updated event");
+        drop(pruned);
+        assert!(verify_legacy_server_rollback_offline(&restored_db_path, &dir).is_err());
+        assert!(execute_legacy_server_rollback_offline(&restored_db_path, &dir, None).is_err());
+        let after_prune =
+            execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
+                .expect("prepare legacy backup whose baseline settings.updated was pruned");
+        assert!(after_prune.record.baseline_events_max_seq > next.record.baseline_events_max_seq);
+        assert!(!after_prune.record.combined_legacy_auto_retry);
+        assert_eq!(after_prune.closed_unconsented_exec_resumes, 0);
+        assert_eq!(
+            verify_legacy_server_rollback_offline(&restored_db_path, &dir).unwrap(),
+            after_prune.record
         );
 
         let check = Connection::open(&restored_db_path).expect("reopen restored db");
