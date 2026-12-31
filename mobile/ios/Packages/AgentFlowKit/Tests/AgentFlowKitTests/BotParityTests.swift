@@ -540,6 +540,7 @@ final class BotParityTests: XCTestCase {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 XCTAssertEqual(body["paused"] as? Bool, true)
                 XCTAssertEqual(body["timezone"] as? String, "America/New_York")
+                XCTAssertEqual(body["timezoneRule"] as? String, "local")
                 let json = """
                 {
                   "routineId": "bot-1:rt-new",
@@ -550,6 +551,7 @@ final class BotParityTests: XCTestCase {
                     "title": "업스트림 기능 비교 분석",
                     "cron": "0 22 * * *",
                     "timezone": "America/New_York",
+                    "timezoneRule": "local",
                     "deepDrill": true,
                     "paused": true
                   }
@@ -566,6 +568,7 @@ final class BotParityTests: XCTestCase {
                 XCTAssertNil(body["dayOfMonth"])
                 XCTAssertNil(body["cron"])
                 XCTAssertNil(body["timezone"])
+                XCTAssertNil(body["timezoneRule"])
                 XCTAssertNil(body["deepDrill"])
                 XCTAssertEqual(body["title"] as? String, "업스트림 기능 비교 수정")
                 let json = """
@@ -604,6 +607,8 @@ final class BotParityTests: XCTestCase {
 
         let cal = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
         XCTAssertEqual(cal.routines.count, 2)
+        XCTAssertEqual(cal.routines.first?.timezoneRule, nil)
+        XCTAssertEqual(cal.routines.first?.effectiveTimezoneRule, "legacy")
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
         XCTAssertEqual(cal.routines.last?.deepDrill, false)
         XCTAssertEqual(cal.routines.last?.daysOfWeek, [0, 1, 2, 3, 5])
@@ -661,6 +666,67 @@ final class BotParityTests: XCTestCase {
         }
         do {
             _ = try await readonlyRepo.parseNaturalLanguageSchedule(text: "매일 밤 10시 점검", tzOffsetMinutes: 540)
+            XCTFail("Expected mobile_readonly error")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "mobile_readonly")
+        }
+    }
+
+    func testSchedulePreviewContractOldServerAndReadonly() async throws {
+        let repo = try await makeRepo(scope: .standard)
+        ParityMockURLProtocol.configure { request in
+            let url = request.url!
+            if url.path == "/api/schedules/preview" && request.httpMethod == "POST" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual(Set(body.keys), ["timezoneRule", "timezone", "scheduleMode", "timeOfDay"])
+                XCTAssertEqual(body["timezoneRule"] as? String, "local")
+                XCTAssertEqual(body["timezone"] as? String, "Asia/Kolkata")
+                XCTAssertEqual(body["scheduleMode"] as? String, "daily")
+                XCTAssertEqual(body["timeOfDay"] as? String, "09:00")
+                let json = """
+                {
+                  "timezoneRule": "local",
+                  "timezone": "Asia/Kolkata",
+                  "nextRunsMs": [1784086200000, 1784172600000, 1784259000000]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            throw URLError(.badURL)
+        }
+        let response = try await repo.previewScheduleNextRuns(
+            SchedulePreviewRequest(
+                timezone: "Asia/Kolkata",
+                scheduleMode: "daily",
+                timeOfDay: "09:00"
+            )
+        )
+        XCTAssertEqual(response.timezoneRule, "local")
+        XCTAssertEqual(response.timezone, "Asia/Kolkata")
+        XCTAssertEqual(response.nextRunsMs, [1784086200000, 1784172600000, 1784259000000])
+
+        ParityMockURLProtocol.configure { request in
+            let url = request.url!
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        do {
+            _ = try await repo.previewScheduleNextRuns(
+                SchedulePreviewRequest(timezone: "Asia/Seoul", scheduleMode: "daily", timeOfDay: "09:00")
+            )
+            XCTFail("Expected preview_unsupported for HTTP 404")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "preview_unsupported")
+        }
+
+        let readonlyRepo = try await makeRepo(scope: .readonly)
+        ParityMockURLProtocol.configure { _ in
+            XCTFail("Readonly session must not call POST /api/schedules/preview")
+            throw URLError(.cancelled)
+        }
+        do {
+            _ = try await readonlyRepo.previewScheduleNextRuns(
+                SchedulePreviewRequest(timezone: "Asia/Seoul", scheduleMode: "daily", timeOfDay: "09:00")
+            )
             XCTFail("Expected mobile_readonly error")
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "mobile_readonly")

@@ -641,4 +641,275 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertFalse(readOnly.canCreate)
         XCTAssertEqual(readOnly.title, "새로고침")
     }
+
+    func testCanonicalIanaTimezonesDeviceProposalAndDstDetection() {
+        XCTAssertEqual(SchedulePreviewCalculator.canonicalTimezone("Asia/Calcutta"), "Asia/Kolkata")
+        XCTAssertEqual(SchedulePreviewCalculator.canonicalTimezone("Asia/Saigon"), "Asia/Ho_Chi_Minh")
+        XCTAssertEqual(SchedulePreviewCalculator.canonicalTimezone("Europe/Kiev"), "Europe/Kyiv")
+        XCTAssertEqual(SchedulePreviewCalculator.canonicalTimezone("Etc/UTC"), "UTC")
+        XCTAssertNil(SchedulePreviewCalculator.canonicalTimezone("Not/A_Zone"))
+
+        XCTAssertEqual(SchedulePreviewCalculator.deviceLocalTimezone(for: TimeZone(identifier: "Asia/Calcutta")!), "Asia/Kolkata")
+        XCTAssertEqual(SchedulePreviewCalculator.deviceLocalTimezone(for: TimeZone(identifier: "America/New_York")!), "America/New_York")
+        XCTAssertEqual(SchedulePreviewCalculator.featuredTimezones.first?.id, "Asia/Seoul")
+        XCTAssertEqual(SchedulePreviewCalculator.featuredTimezones.first?.label, "한국 시간(서울)")
+
+        let zones = SchedulePreviewCalculator.localSelectableTimezones(including: ["Asia/Calcutta", "Pacific/Auckland"])
+        XCTAssertEqual(zones.first, "Asia/Seoul")
+        XCTAssertTrue(zones.contains("Asia/Kolkata"))
+        XCTAssertTrue(zones.contains("Pacific/Auckland"))
+
+        let ref = date(2026, 1, 15, 0, 0)
+        XCTAssertFalse(SchedulePreviewCalculator.observesDST(timezone: "Asia/Seoul", referenceDate: ref))
+        XCTAssertFalse(SchedulePreviewCalculator.observesDST(timezone: "UTC", referenceDate: ref))
+        XCTAssertFalse(SchedulePreviewCalculator.observesDST(timezone: "Asia/Kolkata", referenceDate: ref))
+        XCTAssertTrue(SchedulePreviewCalculator.observesDST(timezone: "America/New_York", referenceDate: ref))
+        XCTAssertTrue(SchedulePreviewCalculator.observesDST(timezone: "Europe/London", referenceDate: ref))
+    }
+
+    func testPreviewRequestPlanBuildsMinimalPayloadAndPreservesLegacyAndNonTimedModes() {
+        let daily = ScheduleDraftInput(
+            title: "아침 보고",
+            botId: "bot-1",
+            promptMd: "할 일 원문",
+            scheduleMode: "daily",
+            timeOfDay: "9:00",
+            timezone: "Asia/Calcutta",
+            timezoneRule: "local"
+        )
+        guard case .request(let dailyReq) = daily.buildPreviewRequest() else {
+            return XCTFail("Expected daily preview request")
+        }
+        XCTAssertEqual(dailyReq.timezoneRule, "local")
+        XCTAssertEqual(dailyReq.timezone, "Asia/Kolkata")
+        XCTAssertEqual(dailyReq.scheduleMode, "daily")
+        XCTAssertEqual(dailyReq.timeOfDay, "09:00")
+        XCTAssertNil(dailyReq.daysOfWeek)
+        XCTAssertNil(dailyReq.dayOfMonth)
+        XCTAssertNil(dailyReq.intervalMinutes)
+        XCTAssertNil(dailyReq.intervalHours)
+        XCTAssertNil(dailyReq.cron)
+
+        let weekly = ScheduleDraftInput(
+            scheduleMode: "weekly",
+            timeOfDay: "10:15",
+            daysOfWeek: [3, 1],
+            timezone: "Asia/Seoul",
+            timezoneRule: "local"
+        )
+        guard case .request(let weeklyReq) = weekly.buildPreviewRequest() else {
+            return XCTFail("Expected weekly preview request")
+        }
+        XCTAssertEqual(weeklyReq.daysOfWeek, ["1", "3"])
+        XCTAssertNil(weeklyReq.dayOfMonth)
+
+        let intervalMinutes = ScheduleDraftInput(
+            scheduleMode: "interval",
+            intervalValue: 30,
+            intervalUnit: "minutes",
+            timezone: "Asia/Seoul",
+            timezoneRule: "local"
+        )
+        guard case .request(let minReq) = intervalMinutes.buildPreviewRequest() else {
+            return XCTFail("Expected interval minutes preview request")
+        }
+        XCTAssertEqual(minReq.intervalMinutes, 30)
+        XCTAssertNil(minReq.intervalHours)
+        XCTAssertNil(minReq.timeOfDay)
+        XCTAssertNil(minReq.cron)
+
+        let intervalHours = ScheduleDraftInput(
+            scheduleMode: "interval",
+            intervalValue: 2,
+            intervalUnit: "hours",
+            timezone: "Asia/Seoul",
+            timezoneRule: "local"
+        )
+        guard case .request(let hourReq) = intervalHours.buildPreviewRequest() else {
+            return XCTFail("Expected interval hours preview request")
+        }
+        XCTAssertEqual(hourReq.intervalHours, 2)
+        XCTAssertNil(hourReq.intervalMinutes)
+
+        let invalidInterval = ScheduleDraftInput(
+            scheduleMode: "interval",
+            intervalValue: 25,
+            intervalUnit: "hours",
+            timezone: "Asia/Seoul",
+            timezoneRule: "local"
+        )
+        if case .invalid(.invalidInterval) = invalidInterval.buildPreviewRequest() {
+        } else {
+            XCTFail("Expected invalidInterval for 25 hours")
+        }
+
+        let custom = ScheduleDraftInput(
+            scheduleMode: "custom",
+            cron: "*/15 2 * * *",
+            timezone: "America/New_York",
+            timezoneRule: "local"
+        )
+        guard case .request(let customReq) = custom.buildPreviewRequest() else {
+            return XCTFail("Expected custom cron preview request")
+        }
+        XCTAssertEqual(customReq.cron, "*/15 2 * * *")
+        XCTAssertNil(customReq.timeOfDay)
+
+        let legacyRoutine = BotRoutineSummary(
+            routineId: "rt-legacy",
+            botId: "bot-1",
+            title: "구형 예약",
+            promptMd: "유지",
+            state: "enabled",
+            watchDisabled: false,
+            cron: "0 9 * * *",
+            timeOfDay: "09:00",
+            timezone: "Asia/Seoul",
+            timezoneRule: nil,
+            scheduleMode: "daily"
+        )
+        XCTAssertEqual(legacyRoutine.effectiveTimezoneRule, "legacy")
+        XCTAssertFalse(legacyRoutine.isExplicitLocalTimezoneRule)
+        let legacyDraft = ScheduleDraftInput.from(routine: legacyRoutine, fallbackTimezone: "UTC")
+        XCTAssertEqual(legacyDraft.timezoneRule, "legacy")
+        XCTAssertEqual(legacyDraft.buildPreviewRequest(), .legacyKept)
+        let keepLegacySpec = legacyDraft.makeWriteSpec(
+            paused: nil,
+            omitScheduleFields: true,
+            omitTimezone: true,
+            omitTimezoneRule: true,
+            omitDeepDrill: true
+        )
+        XCTAssertNil(keepLegacySpec.timezoneRule)
+        XCTAssertTrue(keepLegacySpec.omitTimezoneRule)
+
+        let offDraft = ScheduleDraftInput(scheduleMode: "off", timezone: "Asia/Seoul", timezoneRule: "local")
+        XCTAssertEqual(offDraft.buildPreviewRequest(), .hidden)
+        let firstChatDraft = ScheduleDraftInput(scheduleMode: "first_chat", timezone: "Asia/Seoul", timezoneRule: "local")
+        XCTAssertEqual(firstChatDraft.buildPreviewRequest(), .hidden)
+    }
+
+    func testPreviewCoordinatorDeduplicatesAndDropsStaleOrOfflineResponses() {
+        var coordinator = SchedulePreviewCoordinator()
+        let reqA = SchedulePreviewRequest(timezone: "Asia/Seoul", scheduleMode: "daily", timeOfDay: "09:00")
+        let reqB = SchedulePreviewRequest(timezone: "Asia/Kolkata", scheduleMode: "daily", timeOfDay: "09:00")
+
+        let first = coordinator.prepare(
+            plan: .request(reqA),
+            hostContextKey: "host-a",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertNotNil(first)
+        XCTAssertEqual(coordinator.state, .loading)
+
+        let dupWhileLoading = coordinator.prepare(
+            plan: .request(reqA),
+            hostContextKey: "host-a",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertNil(dupWhileLoading)
+
+        let second = coordinator.prepare(
+            plan: .request(reqB),
+            hostContextKey: "host-a",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertNotNil(second)
+        XCTAssertNil(coordinator.state.confirmedNextRunsMs)
+
+        let staleAccepted = coordinator.completeSuccess(
+            response: SchedulePreviewResponse(timezoneRule: "local", timezone: "Asia/Seoul", nextRunsMs: [100, 200, 300]),
+            key: first!.key,
+            generation: first!.generation
+        )
+        XCTAssertFalse(staleAccepted)
+        XCTAssertEqual(coordinator.state, .loading)
+
+        let freshAccepted = coordinator.completeSuccess(
+            response: SchedulePreviewResponse(timezoneRule: "local", timezone: "Asia/Kolkata", nextRunsMs: [1000, 2000, 3000]),
+            key: second!.key,
+            generation: second!.generation
+        )
+        XCTAssertTrue(freshAccepted)
+        XCTAssertEqual(coordinator.state, .loaded(timezone: "Asia/Kolkata", nextRunsMs: [1000, 2000, 3000]))
+
+        let dupAfterLoaded = coordinator.prepare(
+            plan: .request(reqB),
+            hostContextKey: "host-a",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertNil(dupAfterLoaded)
+
+        let switchedHost = coordinator.prepare(
+            plan: .request(reqB),
+            hostContextKey: "host-b",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertNotNil(switchedHost)
+        XCTAssertNil(coordinator.state.confirmedNextRunsMs)
+
+        coordinator.reset()
+        XCTAssertEqual(coordinator.state, .hidden)
+        XCTAssertFalse(
+            coordinator.completeSuccess(
+                response: SchedulePreviewResponse(timezoneRule: "local", timezone: "Asia/Kolkata", nextRunsMs: [4000]),
+                key: switchedHost!.key,
+                generation: switchedHost!.generation
+            )
+        )
+
+        XCTAssertNil(
+            coordinator.prepare(
+                plan: .request(reqA),
+                hostContextKey: "host-b",
+                targetKey: "new",
+                isOnline: false,
+                canPreview: true,
+                forbiddenReason: nil
+            )
+        )
+        XCTAssertEqual(coordinator.state, .offline)
+
+        let unsupportedTicket = coordinator.prepare(
+            plan: .request(reqA),
+            hostContextKey: "host-b",
+            targetKey: "new",
+            isOnline: true,
+            canPreview: true,
+            forbiddenReason: nil
+        )
+        XCTAssertTrue(
+            coordinator.completeFailure(
+                error: DomainError.serverRefused(code: "preview_unsupported", message: "미지원"),
+                key: unsupportedTicket!.key,
+                generation: unsupportedTicket!.generation
+            )
+        )
+        XCTAssertEqual(coordinator.state, .unsupportedServer)
+        XCTAssertNil(coordinator.state.confirmedNextRunsMs)
+
+        XCTAssertEqual(
+            SchedulePreviewState.from(error: DomainError.serverRefused(code: "mobile_readonly", message: "readonly")),
+            .forbidden(UserFacingCopy.refusalMessageKo(code: "mobile_readonly", fallback: "readonly"))
+        )
+        XCTAssertFalse(SchedulePreviewResponse(timezoneRule: "local", timezone: "UTC", nextRunsMs: [100, 100]).isValid(for: "UTC"))
+        XCTAssertFalse(SchedulePreviewResponse(timezoneRule: "local", timezone: "UTC", nextRunsMs: [1, 2, 3, 4]).isValid(for: "UTC"))
+        XCTAssertFalse(SchedulePreviewResponse(timezoneRule: "legacy", timezone: "UTC", nextRunsMs: [1, 2]).isValid(for: "UTC"))
+        XCTAssertFalse(SchedulePreviewResponse(timezoneRule: "local", timezone: "Asia/Seoul", nextRunsMs: [1, 2]).isValid(for: "UTC"))
+    }
 }

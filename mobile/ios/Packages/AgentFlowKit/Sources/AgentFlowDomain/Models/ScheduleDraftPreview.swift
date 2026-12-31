@@ -5,6 +5,7 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
     case invalidTimeOfDay(String)
     case invalidDayOfMonth(Int)
     case invalidDaysOfWeek
+    case invalidInterval(String)
     case invalidCron(String)
     case nonRecurringMode(String)
     case unsupportedPreviewMode(String)
@@ -24,15 +25,17 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
         case .invalidTimezone(let zone):
             let clean = zone.trimmingCharacters(in: .whitespacesAndNewlines)
             if clean.isEmpty {
-                return "서버에서 지원하는 시간대 또는 UTC±HH:MM 형식을 선택해 주세요."
+                return "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
             }
-            return "서버에서 아직 지원하지 않는 시간대(\(clean))라 다음 3회 미리보기를 표시할 수 없어요. 기존 시간대는 유지되며, 일정 시각을 바꾸려면 지원하는 시간대나 UTC±HH:MM을 선택해 주세요."
+            return "알 수 없는 시간대(\(clean))입니다. 목록에서 지역을 선택해 주세요."
         case .invalidTimeOfDay:
             return "실행 시각은 HH:MM 형식(00:00~23:59)으로 입력해 주세요."
         case .invalidDayOfMonth:
             return "매월 실행일은 1일부터 31일 사이로 입력해 주세요."
         case .invalidDaysOfWeek:
             return "매주 실행할 요일을 1개 이상 선택해 주세요."
+        case .invalidInterval(let reason):
+            return reason
         case .invalidCron(let reason):
             return reason
         case .nonRecurringMode(let mode):
@@ -55,12 +58,282 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
     }
 }
 
+public struct SchedulePreviewRequest: Sendable, Equatable, Hashable {
+    public let timezoneRule: String
+    public let timezone: String
+    public let scheduleMode: String
+    public let timeOfDay: String?
+    public let daysOfWeek: [String]?
+    public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
+    public let cron: String?
+
+    public init(
+        timezoneRule: String = ScheduleDraftInput.timezoneRuleLocal,
+        timezone: String,
+        scheduleMode: String,
+        timeOfDay: String? = nil,
+        daysOfWeek: [String]? = nil,
+        dayOfMonth: Int? = nil,
+        intervalMinutes: Int? = nil,
+        intervalHours: Int? = nil,
+        cron: String? = nil
+    ) {
+        self.timezoneRule = timezoneRule
+        self.timezone = timezone
+        self.scheduleMode = scheduleMode
+        self.timeOfDay = timeOfDay
+        self.daysOfWeek = daysOfWeek
+        self.dayOfMonth = dayOfMonth
+        self.intervalMinutes = intervalMinutes
+        self.intervalHours = intervalHours
+        self.cron = cron
+    }
+}
+
+public struct SchedulePreviewResponse: Sendable, Equatable {
+    public let timezoneRule: String
+    public let timezone: String
+    public let nextRunsMs: [Int64]
+
+    public init(timezoneRule: String, timezone: String, nextRunsMs: [Int64]) {
+        self.timezoneRule = timezoneRule
+        self.timezone = timezone
+        self.nextRunsMs = nextRunsMs
+    }
+
+    public static func isStrictlyAscending(_ values: [Int64]) -> Bool {
+        guard values.count <= 3 else { return false }
+        if values.count < 2 { return true }
+        for index in 1..<values.count where values[index] <= values[index - 1] {
+            return false
+        }
+        return true
+    }
+
+    public func isValid(for expectedTimezone: String) -> Bool {
+        timezoneRule == ScheduleDraftInput.timezoneRuleLocal
+            && timezone == expectedTimezone
+            && Self.isStrictlyAscending(nextRunsMs)
+    }
+}
+
+public enum SchedulePreviewRequestPlan: Sendable, Equatable {
+    case hidden
+    case legacyKept
+    case invalid(SchedulePreviewError)
+    case request(SchedulePreviewRequest)
+}
+
+public enum SchedulePreviewState: Sendable, Equatable {
+    case hidden
+    case legacyKept
+    case loading
+    case loaded(timezone: String, nextRunsMs: [Int64])
+    case invalidInput(String)
+    case offline
+    case unsupportedServer
+    case forbidden(String)
+    case failed(String)
+
+    public var confirmedNextRunsMs: [Int64]? {
+        if case .loaded(_, let runs) = self { return runs }
+        return nil
+    }
+
+    public var blocksNewSave: Bool {
+        switch self {
+        case .invalidInput:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func from(error: Error) -> SchedulePreviewState {
+        if let domainError = error as? DomainError {
+            switch domainError {
+            case .transportFailure:
+                return .offline
+            case .unauthorized:
+                return .forbidden("인증이 필요합니다. 기기를 다시 연결해 주세요.")
+            case .serverRefused(let code, let message):
+                let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized == "preview_unsupported"
+                    || normalized == "not_supported"
+                    || normalized == "http_404"
+                    || normalized == "http_405"
+                    || normalized == "http_501"
+                    || normalized == "not_found"
+                    || normalized == "method_not_allowed"
+                    || normalized == "not_implemented" {
+                    return .unsupportedServer
+                }
+                if normalized == "mobile_readonly"
+                    || normalized == "mobile_scope_denied"
+                    || normalized == "forbidden"
+                    || normalized == "http_403" {
+                    return .forbidden(UserFacingCopy.refusalMessageKo(code: code, fallback: message))
+                }
+                if normalized == "invalid_timezone"
+                    || normalized == "invalid_cron"
+                    || normalized == "invalid_input"
+                    || normalized == "invalid_timezone_rule" {
+                    return .invalidInput(UserFacingCopy.refusalMessageKo(code: code, fallback: message))
+                }
+                return .failed(UserFacingCopy.errorMessageKo(domainError))
+            case .networkFailure(let raw):
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed == "HTTP 404" || trimmed == "HTTP 405" || trimmed == "HTTP 501" {
+                    return .unsupportedServer
+                }
+                if trimmed == "HTTP 403" {
+                    return .forbidden(UserFacingCopy.refusalMessageKo(code: "http_403", fallback: ""))
+                }
+                return .failed(UserFacingCopy.errorMessageKo(domainError))
+            default:
+                return .failed(UserFacingCopy.errorMessageKo(domainError))
+            }
+        }
+        return .failed(UserFacingCopy.errorMessageKo(error))
+    }
+}
+
+public struct SchedulePreviewKey: Sendable, Equatable, Hashable {
+    public let hostContextKey: String
+    public let targetKey: String
+    public let request: SchedulePreviewRequest
+
+    public init(hostContextKey: String, targetKey: String, request: SchedulePreviewRequest) {
+        self.hostContextKey = hostContextKey
+        self.targetKey = targetKey
+        self.request = request
+    }
+}
+
+public struct SchedulePreviewCoordinator: Sendable {
+    public private(set) var state: SchedulePreviewState = .hidden
+    public private(set) var activeKey: SchedulePreviewKey?
+    public private(set) var generation: UInt64 = 0
+    private var completedKey: SchedulePreviewKey?
+
+    public init() {}
+
+    public mutating func reset() {
+        generation &+= 1
+        activeKey = nil
+        completedKey = nil
+        state = .hidden
+    }
+
+    public mutating func prepare(
+        plan: SchedulePreviewRequestPlan,
+        hostContextKey: String,
+        targetKey: String,
+        isOnline: Bool,
+        canPreview: Bool,
+        forbiddenReason: String?
+    ) -> (key: SchedulePreviewKey, generation: UInt64)? {
+        switch plan {
+        case .hidden:
+            generation &+= 1
+            activeKey = nil
+            completedKey = nil
+            state = .hidden
+            return nil
+        case .legacyKept:
+            generation &+= 1
+            activeKey = nil
+            completedKey = nil
+            state = .legacyKept
+            return nil
+        case .invalid(let error):
+            generation &+= 1
+            activeKey = nil
+            completedKey = nil
+            state = .invalidInput(error.messageKo)
+            return nil
+        case .request(let request):
+            if !isOnline {
+                generation &+= 1
+                activeKey = nil
+                completedKey = nil
+                state = .offline
+                return nil
+            }
+            if !canPreview {
+                generation &+= 1
+                activeKey = nil
+                completedKey = nil
+                state = .forbidden(forbiddenReason ?? "보기 전용으로 연결된 기기에서는 다음 실행 미리보기를 사용할 수 없습니다.")
+                return nil
+            }
+            let key = SchedulePreviewKey(hostContextKey: hostContextKey, targetKey: targetKey, request: request)
+            if activeKey == key, state == .loading {
+                return nil
+            }
+            if completedKey == key {
+                switch state {
+                case .loaded, .unsupportedServer, .forbidden:
+                    return nil
+                default:
+                    break
+                }
+            }
+            generation &+= 1
+            activeKey = key
+            completedKey = nil
+            state = .loading
+            return (key, generation)
+        }
+    }
+
+    public mutating func completeSuccess(
+        response: SchedulePreviewResponse,
+        key: SchedulePreviewKey,
+        generation: UInt64
+    ) -> Bool {
+        guard self.generation == generation, self.activeKey == key else { return false }
+        completedKey = key
+        guard response.isValid(for: key.request.timezone) else {
+            state = .failed("서버의 다음 실행 미리보기 응답 형식이 올바르지 않습니다.")
+            return true
+        }
+        state = .loaded(timezone: response.timezone, nextRunsMs: response.nextRunsMs)
+        return true
+    }
+
+    public mutating func completeFailure(
+        error: Error,
+        key: SchedulePreviewKey,
+        generation: UInt64
+    ) -> Bool {
+        guard self.generation == generation, self.activeKey == key else { return false }
+        completedKey = key
+        state = SchedulePreviewState.from(error: error)
+        return true
+    }
+}
+
 public struct ScheduleDraftInput: Sendable, Equatable {
+    public static let timezoneRuleLocal = "local"
+    public static let timezoneRuleLegacy = "legacy"
+
     public static let editableScheduleModes: [String] = [
         "daily",
         "weekdays",
         "weekly",
         "monthly",
+        "custom",
+    ]
+
+    public static let localEditableScheduleModes: [String] = [
+        "daily",
+        "weekdays",
+        "weekly",
+        "monthly",
+        "interval",
         "custom",
     ]
 
@@ -71,8 +344,11 @@ public struct ScheduleDraftInput: Sendable, Equatable {
     public var timeOfDay: String
     public var daysOfWeek: Set<Int>
     public var dayOfMonth: Int
+    public var intervalValue: Int
+    public var intervalUnit: String
     public var cron: String
     public var timezone: String
+    public var timezoneRule: String
     public var deepDrill: Bool
 
     public init(
@@ -83,8 +359,11 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         timeOfDay: String = "09:00",
         daysOfWeek: Set<Int> = [1],
         dayOfMonth: Int = 1,
+        intervalValue: Int = 30,
+        intervalUnit: String = "minutes",
         cron: String = "",
         timezone: String = "Asia/Seoul",
+        timezoneRule: String = ScheduleDraftInput.timezoneRuleLocal,
         deepDrill: Bool = false
     ) {
         self.title = title
@@ -94,9 +373,16 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         self.timeOfDay = timeOfDay
         self.daysOfWeek = daysOfWeek
         self.dayOfMonth = dayOfMonth
+        self.intervalValue = intervalValue
+        self.intervalUnit = intervalUnit
         self.cron = cron
         self.timezone = timezone
+        self.timezoneRule = timezoneRule
         self.deepDrill = deepDrill
+    }
+
+    public var isLocalTimezoneRule: Bool {
+        timezoneRule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Self.timezoneRuleLocal
     }
 
     public static func normalizedMode(_ raw: String?, cron: String?) -> String {
@@ -115,8 +401,12 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         editableScheduleModes.contains(mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
+    public static func isLocalEditableScheduleMode(_ mode: String) -> Bool {
+        localEditableScheduleModes.contains(mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     public var isEditableMode: Bool {
-        Self.isEditableScheduleMode(scheduleMode)
+        isLocalTimezoneRule ? Self.isLocalEditableScheduleMode(scheduleMode) : Self.isEditableScheduleMode(scheduleMode)
     }
 
     public static func from(
@@ -126,10 +416,9 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         deepDrillOverride: Bool? = nil
     ) -> ScheduleDraftInput {
         let validDays = Set(draft.daysOfWeek.filter { (0...6).contains($0) })
-        let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(
-            draft.timezone,
-            fallback: fallbackTimezone
-        )
+        let resolvedTz = SchedulePreviewCalculator.canonicalTimezone(draft.timezone)
+            ?? SchedulePreviewCalculator.canonicalTimezone(fallbackTimezone)
+            ?? SchedulePreviewCalculator.deviceLocalTimezone(for: .current)
         let cleanCron = draft.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedDom = draft.dayOfMonth.flatMap { (1...31).contains($0) ? $0 : nil }
             ?? SchedulePreviewCalculator.parseCronFixedDayOfMonth(cleanCron)
@@ -160,6 +449,7 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             dayOfMonth: resolvedDom,
             cron: cleanCron,
             timezone: resolvedTz,
+            timezoneRule: Self.timezoneRuleLocal,
             deepDrill: deepDrillOverride ?? draft.deepDrill
         )
     }
@@ -196,6 +486,18 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         } else {
             resolvedTime = resolvedMode == "custom" ? "" : "09:00"
         }
+        let resolvedIntervalUnit: String
+        let resolvedIntervalValue: Int
+        if let hours = routine.intervalHours, (1...24).contains(hours) {
+            resolvedIntervalUnit = "hours"
+            resolvedIntervalValue = hours
+        } else if let minutes = routine.intervalMinutes, (1...1440).contains(minutes) {
+            resolvedIntervalUnit = "minutes"
+            resolvedIntervalValue = minutes
+        } else {
+            resolvedIntervalUnit = "minutes"
+            resolvedIntervalValue = 30
+        }
         return ScheduleDraftInput(
             title: routine.title ?? "",
             botId: routine.botId,
@@ -204,8 +506,11 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             timeOfDay: resolvedTime,
             daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
+            intervalValue: resolvedIntervalValue,
+            intervalUnit: resolvedIntervalUnit,
             cron: cleanCron,
             timezone: resolvedTz,
+            timezoneRule: routine.effectiveTimezoneRule,
             deepDrill: routine.deepDrill
         )
     }
@@ -228,18 +533,23 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         let keepDeepDrill = preserveExistingContent || preserveDeepDrill || hasExistingTitle || hasExistingPrompt
         let nextDeepDrill = keepDeepDrill ? deepDrill : mapped.deepDrill
         let rawParsedTz = parsed.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let currentOffset = SchedulePreviewCalculator.serverOffsetMinutes(for: timezone)
-        let parsedOffset = SchedulePreviewCalculator.serverOffsetMinutes(for: rawParsedTz)
+        let canonicalCurrent = SchedulePreviewCalculator.canonicalTimezone(timezone)
+        let canonicalParsed = SchedulePreviewCalculator.canonicalTimezone(rawParsedTz)
         let nextTz: String
         if rawParsedTz.isEmpty {
             nextTz = timezone
-        } else if !timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let currentOffset,
-                  let parsedOffset,
-                  currentOffset == parsedOffset {
+        } else if let canonicalCurrent,
+                  let canonicalParsed,
+                  SchedulePreviewCalculator.serverOffsetMinutes(for: canonicalCurrent) != nil,
+                  SchedulePreviewCalculator.serverOffsetMinutes(for: canonicalParsed) != nil,
+                  SchedulePreviewCalculator.serverOffsetMinutes(for: canonicalCurrent) == SchedulePreviewCalculator.serverOffsetMinutes(for: canonicalParsed) {
+            nextTz = timezone
+        } else if !isLocalTimezoneRule {
+            nextTz = mapped.timezone
+        } else if preserveExistingContent && canonicalCurrent != nil {
             nextTz = timezone
         } else {
-            nextTz = mapped.timezone
+            nextTz = canonicalParsed ?? mapped.timezone
         }
         let merged = ScheduleDraftInput(
             title: nextTitle,
@@ -249,8 +559,11 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             timeOfDay: isEditableMode ? mapped.timeOfDay : timeOfDay,
             daysOfWeek: isEditableMode ? mapped.daysOfWeek : daysOfWeek,
             dayOfMonth: isEditableMode ? mapped.dayOfMonth : dayOfMonth,
+            intervalValue: isEditableMode ? mapped.intervalValue : intervalValue,
+            intervalUnit: isEditableMode ? mapped.intervalUnit : intervalUnit,
             cron: isEditableMode ? mapped.cron : cron,
             timezone: isEditableMode ? nextTz : timezone,
+            timezoneRule: timezoneRule,
             deepDrill: nextDeepDrill
         )
         let preserved = hasExistingTitle || hasExistingPrompt || (keepDeepDrill && deepDrill != mapped.deepDrill)
@@ -273,6 +586,16 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         scheduleMode == "monthly" ? dayOfMonth : nil
     }
 
+    public func effectiveIntervalMinutes() -> Int? {
+        guard scheduleMode == "interval", intervalUnit != "hours" else { return nil }
+        return (1...1440).contains(intervalValue) ? intervalValue : nil
+    }
+
+    public func effectiveIntervalHours() -> Int? {
+        guard scheduleMode == "interval", intervalUnit == "hours" else { return nil }
+        return (1...24).contains(intervalValue) ? intervalValue : nil
+    }
+
     public func effectiveCron() -> String? {
         switch SchedulePreviewCalculator.resolveCron(
             mode: scheduleMode,
@@ -288,29 +611,131 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         }
     }
 
+    public func buildPreviewRequest() -> SchedulePreviewRequestPlan {
+        let mode = scheduleMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "off" || mode == "first_chat" {
+            return .hidden
+        }
+        if !isLocalTimezoneRule {
+            return .legacyKept
+        }
+        guard let canonicalTz = SchedulePreviewCalculator.canonicalTimezone(timezone) else {
+            return .invalid(.invalidTimezone(timezone))
+        }
+        switch mode {
+        case "daily", "weekdays":
+            guard let (hour, minute) = SchedulePreviewCalculator.parseTimeOfDay(timeOfDay) else {
+                return .invalid(.invalidTimeOfDay(timeOfDay))
+            }
+            return .request(SchedulePreviewRequest(
+                timezoneRule: Self.timezoneRuleLocal,
+                timezone: canonicalTz,
+                scheduleMode: mode,
+                timeOfDay: String(format: "%02d:%02d", hour, minute)
+            ))
+        case "weekly":
+            guard let (hour, minute) = SchedulePreviewCalculator.parseTimeOfDay(timeOfDay) else {
+                return .invalid(.invalidTimeOfDay(timeOfDay))
+            }
+            let days = daysOfWeek.filter { (0...6).contains($0) }.sorted()
+            guard !days.isEmpty else {
+                return .invalid(.invalidDaysOfWeek)
+            }
+            return .request(SchedulePreviewRequest(
+                timezoneRule: Self.timezoneRuleLocal,
+                timezone: canonicalTz,
+                scheduleMode: "weekly",
+                timeOfDay: String(format: "%02d:%02d", hour, minute),
+                daysOfWeek: days.map(String.init)
+            ))
+        case "monthly":
+            guard let (hour, minute) = SchedulePreviewCalculator.parseTimeOfDay(timeOfDay) else {
+                return .invalid(.invalidTimeOfDay(timeOfDay))
+            }
+            guard (1...31).contains(dayOfMonth) else {
+                return .invalid(.invalidDayOfMonth(dayOfMonth))
+            }
+            return .request(SchedulePreviewRequest(
+                timezoneRule: Self.timezoneRuleLocal,
+                timezone: canonicalTz,
+                scheduleMode: "monthly",
+                timeOfDay: String(format: "%02d:%02d", hour, minute),
+                dayOfMonth: dayOfMonth
+            ))
+        case "interval":
+            if intervalUnit == "hours" {
+                guard (1...24).contains(intervalValue) else {
+                    return .invalid(.invalidInterval("시간 간격은 1에서 24 사이로 입력해 주세요."))
+                }
+                return .request(SchedulePreviewRequest(
+                    timezoneRule: Self.timezoneRuleLocal,
+                    timezone: canonicalTz,
+                    scheduleMode: "interval",
+                    intervalHours: intervalValue
+                ))
+            }
+            guard (1...1440).contains(intervalValue) else {
+                return .invalid(.invalidInterval("분 간격은 1에서 1440 사이로 입력해 주세요."))
+            }
+            return .request(SchedulePreviewRequest(
+                timezoneRule: Self.timezoneRuleLocal,
+                timezone: canonicalTz,
+                scheduleMode: "interval",
+                intervalMinutes: intervalValue
+            ))
+        case "custom":
+            let trimmed = cron.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fields = trimmed.split(whereSeparator: \.isWhitespace)
+            guard fields.count == 5 else {
+                return .invalid(.invalidCron("표현식을 확인해 주세요"))
+            }
+            return .request(SchedulePreviewRequest(
+                timezoneRule: Self.timezoneRuleLocal,
+                timezone: canonicalTz,
+                scheduleMode: "custom",
+                cron: trimmed
+            ))
+        default:
+            return .invalid(.unsupportedPreviewMode(mode))
+        }
+    }
+
     public func makeWriteSpec(
         paused: Bool?,
         omitScheduleFields: Bool = false,
         omitTimezone: Bool = false,
+        omitTimezoneRule: Bool = true,
         omitDeepDrill: Bool = false
     ) -> RoutineWriteSpec {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTime = timeOfDay.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanTz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let formattedTime = SchedulePreviewCalculator.parseTimeOfDay(cleanTime).map {
+            String(format: "%02d:%02d", $0.hour, $0.minute)
+        } ?? cleanTime
+        let cleanTz = isLocalTimezoneRule
+            ? (SchedulePreviewCalculator.canonicalTimezone(timezone) ?? timezone.trimmingCharacters(in: .whitespacesAndNewlines))
+            : timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = scheduleMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isInterval = mode == "interval"
+        let resolvedRule: String? = omitTimezoneRule ? nil : (isLocalTimezoneRule ? Self.timezoneRuleLocal : Self.timezoneRuleLegacy)
         return RoutineWriteSpec(
             title: cleanTitle.isEmpty ? String(cleanPrompt.prefix(48)) : cleanTitle,
             promptMd: cleanPrompt.isEmpty ? cleanTitle : cleanPrompt,
-            scheduleMode: scheduleMode,
-            timeOfDay: scheduleMode == "custom" ? nil : cleanTime,
-            daysOfWeek: effectiveDaysOfWeek(),
-            dayOfMonth: effectiveDayOfMonth(),
-            cron: effectiveCron(),
+            scheduleMode: mode,
+            timeOfDay: (mode == "custom" || isInterval) ? nil : formattedTime,
+            daysOfWeek: isInterval ? nil : effectiveDaysOfWeek(),
+            dayOfMonth: isInterval ? nil : effectiveDayOfMonth(),
+            intervalMinutes: effectiveIntervalMinutes(),
+            intervalHours: effectiveIntervalHours(),
+            cron: isInterval ? nil : effectiveCron(),
             timezone: cleanTz,
+            timezoneRule: resolvedRule,
             deepDrill: deepDrill,
             paused: paused,
             omitScheduleFields: omitScheduleFields,
             omitTimezone: omitTimezone,
+            omitTimezoneRule: omitTimezoneRule,
             omitDeepDrill: omitDeepDrill
         )
     }
@@ -318,6 +743,7 @@ public struct ScheduleDraftInput: Sendable, Equatable {
     public func makePreservingWriteSpec(
         for routine: BotRoutineSummary,
         paused: Bool?,
+        omitTimezoneRule: Bool = true,
         omitDeepDrill: Bool = false
     ) -> RoutineWriteSpec {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -330,18 +756,131 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             timeOfDay: routine.timeOfDay,
             daysOfWeek: routine.daysOfWeek.isEmpty ? nil : routine.daysOfWeek,
             dayOfMonth: routine.dayOfMonth,
+            intervalMinutes: routine.intervalMinutes,
+            intervalHours: routine.intervalHours,
             cron: routine.cron,
             timezone: rawTz,
+            timezoneRule: omitTimezoneRule ? nil : timezoneRule,
             deepDrill: deepDrill,
             paused: paused,
             omitScheduleFields: true,
             omitTimezone: true,
+            omitTimezoneRule: omitTimezoneRule,
             omitDeepDrill: omitDeepDrill
         )
     }
 }
 
 public enum SchedulePreviewCalculator {
+    public static let featuredTimezones: [(id: String, label: String)] = [
+        ("Asia/Seoul", "한국 시간(서울)"),
+        ("UTC", "UTC"),
+        ("America/New_York", "미국 동부(뉴욕)"),
+        ("Europe/London", "영국(런던)"),
+        ("Asia/Kolkata", "인도(콜카타)"),
+    ]
+
+    private static let timezoneAliases: [String: String] = [
+        "asia/calcutta": "Asia/Kolkata",
+        "asia/saigon": "Asia/Ho_Chi_Minh",
+        "asia/katmandu": "Asia/Kathmandu",
+        "europe/kiev": "Europe/Kyiv",
+    ]
+
+    public static func canonicalTimezone(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = timezoneAliases[trimmed.lowercased()] ?? trimmed
+        if normalized.caseInsensitiveCompare("UTC") == .orderedSame
+            || normalized.caseInsensitiveCompare("Etc/UTC") == .orderedSame
+            || normalized.caseInsensitiveCompare("GMT") == .orderedSame {
+            return "UTC"
+        }
+        if let tz = TimeZone(identifier: normalized) {
+            let resolved = tz.identifier
+            return timezoneAliases[resolved.lowercased()] ?? resolved
+        }
+        return nil
+    }
+
+    public static func deviceLocalTimezone(for timeZone: TimeZone = .current) -> String {
+        canonicalTimezone(timeZone.identifier) ?? "UTC"
+    }
+
+    public static func timezoneDisplayLabel(for raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "미지정" }
+        let canonical = canonicalTimezone(trimmed) ?? trimmed
+        if let match = featuredTimezones.first(where: { $0.id == canonical }) {
+            return match.label
+        }
+        return canonical
+    }
+
+    public static func observesDST(timezone raw: String, referenceDate: Date = Date()) -> Bool {
+        guard let canonical = canonicalTimezone(raw),
+              let tz = TimeZone(identifier: canonical) else {
+            return false
+        }
+        guard let first = tz.nextDaylightSavingTimeTransition(after: referenceDate) else {
+            return false
+        }
+        let yearAhead = referenceDate.addingTimeInterval(370 * 86_400)
+        return first <= yearAhead
+    }
+
+    public static func localSelectableTimezones(including candidates: [String?]) -> [String] {
+        var result: [String] = []
+        for entry in featuredTimezones {
+            if !result.contains(entry.id) {
+                result.append(entry.id)
+            }
+        }
+        for candidate in candidates + commonTimezones.map(Optional.some) {
+            guard let canonical = canonicalTimezone(candidate), !result.contains(canonical) else {
+                continue
+            }
+            result.append(canonical)
+        }
+        return result
+    }
+
+    public static func formatServerRunMs(_ epochMs: Int64, timezone: String) -> String {
+        let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+        let canonical = canonicalTimezone(timezone) ?? timezone
+        let tz = TimeZone(identifier: canonical) ?? TimeZone(secondsFromGMT: 0)!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = tz
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let weekday = ScheduleCalendarWindow.weekdayLabel(of: date, calendar: calendar)
+        return String(
+            format: "%04d-%02d-%02d (%@) %02d:%02d %@",
+            parts.year ?? 0,
+            parts.month ?? 0,
+            parts.day ?? 0,
+            weekday,
+            parts.hour ?? 0,
+            parts.minute ?? 0,
+            canonical
+        )
+    }
+
+    public static func formatUtcIsoShort(_ epochMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let parts = utc.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        return String(
+            format: "%04d-%02d-%02d %02d:%02d UTC",
+            parts.year ?? 0,
+            parts.month ?? 0,
+            parts.day ?? 0,
+            parts.hour ?? 0,
+            parts.minute ?? 0
+        )
+    }
+
     public static let commonTimezones: [String] = [
         "Asia/Seoul",
         "Asia/Tokyo",
