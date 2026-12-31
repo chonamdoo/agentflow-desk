@@ -40,15 +40,27 @@ final class AccountManagementModel {
 
     var canRelayCallback: Bool { repository.canRelayCallback }
 
-    func addAccountAndLogIn(provider: ProviderId, alias: String) async {
+    func addAccountAndLogIn(provider: ProviderId, alias: String, existingNames: [String] = []) async {
         guard !isStarting, !isAccessRevoked else { return }
+        let normalizedAlias: String?
+        if createdAccountId == nil {
+            let validation = AccountNameRules.validate(alias, existingNames: existingNames)
+            guard case .valid(let validName) = validation else {
+                loginError = validation.message ?? AccountNameRules.emptyMessage
+                return
+            }
+            normalizedAlias = validName
+        } else {
+            normalizedAlias = nil
+        }
         let current = beginFlow()
         do {
             let accountId: String
             if let createdAccountId {
                 accountId = createdAccountId
             } else {
-                accountId = try await repository.addAccount(provider: provider, alias: alias)
+                guard let normalizedAlias else { return }
+                accountId = try await repository.addAccount(provider: provider, alias: normalizedAlias)
                 onChanged()
                 guard current == generation else { return }
                 createdAccountId = accountId

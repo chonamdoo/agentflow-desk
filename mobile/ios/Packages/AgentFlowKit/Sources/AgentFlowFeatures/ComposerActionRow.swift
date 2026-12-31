@@ -75,9 +75,13 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                     let fallbackProvider = [model.selection.wrappedValue?.provider, model.currentProvider]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .first { !$0.isEmpty }
+                    let fallbackAccountId = model.selection.wrappedValue.flatMap {
+                        $0.isDefaultReset ? nil : $0.accountId
+                    } ?? model.currentAccountId
                     ComposerModelControlLabel(
                         title: fallbackTitle,
                         provider: fallbackProvider,
+                        accountId: fallbackAccountId,
                         compact: compact,
                         isDisabled: true
                     )

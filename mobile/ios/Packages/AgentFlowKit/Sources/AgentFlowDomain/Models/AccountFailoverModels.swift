@@ -219,6 +219,10 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         return id
     }
 
+    public var accountNameCandidate: String {
+        AccountNameRules.safeDisplayAlias(displayAlias: displayAlias, label: label)
+    }
+
     public var isSubscriptionCli: Bool { authMode == "subscription_cli" }
     public var isApiKeyBilling: Bool { authMode == "api_key" }
     public var isVerified: Bool {

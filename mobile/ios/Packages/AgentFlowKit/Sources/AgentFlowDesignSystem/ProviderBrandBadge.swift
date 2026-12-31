@@ -206,3 +206,79 @@ public struct ProviderBrandBadge: View {
         }
     }
 }
+
+public enum ProviderAccountBadgeKind: Equatable, Sendable {
+    case none
+    case multi(String)
+    case unknown
+}
+
+public struct ProviderAccountIcon: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption2) private var scaledBadgeSize: CGFloat = 10
+    private let providerId: String
+    private let displayName: String
+    private let size: CGFloat
+    private let showTile: Bool
+    private let badgeKind: ProviderAccountBadgeKind
+    private let ringColor: Color?
+
+    public init(
+        providerId: String,
+        displayName: String,
+        size: CGFloat = AgentFlowComponentSize.iconLg,
+        showTile: Bool = false,
+        badgeKind: ProviderAccountBadgeKind = .none,
+        ringColor: Color? = nil
+    ) {
+        self.providerId = providerId
+        self.displayName = displayName
+        self.size = size
+        self.showTile = showTile
+        self.badgeKind = badgeKind
+        self.ringColor = ringColor
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        switch badgeKind {
+        case .none:
+            ProviderBrandBadge(
+                providerId: providerId,
+                displayName: displayName,
+                size: size,
+                showTile: showTile
+            )
+        case .multi(let label):
+            badged(text: label, isUnknown: false, palette: palette)
+        case .unknown:
+            badged(text: "?", isUnknown: true, palette: palette)
+        }
+    }
+
+    private func badged(text: String, isUnknown: Bool, palette: AgentFlowPalette) -> some View {
+        let fontSize = min(max(scaledBadgeSize, 10), 13)
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xs, style: .continuous)
+        let stroke = ringColor ?? palette.sheetBg
+        return ProviderBrandBadge(
+            providerId: providerId,
+            displayName: displayName,
+            size: size,
+            showTile: showTile
+        )
+        .overlay(alignment: .bottomTrailing) {
+            Text(verbatim: text)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(isUnknown ? palette.amb : palette.fg)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, AgentFlowSpace.u1)
+                .frame(minWidth: 15, minHeight: 14)
+                .background(shape.fill(isUnknown ? palette.ambs : palette.s3))
+                .overlay(shape.strokeBorder(stroke, lineWidth: AgentFlowBorder.focus))
+                .offset(x: AgentFlowSpace.u1_5, y: AgentFlowSpace.u0_5)
+        }
+        .padding(.trailing, AgentFlowSpace.u1_5)
+        .accessibilityHidden(true)
+    }
+}
