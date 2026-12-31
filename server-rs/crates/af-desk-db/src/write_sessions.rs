@@ -4733,6 +4733,28 @@ impl DeskDb {
         prior: &PriorFlagNarrow<'_>,
         side_chat_delivery: &Value,
     ) -> Result<Value, DbError> {
+        self.append_session_turn_from_side_chat_on_tx(
+            session_id,
+            body,
+            role_guard,
+            prior,
+            side_chat_delivery,
+            SessionTurnHooks {
+                on_tx: None,
+                publish: None,
+            },
+        )
+    }
+
+    pub fn append_session_turn_from_side_chat_on_tx(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        prior: &PriorFlagNarrow<'_>,
+        side_chat_delivery: &Value,
+        hooks: SessionTurnHooks<'_, '_>,
+    ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
             session_id,
             "messages",
@@ -4742,7 +4764,16 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (role_guard, Some(prior), None, None, None, None, false, None),
+            (
+                role_guard,
+                Some(prior),
+                hooks.publish,
+                hooks.on_tx,
+                None,
+                None,
+                false,
+                None,
+            ),
             (
                 (TurnOrigin::Host, false, None),
                 (None, Some(side_chat_delivery)),
