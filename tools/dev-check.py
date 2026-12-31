@@ -222,17 +222,20 @@ def check_target_owner(task, scope, *, claim=True):
         raise ValueError(f"unsafe workspace marker: {marker}")
     if marker.exists():
         if not marker.is_file() or marker.stat().st_size != len(owner) or marker.read_bytes() != owner.encode():
-            raise ValueError(f"Cargo target belongs to another workspace or has an invalid marker: {marker}; choose an empty --target-dir")
+            raise ValueError(f"Cargo target belongs to another workspace or has an invalid marker: {marker}; choose an empty CARGO_TARGET_DIR or --target-dir for server/gpui")
         return
     if target != workspace / "target" and target.exists() and any(target.iterdir()):
-        raise ValueError(f"unverified Cargo target: {target}; use the workspace target or an empty directory")
+        raise ValueError(f"unverified Cargo target: {target}; use the workspace target or an empty CARGO_TARGET_DIR")
     if not claim:
         return
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target) as stamp:
         stamp.write(owner.encode("ascii"))
         stamp.flush()
-        os.link(stamp.name, marker)
+        try:
+            os.link(stamp.name, marker)
+        except OSError as exc:
+            raise ValueError(f"cannot claim {target}: {exc}. Choose an empty CARGO_TARGET_DIR on a filesystem with hard link support") from exc
 
 
 def scope_lock_path(folder, lane, scope):
