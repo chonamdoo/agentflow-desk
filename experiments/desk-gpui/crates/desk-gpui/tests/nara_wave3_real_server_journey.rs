@@ -1094,20 +1094,14 @@ pub fn run() {
                     app.right_panel.open_live_surface();
                     app.overview_override = Some((app.center_mode, true));
                     app.toggle_overview(960.0, 720.0, cx);
-                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    assert_eq!(app.overview_override, Some((app.center_mode, false)));
                     app.show_sidebar = true;
                     app.live_surface_width_px = 440.0;
-                    assert!(!app.sidebar_auto_collapsed_for_live_surface(960.0, 720.0));
-                    assert_eq!(
-                        app.workspace_rail_width_for_viewport(960.0, 720.0),
-                        crate::theme::nara_layout::SIDEBAR_NARROW_PX
-                    );
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(960.0, 720.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(960.0, 720.0), 0.0);
                     app.live_surface_width_px = 620.0;
-                    assert!(!app.sidebar_auto_collapsed_for_live_surface(1100.0, 720.0));
-                    assert_eq!(
-                        app.workspace_rail_width_for_viewport(1100.0, 720.0),
-                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
-                    );
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(1100.0, 720.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1100.0, 720.0), 0.0);
                     {
                         let st = &app.live_surface_panel.read(cx).state;
                         assert!(
@@ -1125,7 +1119,7 @@ pub fn run() {
                         );
                     }
                     app.right_panel.close_live_surface();
-                    assert!(app.overview_open(960.0, 720.0));
+                    assert!(!app.overview_open(960.0, 720.0));
                     app.overview_override = None;
                     app.sync_nara_fold(1440.0, 900.0, cx);
                     assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);

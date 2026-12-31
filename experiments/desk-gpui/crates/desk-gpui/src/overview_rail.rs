@@ -1792,12 +1792,17 @@ impl DeskApp {
         viewport_height: f32,
         cx: &App,
     ) -> bool {
+        let can_pair = crate::media_preview::can_show_live_surface_with_side_thread(
+            viewport_width,
+            viewport_height,
+        );
+        let mirror_expanded = crate::ui_components::nara::NaraDesktopTier::from_viewport(
+            viewport_width,
+            viewport_height,
+        ) == crate::ui_components::nara::NaraDesktopTier::Wide
+            && self.live_surface_panel.read(cx).state.expanded;
         self.active_right_panel() == ActiveRightPanel::LiveSurface
-            && (crate::ui_components::nara::NaraDesktopTier::from_viewport(
-                viewport_width,
-                viewport_height,
-            ) != crate::ui_components::nara::NaraDesktopTier::Wide
-                || self.live_surface_panel.read(cx).state.expanded)
+            && (!can_pair || mirror_expanded)
     }
 
     pub(super) fn toggle_overview(
