@@ -14,8 +14,7 @@ use crate::session_html_view::{
 use crate::ui_components::file_viewer::{
     FileViewerCallbacks, FileViewerFindInput, FileViewerLoadState, FileViewerState, FileViewerTab,
     MAX_EXPORT_BYTES, MAX_HEX_PREVIEW_BYTES, decode_raster_preview_bytes, decode_safe_svg_preview,
-    format_hex_dump, is_executable_file, is_notebook_meta_and_text, parse_chart_preview,
-    parse_json_table, render_file_viewer,
+    format_hex_dump, is_executable_file, render_file_viewer,
 };
 use crate::ui_components::nara::{
     NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
@@ -542,6 +541,8 @@ impl SessionArtifactViewer {
         ) {
             self.retired_viewer_images.push(retired);
         }
+        self.retired_viewer_images
+            .extend(self.viewer_state.take_retired_viewer_images());
     }
 
     pub(super) fn release_retired_viewer_images(&mut self, cx: &mut App) {
@@ -804,7 +805,7 @@ impl SessionArtifactViewer {
                     previewable,
                     max_preview_bytes,
                 };
-                self.viewer_state.meta = Some(file_meta.clone());
+                self.viewer_state.meta = Some(file_meta);
                 self.viewer_state.active_etag = Some(etag);
                 self.viewer_state.text_content = None;
                 self.viewer_state.sanitized_preview = None;
@@ -884,17 +885,7 @@ impl SessionArtifactViewer {
                     },
                     ViewerKind::Json => match valid_utf8_no_nul(&bytes) {
                         Some(text) => {
-                            self.viewer_state.active_tab = if is_notebook_meta_and_text(
-                                &file_meta,
-                                &text,
-                            ) || parse_chart_preview(&text).is_some()
-                            {
-                                FileViewerTab::Preview
-                            } else if parse_json_table(&text).is_some() {
-                                FileViewerTab::Table
-                            } else {
-                                FileViewerTab::Source
-                            };
+                            self.viewer_state.active_tab = self.viewer_state.initial_json_tab(&text);
                             self.viewer_state.text_content = Some(text);
                             self.viewer_state.load_state = FileViewerLoadState::Ready;
                         }
@@ -959,6 +950,7 @@ impl SessionArtifactViewer {
         self.viewer_state.status_message = None;
         self.viewer_state.error_message = Some(msg.clone());
         self.viewer_state.load_state = FileViewerLoadState::Failed(msg);
+        self.viewer_state.clear_json_cache();
         self.sync_tracked_viewer_image();
     }
 

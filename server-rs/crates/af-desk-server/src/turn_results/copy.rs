@@ -51,7 +51,7 @@ struct ValidatedScanState {
     limits: ValidatedScanLimits,
     candidates: usize,
     bytes_read: u64,
-    deadline: Option<Instant>,
+    elapsed: Duration,
 }
 
 impl ValidatedScanState {
@@ -60,27 +60,26 @@ impl ValidatedScanState {
             limits,
             candidates: 0,
             bytes_read: 0,
-            deadline: None,
+            elapsed: Duration::ZERO,
         }
     }
 
-    fn begin_candidate(&mut self) -> Option<(u64, Instant)> {
-        let deadline = *self
-            .deadline
-            .get_or_insert_with(|| Instant::now() + self.limits.max_duration);
+    fn begin_candidate(&mut self) -> Option<(u64, Duration)> {
         let remaining_bytes = self.limits.max_bytes.saturating_sub(self.bytes_read);
+        let remaining_time = self.limits.max_duration.saturating_sub(self.elapsed);
         if self.candidates >= self.limits.max_candidates
             || remaining_bytes == 0
-            || Instant::now() >= deadline
+            || remaining_time.is_zero()
         {
             return None;
         }
         self.candidates = self.candidates.saturating_add(1);
-        Some((remaining_bytes, deadline))
+        Some((remaining_bytes, remaining_time))
     }
 
-    fn record_read(&mut self, len: u64) {
+    fn record_read(&mut self, len: u64, duration: Duration) {
         self.bytes_read = self.bytes_read.saturating_add(len);
+        self.elapsed = self.elapsed.saturating_add(duration);
     }
 }
 
@@ -89,6 +88,7 @@ pub enum SkipReason {
     FileTooLarge,
     TurnFileCountLimit,
     TurnTotalSizeLimit,
+    ValidationScanLimit,
     LowDiskSpace,
     DiskSpaceCheckFailed,
     UnsafePath,
@@ -102,6 +102,9 @@ impl SkipReason {
             Self::FileTooLarge => "파일 하나가 20MB를 넘어서 담지 못했어요.",
             Self::TurnFileCountLimit => "한 턴에 담을 수 있는 20개를 넘어서 담지 못했어요.",
             Self::TurnTotalSizeLimit => "한 턴 전체 크기 200MB를 넘어서 담지 못했어요.",
+            Self::ValidationScanLimit => {
+                "차트·노트북 검사 한도(200개, 읽기 합 48 MiB, 2초)를 넘어서 확인하지 못했어요."
+            }
             Self::LowDiskSpace => "저장 공간이 2GB보다 적어서 담지 못했어요.",
             Self::DiskSpaceCheckFailed => "저장 공간 여유를 확인하지 못해서 담지 못했어요.",
             Self::UnsafePath => "복사 중 경로가 바뀌었거나 안전하지 않은 링크라서 담지 못했어요.",
@@ -300,43 +303,57 @@ fn copy_changed_files_with_limits(
                 if change.previous_sha256.is_none() && change.size > max_bytes {
                     continue;
                 }
-                let Some((remaining_bytes, deadline)) = validated_scan.begin_candidate() else {
+                let Some((remaining_bytes, remaining_time)) = validated_scan.begin_candidate()
+                else {
+                    skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
                     continue;
                 };
+                let read_started = Instant::now();
                 let (mut file, open_len) =
                     match open_source_nofollow(root_dir, &name, &guard, max_bytes) {
                         Ok(pair) => pair,
-                        Err(OpenSourceError::FileTooLarge) => continue,
+                        Err(OpenSourceError::FileTooLarge) => {
+                            validated_scan.record_read(0, read_started.elapsed());
+                            continue;
+                        }
                         Err(err) => {
+                            validated_scan.record_read(0, read_started.elapsed());
                             let (r, d) = map_open_err(err);
                             skip(&mut result, &name, r, d);
                             continue;
                         }
                     };
                 if open_len > remaining_bytes {
+                    validated_scan.record_read(0, read_started.elapsed());
+                    skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
                     continue;
                 }
                 let read_cap = max_bytes.min(remaining_bytes);
-                let bytes = match read_file_bounded_until(&mut file, read_cap, Some(deadline)) {
-                    Ok((bytes, read_len)) => {
-                        validated_scan.record_read(read_len);
-                        bytes
-                    }
-                    Err(BoundedReadError::TooLarge(read_len)) => {
-                        validated_scan.record_read(read_len);
-                        continue;
-                    }
-                    Err(BoundedReadError::TimedOut(read_len)) => {
-                        validated_scan.record_read(read_len);
-                        continue;
-                    }
-                    Err(BoundedReadError::Io(e, read_len)) => {
-                        validated_scan.record_read(read_len);
-                        skip(&mut result, &name, SkipReason::CopyError, Some(e));
-                        continue;
-                    }
-                };
-                if !is_valid_result_bytes(&ext, &bytes) {
+                let read_deadline = read_started + remaining_time;
+                let (bytes, read_len) =
+                    match read_file_bounded_until(&mut file, read_cap, Some(read_deadline)) {
+                        Ok(pair) => pair,
+                        Err(BoundedReadError::TooLarge(read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            if read_len <= max_bytes {
+                                skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                            }
+                            continue;
+                        }
+                        Err(BoundedReadError::TimedOut(read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                            continue;
+                        }
+                        Err(BoundedReadError::Io(e, read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            skip(&mut result, &name, SkipReason::CopyError, Some(e));
+                            continue;
+                        }
+                    };
+                let is_valid = is_valid_result_bytes(&ext, &bytes);
+                validated_scan.record_read(read_len, read_started.elapsed());
+                if !is_valid {
                     continue;
                 }
                 let sha = sha256_hex(&bytes);

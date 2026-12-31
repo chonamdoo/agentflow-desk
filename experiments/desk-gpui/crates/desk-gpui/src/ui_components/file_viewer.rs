@@ -634,11 +634,23 @@ struct CachedJsonViews {
 }
 
 #[derive(Default)]
-struct CachedJsonSlot(Mutex<Option<CachedJsonPreview>>);
+struct CachedJsonSlotInner {
+    entry: Option<CachedJsonPreview>,
+    retired_images: Vec<Arc<RenderImage>>,
+}
+
+#[derive(Default)]
+struct CachedJsonSlot(Mutex<CachedJsonSlotInner>);
+
+fn retire_cached_json_images(target: &mut Vec<Arc<RenderImage>>, prev: Option<CachedJsonPreview>) {
+    if let Some(nb) = prev.and_then(|cached| cached.notebook) {
+        target.extend(nb.rendered_images.iter().cloned());
+    }
+}
 
 impl fmt::Debug for CachedJsonSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let populated = self.0.lock().ok().is_some_and(|g| g.is_some());
+        let populated = self.0.lock().ok().is_some_and(|g| g.entry.is_some());
         f.debug_struct("CachedJsonSlot")
             .field("populated", &populated)
             .finish()
@@ -648,14 +660,24 @@ impl fmt::Debug for CachedJsonSlot {
 impl CachedJsonSlot {
     fn clear(&self) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = None;
+            let prev = guard.entry.take();
+            retire_cached_json_images(&mut guard.retired_images, prev);
         }
     }
 
     fn set(&self, value: CachedJsonPreview) {
         if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(value);
+            let prev = guard.entry.replace(value);
+            retire_cached_json_images(&mut guard.retired_images, prev);
         }
+    }
+
+    fn take_retired_images(&self) -> Vec<Arc<RenderImage>> {
+        self.0
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut guard.retired_images))
+            .unwrap_or_default()
     }
 }
 
@@ -1533,11 +1555,9 @@ impl FileViewerState {
                             self.svg_block_reason = None;
                         }
                         if meta.viewer_kind == ViewerKind::Json {
-                            let cached = build_json_cache(self.active_etag.clone(), &text);
-                            if cached.notebook.is_some() || cached.chart.is_some() {
+                            if self.initial_json_tab(&text) == FileViewerTab::Preview {
                                 self.active_tab = FileViewerTab::Preview;
                             }
-                            self.json_cache.set(cached);
                         } else {
                             self.json_cache.clear();
                         }
@@ -1783,11 +1803,30 @@ impl FileViewerState {
         self.find_epoch = self.find_epoch.wrapping_add(1);
     }
 
+    pub fn clear_json_cache(&mut self) {
+        self.json_cache.clear();
+    }
+
+    pub fn take_retired_viewer_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self.json_cache.take_retired_images()
+    }
+
+    pub(crate) fn initial_json_tab(&self, text: &str) -> FileViewerTab {
+        let cached = self.json_preview_cached(text);
+        if cached.notebook.is_some() || cached.chart.is_some() {
+            FileViewerTab::Preview
+        } else if cached.table.is_some() {
+            FileViewerTab::Table
+        } else {
+            FileViewerTab::Source
+        }
+    }
+
     fn json_preview_cached(&self, text: &str) -> CachedJsonViews {
         let text_hash = hash_text_bytes(text);
         let text_len = text.len();
         if let Ok(guard) = self.json_cache.0.lock()
-            && let Some(cached) = guard.as_ref()
+            && let Some(cached) = guard.entry.as_ref()
             && cached.etag == self.active_etag
             && cached.text_len == text_len
             && cached.text_hash == text_hash
@@ -1812,7 +1851,7 @@ impl FileViewerState {
         let text_hash = hash_text_bytes(text);
         let text_len = text.len();
         if let Ok(guard) = self.json_cache.0.lock()
-            && let Some(cached) = guard.as_ref()
+            && let Some(cached) = guard.entry.as_ref()
             && cached.etag == self.active_etag
             && cached.text_len == text_len
             && cached.text_hash == text_hash
@@ -1822,7 +1861,7 @@ impl FileViewerState {
         }
         let formatted = Arc::new(format_json_pretty(text).unwrap_or_else(|_| text.to_string()));
         if let Ok(mut guard) = self.json_cache.0.lock()
-            && let Some(cached) = guard.as_mut()
+            && let Some(cached) = guard.entry.as_mut()
             && cached.etag == self.active_etag
             && cached.text_len == text_len
             && cached.text_hash == text_hash
@@ -3415,10 +3454,6 @@ fn json_string_or_lines(value: Option<&Value>) -> String {
     }
 }
 
-pub fn is_notebook_meta_and_text(meta: &FileMetaResponse, text: &str) -> bool {
-    meta.viewer_kind == ViewerKind::Json && parse_notebook_preview(text).is_some()
-}
-
 pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
     if input.len() as u64 > MAX_NOTEBOOK_PREVIEW_BYTES || input.contains('\0') {
         return None;
@@ -3612,6 +3647,10 @@ fn format_chart_number(val: f64) -> String {
     }
 }
 
+fn finite_chart_number(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
+    obj.get(key).and_then(Value::as_f64).filter(|v| v.is_finite())
+}
+
 pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
     let value = parse_json_value_bounded(input)?;
     parse_chart_preview_from_value(input, &value)
@@ -3708,28 +3747,24 @@ fn parse_chart_preview_from_value(input: &str, value: &Value) -> Option<ParsedCh
             else {
                 continue;
             };
-            let Some(metric) = if is_breakdown {
-                eobj.get("copies")
-                    .or_else(|| eobj.get("value"))
-                    .or_else(|| eobj.get("count"))
+            let Some(metric) = (if is_breakdown {
+                finite_chart_number(eobj, "copies")
+                    .or_else(|| finite_chart_number(eobj, "value"))
+                    .or_else(|| finite_chart_number(eobj, "count"))
             } else {
-                eobj.get("applications")
-                    .or_else(|| eobj.get("value"))
-                    .or_else(|| eobj.get("count"))
-                    .or_else(|| eobj.get("copies"))
-            }
-            .and_then(Value::as_f64) else {
+                finite_chart_number(eobj, "applications")
+                    .or_else(|| finite_chart_number(eobj, "value"))
+                    .or_else(|| finite_chart_number(eobj, "count"))
+                    .or_else(|| finite_chart_number(eobj, "copies"))
+            }) else {
                 continue;
             };
-            if !metric.is_finite() || metric < 0.0 {
+            if metric < 0.0 {
                 continue;
             }
-            let pct = eobj
-                .get("sharePct")
-                .or_else(|| eobj.get("pct"))
-                .or_else(|| eobj.get("percent"))
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite());
+            let pct = finite_chart_number(eobj, "sharePct")
+                .or_else(|| finite_chart_number(eobj, "pct"))
+                .or_else(|| finite_chart_number(eobj, "percent"));
             raw_items.push((label.to_string(), metric, pct));
         }
         if raw_items.is_empty() {

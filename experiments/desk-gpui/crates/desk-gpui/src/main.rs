@@ -9347,6 +9347,7 @@ impl DeskApp {
         self.diff_pane.update(cx, |pane, cx| {
             pane.file_viewer_state.wipe_on_revocation();
             pane.clear_loaded_file_cache();
+            pane.release_retired_viewer_images(cx);
             cx.notify();
         });
     }

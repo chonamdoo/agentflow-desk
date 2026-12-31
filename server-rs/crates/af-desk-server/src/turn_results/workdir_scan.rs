@@ -416,6 +416,7 @@ pub fn capture_snapshot(workdir: &Path, data_dir: &Path) -> Result<WorkdirSnapsh
 
 pub fn diff_snapshots(before: &WorkdirSnapshot, after: &WorkdirSnapshot) -> Vec<ChangedFile> {
     let mut changed = Vec::new();
+    let mut deferred = Vec::new();
     for (name, after_entry) in &after.entries {
         match before.entries.get(name) {
             None => changed.push(ChangedFile {
@@ -433,18 +434,33 @@ pub fn diff_snapshots(before: &WorkdirSnapshot, after: &WorkdirSnapshot) -> Vec<
                 previous_sha256: None,
             }),
             Some(prev) => {
+                let mtime_changed = prev.mtime != after_entry.mtime;
                 if let Some(prev_sha) = prev.sha256.as_ref() {
-                    changed.push(ChangedFile {
+                    let entry = ChangedFile {
                         name: name.clone(),
                         size: after_entry.size,
                         mtime: after_entry.mtime,
                         kind: ChangeKind::Modified,
                         previous_sha256: Some(prev_sha.clone()),
+                    };
+                    if mtime_changed {
+                        changed.push(entry);
+                    } else {
+                        deferred.push(entry);
+                    }
+                } else if mtime_changed && max_validated_bytes_for_name(name).is_some() {
+                    changed.push(ChangedFile {
+                        name: name.clone(),
+                        size: after_entry.size,
+                        mtime: after_entry.mtime,
+                        kind: ChangeKind::Modified,
+                        previous_sha256: None,
                     });
                 }
             }
         }
     }
+    changed.extend(deferred);
     changed
 }
 

@@ -1034,6 +1034,8 @@ impl DiffPane {
         ) {
             self.retired_viewer_images.push(retired);
         }
+        self.retired_viewer_images
+            .extend(self.file_viewer_state.take_retired_viewer_images());
     }
 
     fn sync_svg_preview_image(&mut self) {
@@ -1075,7 +1077,7 @@ impl DiffPane {
         }
     }
 
-    fn release_retired_viewer_images(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn release_retired_viewer_images(&mut self, cx: &mut Context<Self>) {
         self.sync_tracked_viewer_image();
         let retired = std::mem::take(&mut self.retired_viewer_images);
         if !retired.is_empty() {
