@@ -259,6 +259,14 @@ pub trait PmMcpBackend: Send + Sync {
         run: PmStartRun,
     ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>>;
 
+    fn start_af_run_checked(
+        &self,
+        run: PmStartRun,
+        _turn_closed: Arc<AtomicBool>,
+    ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
+        self.start_af_run(run)
+    }
+
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict>;
 
     /// Admits a real start and holds its slot until the returned permit is dropped or the start is settled.
@@ -362,7 +370,7 @@ struct PmShared {
     token: String,
     port: u16,
     turn: PmMcpTurn,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     #[cfg(test)]
     after_claim_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -396,6 +404,10 @@ impl PmMcpHandle {
 
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
+    }
+
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.closed)
     }
 
     /// Writes a `0600` Claude `--mcp-config` file that lives as long as this handle.
@@ -486,7 +498,7 @@ async fn start_server(
         token,
         port,
         turn,
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
         #[cfg(test)]
         after_claim_hook,
     });
@@ -1145,13 +1157,9 @@ impl PmShared {
             return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}")));
         }
         let schema_id = schema_id_for(name);
-        if self.closed.load(Ordering::Acquire) {
+        if let Err(err) = self.ensure_open() {
             return Ok(with_budget_meta(
-                err_tool_call_result(
-                    schema_id,
-                    "turn_ended",
-                    "This turn has already ended. Tool call rejected.",
-                ),
+                err_tool_call_result(schema_id, &err.code, &err.message),
                 self.turn.read_budget.budget_meta(),
             ));
         }
@@ -1186,6 +1194,16 @@ impl PmShared {
             PM_TOOL_PLAN_SLICES => self.plan_slices(args).await,
             _ => self.read_worker_digest(args).await,
         }
+    }
+
+    fn ensure_open(&self) -> Result<(), PmToolError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PmToolError::new(
+                "turn_ended",
+                "This turn has already ended. Tool call rejected.",
+            ));
+        }
+        Ok(())
     }
 
     fn reserve_read(&self) -> Result<(), PmToolError> {
@@ -1360,6 +1378,7 @@ impl PmShared {
         }
 
         if !grant.may_start_sessions() {
+            self.ensure_open()?;
             let denied = decide(&EscalationSignals {
                 code_change: true,
                 provenance_user: false,
@@ -1387,6 +1406,7 @@ impl PmShared {
         };
         let early = decide(&signals);
         if early.stage != EscalationStage::SingleWorker {
+            self.ensure_open()?;
             self.record_decision(&early).await?;
             return Err(stage4_required());
         }
@@ -1445,6 +1465,7 @@ impl PmShared {
         signals.frozen_untouched = true;
         signals.capacity_available = true;
 
+        self.ensure_open()?;
         let slice_id = Uuid::new_v4().to_string();
         let new_slice = NewPmSwarmSlice {
             slice_id: slice_id.clone(),
@@ -1483,6 +1504,10 @@ impl PmShared {
             });
         }
 
+        if let Err(err) = self.ensure_open() {
+            self.settle_unstarted(&slice_id, SliceState::Approved).await;
+            return Err(err);
+        }
         let claim_slice = slice_id.clone();
         let claim_turn = user_turn_id.clone();
         let claimed: Result<PmSwarmSlice, PmToolError> = self
@@ -1499,10 +1524,16 @@ impl PmShared {
                     worker_starts_this_turn: worker_starts_this_turn.max(1),
                     ..signals
                 });
+                self.ensure_open()?;
                 self.record_decision(&escalated).await?;
                 return Err(stage4_required());
             }
         };
+        if let Err(err) = self.ensure_open() {
+            self.settle_unstarted(&slice_id, SliceState::Submitting)
+                .await;
+            return Err(err);
+        }
         let decision = decide(&signals);
         if let Err(err) = self.record_decision(&decision).await {
             self.settle_unstarted(&slice_id, SliceState::Submitting)
@@ -1521,27 +1552,41 @@ impl PmShared {
             return Err(err);
         }
 
+        if let Err(err) = self.ensure_open() {
+            self.settle_unstarted(&slice_id, SliceState::Submitting)
+                .await;
+            return Err(err);
+        }
+
         let started = self
             .turn
             .backend
-            .start_af_run(PmStartRun {
-                slice_id: slice_id.clone(),
-                request_id,
-                project_id,
-                session_id: self.turn.session_id.clone(),
-                user_turn_id,
-                provider: provider.clone(),
-                model: model.clone(),
-                effort: effort.clone(),
-                composition,
-                prompt,
-                owned_paths,
-                provenance: grant.provenance().as_str().to_string(),
-                estop_epoch: grant.estop_epoch(),
-            })
+            .start_af_run_checked(
+                PmStartRun {
+                    slice_id: slice_id.clone(),
+                    request_id,
+                    project_id,
+                    session_id: self.turn.session_id.clone(),
+                    user_turn_id,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    composition,
+                    prompt,
+                    owned_paths,
+                    provenance: grant.provenance().as_str().to_string(),
+                    estop_epoch: grant.estop_epoch(),
+                },
+                Arc::clone(&self.closed),
+            )
             .await;
         let run = match started {
             Ok(run) => run,
+            Err(err) if err.code == "turn_ended" => {
+                self.settle_unstarted(&slice_id, SliceState::Submitting)
+                    .await;
+                return Err(err);
+            }
             Err(err) => {
                 let failed = slice_id.clone();
                 let _ = self
@@ -1629,6 +1674,7 @@ impl PmShared {
                 ));
             }
         }
+        self.ensure_open()?;
         let message = redact_text(&message);
         let message_sha = af_redact::sha256_hex(message.as_bytes());
         let receipt = self
@@ -1943,6 +1989,7 @@ impl PmShared {
             capacity_available,
             ..EscalationSignals::default()
         });
+        self.ensure_open()?;
         self.record_decision(&decision).await?;
 
         if let Some(existing_plan_id) = target_plan_id {
@@ -1998,6 +2045,7 @@ impl PmShared {
                 .collect();
             let project_id = self.turn.project_id.clone();
             let parent = work_tasks.then(|| self.turn.session_id.clone());
+            self.ensure_open()?;
             let (_, created) = self
                 .db(move |db| match parent {
                     Some(parent) => db.revise_pm_work_plan(
@@ -2063,6 +2111,7 @@ impl PmShared {
             .collect();
         let project_id = self.turn.project_id.clone();
         let parent = work_tasks.then(|| self.turn.session_id.clone());
+        self.ensure_open()?;
         let created = self
             .db(move |db| match parent {
                 Some(parent) => db.create_pm_work_plan(&draft.input(&parent, &project_id)),

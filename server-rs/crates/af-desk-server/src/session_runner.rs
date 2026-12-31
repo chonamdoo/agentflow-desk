@@ -271,6 +271,10 @@ pub struct SpawnTurnParams {
 
 pub trait PmTurnHandle: Send + Sync {
     fn pm_swarm_attachment(&self) -> crate::providers::PmSwarmMcpAttachment;
+    fn close(&self);
+    fn closed_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
 }
 
 pub type PmTurnStarter =
@@ -3292,16 +3296,23 @@ async fn drain_next_queued_turn_once(
 
 /// Cancels and removes any active turn handle registered for `session_id`.
 pub fn cancel_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
-    let handle = {
+    let (handle, pm_close) = {
         let mut guard = state
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(session_id)
+        let handle = guard.remove(session_id);
+        let pm_close = handle
+            .as_ref()
+            .and_then(|h| state.take_pm_turn_close_flag(session_id, &h.turn_id));
+        (handle, pm_close)
     };
     let Some(handle) = handle else {
         return false;
     };
+    if let Some(flag) = pm_close {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     state.unregister_active_account_turn(session_id);
     let _ = handle.cancel_tx.send(());
     true
@@ -3312,6 +3323,7 @@ pub fn cancel_non_af_active_turns_on_estop(
 ) -> (Vec<String>, Vec<(String, oneshot::Receiver<()>)>) {
     let mut cancelled_ids = Vec::new();
     let mut senders = Vec::new();
+    let mut pm_closers = Vec::new();
     let mut done_waiters = Vec::new();
     {
         let mut guard = state
@@ -3326,6 +3338,9 @@ pub fn cancel_non_af_active_turns_on_estop(
             match af_protocol::policy::stop_sweep(true, af_bound) {
                 af_protocol::policy::StopSweepDecision::Interrupt => {
                     if let Some(handle) = guard.remove(&sid) {
+                        if let Some(flag) = state.take_pm_turn_close_flag(&sid, &handle.turn_id) {
+                            pm_closers.push(flag);
+                        }
                         senders.push(handle.cancel_tx);
                         if let Some(done_rx) = handle.done_rx {
                             done_waiters.push((sid.clone(), done_rx));
@@ -3336,6 +3351,9 @@ pub fn cancel_non_af_active_turns_on_estop(
                 af_protocol::policy::StopSweepDecision::Leave => {}
             }
         }
+    }
+    for flag in pm_closers {
+        flag.store(true, std::sync::atomic::Ordering::Release);
     }
     for sid in &cancelled_ids {
         state.unregister_active_account_turn(sid);
@@ -3426,6 +3444,21 @@ impl Drop for ActiveTurnSlotGuard {
     }
 }
 
+fn close_and_drop_pm_turn_mcp(
+    state: &SessionRuntimeState,
+    session_id: &str,
+    turn_id: &str,
+    pm_turn_mcp: &mut Option<Box<dyn PmTurnHandle>>,
+) {
+    if let Some(flag) = state.take_pm_turn_close_flag(session_id, turn_id) {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(turn) = pm_turn_mcp.take() {
+        turn.close();
+        drop(turn);
+    }
+}
+
 fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_id: &str) {
     let mut guard = state
         .active_turns
@@ -3436,7 +3469,11 @@ fn release_active_turn_slot(state: &SessionRuntimeState, session_id: &str, turn_
         .is_some_and(|entry| entry.turn_id == turn_id)
     {
         guard.remove(session_id);
+        let pm_close = state.take_pm_turn_close_flag(session_id, turn_id);
         drop(guard);
+        if let Some(flag) = pm_close {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         state.unregister_active_account_turn(session_id);
     }
 }
@@ -11203,6 +11240,12 @@ pub fn spawn_session_turn_with_provenance(
             return;
         }
         if let Some(prev) = guard.remove(&params.session.id) {
+            if let Some(flag) = params
+                .state
+                .take_pm_turn_close_flag(&params.session.id, &prev.turn_id)
+            {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             let _ = prev.cancel_tx.send(());
         }
         guard.insert(
@@ -12538,7 +12581,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let pm_turn_mcp = if session_readonly_mcp.is_some() {
+        let mut pm_turn_mcp = if session_readonly_mcp.is_some() {
             state
                 .start_pm_turn(
                     &db,
@@ -12555,6 +12598,17 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let pm_turn_registered = match pm_turn_mcp.as_ref() {
+            Some(turn) => match turn.closed_flag() {
+                Some(flag) => state.register_pm_turn_close_flag(&session.id, &turn_id, flag),
+                None => true,
+            },
+            None => false,
+        };
+        if !pm_turn_registered && let Some(turn) = pm_turn_mcp.take() {
+            turn.close();
+            drop(turn);
+        }
         let pm_swarm_attachment = pm_turn_mcp.as_ref().map(|turn| turn.pm_swarm_attachment());
         if let Some(active) = session_readonly_mcp.as_mut() {
             active.attachment.pm_swarm = pm_swarm_attachment.clone();
@@ -12673,6 +12727,7 @@ pub fn spawn_session_turn_with_provenance(
                     Some(lease)
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                    close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                     revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
@@ -12696,6 +12751,7 @@ pub fn spawn_session_turn_with_provenance(
                     return;
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                    close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                     revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
@@ -12860,6 +12916,7 @@ pub fn spawn_session_turn_with_provenance(
         ) {
             Ok(transport) => apply_runtime_launch(transport),
             Err(err) => {
+                close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
                 skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
@@ -12950,6 +13007,7 @@ pub fn spawn_session_turn_with_provenance(
         stage_timing.mark_spawn_finished();
 
         if cancel_rx.try_recv().is_ok() {
+            close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
             skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
@@ -13838,6 +13896,7 @@ pub fn spawn_session_turn_with_provenance(
                 Ok(())
             })
             .await;
+            close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
             if let Some(active_sr) = session_secret_request_mcp {
                 active_sr.close().await;
             }
@@ -14882,6 +14941,7 @@ pub fn spawn_session_turn_with_provenance(
             .secret_requests
             .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
             .await;
+        close_and_drop_pm_turn_mcp(&state, &session.id, &turn_id, &mut pm_turn_mcp);
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
         let files =
