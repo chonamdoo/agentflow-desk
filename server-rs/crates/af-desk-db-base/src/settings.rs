@@ -799,11 +799,18 @@ fn has_project_skill_approval_state(entry: &Value) -> bool {
 }
 
 pub fn read_project_skill_approval_version(settings: &Value, project_id: &str) -> u64 {
-    read_project_settings_entry(settings, project_id)
+    checked_project_skill_approval_version(settings, project_id).unwrap_or(0)
+}
+
+pub fn checked_project_skill_approval_version(settings: &Value, project_id: &str) -> Option<u64> {
+    match read_project_settings_entry(settings, project_id)
         .and_then(|entry| entry.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
-        .and_then(Value::as_u64)
-        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
-        .unwrap_or(0)
+    {
+        None => Some(0),
+        Some(version) => version
+            .as_u64()
+            .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX),
+    }
 }
 
 pub fn touches_project_skill_approvals(patch: &Value) -> bool {

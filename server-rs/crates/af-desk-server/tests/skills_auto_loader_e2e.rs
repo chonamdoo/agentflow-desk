@@ -4908,11 +4908,8 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         let outside_dir = env.root.join("outside-skill");
         fs::create_dir_all(sym_entry_ws.join(".claude/skills")).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
-        std::os::unix::fs::symlink(
-            &outside_dir,
-            sym_entry_ws.join(".claude/skills/sym-only"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_entry_ws.join(".claude/skills/sym-only"))
+            .unwrap();
         let sym_entry_report = scan_report("sym-entry", &sym_entry_ws).expect("sym entry scan");
         assert!(sym_entry_report.candidates.is_empty());
         assert!(
@@ -4930,16 +4927,53 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         let sym_root_ws = env.root.join("sym-root-ws");
         fs::create_dir_all(sym_root_ws.join(".claude")).unwrap();
         std::os::unix::fs::symlink(&outside_dir, sym_root_ws.join(".claude/skills")).unwrap();
-        assert_eq!(
-            scan_report("sym-root", &sym_root_ws).err(),
-            Some(ScanError::RootUnavailable)
-        );
+        let valid = sym_root_ws.join(".agents/skills/guide");
+        fs::create_dir_all(&valid).unwrap();
+        fs::write(
+            valid.join("SKILL.md"),
+            "---\nname: guide\ndescription: local guide\n---\nGUIDE\n",
+        )
+        .unwrap();
         let sym_root_catalog = catalog(&json!({}), "sym-root", &sym_root_ws);
-        assert_eq!(sym_root_catalog["candidates"], json!([]));
-        assert_eq!(sym_root_catalog["issues"], json!([{"code":"unavailable"}]));
+        assert_eq!(sym_root_catalog["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sym_root_catalog["candidates"][0]["approval"]["source"],
+            ".agents/skills"
+        );
+        assert_eq!(
+            sym_root_catalog["issues"],
+            json!([{"code":"unavailable", "source":".claude/skills"}])
+        );
+        fs::create_dir_all(sym_root_ws.join(".agent-flow/skills/Guide")).unwrap();
+        let shadowed = scan_report("sym-root", &sym_root_ws).unwrap();
+        assert!(shadowed.candidates.is_empty());
+        assert!(shadowed.collisions.iter().any(|c| c.slug_key == "guide"));
     }
 
     let folded_approval = find_cand("folded-ok")["approval"].clone();
+    let mut legacy = folded_approval.clone();
+    legacy["slug"] = json!("My_Skill");
+    let mut mixed = json!({"projects":{(pid):{"approvedSkills":[legacy, folded_approval]}}});
+    let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
+    assert_eq!(allowed(&mixed, pid, &env.workspace).len(), 1);
+    assert_eq!(
+        catalog(&mixed, pid, &env.workspace)["saved"],
+        json!([folded_approval])
+    );
+    assert_eq!(
+        validate_patch(
+            pid,
+            &env.workspace,
+            &mixed["projects"][pid]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+    mixed["projects"][pid]["approvedSkillsVersion"] = json!("bad");
+    let damaged = catalog(&mixed, pid, &env.workspace);
+    assert!(allowed(&mixed, pid, &env.workspace).is_empty());
+    assert!(damaged.get("version").is_none());
+    assert_eq!(damaged["saved"], json!([]));
+    assert_eq!(damaged["issues"], json!([{"code":"unavailable"}]));
     env.write_workspace(
         ".agent-flow/skills/folded-ok/SKILL.md",
         "---\nname: folded-ok\ndescription: colliding\n---\nCOLLISION_BODY\n",
@@ -4969,7 +5003,10 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         "{collision_body}"
     );
     let collision_issues = collision_body["projectTrust"]["issues"].to_string();
-    assert!(!collision_issues.contains("folded-ok"), "{collision_issues}");
+    assert!(
+        !collision_issues.contains("folded-ok"),
+        "{collision_issues}"
+    );
     assert!(
         !collision_issues.contains("COLLISION_BODY"),
         "{collision_issues}"

@@ -49,22 +49,22 @@ export const AgentSkill = z.object({
 });
 export type AgentSkill = z.infer<typeof AgentSkill>;
 
-export const ProjectSkillApproval = z
-  .object({
-    slug: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
-    source: z.string().min(1),
-    sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    scope: z.string().regex(/^[a-f0-9]{64}$/),
-  })
-  .strict();
-export type ProjectSkillApproval = z.infer<typeof ProjectSkillApproval>;
-
 export const ProjectSkillSource = z.enum([
   ".agent-flow/skills",
   ".agents/skills",
   ".claude/skills",
 ]);
 export type ProjectSkillSource = z.infer<typeof ProjectSkillSource>;
+
+export const ProjectSkillApproval = z
+  .object({
+    slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+    source: ProjectSkillSource,
+    sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    scope: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type ProjectSkillApproval = z.infer<typeof ProjectSkillApproval>;
 
 export const ProjectSkillTrustIssue = z.discriminatedUnion("code", [
   z
@@ -89,6 +89,7 @@ export const ProjectSkillTrustIssue = z.discriminatedUnion("code", [
   z
     .object({
       code: z.literal("unavailable"),
+      source: ProjectSkillSource.optional(),
     })
     .strict(),
 ]);

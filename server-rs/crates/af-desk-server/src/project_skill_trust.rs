@@ -41,6 +41,7 @@ pub struct ScanReport {
     pub candidates: Vec<Candidate>,
     pub collisions: Vec<CollisionEntry>,
     pub reserved_matches: Vec<CollisionEntry>,
+    unavailable_sources: BTreeSet<SkillSource>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +87,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         .map(|r| r.id.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     let mut shadowed_keys = BTreeSet::new();
+    let mut unavailable_sources = BTreeSet::new();
     let mut standalone_symlinks = BTreeMap::new();
     let mut sources = BTreeMap::new();
     let mut handles = BTreeMap::new();
@@ -106,6 +108,11 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
             Err(af_skill_bundle::SkillBundleError::Io(io_err))
                 if io_err.kind() == std::io::ErrorKind::NotFound =>
             {
+                continue;
+            }
+            Err(err) if err.code() == "symlink_rejected" => {
+                unavailable_sources
+                    .insert(SkillSource::from_dir(dir).ok_or(ScanError::RootUnavailable)?);
                 continue;
             }
             Err(_) => return Err(ScanError::RootUnavailable),
@@ -129,6 +136,8 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
                 }
             } else if af_skill_bundle::skill_md::is_valid_skill_name(&entry.name) {
                 sources.insert(key, (dir, entry.name));
+            } else {
+                shadowed_keys.insert(key);
             }
         }
     }
@@ -185,6 +194,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         candidates,
         collisions,
         reserved_matches,
+        unavailable_sources,
     })
 }
 
@@ -217,14 +227,26 @@ fn parse(value: &Value) -> Option<Vec<Approval>> {
     list.iter().all(is_valid_approval).then_some(list)
 }
 
-pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
-    let Some(list) = af_desk_db::settings::read_project_settings_entry(settings, pid)
+fn saved_approvals(settings: &Value, pid: &str) -> Vec<Approval> {
+    af_desk_db::settings::read_project_settings_entry(settings, pid)
         .and_then(|p| p.get("approvedSkills"))
-        .and_then(parse)
-        .filter(|list| !list.is_empty())
-    else {
+        .and_then(Value::as_array)
+        .filter(|list| list.len() <= MAX_APPROVALS)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| serde_json::from_value(item.clone()).ok())
+        .filter(is_valid_approval)
+        .collect()
+}
+
+pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
+    if af_desk_db::settings::checked_project_skill_approval_version(settings, pid).is_none() {
         return Vec::new();
-    };
+    }
+    let list = saved_approvals(settings, pid);
+    if list.is_empty() {
+        return Vec::new();
+    }
     match scan(pid, root, Some(&list)) {
         Ok(report) => report.candidates,
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
@@ -291,17 +313,28 @@ impl SkillSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 enum CatalogIssue {
-    DirectoryLimit { source: SkillSource, limit: usize },
-    Collision { source: SkillSource },
-    Reserved { source: SkillSource },
-    Unavailable,
+    DirectoryLimit {
+        source: SkillSource,
+        limit: usize,
+    },
+    Collision {
+        source: SkillSource,
+    },
+    Reserved {
+        source: SkillSource,
+    },
+    Unavailable {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<SkillSource>,
+    },
 }
 
 pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
-    let saved = af_desk_db::settings::read_project_settings_entry(settings, pid)
-        .and_then(|p| p.get("approvedSkills"))
-        .and_then(parse)
-        .unwrap_or_default();
+    let Some(version) = af_desk_db::settings::checked_project_skill_approval_version(settings, pid)
+    else {
+        return json!({"candidates":[],"saved":[],"limit":MAX_APPROVALS,"issues":[CatalogIssue::Unavailable { source: None }]});
+    };
+    let saved = saved_approvals(settings, pid);
     let (candidates, issues) = match scan(pid, root, None) {
         Ok(report) => {
             if !report.collisions.is_empty() || !report.reserved_matches.is_empty() {
@@ -312,16 +345,21 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
                 );
             }
             let mut issue_set = BTreeSet::new();
+            for source in report.unavailable_sources {
+                issue_set.insert(CatalogIssue::Unavailable {
+                    source: Some(source),
+                });
+            }
             for entry in &report.collisions {
                 issue_set.insert(match SkillSource::from_dir(entry.source) {
                     Some(source) => CatalogIssue::Collision { source },
-                    None => CatalogIssue::Unavailable,
+                    None => CatalogIssue::Unavailable { source: None },
                 });
             }
             for entry in &report.reserved_matches {
                 issue_set.insert(match SkillSource::from_dir(entry.source) {
                     Some(source) => CatalogIssue::Reserved { source },
-                    None => CatalogIssue::Unavailable,
+                    None => CatalogIssue::Unavailable { source: None },
                 });
             }
             let candidates = report
@@ -343,13 +381,14 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
             );
             let issue = match SkillSource::from_dir(source) {
                 Some(source) => CatalogIssue::DirectoryLimit { source, limit },
-                None => CatalogIssue::Unavailable,
+                None => CatalogIssue::Unavailable { source: None },
             };
             (Vec::new(), vec![issue])
         }
-        Err(ScanError::RootUnavailable) => (Vec::new(), vec![CatalogIssue::Unavailable]),
+        Err(ScanError::RootUnavailable) => {
+            (Vec::new(), vec![CatalogIssue::Unavailable { source: None }])
+        }
     };
-    let version = af_desk_db::settings::read_project_skill_approval_version(settings, pid);
     let mut payload =
         json!({"candidates":candidates,"saved":saved,"limit":MAX_APPROVALS,"version":version});
     if !issues.is_empty() {
