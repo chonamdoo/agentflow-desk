@@ -3040,9 +3040,6 @@ impl BotCliTurn {
                     return Ok(None);
                 }
                 let project_root = PathBuf::from(&proj.path);
-                if !project_root.is_dir() {
-                    return Ok(None);
-                }
                 Ok(Some(crate::skill_mcp::BotProjectSkillScope {
                     project_id: proj.id,
                     project_root,
@@ -8848,6 +8845,14 @@ async fn run_bot_passes(
                         },
                     )
                     .await?
+                } else if err.code == "bot_resume_scope_changed" && cancelled {
+                    return Err(CliTurnError::new(
+                        "turn_cancelled",
+                        "봇 실행이 취소되었습니다.",
+                    ));
+                } else if err.code == "bot_resume_scope_changed" && estop_active {
+                    check_bot_active(runtime, turn).await?;
+                    return Err(err);
                 } else {
                     return Err(err);
                 }

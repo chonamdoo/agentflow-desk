@@ -3342,6 +3342,7 @@ impl ProductSkillCatalogState {
                 return Err(ProductSkillCatalogError::Revoked);
             }
             if !self.is_bot_skill_still_pinned(&item.id) {
+                Self::remove_pending_reservation(&mut state.pending_reads, &key, reservation_id);
                 state.push_event(ProductSkillCatalogEvent {
                     op: ProductSkillCatalogOpKind::Delivered,
                     outcome: ProductSkillCatalogOutcome::Denied,
@@ -3871,6 +3872,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
     reviewed_ref_allowlists: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<ActiveSkillMcpSession> {
     let allow_bot_pins = !bot_pins.is_empty();
+    let is_bot_v3 = bot_binding.is_some() || allow_bot_pins;
     if transport == SkillTransport::Host
         || snapshot.scope_key.is_empty()
         || snapshot.entries.is_empty()
@@ -4290,19 +4292,13 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             mcp_config_path,
         };
         #[cfg(unix)]
-        let compact_index_section = if allow_bot_pins {
+        let compact_index_section = if is_bot_v3 {
             let mut section =
                 format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256);
-            let bot_pin_names: BTreeSet<&str> = snapshot
-                .entries
-                .iter()
-                .filter(|entry| entry.source == BOT_PIN_CATALOG_SOURCE)
-                .map(|entry| entry.id.as_str())
-                .collect();
-            for bot_pin in bot_pins {
-                if bot_pin_names.contains(bot_pin.name.as_str()) {
-                    let desc = sanitize_mcp_description(&bot_pin.description);
-                    section.push_str(&format!("- {}: {}\n", bot_pin.name, desc));
+            for entry in &snapshot.entries {
+                if entry.source != PROJECT_APPROVED_CATALOG_SOURCE {
+                    let desc = sanitize_mcp_description(&entry.description);
+                    section.push_str(&format!("- {}: {}\n", entry.id, desc));
                 }
             }
             section
@@ -4756,16 +4752,16 @@ async fn prepare_pins_with_skipped_for_project(
     let data_dir_for_project = data_dir.clone();
     let db_for_v3 = Arc::clone(&db);
     let Ok((resolved_inputs, mut skipped_pins, prepared_v3)) = run_db(&db, move |conn_db| {
-        let project_snapshot = match project_scope
+        let (project_snapshot, snapshot_error_reason) = match project_scope
             .as_ref()
             .map(|scope| verified_bot_project_snapshot(conn_db, &data_dir_for_project, &bid, scope))
         {
-            Some(BotProjectSnapshotOutcome::Approved(snapshot)) => Some(snapshot),
+            Some(BotProjectSnapshotOutcome::Approved(snapshot)) => (Some(snapshot), None),
             Some(BotProjectSnapshotOutcome::SnapshotError(reason)) => {
                 eprintln!("bot_skill_project_snapshot_unavailable reason={reason}");
-                None
+                (None, Some(reason))
             }
-            Some(BotProjectSnapshotOutcome::UnboundOrUnauthorized) | None => None,
+            Some(BotProjectSnapshotOutcome::UnboundOrUnauthorized) | None => (None, None),
         };
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
@@ -4936,6 +4932,14 @@ async fn prepare_pins_with_skipped_for_project(
                         Some(binding.version.clone()),
                     )
                 } else {
+                    if let Some(reason_code) = snapshot_error_reason {
+                        eprintln!("bot_skill_skipped reason={reason_code}");
+                        skipped.push(bot_skill_host::SkippedPin {
+                            name: resolved.name,
+                            reason_code,
+                        });
+                        continue;
+                    }
                     if let Some(ref proj_snap) = project_snapshot {
                         match matching_project_skill_pin(
                             &resolved,
