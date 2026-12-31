@@ -479,7 +479,11 @@ impl BotSkillContext {
             transport,
             permission,
             turn,
-            (prompt, request, None),
+            (
+                prompt,
+                request,
+                Some(crate::providers::improvement_scope::GardenerSkillFilter::block_all()),
+            ),
         )
         .await
     }
@@ -530,6 +534,11 @@ impl BotSkillContext {
     async fn attach(&mut self, active: ActiveSkillMcpSession, turn: BotTurnContext, query: &str) {
         if !matches!(turn, BotTurnContext::DeepDrillPass1) {
             self.resolve(&active, query).await;
+            if active.transport == SkillTransport::Host && !active.pins.is_empty() {
+                eprintln!(
+                    "bot_skill_catalog_unsupported transport=host reason=on_demand_mcp_unsupported"
+                );
+            }
         }
         if active.transport != SkillTransport::Host {
             self.native = Some(active);
@@ -556,17 +565,32 @@ impl BotSkillContext {
     }
 
     pub async fn resolve(&mut self, active: &ActiveSkillMcpSession, text: &str) {
-        let pins =
-            selected_pins_with_skipped(text, &active.pins, &active.reviewed, &active.skipped_pins);
-        if pins.is_empty() {
-            self.apply_skipped_notice(&active.skipped_pins, text);
-            return;
-        }
-        let requested_skipped: Vec<&SkippedPin> = active
+        let pins = selected_pins(text, &active.pins, &active.reviewed);
+        let host_unsupported: Vec<SkippedPin> = if active.transport == SkillTransport::Host {
+            active
+                .pins
+                .iter()
+                .filter(|pin| pin.source != "reviewed" || !active.reviewed.contains(&pin.name))
+                .filter(|pin| named_request(text, &pin.name))
+                .map(|pin| SkippedPin {
+                    name: pin.name.clone(),
+                    reason_code: "transport_unsupported",
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let requested_skipped: Vec<SkippedPin> = active
             .skipped_pins
             .iter()
             .filter(|pin| named_request(text, &pin.name))
+            .cloned()
+            .chain(host_unsupported)
             .collect();
+        if pins.is_empty() {
+            self.apply_skipped_notice(&requested_skipped, text);
+            return;
+        }
         let prompt = &self.prompt;
         let bodies = if let Some(plan) = plan_ref_loads(
             &pins,
@@ -652,12 +676,6 @@ impl BotSkillContext {
                     pin.name, rel, ref_text
                 ));
             }
-            crate::cli_output::push_activity_event(
-                &mut self.events,
-                "skill",
-                &pin.name,
-                "MCP 본문 확인",
-            );
         }
         self.prompt = format!("{prefix}\n{prompt}");
     }
@@ -758,29 +776,10 @@ fn skill_name_part(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
-#[cfg(test)]
 fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'a Pin> {
-    selected_pins_with_skipped(text, pins, reviewed, &[])
-}
-
-fn selected_pins_with_skipped<'a>(
-    text: &str,
-    pins: &'a [Pin],
-    reviewed: &[String],
-    skipped: &[SkippedPin],
-) -> Vec<&'a Pin> {
-    let explicit = text.starts_with("/skill ")
-        || pins.iter().any(|pin| named_request(text, &pin.name))
-        || skipped.iter().any(|pin| named_request(text, &pin.name));
     pins.iter()
         .filter(|pin| pin.source == "reviewed" && reviewed.contains(&pin.name))
-        .filter(|pin| {
-            if explicit {
-                named_request(text, &pin.name)
-            } else {
-                inferred_request(text, &pin.name)
-            }
-        })
+        .filter(|pin| named_request(text, &pin.name))
         .collect()
 }
 
@@ -835,74 +834,6 @@ fn named_request(text: &str, name: &str) -> bool {
                 None | Some("please" | "kindly" | "then" | "and" | "you")
             )
     })
-}
-
-fn inferred_request(text: &str, name: &str) -> bool {
-    let has = |keys: &[&str]| keys.iter().any(|k| text.contains(k));
-    if has(&[
-        "메일 서버",
-        "메일서버",
-        "email server",
-        "mail server",
-        "테이블 칼럼",
-        "db 칼럼",
-    ]) {
-        return false;
-    }
-    let writing = has(&[
-        "다듬",
-        "작성",
-        "고쳐",
-        "퇴고",
-        "교정",
-        "교열",
-        "검토",
-        "초안",
-        "써 줘",
-        "써줘",
-        "정리해",
-        "줄여",
-        "바꿔",
-        "피드백",
-        "rewrite",
-        "draft",
-        "polish",
-        "write ",
-        "edit ",
-        "revise",
-        "proofread",
-        "review ",
-    ]);
-    writing
-        && match name {
-            "write-for-work" => has(&[
-                "메일",
-                "보고서",
-                "기획서",
-                "공지문",
-                "안내문",
-                "보도자료",
-                "회의록",
-                "제안서",
-                "email",
-                "e-mail",
-                "memo ",
-                "business report",
-            ]),
-            "edit-manuscript" => has(&[
-                "원고",
-                "에세이",
-                "회고록",
-                "소설",
-                "칼럼",
-                "수필",
-                "manuscript",
-                "memoir",
-                "essay",
-                "fiction",
-            ]),
-            _ => false,
-        }
 }
 
 #[cfg(test)]
