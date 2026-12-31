@@ -4817,7 +4817,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **프로젝트의 답.** 읽기 전용 `GET /api/projects/:id/coding-workers`는 `{"selected", "workers":[{"provider","attached":B,"managed":B}], "dailyUnpricedRuns":{"limit","used"}}`다. `B`는 `{"state":"available","notice"}` 또는 위와 같은 `unavailable`이며 1–10을 사람의 시작 기준으로 본다. `notice`는 `null`이거나 시작한 뒤 사람이 할 일이다(요구사항 확인, 터미널에서 잇기). 화면은 이 값을 그대로 보이고 판정하지 않는다. 서버는 시작 요청에서 다시 판정한다. 이 API가 없는 옛 서버에서는 `afCodingDelegation`을 따른다.
 - 클라이언트는 쓸 수 없는 프로바이더를 숨기지 않고 `message`를 보인다. 다른 프로바이더를 대신 고르지 않는다.
 - 프로바이더 기록이 없는 진행 중 run은 `unrecorded_worker`가 이어받고 화면에 그 사실을 보인다. 끝난 run은 바꾸지 않는다.
-- PM은 `start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`에서 지정한 프로바이더의 등록과 활성 상태를 먼저 확인한다. 미등록이면 `400 unknown_provider`, 비활성이면 `409 provider_disabled`로 거절한다. 다른 프로바이더로 바꾸지 않는다.
+- PM은 `start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`에서 지정한 프로바이더의 등록과 활성 상태를 먼저 확인한다. 작업자를 선택하지 않으면 `400 provider_not_selected`로 거절한다. 미등록이면 `400 unknown_provider`, 비활성이면 `409 provider_disabled`로 거절한다. 다른 프로바이더로 바꾸지 않는다.
 - 단일 코딩 시작(`start_session`)과 `completion=checks`는 `select_coding_worker`를 거친다. 붙이기 능력이 없으면 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절한다. 거절 시 `af start`와 제공자 호출은 0회다.
 - `human_choice`와 `human_approval`은 작업 세션(`desk_session`)을 쓴다. 코딩 붙이기 능력을 요구하지 않는다. §54.3의 결과 제출과 격리를 둘 다 확인해야 실행할 수 있다. 혼합 계획에서도 각 항목의 `completion`으로 판정한다. 표시용 `kind`와 선택형 스킬 조회 가능 여부는 이 판정에 쓰지 않는다.
 - Desk의 선택은 허가가 아니다. 코어는 띄우기 직전에 켜짐, 주체, 고정 해시, 샌드박스, 실측 기록을 다시 본다.
@@ -4965,7 +4965,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - 정지로 풀린 승인은 사람이 `이어서`를 눌러 지금 `estop_epoch`로 다시 묶는다. 그 조작이 같은 `plan_sha`에 대한 새 승인이다.
 - **시작할 수 있는가만 정한다.** 유효 권한, 무인 상한, 승인 질문의 처리(§30.5)는 바꾸지 않는다. PM이 시작한 실행은 계속 사람이 지켜보지 않는 실행이다.
-- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–4번과 6–10번은 그대로 본다.
+- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–3번은 모든 작업에 적용한다. 코딩 시작에는 4번을 적용한다. 작업 세션에는 4번 대신 §54.3의 결과 제출·격리 확인을 적용한다. 6–10번의 적용 조건과 각 실행 경로의 기존 보호 규칙은 그대로 유지한다.
 - **`AF_HUMAN_SURFACE`를 붙이지 않는다.** 근거를 따로 넘긴다. 이 호출은 계속 `human: false`다.
 
 | 방법 | 넘어가는 권한 | 판단 |
@@ -4994,7 +4994,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `done` | 완료 | `null` |
 
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
-- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 제출 불가로 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
+- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 

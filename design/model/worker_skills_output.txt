@@ -1,6 +1,6 @@
-예산 0  상태 27  전이 138  반례 0
-예산 1  상태 52  전이 170  반례 0
-예산 2  상태 52  전이 170  반례 0
+예산 0  상태 55  전이 1510  반례 0
+예산 1  상태 105  전이 1574  반례 0
+예산 2  상태 105  전이 1574  반례 0
   InlineFallback -> unsolicited-body
   CopyOnList -> eager-copy
   FakeList -> unreachable
@@ -9,6 +9,10 @@
   ReadAsSubmit -> no-submit
   RequireAttachedForWork -> over-reject
   RequireAttachedForDevKind -> over-reject
+  RequireAttachedForGeneral -> over-reject
+  RequireSubmitForGeneral -> over-reject
+  RequireIsolationForGeneral -> over-reject
+  BlockGeneralWithoutRead -> over-reject
   SkipCodingEligibility -> coding-ineligible
   SkipAttachedForNonDevKind -> coding-ineligible
   RunWhenBlocked -> unverified-run
@@ -17,6 +21,16 @@
   SkipBody -> missing-body
   ReadAllRefs -> unsolicited-reference
   FalseReceipt -> false-receipt
+  ResendOnConnectFail -> duplicate-resend
+  DowngradeOnConnectFail -> scope-downgrade
+  ProviderCallOnConnectFail -> provider-call-after-fail
+  DropFailureOnConnectFail -> failure-dropped
+  MixBlockWholePlan -> over-reject
+  MixCodingTaintsWork -> over-reject
+  MixWorkSkipsCoding -> coding-ineligible
+  MixInheritAttached -> coding-ineligible
+  MixInheritSubmit -> no-submit
+  MixInheritIsolation -> no-isolation
   IgnoreGate(Registered) -> gate-bypassed
   IgnoreGate(Enabled) -> gate-bypassed
   IgnoreGate(Approved) -> gate-bypassed
@@ -30,5 +44,5 @@
   Ignore(Budget) -> unauthorized
   Ignore(Cancel) -> unauthorized
   Ignore(ReferencePin) -> unauthorized
-변이 검출: 29 / 29
+변이 검출: 43 / 43
 결과: 기대대로

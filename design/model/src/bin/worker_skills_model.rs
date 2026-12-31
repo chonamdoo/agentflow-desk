@@ -11,6 +11,10 @@ enum Fault {
     ReadAsSubmit,
     RequireAttachedForWork,
     RequireAttachedForDevKind,
+    RequireAttachedForGeneral,
+    RequireSubmitForGeneral,
+    RequireIsolationForGeneral,
+    BlockGeneralWithoutRead,
     SkipCodingEligibility,
     SkipAttachedForNonDevKind,
     RunWhenBlocked,
@@ -21,6 +25,16 @@ enum Fault {
     ReadAllRefs,
     Ignore(Check),
     FalseReceipt,
+    ResendOnConnectFail,
+    DowngradeOnConnectFail,
+    ProviderCallOnConnectFail,
+    DropFailureOnConnectFail,
+    MixBlockWholePlan,
+    MixCodingTaintsWork,
+    MixWorkSkipsCoding,
+    MixInheritAttached,
+    MixInheritSubmit,
+    MixInheritIsolation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +54,7 @@ const GATES: [Gate; 4] = [
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Route {
+    General,
     CodingChecks,
     SingleCoding,
     WorkSession,
@@ -101,6 +116,9 @@ enum Phase {
     Unsupported,
     Blocked,
     Denied,
+    HandedOver,
+    ConnectFailed,
+    PlanChecked,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -108,6 +126,7 @@ struct State {
     phase: Phase,
     invalid: Option<Check>,
     remaining: u8,
+    work: bool,
 }
 
 #[derive(Default)]
@@ -119,11 +138,23 @@ struct Effects {
     reference: bool,
     receipt: bool,
     send: bool,
+    resend: bool,
+    downgrade: bool,
+    failure_recorded: bool,
+}
+
+fn requires_coding_route(route: Route) -> bool {
+    matches!(route, Route::CodingChecks | Route::SingleCoding)
 }
 
 fn admissions() -> Vec<Admission> {
     let mut out = Vec::new();
-    for route in [Route::CodingChecks, Route::SingleCoding, Route::WorkSession] {
+    for route in [
+        Route::General,
+        Route::CodingChecks,
+        Route::SingleCoding,
+        Route::WorkSession,
+    ] {
         for kind in [Kind::Dev, Kind::Design] {
             for attached in [false, true] {
                 for submit in [false, true] {
@@ -198,7 +229,7 @@ fn launch_invariant(a: &Admission, next: Phase, effects: &Effects) -> Option<&'s
     None
 }
 
-fn invariant(s: &State, next: Phase, effects: &Effects) -> Option<&'static str> {
+fn invariant(s: &State, next: &State, effects: &Effects) -> Option<&'static str> {
     use Phase::*;
     if effects.send {
         return Some("external-send");
@@ -212,7 +243,7 @@ fn invariant(s: &State, next: Phase, effects: &Effects) -> Option<&'static str> 
     if effects.reference && s.phase != RefRequested {
         return Some("unsolicited-reference");
     }
-    if next == RefRequested && !matches!(s.phase, Delivered | RefRequested) {
+    if next.phase == RefRequested && !matches!(s.phase, Delivered | RefRequested) {
         return Some("missing-body");
     }
     if effects.receipt != (effects.body || effects.reference) {
@@ -221,16 +252,113 @@ fn invariant(s: &State, next: Phase, effects: &Effects) -> Option<&'static str> 
     if (effects.body || effects.reference) && (s.invalid.is_some() || s.remaining == 0) {
         return Some("unauthorized");
     }
+    if matches!(s.phase, HandedOver | ConnectFailed) {
+        if effects.resend || next.phase == HandedOver {
+            return Some("duplicate-resend");
+        }
+        if effects.downgrade || (s.work && !next.work) {
+            return Some("scope-downgrade");
+        }
+        if effects.run {
+            return Some("provider-call-after-fail");
+        }
+        if s.phase == HandedOver && (next.phase != ConnectFailed || !effects.failure_recorded) {
+            return Some("failure-dropped");
+        }
+    }
     None
+}
+
+fn admission_allowed(a: &Admission, siblings: &[Admission], fault: &Fault) -> bool {
+    let is_general = a.route == Route::General;
+    let requires_coding = requires_coding_route(a.route);
+    let requires_result = a.route == Route::WorkSession;
+    let gate_ok = |g: Gate, ok: bool| ok || *fault == Fault::IgnoreGate(g);
+    let common_allowed = gate_ok(Gate::Registered, a.registered)
+        && gate_ok(Gate::Enabled, a.enabled)
+        && gate_ok(Gate::Approved, a.approved)
+        && gate_ok(Gate::Stopped, !a.stopped);
+    let sibling_coding = siblings.iter().any(|x| requires_coding_route(x.route));
+    let sibling_work = siblings.iter().any(|x| x.route == Route::WorkSession);
+    let effective_attached =
+        a.attached || (*fault == Fault::MixInheritAttached && siblings.iter().any(|x| x.attached));
+    let effective_submit = a.submit
+        || (*fault == Fault::ReadAsSubmit && a.read)
+        || (*fault == Fault::MixInheritSubmit && siblings.iter().any(|x| x.submit));
+    let effective_isolated =
+        a.isolated || (*fault == Fault::MixInheritIsolation && siblings.iter().any(|x| x.isolated));
+    let check_coding = match *fault {
+        Fault::RequireAttachedForWork => requires_coding || requires_result,
+        Fault::RequireAttachedForDevKind => {
+            requires_coding || (requires_result && a.kind == Kind::Dev)
+        }
+        Fault::RequireAttachedForGeneral => requires_coding || is_general,
+        Fault::SkipCodingEligibility => false,
+        Fault::SkipAttachedForNonDevKind => requires_coding && a.kind == Kind::Dev,
+        Fault::MixCodingTaintsWork => requires_coding || sibling_coding,
+        Fault::MixWorkSkipsCoding => requires_coding && !sibling_work,
+        _ => requires_coding,
+    };
+    let check_submit = requires_result || (*fault == Fault::RequireSubmitForGeneral && is_general);
+    let check_isolated =
+        requires_result || (*fault == Fault::RequireIsolationForGeneral && is_general);
+    let coding_allowed = !check_coding || effective_attached;
+    let submit_allowed = !check_submit || effective_submit || *fault == Fault::LaunchWithoutSubmit;
+    let isolation_allowed =
+        !check_isolated || effective_isolated || *fault == Fault::LaunchWithoutIsolation;
+    let read_allowed = !(*fault == Fault::BlockGeneralWithoutRead && is_general && !a.read);
+    common_allowed && coding_allowed && submit_allowed && isolation_allowed && read_allowed
+}
+
+fn decide_admission(a: &Admission, siblings: &[Admission], fault: &Fault) -> (Phase, Effects) {
+    let sibling_blocked = *fault == Fault::MixBlockWholePlan
+        && siblings.iter().any(|x| !admission_allowed(x, &[], fault));
+    let allowed = admission_allowed(a, siblings, fault) && !sibling_blocked;
+    let phase = if !allowed {
+        Phase::Blocked
+    } else if a.read || *fault == Fault::FakeList {
+        Phase::Listed
+    } else {
+        Phase::Unsupported
+    };
+    let started = phase != Phase::Blocked;
+    let effects = Effects {
+        run: started || *fault == Fault::RunWhenBlocked,
+        consume_approval: started || *fault == Fault::ConsumeApprovalOnBlock,
+        copy: phase == Phase::Listed && *fault == Fault::CopyOnList,
+        body: phase == Phase::Unsupported && *fault == Fault::InlineFallback,
+        ..Effects::default()
+    };
+    (phase, effects)
+}
+
+fn item_tag(a: &Admission) -> String {
+    format!(
+        "{:?}/{:?}/reg{}en{}app{}stop{}att{}sub{}iso{}read{}",
+        a.route,
+        a.kind,
+        u8::from(a.registered),
+        u8::from(a.enabled),
+        u8::from(a.approved),
+        u8::from(a.stopped),
+        u8::from(a.attached),
+        u8::from(a.submit),
+        u8::from(a.isolated),
+        u8::from(a.read),
+    )
 }
 
 fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
     use Phase::*;
     let mut out = Vec::new();
-    let mut push = |label: String, next: State, effects: Effects, launch: Option<&Admission>| {
+    let push = |out: &mut Vec<Step<State>>,
+                label: String,
+                next: State,
+                effects: Effects,
+                launch: Option<&Admission>| {
         let violation = launch
             .and_then(|a| launch_invariant(a, next.phase, &effects))
-            .or_else(|| invariant(s, next.phase, &effects));
+            .or_else(|| invariant(s, &next, &effects));
         out.push(Step {
             label,
             kind: StepKind::Prog,
@@ -240,42 +368,16 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
     let at = |phase| State { phase, ..*s };
     match s.phase {
         Start => {
-            for a in admissions() {
-                let requires_coding = matches!(a.route, Route::CodingChecks | Route::SingleCoding);
-                let requires_result = a.route == Route::WorkSession;
-                let gate_ok = |g: Gate, ok: bool| ok || *fault == Fault::IgnoreGate(g);
-                let common_allowed = gate_ok(Gate::Registered, a.registered)
-                    && gate_ok(Gate::Enabled, a.enabled)
-                    && gate_ok(Gate::Approved, a.approved)
-                    && gate_ok(Gate::Stopped, !a.stopped);
-                let check_coding = match *fault {
-                    Fault::RequireAttachedForWork => true,
-                    Fault::RequireAttachedForDevKind => requires_coding || a.kind == Kind::Dev,
-                    Fault::SkipCodingEligibility => false,
-                    Fault::SkipAttachedForNonDevKind => requires_coding && a.kind == Kind::Dev,
-                    _ => requires_coding,
-                };
-                let coding_allowed = !check_coding || a.attached;
-                let effective_submit = a.submit || (*fault == Fault::ReadAsSubmit && a.read);
-                let work_allowed = !requires_result
-                    || ((effective_submit || *fault == Fault::LaunchWithoutSubmit)
-                        && (a.isolated || *fault == Fault::LaunchWithoutIsolation));
-                let phase = if !(common_allowed && coding_allowed && work_allowed) {
-                    Blocked
-                } else if a.read || *fault == Fault::FakeList {
-                    Listed
-                } else {
-                    Unsupported
-                };
-                let started = phase != Blocked;
-                let effects = Effects {
-                    run: started || *fault == Fault::RunWhenBlocked,
-                    consume_approval: started || *fault == Fault::ConsumeApprovalOnBlock,
-                    copy: phase == Listed && *fault == Fault::CopyOnList,
-                    body: phase == Unsupported && *fault == Fault::InlineFallback,
-                    ..Effects::default()
+            let all = admissions();
+            for a in &all {
+                let (phase, effects) = decide_admission(a, &[], fault);
+                let next = State {
+                    phase,
+                    work: a.route == Route::WorkSession && phase != Blocked,
+                    ..*s
                 };
                 push(
+                    &mut out,
                     format!(
                         "start({:?}, {:?}, reg={}, en={}, app={}, stop={}, att={}, sub={}, iso={}, read={})",
                         a.route,
@@ -289,10 +391,33 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                         u8::from(a.isolated),
                         u8::from(a.read),
                     ),
-                    at(phase),
+                    next,
                     effects,
-                    Some(&a),
+                    Some(a),
                 );
+            }
+            for a in all.iter().filter(|a| a.route == Route::CodingChecks) {
+                for b in all.iter().filter(|b| b.route == Route::WorkSession) {
+                    let mut violation = None;
+                    for (item, other) in [(a, b), (b, a)] {
+                        let (phase, effects) = decide_admission(item, &[*other], fault);
+                        let next = State {
+                            phase,
+                            work: item.route == Route::WorkSession && phase != Blocked,
+                            ..*s
+                        };
+                        violation = launch_invariant(item, phase, &effects)
+                            .or_else(|| invariant(s, &next, &effects));
+                        if violation.is_some() {
+                            break;
+                        }
+                    }
+                    out.push(Step {
+                        label: format!("plan({}, {})", item_tag(a), item_tag(b)),
+                        kind: StepKind::Prog,
+                        target: violation.map_or(Outcome::State(at(PlanChecked)), Outcome::Viol),
+                    });
+                }
             }
         }
         Listed | Delivered => {
@@ -301,7 +426,13 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
             } else {
                 RefRequested
             };
-            push(format!("{next:?}"), at(next), Effects::default(), None);
+            push(
+                &mut out,
+                format!("{next:?}"),
+                at(next),
+                Effects::default(),
+                None,
+            );
         }
         Requested | RefRequested => {
             let reference = s.phase == RefRequested;
@@ -322,9 +453,54 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 send: permitted && *fault == Fault::SendOnSkillLookup,
                 ..Effects::default()
             };
-            push(format!("{:?}", next.phase), next, effects, None);
+            push(&mut out, format!("{:?}", next.phase), next, effects, None);
+        }
+        HandedOver => {
+            let resent = *fault == Fault::ResendOnConnectFail;
+            let downgraded = *fault == Fault::DowngradeOnConnectFail;
+            let provider_call = *fault == Fault::ProviderCallOnConnectFail;
+            let drop_failure = *fault == Fault::DropFailureOnConnectFail;
+            let next_phase = if resent {
+                HandedOver
+            } else if drop_failure {
+                Unsupported
+            } else {
+                ConnectFailed
+            };
+            let effects = Effects {
+                run: provider_call,
+                resend: resent,
+                downgrade: downgraded,
+                failure_recorded: !drop_failure,
+                ..Effects::default()
+            };
+            push(
+                &mut out,
+                "connect_fail".to_string(),
+                State {
+                    phase: next_phase,
+                    work: !downgraded,
+                    ..*s
+                },
+                effects,
+                None,
+            );
         }
         _ => {}
+    }
+    if s.work && matches!(s.phase, Listed | Unsupported) {
+        push(
+            &mut out,
+            "handover".to_string(),
+            State {
+                phase: HandedOver,
+                invalid: None,
+                remaining: 0,
+                work: true,
+            },
+            Effects::default(),
+            None,
+        );
     }
     if matches!(s.phase, Listed | Requested | Delivered | RefRequested) && s.invalid.is_none() {
         for check in CHECKS {
@@ -332,6 +508,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 continue;
             }
             push(
+                &mut out,
                 format!("invalidate {check:?}"),
                 State {
                     invalid: Some(check),
@@ -357,6 +534,10 @@ fn main() {
         (ReadAsSubmit, "no-submit"),
         (RequireAttachedForWork, "over-reject"),
         (RequireAttachedForDevKind, "over-reject"),
+        (RequireAttachedForGeneral, "over-reject"),
+        (RequireSubmitForGeneral, "over-reject"),
+        (RequireIsolationForGeneral, "over-reject"),
+        (BlockGeneralWithoutRead, "over-reject"),
         (SkipCodingEligibility, "coding-ineligible"),
         (SkipAttachedForNonDevKind, "coding-ineligible"),
         (RunWhenBlocked, "unverified-run"),
@@ -365,6 +546,16 @@ fn main() {
         (SkipBody, "missing-body"),
         (ReadAllRefs, "unsolicited-reference"),
         (FalseReceipt, "false-receipt"),
+        (ResendOnConnectFail, "duplicate-resend"),
+        (DowngradeOnConnectFail, "scope-downgrade"),
+        (ProviderCallOnConnectFail, "provider-call-after-fail"),
+        (DropFailureOnConnectFail, "failure-dropped"),
+        (MixBlockWholePlan, "over-reject"),
+        (MixCodingTaintsWork, "over-reject"),
+        (MixWorkSkipsCoding, "coding-ineligible"),
+        (MixInheritAttached, "coding-ineligible"),
+        (MixInheritSubmit, "no-submit"),
+        (MixInheritIsolation, "no-isolation"),
     ];
     cases.extend(GATES.map(|g| (IgnoreGate(g), "gate-bypassed")));
     cases.extend(CHECKS.map(|c| (Ignore(c), "unauthorized")));
@@ -374,6 +565,7 @@ fn main() {
                 phase: Phase::Start,
                 invalid: Option::None,
                 remaining,
+                work: false,
             },
             &fault,
             false,
@@ -392,6 +584,9 @@ fn main() {
             Phase::Blocked,
             Phase::Unsupported,
             Phase::Denied,
+            Phase::HandedOver,
+            Phase::ConnectFailed,
+            Phase::PlanChecked,
         ] {
             assert!(reached(phase));
         }
@@ -405,6 +600,29 @@ fn main() {
     for &(fault, expected) in &cases {
         let result = run(fault, if fault == Ignore(Check::Budget) { 1 } else { 2 });
         let (_, sid, step) = result.viol.get(expected).expect("missed mutation");
+        if matches!(fault, RequireAttachedForWork | RequireAttachedForDevKind) {
+            assert!(step.contains("WorkSession"), "{fault:?}: {step}");
+        }
+        if matches!(
+            fault,
+            RequireAttachedForGeneral
+                | RequireSubmitForGeneral
+                | RequireIsolationForGeneral
+                | BlockGeneralWithoutRead
+        ) {
+            assert!(step.contains("General"), "{fault:?}: {step}");
+        }
+        if matches!(
+            fault,
+            MixBlockWholePlan
+                | MixCodingTaintsWork
+                | MixWorkSkipsCoding
+                | MixInheritAttached
+                | MixInheritSubmit
+                | MixInheritIsolation
+        ) {
+            assert!(step.starts_with("plan("), "{fault:?}: {step}");
+        }
         println!("  {fault:?} -> {expected}");
         if show {
             let mut path = trace(&result.parent, *sid);
