@@ -1676,6 +1676,13 @@ pub enum BackendMsg {
         target: crate::settings_pane::PermissionScopeTarget,
         result: Result<desk_protocol::PolicyEvaluateResponse, String>,
     },
+    PermissionScopeSessionLoaded {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+        result: Result<Option<String>, String>,
+    },
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
     KillSwitchUpdated {
@@ -2074,6 +2081,10 @@ impl BackendMsg {
                 ..
             }
             | Self::PolicyEvaluated {
+                connection: generation,
+                ..
+            }
+            | Self::PermissionScopeSessionLoaded {
                 connection: generation,
                 ..
             }
@@ -8756,6 +8767,46 @@ impl BackendController {
                     connection,
                     seq,
                     target,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_permission_scope_session(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.get_session_snapshot(&session_id, Some(1)).await {
+                Ok(snapshot) if snapshot.session.id == session_id => {
+                    Ok(snapshot.session.effective_autonomy)
+                }
+                Ok(_) => Err("대화 응답이 요청한 대화와 일치하지 않습니다.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
                     result: res,
                 })
                 .await;

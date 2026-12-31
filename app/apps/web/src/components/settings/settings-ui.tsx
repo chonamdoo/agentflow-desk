@@ -152,6 +152,10 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
@@ -183,6 +187,10 @@ export function useSettings(): {
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
         queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
         queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
+        queryClient.invalidateQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy-options"] }),
       ]);
     },
     onError: async (e, { patch, seq }) => {
@@ -196,6 +204,10 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
       if (
         patch.appearance?.language !== undefined &&

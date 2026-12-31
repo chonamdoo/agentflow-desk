@@ -185,6 +185,8 @@ pub struct SettingsPaneCallbacks {
     pub on_evaluate_policy: Arc<
         dyn Fn(u64, u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync,
     >,
+    pub on_load_permission_scope_session:
+        Arc<dyn Fn(u64, u64, PermissionScopeTarget, String) + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -224,6 +226,7 @@ impl Default for SettingsPaneCallbacks {
             on_open_cli_updates: Arc::new(|| {}),
             on_open_updates: Arc::new(|| {}),
             on_evaluate_policy: Arc::new(|_, _, _, _| {}),
+            on_load_permission_scope_session: Arc::new(|_, _, _, _| {}),
         }
     }
 }
@@ -2413,7 +2416,8 @@ impl SettingsPane {
         {
             self.permission_scope.restored_inheritance_project_id = None;
         }
-        self.sync_permission_scope_for_current_inputs(true, cx);
+        let relevant = self.is_project_relevant_to_permission_scope(&res.id);
+        self.sync_permission_scope_for_current_inputs(relevant, cx);
         self.notice = Some((
             lang.text(
                 "프로젝트 환경 설정이 저장되었습니다.",
@@ -2740,7 +2744,7 @@ impl SettingsPane {
                 if !self.selected_project_is_general() {
                     (self.callbacks.on_refresh_github)();
                 }
-                self.refresh_permission_scope_if_needed(false, cx);
+                self.refresh_permission_scope_if_needed(true, cx);
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());

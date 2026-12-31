@@ -24,6 +24,7 @@ import type { PolicyEvaluateInput } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import {
+  buildPolicySettingsRevision,
   type PermissionScopeDisplayResolution,
   type PermissionScopeSnapshotStatus,
   type PermissionScopeUnconfirmedReason,
@@ -394,13 +395,14 @@ function usePermissionSnapshot() {
   const snapshotHost = getSnapshotHost(queryClient);
   const snapshotHostMismatch = snapshotHost !== undefined && snapshotHost !== hostInstanceId;
 
-  const snapshotStatus: PermissionScopeSnapshotStatus = snapshotHostMismatch
-    ? "server_switching"
-    : snapshotQuery.isPending
-      ? "loading"
-      : snapshotQuery.isError
-        ? "unavailable"
-        : "ready";
+  const snapshotStatus: PermissionScopeSnapshotStatus =
+    snapshotQuery.isError && !snapshotQuery.isFetching
+      ? "unavailable"
+      : snapshotHostMismatch
+        ? "server_switching"
+        : snapshotQuery.isPending || (snapshotQuery.isError && snapshotQuery.isFetching)
+          ? "loading"
+          : "ready";
   return { snapshotQuery, snapshotHostMismatch, serverSwitching, disconnected, snapshotStatus };
 }
 
@@ -470,17 +472,7 @@ export function PermissionScopeSections() {
     hasTarget: boolean;
     scopeRevision: string;
   }>(() => {
-    const baseRevision = [
-      settings.autonomy.ownerCap,
-      settings.autonomy.unattendedCap,
-      settings.autonomy.default,
-      settings.providers.agent.provider,
-      settings.providers.agent.model,
-      settings.providers.pm.provider,
-      settings.providers.pm.model,
-      settings.automations.enabled,
-      settings.providers.disabled.join(","),
-    ].join("|");
+    const baseRevision = buildPolicySettingsRevision(settings, executionMatrix);
 
     if (scope === "session") {
       return {
@@ -622,7 +614,7 @@ export function PermissionScopeSections() {
     : policyScopeQuery.canRefetch || canRetrySnapshot;
   const isFetching = isSessionScope
     ? sessionScopeQuery.isFetching || snapshotQuery.isFetching
-    : policyScopeQuery.isFetching || (!snapshotQuery.data && snapshotQuery.isFetching);
+    : policyScopeQuery.isFetching || (snapshotStatus !== "ready" && snapshotQuery.isFetching);
   const handleRefetch = () => {
     if (isSessionScope) {
       if (disconnected || serverSwitching) return;
@@ -851,12 +843,8 @@ export function ProjectPermissionScopeSummary({ project }: { project: Project })
           } satisfies PolicyEvaluateInput)
         : null,
       scopeRevision: [
-        settings.autonomy.ownerCap,
-        settings.autonomy.default,
-        settings.providers.disabled.join(","),
-        settings.providers.agent.provider,
-        settings.providers.agent.model,
-        project.defaultModel,
+        buildPolicySettingsRevision(settings, executionMatrix),
+        project.defaultModel ?? "",
         project.id,
         project.autonomy ?? "inherit",
         project.defaultProvider ?? "",
@@ -886,7 +874,7 @@ export function ProjectPermissionScopeSummary({ project }: { project: Project })
       compact
       resolution={scopeQuery.resolution}
       canRefetch={scopeQuery.canRefetch || canRetrySnapshot}
-      isFetching={scopeQuery.isFetching || (!snapshotQuery.data && snapshotQuery.isFetching)}
+      isFetching={scopeQuery.isFetching || (snapshotStatus !== "ready" && snapshotQuery.isFetching)}
       onRefetch={() => {
         if (snapshotStatus !== "ready") {
           if (!disconnected && !serverSwitching) {

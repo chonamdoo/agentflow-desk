@@ -67,7 +67,13 @@ impl PermissionScopeTarget {
 pub struct PermissionScopeSessionContext {
     pub session_id: String,
     pub title: Option<String>,
-    pub effective_autonomy: Option<String>,
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionScopeRequest {
+    PolicyEvaluate(PolicyEvaluateRequest),
+    SessionSnapshot { session_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -85,14 +91,18 @@ pub enum PermissionScopeEvalState {
     Evaluated {
         response: PolicyEvaluateResponse,
     },
+    ConversationEvaluated {
+        session_id: String,
+        effective_autonomy: PolicyAutonomyLevel,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct PermissionScopeState {
     pub connection_generation: u64,
     pub connected: bool,
-    pub host_mode: HostMode,
-    pub estop_active: bool,
+    pub host_mode: Option<HostMode>,
+    pub estop_active: Option<bool>,
     pub raw_policy_settings_key: String,
     pub selected_target: PermissionScopeTarget,
     pub explicit_autonomy: PolicyAutonomyLevel,
@@ -101,6 +111,8 @@ pub struct PermissionScopeState {
     pub eval_state: PermissionScopeEvalState,
     pub request_seq: u64,
     pub active_request_seq: Option<u64>,
+    pub active_request_target: Option<PermissionScopeTarget>,
+    pub active_request_session_id: Option<String>,
     pub last_eval_key: Option<String>,
     pub restored_inheritance_project_id: Option<String>,
 }
@@ -110,8 +122,8 @@ impl Default for PermissionScopeState {
         Self {
             connection_generation: 0,
             connected: true,
-            host_mode: HostMode::Normal,
-            estop_active: false,
+            host_mode: None,
+            estop_active: None,
             raw_policy_settings_key: String::new(),
             selected_target: PermissionScopeTarget::GlobalDefault,
             explicit_autonomy: PolicyAutonomyLevel::Full,
@@ -120,6 +132,8 @@ impl Default for PermissionScopeState {
             eval_state: PermissionScopeEvalState::Idle,
             request_seq: 0,
             active_request_seq: None,
+            active_request_target: None,
+            active_request_session_id: None,
             last_eval_key: None,
             restored_inheritance_project_id: None,
         }
@@ -444,8 +458,8 @@ impl PermissionScopeState {
     pub fn reset_for_connection(&mut self, generation: u64, connected: bool) {
         self.connection_generation = generation;
         self.connected = connected;
-        self.host_mode = HostMode::Normal;
-        self.estop_active = false;
+        self.host_mode = None;
+        self.estop_active = None;
         self.raw_policy_settings_key.clear();
         self.active_session = None;
         self.user_selected_target = false;
@@ -457,12 +471,16 @@ impl PermissionScopeState {
             PermissionScopeEvalState::Offline
         };
         self.active_request_seq = None;
+        self.active_request_target = None;
+        self.active_request_session_id = None;
         self.last_eval_key = None;
         self.restored_inheritance_project_id = None;
     }
 
     pub fn invalidate_eval(&mut self) {
         self.active_request_seq = None;
+        self.active_request_target = None;
+        self.active_request_session_id = None;
         self.last_eval_key = None;
         self.eval_state = if self.connected {
             PermissionScopeEvalState::Idle
@@ -477,6 +495,8 @@ impl PermissionScopeState {
         }
         self.connected = connected;
         self.active_request_seq = None;
+        self.active_request_target = None;
+        self.active_request_session_id = None;
         self.last_eval_key = None;
         if connected {
             if matches!(self.eval_state, PermissionScopeEvalState::Offline) {
@@ -488,7 +508,11 @@ impl PermissionScopeState {
         true
     }
 
-    pub fn set_runtime_safety(&mut self, host_mode: HostMode, estop_active: bool) -> bool {
+    pub fn set_runtime_safety(
+        &mut self,
+        host_mode: Option<HostMode>,
+        estop_active: Option<bool>,
+    ) -> bool {
         if self.host_mode == host_mode && self.estop_active == estop_active {
             return false;
         }
@@ -511,11 +535,21 @@ impl PermissionScopeState {
         if self.active_session == session {
             return false;
         }
+        let prev_id = self.active_session.as_ref().map(|s| s.session_id.as_str());
+        let next_id = session.as_ref().map(|s| s.session_id.as_str());
+        let prev_project = self
+            .active_session
+            .as_ref()
+            .and_then(|s| s.project_id.as_deref());
+        let next_project = session.as_ref().and_then(|s| s.project_id.as_deref());
+        let scope_changed = prev_id != next_id || prev_project != next_project;
         self.active_session = session;
         if self.active_session.is_none()
             && self.selected_target == PermissionScopeTarget::Conversation
         {
             self.selected_target = PermissionScopeTarget::GlobalDefault;
+            self.invalidate_eval();
+        } else if scope_changed && self.selected_target == PermissionScopeTarget::Conversation {
             self.invalidate_eval();
         }
         true
@@ -647,6 +681,43 @@ impl PermissionScopeState {
         }
     }
 
+    fn runtime_safety_key(&self) -> (&'static str, &'static str) {
+        let host = self.host_mode.map(HostMode::as_str).unwrap_or("unknown");
+        let estop = match self.estop_active {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        (host, estop)
+    }
+
+    fn compute_conversation_request_and_key(
+        &self,
+        session_project: Option<&Project>,
+        autonomy_settings_key: &str,
+    ) -> Option<(String, String)> {
+        let session = self.active_session.as_ref()?;
+        let sid = session.session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let (host_key, estop_key) = self.runtime_safety_key();
+        let proj_id = session.project_id.as_deref().unwrap_or("");
+        let proj_key = project_eval_key(session_project);
+        let eval_key = format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}",
+            self.connection_generation,
+            PermissionScopeTarget::Conversation.id_slug(),
+            sid,
+            proj_id,
+            host_key,
+            estop_key,
+            autonomy_settings_key,
+            proj_key
+        );
+        Some((sid.to_string(), eval_key))
+    }
+
     fn compute_request_and_key(
         &self,
         selected_project: Option<&Project>,
@@ -665,12 +736,13 @@ impl PermissionScopeState {
         )?;
         let req_json = serde_json::to_string(&req).unwrap_or_default();
         let proj_key = project_eval_key(selected_project);
+        let (host_key, estop_key) = self.runtime_safety_key();
         let eval_key = format!(
             "{}:{}:{}:{}:{}:{}:{}",
             self.connection_generation,
             self.selected_target.id_slug(),
-            self.host_mode.as_str(),
-            self.estop_active,
+            host_key,
+            estop_key,
             req_json,
             autonomy_settings_key,
             proj_key
@@ -682,6 +754,7 @@ impl PermissionScopeState {
         &mut self,
         force: bool,
         selected_project: Option<&Project>,
+        session_project: Option<&Project>,
         providers: &[PickerProvider],
         disabled_providers: &[String],
         preferred_agent_provider: Option<&str>,
@@ -693,13 +766,11 @@ impl PermissionScopeState {
             self.invalidate_eval();
             return;
         }
-        if self.selected_target == PermissionScopeTarget::Conversation {
-            self.active_request_seq = None;
-            self.last_eval_key = None;
-            return;
-        }
-        let next_key = self
-            .compute_request_and_key(
+        let next_key = if self.selected_target == PermissionScopeTarget::Conversation {
+            self.compute_conversation_request_and_key(session_project, autonomy_settings_key)
+                .map(|(_, key)| key)
+        } else {
+            self.compute_request_and_key(
                 selected_project,
                 providers,
                 disabled_providers,
@@ -707,7 +778,8 @@ impl PermissionScopeState {
                 preferred_pm_provider,
                 autonomy_settings_key,
             )
-            .map(|(_, key)| key);
+            .map(|(_, key)| key)
+        };
         if force || self.last_eval_key != next_key {
             self.invalidate_eval();
         }
@@ -717,49 +789,74 @@ impl PermissionScopeState {
         &mut self,
         force: bool,
         selected_project: Option<&Project>,
+        session_project: Option<&Project>,
         providers: &[PickerProvider],
         disabled_providers: &[String],
         preferred_agent_provider: Option<&str>,
         preferred_pm_provider: Option<&str>,
         autonomy_settings_key: &str,
-    ) -> Option<(u64, PermissionScopeTarget, PolicyEvaluateRequest)> {
+    ) -> Option<(u64, PermissionScopeTarget, PermissionScopeRequest)> {
         self.reconcile_target(selected_project.is_some());
         if !self.connected {
             self.active_request_seq = None;
+            self.active_request_target = None;
+            self.active_request_session_id = None;
             self.last_eval_key = None;
             self.eval_state = PermissionScopeEvalState::Offline;
             return None;
         }
-        if self.selected_target == PermissionScopeTarget::Conversation {
-            self.active_request_seq = None;
-            self.last_eval_key = None;
-            self.eval_state = PermissionScopeEvalState::Idle;
-            return None;
-        }
-        let Some((req, eval_key)) = self.compute_request_and_key(
-            selected_project,
-            providers,
-            disabled_providers,
-            preferred_agent_provider,
-            preferred_pm_provider,
-            autonomy_settings_key,
-        ) else {
-            self.active_request_seq = None;
-            self.last_eval_key = None;
-            self.eval_state = PermissionScopeEvalState::Unavailable {
-                detail: String::new(),
+        let (request, eval_key, request_session_id) =
+            if self.selected_target == PermissionScopeTarget::Conversation {
+                let Some((session_id, eval_key)) = self
+                    .compute_conversation_request_and_key(session_project, autonomy_settings_key)
+                else {
+                    self.active_request_seq = None;
+                    self.active_request_target = None;
+                    self.active_request_session_id = None;
+                    self.last_eval_key = None;
+                    self.eval_state = PermissionScopeEvalState::Unavailable {
+                        detail: String::new(),
+                    };
+                    return None;
+                };
+                (
+                    PermissionScopeRequest::SessionSnapshot {
+                        session_id: session_id.clone(),
+                    },
+                    eval_key,
+                    Some(session_id),
+                )
+            } else {
+                let Some((req, eval_key)) = self.compute_request_and_key(
+                    selected_project,
+                    providers,
+                    disabled_providers,
+                    preferred_agent_provider,
+                    preferred_pm_provider,
+                    autonomy_settings_key,
+                ) else {
+                    self.active_request_seq = None;
+                    self.active_request_target = None;
+                    self.active_request_session_id = None;
+                    self.last_eval_key = None;
+                    self.eval_state = PermissionScopeEvalState::Unavailable {
+                        detail: String::new(),
+                    };
+                    return None;
+                };
+                (PermissionScopeRequest::PolicyEvaluate(req), eval_key, None)
             };
-            return None;
-        };
         if !force && self.last_eval_key.as_deref() == Some(eval_key.as_str()) {
             return None;
         }
         self.request_seq = self.request_seq.wrapping_add(1).max(1);
         let seq = self.request_seq;
         self.active_request_seq = Some(seq);
+        self.active_request_target = Some(self.selected_target);
+        self.active_request_session_id = request_session_id;
         self.last_eval_key = Some(eval_key);
         self.eval_state = PermissionScopeEvalState::Loading;
-        Some((seq, self.selected_target, req))
+        Some((seq, self.selected_target, request))
     }
 
     pub fn apply_response(
@@ -772,12 +869,15 @@ impl PermissionScopeState {
         if !self.connected
             || connection != self.connection_generation
             || self.active_request_seq != Some(seq)
+            || self.active_request_target != Some(target)
             || self.selected_target != target
             || self.selected_target == PermissionScopeTarget::Conversation
         {
             return false;
         }
         self.active_request_seq = None;
+        self.active_request_target = None;
+        self.active_request_session_id = None;
         match result {
             Ok(response) => {
                 if response_has_complete_explanation(&response) {
@@ -793,8 +893,52 @@ impl PermissionScopeState {
         true
     }
 
+    pub fn apply_conversation_response(
+        &mut self,
+        connection: u64,
+        seq: u64,
+        target: PermissionScopeTarget,
+        session_id: &str,
+        result: Result<Option<String>, String>,
+    ) -> bool {
+        if !self.connected
+            || connection != self.connection_generation
+            || self.active_request_seq != Some(seq)
+            || self.active_request_target != Some(target)
+            || self.selected_target != target
+            || target != PermissionScopeTarget::Conversation
+            || self.active_request_session_id.as_deref() != Some(session_id)
+            || self.active_session.as_ref().map(|s| s.session_id.as_str()) != Some(session_id)
+        {
+            return false;
+        }
+        self.active_request_seq = None;
+        self.active_request_target = None;
+        self.active_request_session_id = None;
+        match result {
+            Ok(raw_effective) => {
+                if let Some(effective_autonomy) =
+                    parse_server_effective_autonomy(raw_effective.as_deref())
+                {
+                    self.eval_state = PermissionScopeEvalState::ConversationEvaluated {
+                        session_id: session_id.to_string(),
+                        effective_autonomy,
+                    };
+                } else {
+                    self.eval_state = PermissionScopeEvalState::Unavailable {
+                        detail: String::new(),
+                    };
+                }
+            }
+            Err(detail) => {
+                self.eval_state = PermissionScopeEvalState::Unavailable { detail };
+            }
+        }
+        true
+    }
+
     fn build_conversation_view_model(&self, lang: NaraDisplayLang) -> PermissionScopeViewModel {
-        if !self.connected {
+        if !self.connected || matches!(self.eval_state, PermissionScopeEvalState::Offline) {
             return PermissionScopeViewModel {
                 badge_glyph: "!",
                 badge_label: lang.text("확인 불가", "Unavailable").to_string(),
@@ -831,8 +975,11 @@ impl PermissionScopeState {
             };
         }
 
-        if self.estop_active || self.host_mode != HostMode::Normal {
-            let reason_text = if self.estop_active {
+        if self.estop_active == Some(true)
+            || matches!(self.host_mode, Some(mode) if mode != HostMode::Normal)
+        {
+            let estop_blocked = self.estop_active == Some(true);
+            let reason_text = if estop_blocked {
                 lang.text(
                     "전체 긴급 정지(estop_active)가 켜져 있어 실행이 차단됩니다. 정지가 풀리기 전까지 허용을 추측하지 않습니다.",
                     "Emergency stop (estop_active) is active and blocks execution. Access is not guessed until released.",
@@ -863,7 +1010,7 @@ impl PermissionScopeState {
                 reason_text: reason_text.to_string(),
                 chain: vec![
                     (
-                        if self.estop_active {
+                        if estop_blocked {
                             lang.text("안전 정지: 긴급 정지", "Safety stop: emergency stop")
                         } else {
                             lang.text("안전 정지: 기동 보류", "Safety stop: boot hold")
@@ -884,29 +1031,30 @@ impl PermissionScopeState {
             };
         }
 
-        let Some(effective) = self
-            .active_session
-            .as_ref()
-            .and_then(|s| parse_server_effective_autonomy(s.effective_autonomy.as_deref()))
-        else {
+        if self.host_mode.is_none() || self.estop_active.is_none() {
             return PermissionScopeViewModel {
                 badge_glyph: "!",
                 badge_label: lang.text("확인 불가", "Unavailable").to_string(),
                 badge_tone: StatusTone::Failed,
-                requested_text: lang.text("미확인", "Unverified").to_string(),
+                requested_text: lang
+                    .text(
+                        "미확인 (기존 대화 직접 조회 보류)",
+                        "Unverified (existing chat lookup deferred)",
+                    )
+                    .to_string(),
                 effective_text: lang
                     .text("확인 불가 (허용 추측 안 함)", "Unavailable (no allow guess)")
                     .to_string(),
                 effective_tone: StatusTone::Failed,
                 reason_text: lang
                     .text(
-                        "서버 응답에 이 대화의 현재 적용 권한(effectiveAutonomy)이 없거나 인식할 수 없어 허용 범위를 추측하지 않습니다. 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
-                        "The server did not provide a valid effectiveAutonomy for this chat, so effective access is not guessed. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
+                        "현재 연결된 서버의 안전 상태(호스트 모드·긴급 정지)가 아직 확인되지 않아 허용 범위를 추측하지 않습니다. 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
+                        "The connected server's safety state (host mode and emergency stop) is not confirmed yet, so effective access is not guessed. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
                     )
                     .to_string(),
                 chain: vec![
                     (
-                        lang.text("대화 적용 권한: 미확인", "Chat effective access: unverified")
+                        lang.text("안전 상태: 미확인", "Safety state: unverified")
                             .to_string(),
                         ChainStepTone::Unknown,
                     ),
@@ -921,53 +1069,188 @@ impl PermissionScopeState {
                 can_clear_project_override: false,
                 show_offline_or_unavailable: true,
             };
-        };
+        }
 
-        let effective_label = autonomy_level_short_label(effective, lang);
+        match &self.eval_state {
+            PermissionScopeEvalState::Idle => PermissionScopeViewModel {
+                badge_glyph: "○",
+                badge_label: lang.text("미확인", "Unverified").to_string(),
+                badge_tone: StatusTone::Idle,
+                requested_text: lang
+                    .text(
+                        "미확인 (기존 대화 직접 조회 보류)",
+                        "Unverified (existing chat lookup deferred)",
+                    )
+                    .to_string(),
+                effective_text: lang
+                    .text("확인 불가 (허용 추측 안 함)", "Unavailable (no allow guess)")
+                    .to_string(),
+                effective_tone: StatusTone::Idle,
+                reason_text: lang
+                    .text(
+                        "아직 이 대화의 현재 적용 권한을 서버에서 새로 확인하지 않았습니다. ‘다시 확인’으로 조회할 수 있으며 작업 시작·권한 확대·저장은 0건입니다.",
+                        "This chat's current effective access has not been freshly confirmed from the server yet. Use Recheck to read it; it starts 0 tasks, performs 0 escalations, and writes 0 settings.",
+                    )
+                    .to_string(),
+                chain: vec![
+                    (
+                        lang.text("대화 적용 권한: 대기", "Chat effective access: idle")
+                            .to_string(),
+                        ChainStepTone::Neutral,
+                    ),
+                    (
+                        lang.text("실제 적용: 미확인", "Effective: unverified")
+                            .to_string(),
+                        ChainStepTone::Unknown,
+                    ),
+                ],
+                selected_level: None,
+                effective_level: None,
+                can_clear_project_override: false,
+                show_offline_or_unavailable: false,
+            },
+            PermissionScopeEvalState::Loading => PermissionScopeViewModel {
+                badge_glyph: "●",
+                badge_label: lang.text("확인 중", "Checking").to_string(),
+                badge_tone: StatusTone::Running,
+                requested_text: lang
+                    .text(
+                        "미확인 (기존 대화 직접 조회 보류)",
+                        "Unverified (existing chat lookup deferred)",
+                    )
+                    .to_string(),
+                effective_text: lang
+                    .text("확인 중 (허용 추측 안 함)", "Checking (no allow guess)")
+                    .to_string(),
+                effective_tone: StatusTone::Running,
+                reason_text: lang
+                    .text(
+                        "서버에서 이 대화의 현재 적용 권한(effectiveAutonomy)을 조회하고 있습니다. 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
+                        "Reading this chat's current effectiveAutonomy from the server. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
+                    )
+                    .to_string(),
+                chain: vec![(
+                    lang.text("대화 적용 권한: 조회 중", "Chat effective access: checking")
+                        .to_string(),
+                    ChainStepTone::Neutral,
+                )],
+                selected_level: None,
+                effective_level: None,
+                can_clear_project_override: false,
+                show_offline_or_unavailable: false,
+            },
+            PermissionScopeEvalState::ConversationEvaluated {
+                session_id,
+                effective_autonomy,
+            } if self
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.session_id == *session_id) =>
+            {
+                let effective_label = autonomy_level_short_label(*effective_autonomy, lang);
+                PermissionScopeViewModel {
+                    badge_glyph: "•",
+                    badge_label: lang
+                        .text("현재 대화 적용값", "Current chat effective")
+                        .to_string(),
+                    badge_tone: StatusTone::Idle,
+                    requested_text: lang
+                        .text(
+                            "미확인 (기존 대화 직접 조회 보류)",
+                            "Unverified (existing chat lookup deferred)",
+                        )
+                        .to_string(),
+                    effective_text: effective_label.to_string(),
+                    effective_tone: StatusTone::Running,
+                    reason_text: lang
+                        .text(
+                            "서버가 이 대화에 계산해 보낸 현재 적용 권한(effectiveAutonomy)입니다. 선택 출처·제한 사유·프로바이더/모델 차단 여부는 기존 대화 직접 조회 보류에 따라 추측하지 않고 미확인으로 표시합니다.",
+                            "Shows the current effectiveAutonomy sent by the server for this chat. Source, restriction reasons, and provider/model blocks stay unverified because direct lookup for existing chats is deferred.",
+                        )
+                        .to_string(),
+                    chain: vec![
+                        (
+                            lang.text("선택 출처: 미확인", "Source: unverified")
+                                .to_string(),
+                            ChainStepTone::Neutral,
+                        ),
+                        (
+                            lang.text("제한 사유: 미확인", "Restrictions: unverified")
+                                .to_string(),
+                            ChainStepTone::Neutral,
+                        ),
+                        (
+                            lang_format!(
+                                lang,
+                                "실제 적용: {effective_label}",
+                                "Effective: {effective_label}"
+                            ),
+                            ChainStepTone::Final,
+                        ),
+                    ],
+                    selected_level: None,
+                    effective_level: Some(*effective_autonomy),
+                    can_clear_project_override: false,
+                    show_offline_or_unavailable: false,
+                }
+            }
+            PermissionScopeEvalState::Unavailable { detail } => {
+                Self::conversation_unavailable_view_model(detail, lang)
+            }
+            _ => Self::conversation_unavailable_view_model("", lang),
+        }
+    }
+
+    fn conversation_unavailable_view_model(
+        detail: &str,
+        lang: NaraDisplayLang,
+    ) -> PermissionScopeViewModel {
+        let reason_text = if detail.trim().is_empty() {
+            lang.text(
+                "서버 응답에 이 대화의 현재 적용 권한(effectiveAutonomy)이 없거나 인식할 수 없어 허용 범위를 추측하지 않습니다. 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
+                "The server did not provide a valid effectiveAutonomy for this chat, so effective access is not guessed. Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
+            )
+            .to_string()
+        } else {
+            lang_format!(
+                lang,
+                "서버 단절 또는 오류로 이 대화의 현재 적용 권한을 확인하지 못했습니다({}). 설정 조회만으로 작업 시작·권한 확대·저장은 0건입니다.",
+                "Failed to read this chat's effective access ({}). Viewing settings starts 0 tasks, performs 0 escalations, and makes 0 writes.",
+                detail.trim()
+            )
+        };
         PermissionScopeViewModel {
-            badge_glyph: "•",
-            badge_label: lang
-                .text("현재 대화 적용값", "Current chat effective")
-                .to_string(),
-            badge_tone: StatusTone::Idle,
-            requested_text: lang
+            badge_glyph: "!",
+            badge_label: lang.text("확인 불가", "Unavailable").to_string(),
+            badge_tone: StatusTone::Failed,
+            requested_text: lang.text("미확인", "Unverified").to_string(),
+            effective_text: lang
                 .text(
-                    "미확인 (기존 대화 직접 조회 보류)",
-                    "Unverified (existing chat lookup deferred)",
+                    "확인 불가 (허용 추측 안 함)",
+                    "Unavailable (no allow guess)",
                 )
                 .to_string(),
-            effective_text: effective_label.to_string(),
-            effective_tone: StatusTone::Running,
-            reason_text: lang
-                .text(
-                    "서버가 이 대화에 계산해 보낸 현재 적용 권한(effectiveAutonomy)입니다. 선택 출처·제한 사유·프로바이더/모델 차단 여부는 기존 대화 직접 조회 보류에 따라 추측하지 않고 미확인으로 표시합니다.",
-                    "Shows the current effectiveAutonomy sent by the server for this chat. Source, restriction reasons, and provider/model blocks stay unverified because direct lookup for existing chats is deferred.",
-                )
-                .to_string(),
+            effective_tone: StatusTone::Failed,
+            reason_text,
             chain: vec![
                 (
-                    lang.text("선택 출처: 미확인", "Source: unverified")
-                        .to_string(),
-                    ChainStepTone::Neutral,
+                    lang.text(
+                        "대화 적용 권한: 미확인",
+                        "Chat effective access: unverified",
+                    )
+                    .to_string(),
+                    ChainStepTone::Unknown,
                 ),
                 (
-                    lang.text("제한 사유: 미확인", "Restrictions: unverified")
+                    lang.text("실제 적용: 확인 불가", "Effective: unavailable")
                         .to_string(),
-                    ChainStepTone::Neutral,
-                ),
-                (
-                    lang_format!(
-                        lang,
-                        "실제 적용: {effective_label}",
-                        "Effective: {effective_label}"
-                    ),
-                    ChainStepTone::Final,
+                    ChainStepTone::Unknown,
                 ),
             ],
             selected_level: None,
-            effective_level: Some(effective),
+            effective_level: None,
             can_clear_project_override: false,
-            show_offline_or_unavailable: false,
+            show_offline_or_unavailable: true,
         }
     }
 
@@ -991,7 +1274,7 @@ impl PermissionScopeState {
         });
 
         match &self.eval_state {
-            PermissionScopeEvalState::Idle => PermissionScopeViewModel {
+            PermissionScopeEvalState::Idle | PermissionScopeEvalState::ConversationEvaluated { .. } => PermissionScopeViewModel {
                 badge_glyph: "○",
                 badge_label: lang.text("미확인", "Unverified").to_string(),
                 badge_tone: StatusTone::Idle,
@@ -1496,10 +1779,40 @@ impl SettingsPane {
         }
     }
 
+    pub fn prepare_permission_scope_for_open(
+        &mut self,
+        connected: bool,
+        host_mode: Option<HostMode>,
+        estop_active: Option<bool>,
+        session: Option<PermissionScopeSessionContext>,
+    ) {
+        self.permission_scope.set_connected(connected);
+        self.permission_scope
+            .set_runtime_safety(host_mode, estop_active);
+        self.permission_scope.set_active_session(session);
+    }
+
+    pub fn set_permission_scope_snapshot_inputs(
+        &mut self,
+        host_mode: Option<HostMode>,
+        estop_active: Option<bool>,
+        session: Option<PermissionScopeSessionContext>,
+        invalidate_conversation: bool,
+    ) {
+        self.permission_scope
+            .set_runtime_safety(host_mode, estop_active);
+        self.permission_scope.set_active_session(session);
+        if invalidate_conversation
+            && self.permission_scope.selected_target == PermissionScopeTarget::Conversation
+        {
+            self.permission_scope.invalidate_eval();
+        }
+    }
+
     pub fn set_permission_scope_runtime_safety(
         &mut self,
-        host_mode: HostMode,
-        estop_active: bool,
+        host_mode: Option<HostMode>,
+        estop_active: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -1522,6 +1835,16 @@ impl SettingsPane {
         if changed {
             if self.active_tab == SettingsTab::Environment {
                 self.refresh_permission_scope_if_needed(false, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn invalidate_permission_scope_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.permission_scope.selected_target == PermissionScopeTarget::Conversation {
+            self.permission_scope.invalidate_eval();
+            if self.active_tab == SettingsTab::Environment {
+                self.refresh_permission_scope_if_needed(true, cx);
             }
             cx.notify();
         }
@@ -1568,10 +1891,57 @@ impl SettingsPane {
         applied
     }
 
+    pub fn apply_conversation_permission_scope(
+        &mut self,
+        connection: u64,
+        seq: u64,
+        target: PermissionScopeTarget,
+        session_id: &str,
+        result: Result<Option<String>, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let applied = self
+            .permission_scope
+            .apply_conversation_response(connection, seq, target, session_id, result);
+        if applied {
+            cx.notify();
+        }
+        applied
+    }
+
     pub(super) fn selected_project_for_permission_scope(&self) -> Option<&Project> {
         self.selected_project_id
             .as_ref()
             .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+    }
+
+    pub(super) fn session_project_for_permission_scope(&self) -> Option<&Project> {
+        let pid = self
+            .permission_scope
+            .active_session
+            .as_ref()
+            .and_then(|s| s.project_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        self.projects.iter().find(|p| p.id == pid)
+    }
+
+    pub(super) fn is_project_relevant_to_permission_scope(&self, project_id: &str) -> bool {
+        match self.permission_scope.selected_target {
+            PermissionScopeTarget::Conversation => self
+                .permission_scope
+                .active_session
+                .as_ref()
+                .and_then(|s| s.project_id.as_deref())
+                .is_some_and(|pid| pid == project_id),
+            PermissionScopeTarget::GlobalDefault => false,
+            PermissionScopeTarget::Project
+            | PermissionScopeTarget::ExplicitRequest
+            | PermissionScopeTarget::ManagementRole
+            | PermissionScopeTarget::Unattended => {
+                self.selected_project_id.as_deref() == Some(project_id)
+            }
+        }
     }
 
     fn permission_scope_autonomy_key(&self) -> String {
@@ -1605,10 +1975,12 @@ impl SettingsPane {
             self.refresh_permission_scope_if_needed(force, cx);
         } else {
             let selected_project = self.selected_project_for_permission_scope().cloned();
+            let session_project = self.session_project_for_permission_scope().cloned();
             let autonomy_key = self.permission_scope_autonomy_key();
             self.permission_scope.invalidate_if_key_changed(
                 force,
                 selected_project.as_ref(),
+                session_project.as_ref(),
                 &self.raw_providers,
                 &self.settings.providers.disabled,
                 Some(self.settings.providers.agent.provider.as_str()),
@@ -1624,23 +1996,37 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) -> bool {
         let selected_project = self.selected_project_for_permission_scope().cloned();
+        let session_project = self.session_project_for_permission_scope().cloned();
         let autonomy_key = self.permission_scope_autonomy_key();
         let maybe_req = self.permission_scope.begin_evaluate_if_needed(
             force,
             selected_project.as_ref(),
+            session_project.as_ref(),
             &self.raw_providers,
             &self.settings.providers.disabled,
             Some(self.settings.providers.agent.provider.as_str()),
             Some(self.settings.providers.pm.provider.as_str()),
             &autonomy_key,
         );
-        if let Some((seq, target, req)) = maybe_req {
-            (self.callbacks.on_evaluate_policy)(
-                self.permission_scope.connection_generation,
-                seq,
-                target,
-                req,
-            );
+        if let Some((seq, target, request)) = maybe_req {
+            match request {
+                PermissionScopeRequest::PolicyEvaluate(req) => {
+                    (self.callbacks.on_evaluate_policy)(
+                        self.permission_scope.connection_generation,
+                        seq,
+                        target,
+                        req,
+                    );
+                }
+                PermissionScopeRequest::SessionSnapshot { session_id } => {
+                    (self.callbacks.on_load_permission_scope_session)(
+                        self.permission_scope.connection_generation,
+                        seq,
+                        target,
+                        session_id,
+                    );
+                }
+            }
             cx.notify();
             true
         } else {
@@ -1784,8 +2170,6 @@ impl SettingsPane {
                 cx,
             ));
         }
-        let show_recheck =
-            self.permission_scope.selected_target != PermissionScopeTarget::Conversation;
         let controls_right = div()
             .flex_shrink_0()
             .max_w_full()
@@ -1799,18 +2183,16 @@ impl SettingsPane {
                 vm.badge_label.clone(),
                 vm.badge_tone,
             ))
-            .when(show_recheck, |d| {
-                d.child(Self::render_action_button(
-                    "settings-perm-scope-recheck",
-                    lang.text("다시 확인", "Recheck"),
-                    false,
-                    palette,
-                    |this, _, cx| {
-                        this.refresh_permission_scope_if_needed(true, cx);
-                    },
-                    cx,
-                ))
-            });
+            .child(Self::render_action_button(
+                "settings-perm-scope-recheck",
+                lang.text("다시 확인", "Recheck"),
+                false,
+                palette,
+                |this, _, cx| {
+                    this.refresh_permission_scope_if_needed(true, cx);
+                },
+                cx,
+            ));
         target_bar = target_bar.child(target_pills).child(controls_right);
         policy_card = policy_card.child(target_bar);
 
@@ -2242,8 +2624,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        PermissionScopeEvalState, PermissionScopeSessionContext, PermissionScopeState,
-        PermissionScopeTarget, policy_settings_fingerprint,
+        PermissionScopeEvalState, PermissionScopeRequest, PermissionScopeSessionContext,
+        PermissionScopeState, PermissionScopeTarget, policy_settings_fingerprint,
     };
     use crate::model_picker::PickerProvider;
     use crate::ui_components::nara::NaraDisplayLang;
@@ -2259,12 +2641,12 @@ mod tests {
         }]
     }
 
-    fn sample_project(autonomy: Option<&str>) -> Project {
+    fn sample_project_with_id(id: &str, autonomy: Option<&str>) -> Project {
         Project {
-            id: "proj-1".to_string(),
+            id: id.to_string(),
             name: "결제 API 개선".to_string(),
-            slug: "billing-api".to_string(),
-            path: "/tmp/billing-api".to_string(),
+            slug: id.to_string(),
+            path: format!("/tmp/{id}"),
             is_git_repo: true,
             project_mode: None,
             code_scope_globs: Vec::new(),
@@ -2287,6 +2669,10 @@ mod tests {
         }
     }
 
+    fn sample_project(autonomy: Option<&str>) -> Project {
+        sample_project_with_id("proj-1", autonomy)
+    }
+
     #[test]
     fn legacy_server_and_unknown_restriction_show_unavailable_without_guessing() {
         let mut state = PermissionScopeState::default();
@@ -2294,8 +2680,20 @@ mod tests {
         let proj = sample_project(Some("supervised"));
         state.select_target(PermissionScopeTarget::Project, true);
         let (seq, target, req) = state
-            .begin_evaluate_if_needed(true, Some(&proj), &providers, &[], None, None, "auto||")
+            .begin_evaluate_if_needed(
+                true,
+                Some(&proj),
+                None,
+                &providers,
+                &[],
+                None,
+                None,
+                "auto||",
+            )
             .expect("request");
+        let PermissionScopeRequest::PolicyEvaluate(req) = req else {
+            panic!("expected PolicyEvaluate request");
+        };
         assert_eq!(target, PermissionScopeTarget::Project);
         assert_eq!(req.surface, PolicySurface::Session);
         assert_eq!(req.project_id.as_deref(), Some("proj-1"));
@@ -2321,9 +2719,19 @@ mod tests {
         assert_eq!(vm.effective_level, None);
         assert!(!vm.can_clear_project_override);
 
-        let (seq2, target2, _) = state
-            .begin_evaluate_if_needed(true, Some(&proj), &providers, &[], None, None, "auto||")
+        let (seq2, target2, req2) = state
+            .begin_evaluate_if_needed(
+                true,
+                Some(&proj),
+                None,
+                &providers,
+                &[],
+                None,
+                None,
+                "auto||",
+            )
             .expect("request2");
+        assert!(matches!(req2, PermissionScopeRequest::PolicyEvaluate(_)));
         let unknown_restriction: PolicyEvaluateResponse = serde_json::from_value(json!({
             "allowed": true,
             "effectiveAutonomy": "supervised",
@@ -2349,40 +2757,256 @@ mod tests {
     {
         let mut state = PermissionScopeState::default();
         let providers = sample_provider();
-        let proj = sample_project(Some("auto"));
+        let selected_proj = sample_project_with_id("proj-selected", Some("auto"));
+        let session_proj_auto = sample_project_with_id("proj-session", Some("auto"));
+        let session_proj_ro = sample_project_with_id("proj-session", Some("read_only"));
+
         state.set_active_session(Some(PermissionScopeSessionContext {
             session_id: "sess-1".to_string(),
             title: Some("결제 API 리팩터링".to_string()),
-            effective_autonomy: Some("supervised".to_string()),
+            project_id: Some("proj-session".to_string()),
         }));
         state.select_target(PermissionScopeTarget::Conversation, true);
-        assert!(
-            state
-                .begin_evaluate_if_needed(true, Some(&proj), &providers, &[], None, None, "auto||")
-                .is_none()
+
+        let vm_before_read = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
+        assert_eq!(vm_before_read.effective_level, None);
+        assert_eq!(vm_before_read.selected_level, None);
+
+        let (seq_unknown_safety, target, req) = state
+            .begin_evaluate_if_needed(
+                true,
+                Some(&selected_proj),
+                Some(&session_proj_auto),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("session snapshot request");
+        assert_eq!(target, PermissionScopeTarget::Conversation);
+        assert_eq!(
+            req,
+            PermissionScopeRequest::SessionSnapshot {
+                session_id: "sess-1".to_string(),
+            }
         );
-        let vm = state.build_view_model(Some(&proj), NaraDisplayLang::Ko);
+        assert!(state.apply_conversation_response(
+            0,
+            seq_unknown_safety,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Ok(Some("supervised".to_string())),
+        ));
+        let vm_unknown_safety = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
+        assert_eq!(vm_unknown_safety.badge_label, "확인 불가");
+        assert_eq!(vm_unknown_safety.effective_level, None);
+
+        assert!(state.set_runtime_safety(Some(HostMode::Normal), Some(false)));
+        let (seq1, target1, req1) = state
+            .begin_evaluate_if_needed(
+                false,
+                Some(&selected_proj),
+                Some(&session_proj_auto),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("fresh session read after safety confirmed");
+        assert_eq!(target1, PermissionScopeTarget::Conversation);
+        assert_eq!(
+            req1,
+            PermissionScopeRequest::SessionSnapshot {
+                session_id: "sess-1".to_string(),
+            }
+        );
+        assert_eq!(
+            state
+                .build_view_model(Some(&selected_proj), NaraDisplayLang::Ko)
+                .effective_level,
+            None
+        );
+        assert!(!state.apply_conversation_response(
+            1,
+            seq1,
+            target1,
+            "sess-1",
+            Ok(Some("full".to_string())),
+        ));
+        assert!(!state.apply_conversation_response(
+            0,
+            seq_unknown_safety,
+            target1,
+            "sess-1",
+            Ok(Some("full".to_string())),
+        ));
+        assert!(!state.apply_conversation_response(
+            0,
+            seq1,
+            PermissionScopeTarget::Project,
+            "sess-1",
+            Ok(Some("full".to_string())),
+        ));
+        assert!(!state.apply_conversation_response(
+            0,
+            seq1,
+            target1,
+            "sess-other",
+            Ok(Some("full".to_string())),
+        ));
+        assert!(state.apply_conversation_response(
+            0,
+            seq1,
+            target1,
+            "sess-1",
+            Ok(Some("supervised".to_string())),
+        ));
+        let vm = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
         assert_eq!(vm.badge_label, "현재 대화 적용값");
         assert_eq!(vm.effective_text, "승인 필요");
         assert_eq!(vm.effective_level, Some(PolicyAutonomyLevel::Supervised));
         assert_eq!(vm.selected_level, None);
         assert!(vm.requested_text.contains("미확인"));
 
-        assert!(state.set_runtime_safety(HostMode::Normal, true));
-        let vm_estop = state.build_view_model(Some(&proj), NaraDisplayLang::Ko);
+        assert!(
+            state
+                .begin_evaluate_if_needed(
+                    false,
+                    Some(&selected_proj),
+                    Some(&session_proj_auto),
+                    &providers,
+                    &[],
+                    None,
+                    None,
+                    "auto|auto|",
+                )
+                .is_none()
+        );
+
+        let (seq_recheck, _, req_recheck) = state
+            .begin_evaluate_if_needed(
+                true,
+                Some(&selected_proj),
+                Some(&session_proj_auto),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("manual recheck after external ownerCap change");
+        assert_eq!(
+            req_recheck,
+            PermissionScopeRequest::SessionSnapshot {
+                session_id: "sess-1".to_string(),
+            }
+        );
+        assert_eq!(
+            state
+                .build_view_model(Some(&selected_proj), NaraDisplayLang::Ko)
+                .effective_level,
+            None
+        );
+        assert!(state.apply_conversation_response(
+            0,
+            seq_recheck,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Ok(Some("read_only".to_string())),
+        ));
+        let vm_external_cap = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
+        assert_eq!(vm_external_cap.badge_label, "현재 대화 적용값");
+        assert_eq!(vm_external_cap.effective_text, "읽기 전용");
+        assert_eq!(
+            vm_external_cap.effective_level,
+            Some(PolicyAutonomyLevel::ReadOnly)
+        );
+
+        let (seq_proj_change, _, _) = state
+            .begin_evaluate_if_needed(
+                false,
+                Some(&selected_proj),
+                Some(&session_proj_ro),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("session project change must re-read even when selected project differs");
+        assert!(state.apply_conversation_response(
+            0,
+            seq_proj_change,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Ok(Some("supervised".to_string())),
+        ));
+
+        let (seq_fail, _, _) = state
+            .begin_evaluate_if_needed(
+                true,
+                Some(&selected_proj),
+                Some(&session_proj_ro),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("recheck for failure");
+        assert!(state.apply_conversation_response(
+            0,
+            seq_fail,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Err("network timeout".to_string()),
+        ));
+        let vm_fail = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
+        assert_eq!(vm_fail.badge_label, "확인 불가");
+        assert_eq!(vm_fail.effective_level, None);
+
+        assert!(state.set_runtime_safety(Some(HostMode::Normal), Some(true)));
+        let vm_estop = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
         assert_eq!(vm_estop.badge_label, "확인 불가");
         assert_eq!(vm_estop.effective_level, None);
 
-        assert!(state.set_runtime_safety(HostMode::Normal, false));
-        state.set_active_session(Some(PermissionScopeSessionContext {
-            session_id: "sess-1".to_string(),
-            title: Some("결제 API 리팩터링".to_string()),
-            effective_autonomy: None,
-        }));
-        let vm_missing = state.build_view_model(Some(&proj), NaraDisplayLang::Ko);
+        assert!(state.set_runtime_safety(Some(HostMode::Normal), Some(false)));
+        let (seq_missing, _, _) = state
+            .begin_evaluate_if_needed(
+                true,
+                Some(&selected_proj),
+                Some(&session_proj_ro),
+                &providers,
+                &[],
+                None,
+                None,
+                "auto|auto|",
+            )
+            .expect("recheck for missing effectiveAutonomy");
+        assert!(state.apply_conversation_response(
+            0,
+            seq_missing,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Ok(None),
+        ));
+        let vm_missing = state.build_view_model(Some(&selected_proj), NaraDisplayLang::Ko);
         assert_eq!(vm_missing.badge_label, "확인 불가");
         assert_eq!(vm_missing.effective_text, "확인 불가 (허용 추측 안 함)");
         assert_eq!(vm_missing.effective_level, None);
+
+        state.reset_for_connection(2, true);
+        assert_eq!(state.host_mode, None);
+        assert_eq!(state.estop_active, None);
+        assert!(!state.apply_conversation_response(
+            0,
+            seq_missing,
+            PermissionScopeTarget::Conversation,
+            "sess-1",
+            Ok(Some("auto".to_string())),
+        ));
     }
 
     #[test]
@@ -2403,6 +3027,7 @@ mod tests {
             .begin_evaluate_if_needed(
                 false,
                 Some(&proj),
+                None,
                 &providers,
                 &[],
                 None,
@@ -2410,6 +3035,9 @@ mod tests {
                 &format!("auto|auto|true|{fp1}"),
             )
             .expect("explicit req");
+        let PermissionScopeRequest::PolicyEvaluate(req1) = req1 else {
+            panic!("expected PolicyEvaluate request");
+        };
         assert_eq!(target1, PermissionScopeTarget::ExplicitRequest);
         assert_eq!(req1.autonomy.as_deref(), Some("full"));
 
@@ -2431,6 +3059,7 @@ mod tests {
                 .begin_evaluate_if_needed(
                     false,
                     Some(&proj),
+                    None,
                     &providers,
                     &[],
                     None,
@@ -2453,6 +3082,7 @@ mod tests {
             .begin_evaluate_if_needed(
                 false,
                 Some(&proj),
+                None,
                 &providers,
                 &[],
                 None,
@@ -2475,6 +3105,7 @@ mod tests {
             .begin_evaluate_if_needed(
                 false,
                 Some(&proj),
+                None,
                 &providers,
                 &[],
                 None,
@@ -2484,12 +3115,13 @@ mod tests {
             .expect("defaultModels change must re-evaluate");
         assert!(state.apply_response(0, seq3, target3, Ok(capped.clone())));
 
-        assert!(state.set_runtime_safety(HostMode::Normal, true));
+        assert!(state.set_runtime_safety(Some(HostMode::Normal), Some(true)));
         assert_eq!(state.eval_state, PermissionScopeEvalState::Idle);
         let (seq4, target4, _) = state
             .begin_evaluate_if_needed(
                 false,
                 Some(&proj),
+                None,
                 &providers,
                 &[],
                 None,
@@ -2503,6 +3135,7 @@ mod tests {
             .begin_evaluate_if_needed(
                 false,
                 Some(&proj),
+                None,
                 &providers,
                 &[],
                 None,

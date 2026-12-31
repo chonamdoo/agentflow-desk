@@ -3684,6 +3684,8 @@ pub struct DeskApp {
     bot_roster_snapshot_at: Option<Instant>,
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
+    permission_scope_host_mode: Option<(u64, HostMode)>,
+    permission_scope_bots_estop: Option<(u64, bool)>,
     can_mutate_slot: Arc<AtomicBool>,
     can_resume_slot: Arc<AtomicBool>,
     initial_session_loaded: bool,
@@ -7519,6 +7521,12 @@ impl DeskApp {
             bot_roster_snapshot_at: None,
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
+            permission_scope_host_mode: initial_disconnect_reason
+                .is_none()
+                .then_some(initial_host_mode)
+                .flatten()
+                .map(|mode| (backend.connection_generation(), mode)),
+            permission_scope_bots_estop: None,
             can_mutate_slot,
             can_resume_slot,
             initial_session_loaded: initial_session_id.is_some(),
@@ -10778,6 +10786,12 @@ impl DeskApp {
     fn handle_transport_closed(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
         self.surface_state.on_transport_closed(reason);
         self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_explicit_failure();
+        self.permission_scope_host_mode = None;
+        self.permission_scope_bots_estop = None;
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.set_permission_scope_connected(false, cx);
+            pane.set_permission_scope_runtime_safety(None, None, cx);
+        });
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -11665,8 +11679,8 @@ impl DeskApp {
             self.sync_provider_accounts_project_context();
         }
         let connected = self.surface_state.connection.connected;
-        let host_mode = self.surface_state.host_mode.mode;
-        let estop = self.bots_estop;
+        let (host_mode, estop) =
+            self.current_permission_scope_runtime_safety(self.backend.connection_generation());
         let session_ctx = if page == SettingsPage::Native(SettingsTab::Environment) {
             self.active_permission_scope_session(cx)
         } else {
@@ -11682,9 +11696,12 @@ impl DeskApp {
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
                 if tab == SettingsTab::Environment {
-                    pane.set_permission_scope_connected(connected, cx);
-                    pane.set_permission_scope_runtime_safety(host_mode, estop, cx);
-                    pane.set_permission_scope_session_context(session_ctx, cx);
+                    pane.prepare_permission_scope_for_open(
+                        connected,
+                        host_mode,
+                        estop,
+                        session_ctx,
+                    );
                 }
                 pane.refresh_active_tab_data(cx);
             }
@@ -11946,6 +11963,7 @@ impl DeskApp {
         let b_cr_floor = backend.clone();
         let b_cr_accounts = backend.ui_tx.clone();
         let b_eval_policy = backend.clone();
+        let b_eval_session = backend.clone();
         let pane = cx.new(|cx| {
             let mut pane = SettingsPane::new(
                 cx,
@@ -12081,6 +12099,12 @@ impl DeskApp {
                     on_evaluate_policy: Arc::new(move |connection, seq, target, req| {
                         b_eval_policy.evaluate_policy(connection, seq, target, req);
                     }),
+                    on_load_permission_scope_session: Arc::new(
+                        move |connection, seq, target, session_id| {
+                            b_eval_session
+                                .load_permission_scope_session(connection, seq, target, session_id);
+                        },
+                    ),
                 },
             );
             pane.grouped_navigation = true;
@@ -12588,6 +12612,8 @@ impl DeskApp {
             self.self_improvement_project_state = None;
             self.reset_self_improvement_lesson_state_on_reconnect(cx);
             self.sync_factory_stop(cx);
+            self.permission_scope_host_mode = None;
+            self.permission_scope_bots_estop = None;
             self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
             self.provider_registry = Default::default();
@@ -12759,7 +12785,11 @@ impl DeskApp {
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
+                    self.permission_scope_host_mode = Some((generation, mode));
                 }
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.set_permission_scope_connected(true, cx);
+                });
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -13167,6 +13197,9 @@ impl DeskApp {
                             pane.connected = true;
                             cx.notify();
                         });
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.set_permission_scope_connected(true, cx);
+                        });
                         self.surface_state.on_heartbeat_ok(clock_now());
                         self.surface_state.connection.reconnecting =
                             self.reconnect_ui_phase.on_connected();
@@ -13192,7 +13225,6 @@ impl DeskApp {
                             });
                             self.settings_pane.update(cx, |pane, cx| {
                                 pane.personal_capability_changed(cx);
-                                pane.set_permission_scope_connected(true, cx);
                             });
                             if plan.refresh_snapshot {
                                 self.backend.refresh_snapshot();
@@ -13435,6 +13467,7 @@ impl DeskApp {
                             .update_active_host_mode_if_current(connection, st.mode);
                         self.surface_state
                             .set_host_mode(st.mode, st.headless_host, st.reason);
+                        self.permission_scope_host_mode = Some((connection, st.mode));
                         self.sync_safety_gates(cx);
                     }
                     cx.notify();
@@ -13449,6 +13482,7 @@ impl DeskApp {
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_host_mode(mode, headless, None);
+                self.permission_scope_host_mode = Some((generation, mode));
                 self.sync_safety_gates(cx);
                 cx.notify();
             }
@@ -13463,6 +13497,7 @@ impl DeskApp {
                         self.surface_state.host_mode.resume_in_flight = false;
                         self.surface_state.host_mode.resume_error = None;
                         self.surface_state.host_restart_accepted(resp.mode);
+                        self.permission_scope_host_mode = Some((generation, resp.mode));
                         self.action_notice = Some((
                             host_resume_notice(self.connection_mode.is_remote()).into(),
                             false,
@@ -13796,6 +13831,7 @@ impl DeskApp {
             BackendMsg::BotsEstopUpdated(active) => {
                 if let Some(estop) = active {
                     self.bots_estop = estop;
+                    self.permission_scope_bots_estop = Some((generation, estop));
                     self.bots_pane.update(cx, |pane, cx| {
                         pane.set_estop(estop, cx);
                     });
@@ -15805,17 +15841,25 @@ impl DeskApp {
                             normalize_optional_project_id(payload.project_id.as_deref());
                         self.active_loaded_thread_project =
                             Some((session_id.clone(), payload_project_id.clone()));
+                        let mut session_autonomy_changed = false;
                         if let Some(meta) = self.sessions_meta.get_mut(&session_id) {
-                            if payload.autonomy.is_some() {
+                            if payload.autonomy.is_some() && meta.autonomy != payload.autonomy {
                                 meta.autonomy = payload.autonomy.clone();
+                                session_autonomy_changed = true;
                             }
-                            if payload.effective_autonomy.is_some() {
+                            if payload.effective_autonomy.is_some()
+                                && meta.effective_autonomy != payload.effective_autonomy
+                            {
                                 meta.effective_autonomy = payload.effective_autonomy.clone();
+                                session_autonomy_changed = true;
                             }
                         }
                         let session_ctx = self.active_permission_scope_session(cx);
                         self.settings_pane.update(cx, |p, cx| {
                             p.set_permission_scope_session_context(session_ctx, cx);
+                            if session_autonomy_changed {
+                                p.invalidate_permission_scope_conversation(cx);
+                            }
                         });
                         let meta_autonomy = self
                             .sessions_meta
@@ -18669,6 +18713,7 @@ impl DeskApp {
                     .update(cx, |pane, _| pane.set_bot_prompt_generation(connection));
                 let had_bots = self.bots_count > 0 || self.active_bot_id.is_some();
                 self.bots_estop = estop;
+                self.permission_scope_bots_estop = Some((connection, estop));
                 self.sync_pre_send_readiness_slot(cx);
                 self.bots_count = bots.len();
                 let next_selected = self
@@ -19963,6 +20008,25 @@ impl DeskApp {
             } => {
                 self.settings_pane.update(cx, |pane, cx| {
                     pane.apply_policy_evaluation(connection, seq, target, result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::PermissionScopeSessionLoaded {
+                connection,
+                seq,
+                target,
+                session_id,
+                result,
+            } => {
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_conversation_permission_scope(
+                        connection,
+                        seq,
+                        target,
+                        &session_id,
+                        result,
+                        cx,
+                    );
                 });
                 cx.notify();
             }
@@ -22880,9 +22944,16 @@ impl DeskApp {
             let snap_caps = snap.capabilities.clone();
             self.backend
                 .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
-            let snap_host_mode = snap.host_mode.unwrap_or(self.surface_state.host_mode.mode);
-            let snap_estop = self.bots_estop;
-            let active_session_perm_ctx = self.active_session_id.as_deref().and_then(|sid| {
+            if let Some(mode) = snap.host_mode {
+                self.permission_scope_host_mode = Some((gen_id, mode));
+            }
+            let (snap_host_mode, snap_estop) = self.current_permission_scope_runtime_safety(gen_id);
+            let prev_active_session_autonomy = self.active_session_id.as_deref().and_then(|sid| {
+                self.sessions_meta
+                    .get(sid)
+                    .map(|m| (m.autonomy.clone(), m.effective_autonomy.clone()))
+            });
+            let active_session_perm = self.active_session_id.as_deref().and_then(|sid| {
                 let session = snap.sessions.iter().find(|s| s.id == sid)?;
                 let title = session
                     .title
@@ -22891,16 +22962,27 @@ impl DeskApp {
                     .filter(|t| !t.is_empty())
                     .map(normalize_session_title)
                     .or_else(|| self.active_session_title(cx));
-                Some(PermissionScopeSessionContext {
-                    session_id: session.id.clone(),
-                    title,
-                    effective_autonomy: session.effective_autonomy.clone(),
-                })
+                Some((
+                    PermissionScopeSessionContext {
+                        session_id: session.id.clone(),
+                        title,
+                        project_id: session.project_id.clone(),
+                    },
+                    (session.autonomy.clone(), session.effective_autonomy.clone()),
+                ))
             });
+            let active_session_autonomy_changed = active_session_perm
+                .as_ref()
+                .is_some_and(|(_, next)| prev_active_session_autonomy.as_ref() != Some(next));
+            let active_session_perm_ctx = active_session_perm.map(|(ctx, _)| ctx);
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
-                p.set_permission_scope_runtime_safety(snap_host_mode, snap_estop, cx);
-                p.set_permission_scope_session_context(active_session_perm_ctx, cx);
+                p.set_permission_scope_snapshot_inputs(
+                    snap_host_mode,
+                    snap_estop,
+                    active_session_perm_ctx,
+                    active_session_autonomy_changed,
+                );
                 p.sync_from_snapshot(
                     &snap.settings,
                     &snap.runner.providers,
@@ -25295,8 +25377,10 @@ impl DeskApp {
             pane.set_runtime_safety(host_mode, estop, cx);
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
+        let (perm_host_mode, perm_estop) =
+            self.current_permission_scope_runtime_safety(self.backend.connection_generation());
         self.settings_pane.update(cx, |pane, cx| {
-            pane.set_permission_scope_runtime_safety(host_mode, estop, cx);
+            pane.set_permission_scope_runtime_safety(perm_host_mode, perm_estop, cx);
         });
         let active_pid = self.active_project_id.clone();
         let can_mutate = self.surface_state.can_mutate();
@@ -25470,13 +25554,27 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    fn current_permission_scope_runtime_safety(
+        &self,
+        generation: u64,
+    ) -> (Option<HostMode>, Option<bool>) {
+        (
+            self.permission_scope_host_mode
+                .filter(|(g, _)| *g == generation)
+                .map(|(_, mode)| mode),
+            self.permission_scope_bots_estop
+                .filter(|(g, _)| *g == generation)
+                .map(|(_, active)| active),
+        )
+    }
+
     fn active_permission_scope_session(&self, cx: &App) -> Option<PermissionScopeSessionContext> {
         let sid = self.active_session_id.as_deref()?;
         let meta = self.sessions_meta.get(sid)?;
         Some(PermissionScopeSessionContext {
             session_id: sid.to_string(),
             title: self.active_session_title(cx),
-            effective_autonomy: meta.effective_autonomy.clone(),
+            project_id: meta.project_id.clone(),
         })
     }
 
@@ -25488,8 +25586,7 @@ impl DeskApp {
         let active_tab = self.settings_pane.read(cx).active_tab;
         let preserved_lang = self.display_lang;
         let connected = self.surface_state.connection.connected;
-        let host_mode = self.surface_state.host_mode.mode;
-        let estop = self.bots_estop;
+        let (host_mode, estop) = self.current_permission_scope_runtime_safety(generation);
         self.settings_pane = Self::new_settings_pane(
             &self.backend,
             generation,

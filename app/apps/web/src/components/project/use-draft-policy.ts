@@ -4,8 +4,16 @@ import { useApiOrigin, useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import type { ResolvedDraft } from "@/lib/new-session";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { resolvePermissionScope } from "@/lib/permission-scope";
+import {
+  buildPolicySettingsRevision,
+  resolvePermissionScope,
+  selectPolicyAccountScope,
+} from "@/lib/permission-scope";
 import { useEnabledProviders, useSnapshot } from "@/lib/queries";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
 import { useConnectionStore } from "@/stores/connection";
 
 export function useDraftPolicy(
@@ -18,12 +26,17 @@ export function useDraftPolicy(
   const origin = useApiOrigin();
   const disconnected = useClientDisconnected();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore(selectPolicyAccountScope);
+  const hostMode = useConnectionStore((s) => s.hostMode);
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const serverSwitching = hostOriginExpired || checkingDrafts;
   const policy = client.sessionPolicy;
   const snapshot = useSnapshot();
+  const policySettingsRevision = snapshot.data
+    ? buildPolicySettingsRevision(snapshot.data.settings, snapshot.data.executionMatrix)
+    : "";
   const profiles = useProviderAccountsList();
   const providers = useEnabledProviders();
   const accounts = profiles.data?.accounts;
@@ -54,17 +67,47 @@ export function useDraftPolicy(
     !!resolved.accountId &&
     !loadingAccount &&
     (!present(resolved.accountId, provider) || profiles.isError);
-  const canEvaluate = ready && !!policy && !missingProvider && !disconnected && !serverSwitching;
+  const canEvaluate =
+    ready &&
+    !!snapshot.data &&
+    !snapshot.isError &&
+    !!policy &&
+    !missingProvider &&
+    !disconnected &&
+    !serverSwitching;
   const check = useQuery({
-    queryKey: ["draft-policy", origin, hostInstanceId, connectionPeriod, selection],
+    queryKey: [
+      "draft-policy",
+      origin,
+      hostInstanceId,
+      accountScope,
+      hostMode,
+      connectionPeriod,
+      policySettingsRevision,
+      selection,
+    ],
     enabled: canEvaluate,
     retry: false,
     staleTime: 0,
     gcTime: 0,
     networkMode: "always",
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!policy) throw new Error("서버 정책을 확인할 수 없습니다.");
-      return policy.evaluate(selection);
+      const guard = captureConnectionResponseGuard();
+      const expectedAccountScope = selectPolicyAccountScope(useConnectionStore.getState());
+      const expectedHostMode = useConnectionStore.getState().hostMode;
+      const decision = await policy.evaluate(selection);
+      const latestConn = useConnectionStore.getState();
+      if (
+        signal.aborted ||
+        !isConnectionResponseGuardCurrent(guard) ||
+        latestConn.checkingDrafts ||
+        selectPolicyAccountScope(latestConn) !== expectedAccountScope ||
+        latestConn.hostMode !== expectedHostMode
+      ) {
+        throw new Error("Connection scope changed while evaluating draft policy");
+      }
+      return decision;
     },
   });
   const permissionScope = resolvePermissionScope({
@@ -73,8 +116,8 @@ export function useDraftPolicy(
     hasPolicyApi: Boolean(policy),
     hasTarget: true,
     hasProvider: !missingProvider,
-    isLoading: canEvaluate && (check.isPending || check.isFetching),
-    isError: check.isError,
+    isLoading: snapshot.isPending || (canEvaluate && (check.isPending || check.isFetching)),
+    isError: snapshot.isError || check.isError,
     decision: check.data,
   });
   const denied =
@@ -86,7 +129,10 @@ export function useDraftPolicy(
       "draft-policy-options",
       origin,
       hostInstanceId,
+      accountScope,
+      hostMode,
       connectionPeriod,
+      policySettingsRevision,
       selection,
       check.dataUpdatedAt,
     ],
@@ -95,9 +141,23 @@ export function useDraftPolicy(
     staleTime: 0,
     gcTime: 0,
     retry: false,
-    queryFn: () => {
+    queryFn: async ({ signal }) => {
       if (!policy) throw new Error("허용 목록을 불러올 수 없습니다.");
-      return policy.candidates();
+      const guard = captureConnectionResponseGuard();
+      const expectedAccountScope = selectPolicyAccountScope(useConnectionStore.getState());
+      const expectedHostMode = useConnectionStore.getState().hostMode;
+      const items = await policy.candidates();
+      const latestConn = useConnectionStore.getState();
+      if (
+        signal.aborted ||
+        !isConnectionResponseGuardCurrent(guard) ||
+        latestConn.checkingDrafts ||
+        selectPolicyAccountScope(latestConn) !== expectedAccountScope ||
+        latestConn.hostMode !== expectedHostMode
+      ) {
+        throw new Error("Connection scope changed while loading policy candidates");
+      }
+      return items;
     },
   });
   const message =
@@ -113,7 +173,7 @@ export function useDraftPolicy(
               ? "계정 목록을 확인하고 있습니다."
               : missingAccount
                 ? "선택한 계정을 확인할 수 없습니다. 계정을 다시 선택하세요."
-                : !policy || check.isError
+                : !policy || snapshot.isError || check.isError
                   ? "서버에서 전송 권한을 확인하지 못했습니다."
                   : check.isPending || check.isFetching
                     ? "전송 권한을 확인하고 있습니다."

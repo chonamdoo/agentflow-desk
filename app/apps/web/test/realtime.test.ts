@@ -1527,4 +1527,176 @@ describe("realtime runner status", () => {
       queryKey: ["session", targetSessionId],
     });
   });
+
+  it("cancels and invalidates policy scopes on host.mode_changed and providers.updated", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const cancelSpy = vi.spyOn(queryClient, "cancelQueries");
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    try {
+      stop = startRealtime(client, queryClient);
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(snapshot.seq);
+
+      cancelSpy.mockClear();
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 1,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "host.mode_changed",
+            payload: { mode: "boot-hold", instanceId: "host-a" },
+          },
+        ],
+      });
+      await expect
+        .poll(() =>
+          invalidateSpy.mock.calls.map((args) =>
+            JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+          ),
+        )
+        .toEqual(
+          expect.arrayContaining([
+            JSON.stringify(["policy-autonomy-scope"]),
+            JSON.stringify(["draft-policy"]),
+            JSON.stringify(["draft-policy-options"]),
+          ]),
+        );
+      expect(useConnectionStore.getState().hostMode).toBe("boot-hold");
+      const cancelledOnMode = cancelSpy.mock.calls.map((args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+      );
+      expect(cancelledOnMode).toContain(JSON.stringify(["policy-autonomy-scope"]));
+      expect(cancelledOnMode).toContain(JSON.stringify(["draft-policy"]));
+      expect(cancelledOnMode).toContain(JSON.stringify(["draft-policy-options"]));
+
+      cancelSpy.mockClear();
+      invalidateSpy.mockClear();
+      push({
+        type: "events",
+        events: [
+          {
+            seq: snapshot.seq + 2,
+            sessionId: null,
+            ts: snapshot.generatedAt,
+            type: "providers.updated",
+            payload: { provider: "claude", reason: "account_changed" },
+          },
+        ],
+      });
+      await expect
+        .poll(() =>
+          invalidateSpy.mock.calls.map((args) =>
+            JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+          ),
+        )
+        .toEqual(
+          expect.arrayContaining([
+            JSON.stringify(snapshotKey),
+            JSON.stringify(setupKey),
+            JSON.stringify(["policy-autonomy-scope"]),
+            JSON.stringify(["draft-policy"]),
+            JSON.stringify(["draft-policy-options"]),
+          ]),
+        );
+    } finally {
+      useConnectionStore.getState().resetHostConnection();
+    }
+  });
+
+  it("cancels and removes old policy scopes on host switch and same-origin account swap without refetch loops", async () => {
+    const { snapshot, client } = await liveClient();
+    const getSnapshotSpy = vi.fn(client.getSnapshot);
+    client.getSnapshot = getSnapshotSpy;
+    const queryClient = new QueryClient();
+    const cancelSpy = vi.spyOn(queryClient, "cancelQueries");
+    const removeSpy = vi.spyOn(queryClient, "removeQueries");
+    const seedPolicyQueries = () => {
+      queryClient.setQueryData(["policy-autonomy-scope", "origin", "host-a"], { allowed: true });
+      queryClient.setQueryData(["session-effective-autonomy-scope", "origin", "host-a"], {
+        id: "s-1",
+      });
+      queryClient.setQueryData(["draft-policy", "origin", "host-a"], { allowed: true });
+      queryClient.setQueryData(["draft-policy-options", "origin", "host-a"], []);
+    };
+    const policyQueriesCleared = () =>
+      queryClient.getQueriesData({ queryKey: ["policy-autonomy-scope"] }).length === 0 &&
+      queryClient.getQueriesData({ queryKey: ["session-effective-autonomy-scope"] }).length === 0 &&
+      queryClient.getQueriesData({ queryKey: ["draft-policy"] }).length === 0 &&
+      queryClient.getQueriesData({ queryKey: ["draft-policy-options"] }).length === 0;
+    try {
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
+      stop = startRealtime(client, queryClient);
+      await expect
+        .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+        .toBe(snapshot.seq);
+
+      seedPolicyQueries();
+      cancelSpy.mockClear();
+      removeSpy.mockClear();
+      const snapshotsBeforeAccountSwap = getSnapshotSpy.mock.calls.length;
+      useConnectionStore.setState({ accountScope: "acct-b" });
+      expect(policyQueriesCleared()).toBe(true);
+      const removedOnAccountSwap = removeSpy.mock.calls.map((args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+      );
+      expect(removedOnAccountSwap).toEqual(
+        expect.arrayContaining([
+          JSON.stringify(["policy-autonomy-scope"]),
+          JSON.stringify(["session-effective-autonomy-scope"]),
+          JSON.stringify(["draft-policy"]),
+          JSON.stringify(["draft-policy-options"]),
+        ]),
+      );
+      const cancelledOnAccountSwap = cancelSpy.mock.calls.map((args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey),
+      );
+      expect(cancelledOnAccountSwap).toEqual(
+        expect.arrayContaining([
+          JSON.stringify(["policy-autonomy-scope"]),
+          JSON.stringify(["session-effective-autonomy-scope"]),
+          JSON.stringify(["draft-policy"]),
+          JSON.stringify(["draft-policy-options"]),
+        ]),
+      );
+      await expect
+        .poll(() => getSnapshotSpy.mock.calls.length)
+        .toBe(snapshotsBeforeAccountSwap + 1);
+
+      const scopeOne = {
+        origin: "https://desk.local",
+        hostEnvironmentId: "env-1",
+        accountScope: '["u1","a1"]',
+        deviceId: null,
+      };
+      const scopeTwo = {
+        origin: "https://desk.local",
+        hostEnvironmentId: "env-1",
+        accountScope: '["u2","a2"]',
+        deviceId: "dev-2",
+      };
+      seedPolicyQueries();
+      const snapshotsBeforeInitialBind = getSnapshotSpy.mock.calls.length;
+      useConnectionStore.setState({ draftScope: scopeOne });
+      expect(policyQueriesCleared()).toBe(false);
+      expect(getSnapshotSpy.mock.calls.length).toBe(snapshotsBeforeInitialBind);
+
+      useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+      useConnectionStore.setState({ draftScope: scopeOne, checkingDrafts: false });
+      expect(policyQueriesCleared()).toBe(false);
+      expect(getSnapshotSpy.mock.calls.length).toBe(snapshotsBeforeInitialBind);
+
+      useConnectionStore.setState({ draftScope: scopeTwo });
+      expect(policyQueriesCleared()).toBe(true);
+      await expect
+        .poll(() => getSnapshotSpy.mock.calls.length)
+        .toBe(snapshotsBeforeInitialBind + 1);
+    } finally {
+      useConnectionStore.getState().resetHostConnection();
+    }
+  });
 });

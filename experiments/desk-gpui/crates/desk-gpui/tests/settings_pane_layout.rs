@@ -29,8 +29,8 @@ use desk_protocol::{
     KillSwitchResponse, PolicyAutonomyLevel, PolicyAutonomyRestriction,
     PolicyAutonomyRestrictionReason, PolicyAutonomySource, PolicyEvaluateRequest,
     PolicyEvaluateResponse, PolicySurface, Project, ProjectPatchResult, ProjectSettingsPatch,
-    ProviderAccountAuthMode, ProviderInfo, RawEventEnvelope, Snapshot, is_capability_available,
-    parse_provider_failover_event,
+    ProviderAccountAuthMode, ProviderInfo, RawEventEnvelope, Snapshot, StartSessionOutcome,
+    StartSessionRequest, is_capability_available, parse_provider_failover_event,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -414,6 +414,24 @@ impl<'a> BackendPump<'a> {
             } => {
                 self.pane.update(cx, |p, cx| {
                     p.apply_policy_evaluation(connection, seq, target, result, cx);
+                });
+            }
+            BackendMsg::PermissionScopeSessionLoaded {
+                connection,
+                seq,
+                target,
+                session_id,
+                result,
+            } => {
+                self.pane.update(cx, |p, cx| {
+                    p.apply_conversation_permission_scope(
+                        connection,
+                        seq,
+                        target,
+                        &session_id,
+                        result,
+                        cx,
+                    );
                 });
             }
             _ => {}
@@ -1556,6 +1574,7 @@ fn verify_account_failover_real_server_e2e(
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let backend_for_pane = Arc::clone(&backend);
     let backend_for_policy = Arc::clone(&backend);
+    let backend_for_policy_session = Arc::clone(&backend);
     let pane = cx.new(|cx| {
         let mut p = SettingsPane::new(
             cx,
@@ -1568,6 +1587,10 @@ fn verify_account_failover_real_server_e2e(
                 }),
                 on_evaluate_policy: Arc::new(move |conn, seq, target, req| {
                     backend_for_policy.evaluate_policy(conn, seq, target, req);
+                }),
+                on_load_permission_scope_session: Arc::new(move |conn, seq, target, sid| {
+                    backend_for_policy_session
+                        .load_permission_scope_session(conn, seq, target, sid);
                 }),
                 ..SettingsPaneCallbacks::default()
             },
@@ -1865,13 +1888,21 @@ fn verify_account_failover_real_server_e2e(
 
     measure_rendered_accounts_and_toast(pump.accounts_state, window, cx)?;
     measure_rendered_live_settings_pane(&pump, window, cx)?;
-    let (old_lang, old_mode, old_tab) = pane.update(cx, |p, cx| {
-        let previous = (p.display_lang, p.theme_mode, p.active_tab);
-        p.set_permission_scope_connection(backend.connection_generation(), true, cx);
-        p.active_tab = SettingsTab::Environment;
-        p.select_permission_scope_target(PermissionScopeTarget::GlobalDefault, cx);
-        previous
-    });
+    let (old_lang, old_mode, old_tab, old_host_mode, old_estop, old_active_session) =
+        pane.update(cx, |p, cx| {
+            let previous = (
+                p.display_lang,
+                p.theme_mode,
+                p.active_tab,
+                p.permission_scope.host_mode,
+                p.permission_scope.estop_active,
+                p.permission_scope.active_session.clone(),
+            );
+            p.set_permission_scope_connection(backend.connection_generation(), true, cx);
+            p.active_tab = SettingsTab::Environment;
+            p.select_permission_scope_target(PermissionScopeTarget::GlobalDefault, cx);
+            previous
+        });
     pump.wait_until(
         "permission-scope-real-server",
         cx,
@@ -1905,12 +1936,196 @@ fn verify_account_failover_real_server_e2e(
         window,
         cx,
     )?;
-    pane.update(cx, |p, _| {
+    let (host_status, bots_status, initial_perm_snap, conv_session_id) =
+        runtime.block_on(async {
+            let host_status = check_client
+                .get_host_status()
+                .await
+                .map_err(|err| format!("permission-scope-conversation: get_host_status: {err}"))?;
+            let bots_status = check_client
+                .get_bots_status()
+                .await
+                .map_err(|err| format!("permission-scope-conversation: get_bots_status: {err}"))?;
+            let snap = check_client
+                .get_snapshot()
+                .await
+                .map_err(|err| format!("permission-scope-conversation: get_snapshot: {err}"))?;
+            let outcome = check_client
+                .start_session(&StartSessionRequest {
+                    provider: Some("claude".to_string()),
+                    autonomy: Some("auto".to_string()),
+                    title: Some("permission-scope-e2e".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|err| format!("permission-scope-conversation: start_session: {err}"))?;
+            let session_id = match outcome {
+                StartSessionOutcome::Started { session_id, .. } => session_id,
+                other => {
+                    return Err(format!(
+                        "permission-scope-conversation: expected Started outcome, got {other:?}"
+                    ));
+                }
+            };
+            Ok::<_, String>((host_status, bots_status, snap, session_id))
+        })?;
+    let prev_owner_cap = initial_perm_snap
+        .settings
+        .pointer("/autonomy/ownerCap")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let conv_result = (|| -> Result<(), String> {
+        pump.sync_snapshot(&initial_perm_snap, cx);
+        pane.update(cx, |p, cx| {
+            p.set_permission_scope_runtime_safety(
+                Some(host_status.mode),
+                Some(bots_status.estop),
+                cx,
+            );
+            p.set_permission_scope_session_context(
+                Some(PermissionScopeSessionContext {
+                    session_id: conv_session_id.clone(),
+                    title: Some("permission-scope-e2e".to_string()),
+                    project_id: None,
+                }),
+                cx,
+            );
+            p.active_tab = SettingsTab::Environment;
+            p.select_permission_scope_target(PermissionScopeTarget::Conversation, cx);
+        });
+        pump.wait_until(
+            "permission-scope-conversation-initial",
+            cx,
+            Duration::from_secs(10),
+            |p, _, _| {
+                p.permission_scope.active_request_seq.is_none()
+                    && !matches!(
+                        &p.permission_scope.eval_state,
+                        PermissionScopeEvalState::Loading | PermissionScopeEvalState::Idle
+                    )
+            },
+        )?;
+        let (seq_before, initial_level) =
+            pane.read_with(cx, |p, _| match &p.permission_scope.eval_state {
+                PermissionScopeEvalState::ConversationEvaluated {
+                    session_id: sid,
+                    effective_autonomy,
+                } if sid == &conv_session_id
+                    && *effective_autonomy == PolicyAutonomyLevel::Auto =>
+                {
+                    Ok((p.permission_scope.request_seq, *effective_autonomy))
+                }
+                state => Err(format!(
+                    "permission-scope-conversation-initial: expected Auto decision, got {state:?}"
+                )),
+            })?;
+        measure_and_assert_text(
+            "permission-scope-conversation-initial",
+            &pane,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+            ThemeMode::Dark,
+            900.0,
+            &["현재 대화 적용값", "자동"],
+            window,
+            cx,
+        )?;
+        runtime.block_on(async {
+            check_client
+                .patch_settings(&json!({ "autonomy": { "ownerCap": "read_only" } }))
+                .await
+                .map_err(|err| {
+                    format!("permission-scope-conversation-cap: PATCH ownerCap failed: {err}")
+                })
+        })?;
+        let capped_snap = verify_fresh_post_write_and_reconcile_ui(
+            "permission-scope-conversation-cap",
+            &runtime,
+            &check_client,
+            &backend,
+            &mut pump,
+            cx,
+        )?;
+        if capped_snap.settings.pointer("/autonomy/ownerCap") != Some(&json!("read_only")) {
+            return Err(
+                "permission-scope-conversation-cap: server ownerCap did not update to read_only"
+                    .to_string(),
+            );
+        }
+        pump.wait_until(
+            "permission-scope-conversation-cap",
+            cx,
+            Duration::from_secs(10),
+            |p, _, _| {
+                p.permission_scope.active_request_seq.is_none()
+                    && !matches!(
+                        &p.permission_scope.eval_state,
+                        PermissionScopeEvalState::Loading | PermissionScopeEvalState::Idle
+                    )
+            },
+        )?;
+        pane.read_with(cx, |p, _| {
+            if p.permission_scope.request_seq <= seq_before {
+                return Err(format!(
+                    "permission-scope-conversation-cap: stale conversation display reused after settings update (seq {seq_before} -> {})",
+                    p.permission_scope.request_seq
+                ));
+            }
+            match &p.permission_scope.eval_state {
+                PermissionScopeEvalState::ConversationEvaluated {
+                    session_id: sid,
+                    effective_autonomy,
+                } if sid == &conv_session_id
+                    && *effective_autonomy == PolicyAutonomyLevel::ReadOnly
+                    && *effective_autonomy != initial_level =>
+                {
+                    Ok(())
+                }
+                state => Err(format!(
+                    "permission-scope-conversation-cap: expected ReadOnly after ownerCap lowering, got {state:?}"
+                )),
+            }
+        })?;
+        measure_and_assert_text(
+            "permission-scope-conversation-cap",
+            &pane,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+            ThemeMode::Dark,
+            900.0,
+            &["현재 대화 적용값", "읽기 전용"],
+            window,
+            cx,
+        )?;
+        Ok(())
+    })();
+    let restore_cap_res = runtime
+        .block_on(
+            check_client.patch_settings(&json!({ "autonomy": { "ownerCap": prev_owner_cap } })),
+        )
+        .map_err(|err| format!("permission-scope-conversation-restore: PATCH failed: {err}"));
+    let reconcile_res = verify_fresh_post_write_and_reconcile_ui(
+        "permission-scope-conversation-restore",
+        &runtime,
+        &check_client,
+        &backend,
+        &mut pump,
+        cx,
+    );
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_connection(backend.connection_generation(), true, cx);
+        p.prepare_permission_scope_for_open(true, old_host_mode, old_estop, old_active_session);
         p.preserve_display_lang(old_lang);
         p.theme_mode = old_mode;
         p.active_tab = old_tab;
         p.layout_probe = None;
     });
+    let archive_res = runtime
+        .block_on(check_client.archive_session(&conv_session_id, false))
+        .map_err(|err| format!("permission-scope-conversation-restore: archive failed: {err}"));
+    let _ = pump.drain("permission-scope-conversation-restore-drain", cx);
+    conv_result?;
+    restore_cap_res?;
+    reconcile_res?;
+    archive_res?;
     eprintln!("permission-scope-real-server: PASSED");
 
     pump.drain("offline-pre-shutdown-drain", cx)?;
@@ -3715,10 +3930,13 @@ fn verify_permission_scope_layout_and_flows(
         Arc::new(Mutex::new(Vec::new()));
     let eval_requests: Arc<Mutex<Vec<(u64, PermissionScopeTarget, PolicyEvaluateRequest)>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let session_eval_requests: Arc<Mutex<Vec<(u64, u64, PermissionScopeTarget, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     let settings_cb = Arc::clone(&settings_patches);
     let project_cb = Arc::clone(&project_patches);
     let eval_cb = Arc::clone(&eval_requests);
+    let session_eval_cb = Arc::clone(&session_eval_requests);
 
     let sample_providers = vec![ProviderInfo {
         id: "codex".to_string(),
@@ -3730,31 +3948,58 @@ fn verify_permission_scope_layout_and_flows(
             "isDefault": true
         })],
     }];
-    let sample_projects = vec![Project {
-        id: "proj-perm".to_string(),
-        name: "결제 API 개선".to_string(),
-        slug: "billing-api".to_string(),
-        path: "/tmp/billing-api".to_string(),
-        is_git_repo: true,
-        project_mode: None,
-        code_scope_globs: Vec::new(),
-        default_branch: Some("main".to_string()),
-        default_provider: Some("codex".to_string()),
-        default_model: None,
-        default_effort: None,
-        default_accounts: Default::default(),
-        autonomy: Some("supervised".to_string()),
-        autonomy_mode: "assisted".to_string(),
-        factory_limits: None,
-        pinned: true,
-        sort_order: 0,
-        kind: "local".to_string(),
-        github: None,
-        created_at: "2026-01-01T00:00:00Z".to_string(),
-        updated_at: "2026-01-01T00:00:00Z".to_string(),
-        archived_at: None,
-        kill_switch: false,
-    }];
+    let sample_projects = vec![
+        Project {
+            id: "proj-perm".to_string(),
+            name: "결제 API 개선".to_string(),
+            slug: "billing-api".to_string(),
+            path: "/tmp/billing-api".to_string(),
+            is_git_repo: true,
+            project_mode: None,
+            code_scope_globs: Vec::new(),
+            default_branch: Some("main".to_string()),
+            default_provider: Some("codex".to_string()),
+            default_model: None,
+            default_effort: None,
+            default_accounts: Default::default(),
+            autonomy: Some("supervised".to_string()),
+            autonomy_mode: "assisted".to_string(),
+            factory_limits: None,
+            pinned: true,
+            sort_order: 0,
+            kind: "local".to_string(),
+            github: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            archived_at: None,
+            kill_switch: false,
+        },
+        Project {
+            id: "proj-chat".to_string(),
+            name: "정산 배치".to_string(),
+            slug: "settlement-batch".to_string(),
+            path: "/tmp/settlement-batch".to_string(),
+            is_git_repo: true,
+            project_mode: None,
+            code_scope_globs: Vec::new(),
+            default_branch: Some("main".to_string()),
+            default_provider: Some("codex".to_string()),
+            default_model: None,
+            default_effort: None,
+            default_accounts: Default::default(),
+            autonomy: Some("auto".to_string()),
+            autonomy_mode: "assisted".to_string(),
+            factory_limits: None,
+            pinned: false,
+            sort_order: 1,
+            kind: "local".to_string(),
+            github: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            archived_at: None,
+            kill_switch: false,
+        },
+    ];
 
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| {
@@ -3778,6 +4023,12 @@ fn verify_permission_scope_layout_and_flows(
                         .expect("eval requests")
                         .push((seq, target, req));
                 }),
+                on_load_permission_scope_session: Arc::new(move |conn, seq, target, sid| {
+                    session_eval_cb
+                        .lock()
+                        .expect("session eval requests")
+                        .push((conn, seq, target, sid));
+                }),
                 ..SettingsPaneCallbacks::default()
             },
         );
@@ -3786,7 +4037,7 @@ fn verify_permission_scope_layout_and_flows(
             Some(PermissionScopeSessionContext {
                 session_id: "sess-perm".to_string(),
                 title: Some("결제 API 리팩터링".to_string()),
-                effective_autonomy: Some("supervised".to_string()),
+                project_id: Some("proj-chat".to_string()),
             }),
             cx,
         );
@@ -4018,6 +4269,73 @@ fn verify_permission_scope_layout_and_flows(
             "existing conversation target must never dispatch guessed policy/evaluate".to_string(),
         );
     }
+    let (conv_conn1, conv_seq1, conv_target1, conv_sid1) = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| {
+            "expected real session snapshot read for existing conversation".to_string()
+        })?;
+    if conv_conn1 != 1
+        || conv_target1 != PermissionScopeTarget::Conversation
+        || conv_sid1 != "sess-perm"
+    {
+        return Err(format!(
+            "unexpected conversation snapshot request: {conv_conn1} {conv_target1:?} {conv_sid1}"
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_conversation_permission_scope(
+            1,
+            conv_seq1,
+            conv_target1,
+            &conv_sid1,
+            Ok(Some("supervised".to_string())),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-unknown-safety",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 불가", "확인 불가 (허용 추측 안 함)"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_runtime_safety(Some(HostMode::Normal), Some(false), cx);
+    });
+    let (_, conv_seq2, conv_target2, conv_sid2) = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected fresh session read once runtime safety is known".to_string())?;
+    if conv_seq2 == conv_seq1 {
+        return Err("expected a new conversation seq after safety became known".to_string());
+    }
+    pane.update(cx, |p, cx| {
+        assert!(!p.apply_conversation_permission_scope(
+            1,
+            conv_seq1,
+            conv_target1,
+            &conv_sid1,
+            Ok(Some("full".to_string())),
+            cx,
+        ));
+        assert!(p.apply_conversation_permission_scope(
+            1,
+            conv_seq2,
+            conv_target2,
+            &conv_sid2,
+            Ok(Some("supervised".to_string())),
+            cx,
+        ));
+    });
     measure_and_assert_text(
         "perm-scope-existing-conversation-effective",
         &pane,
@@ -4028,20 +4346,102 @@ fn verify_permission_scope_layout_and_flows(
             "현재 대화 적용값",
             "승인 필요",
             "미확인 (기존 대화 직접 조회 보류)",
+            "다시 확인",
         ],
         window,
         cx,
     )?;
 
     pane.update(cx, |p, cx| {
-        p.set_permission_scope_session_context(
-            Some(PermissionScopeSessionContext {
-                session_id: "sess-perm".to_string(),
-                title: Some("결제 API 리팩터링".to_string()),
-                effective_autonomy: None,
-            }),
+        assert!(p.refresh_permission_scope_if_needed(true, cx));
+    });
+    let (_, conv_seq3, conv_target3, conv_sid3) = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected manual recheck read for existing conversation".to_string())?;
+    if conv_seq3 == conv_seq2 {
+        return Err("manual recheck must dispatch a fresh conversation read".to_string());
+    }
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-checking",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 중", "확인 중 (허용 추측 안 함)"],
+        window,
+        cx,
+    )?;
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_conversation_permission_scope(
+            1,
+            conv_seq3,
+            conv_target3,
+            &conv_sid3,
+            Ok(Some("read_only".to_string())),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-external-cap",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["현재 대화 적용값", "읽기 전용"],
+        window,
+        cx,
+    )?;
+
+    let before_session_proj_patch = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .len();
+    pane.update(cx, |p, cx| {
+        p.apply_project_patch_result(
+            ProjectPatchResult {
+                id: "proj-chat".to_string(),
+                name: "정산 배치".to_string(),
+                default_provider: Some("codex".to_string()),
+                default_model: None,
+                default_effort: None,
+                autonomy: Some("supervised".to_string()),
+                autonomy_mode: "assisted".to_string(),
+                agent_ci_env: Some(true),
+                project_mode: None,
+                code_scope_globs: Vec::new(),
+            },
             cx,
         );
+    });
+    if session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .len()
+        <= before_session_proj_patch
+    {
+        return Err(
+            "patching the conversation's own project must trigger a fresh conversation read even when selected_project differs"
+                .to_string(),
+        );
+    }
+    let (_, conv_seq4, conv_target4, conv_sid4) = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected session read after conversation project patch".to_string())?;
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_conversation_permission_scope(
+            1,
+            conv_seq4,
+            conv_target4,
+            &conv_sid4,
+            Ok(None),
+            cx,
+        ));
     });
     if eval_requests.lock().expect("eval requests").len() != before_conv_count {
         return Err(
@@ -4061,15 +4461,37 @@ fn verify_permission_scope_layout_and_flows(
     )?;
 
     pane.update(cx, |p, cx| {
-        p.set_permission_scope_session_context(
-            Some(PermissionScopeSessionContext {
-                session_id: "sess-perm".to_string(),
-                title: Some("결제 API 리팩터링".to_string()),
-                effective_autonomy: Some("supervised".to_string()),
-            }),
+        assert!(p.refresh_permission_scope_if_needed(true, cx));
+    });
+    let (_, conv_seq5, conv_target5, conv_sid5) = session_eval_requests
+        .lock()
+        .expect("session eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected session read for failure check".to_string())?;
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_conversation_permission_scope(
+            1,
+            conv_seq5,
+            conv_target5,
+            &conv_sid5,
+            Err("timeout".to_string()),
             cx,
-        );
-        p.set_permission_scope_runtime_safety(HostMode::Normal, true, cx);
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-existing-conversation-failed",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 불가", "확인 불가 (허용 추측 안 함)"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_runtime_safety(Some(HostMode::Normal), Some(true), cx);
     });
     measure_and_assert_text(
         "perm-scope-existing-conversation-estop",
@@ -4082,7 +4504,7 @@ fn verify_permission_scope_layout_and_flows(
         cx,
     )?;
     pane.update(cx, |p, cx| {
-        p.set_permission_scope_runtime_safety(HostMode::Normal, false, cx);
+        p.set_permission_scope_runtime_safety(Some(HostMode::Normal), Some(false), cx);
     });
 
     pane.update(cx, |p, cx| {
@@ -4195,13 +4617,13 @@ fn verify_permission_scope_layout_and_flows(
     }
     let before_estop_recheck = eval_requests.lock().expect("eval requests").len();
     pane.update(cx, |p, cx| {
-        p.set_permission_scope_runtime_safety(HostMode::Normal, true, cx);
+        p.set_permission_scope_runtime_safety(Some(HostMode::Normal), Some(true), cx);
     });
     if eval_requests.lock().expect("eval requests").len() <= before_estop_recheck {
         return Err("estop change must invalidate stale verdict and re-evaluate".to_string());
     }
     pane.update(cx, |p, cx| {
-        p.set_permission_scope_runtime_safety(HostMode::Normal, false, cx);
+        p.set_permission_scope_runtime_safety(Some(HostMode::Normal), Some(false), cx);
     });
 
     pane.update(cx, |p, cx| {

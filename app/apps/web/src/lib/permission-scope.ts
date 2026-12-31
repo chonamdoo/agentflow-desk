@@ -223,6 +223,64 @@ export function resolveSessionPermissionScope(params: {
   };
 }
 
+function canonicalPolicyValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalPolicyValue);
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = canonicalPolicyValue(record[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function buildPolicySettingsRevision(
+  settings: Settings,
+  executionMatrix?: Snapshot["executionMatrix"],
+): string {
+  return [
+    settings.autonomy.ownerCap,
+    settings.autonomy.unattendedCap,
+    settings.autonomy.default,
+    settings.providers.agent.provider,
+    settings.providers.agent.model ?? "",
+    settings.providers.pm.provider,
+    settings.providers.pm.model ?? "",
+    settings.automations.enabled ? "1" : "0",
+    settings.providers.disabled.join(","),
+    settings.providers.httpEndpointHosts.join(","),
+    settings.providers.agyReadOnlySandbox === null
+      ? "null"
+      : settings.providers.agyReadOnlySandbox === undefined
+        ? ""
+        : settings.providers.agyReadOnlySandbox
+          ? "1"
+          : "0",
+    JSON.stringify(canonicalPolicyValue(settings.providers.projects)),
+    JSON.stringify(canonicalPolicyValue(settings.providers.allowlist)),
+    JSON.stringify(canonicalPolicyValue(settings.providers.defaultModels)),
+    JSON.stringify(settings.providers.blackboxModels),
+    executionMatrix ? JSON.stringify(canonicalPolicyValue(executionMatrix)) : "",
+  ].join("|");
+}
+
+export function selectPolicyAccountScope(state: {
+  readonly accountScope: string | null;
+  readonly draftScope: {
+    readonly accountScope: string | null;
+    readonly deviceId: string | null;
+  } | null;
+}): string {
+  const account = state.accountScope ?? "";
+  const draftAccount = state.draftScope?.accountScope ?? "";
+  const deviceId = state.draftScope?.deviceId ?? "";
+  return `${account}\0${draftAccount}\0${deviceId}`;
+}
+
 export function usePolicyAutonomyScope(params: {
   input: PolicyEvaluateInput | null;
   hasTarget?: boolean;
@@ -234,6 +292,8 @@ export function usePolicyAutonomyScope(params: {
   const origin = useApiOrigin();
   const disconnected = useClientDisconnected();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore(selectPolicyAccountScope);
+  const hostMode = useConnectionStore((s) => s.hostMode);
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
@@ -257,6 +317,8 @@ export function usePolicyAutonomyScope(params: {
       "policy-autonomy-scope",
       origin,
       hostInstanceId,
+      accountScope,
+      hostMode,
       connectionPeriod,
       params.scopeRevision ?? "",
       params.input,
@@ -266,11 +328,25 @@ export function usePolicyAutonomyScope(params: {
     staleTime: 0,
     gcTime: 0,
     networkMode: "always",
-    queryFn: ({ signal }) => {
+    queryFn: async ({ signal }) => {
       if (!policy || !params.input) {
         throw new Error("Policy evaluation unavailable");
       }
-      return policy.evaluate(params.input, { signal });
+      const guard = captureConnectionResponseGuard();
+      const expectedAccountScope = selectPolicyAccountScope(useConnectionStore.getState());
+      const expectedHostMode = useConnectionStore.getState().hostMode;
+      const decision = await policy.evaluate(params.input, { signal });
+      const latestConn = useConnectionStore.getState();
+      if (
+        signal.aborted ||
+        !isConnectionResponseGuardCurrent(guard) ||
+        latestConn.checkingDrafts ||
+        selectPolicyAccountScope(latestConn) !== expectedAccountScope ||
+        latestConn.hostMode !== expectedHostMode
+      ) {
+        throw new Error("Connection scope changed while evaluating policy permissions");
+      }
+      return decision;
     },
   });
 
@@ -306,7 +382,7 @@ export function useSessionEffectiveAutonomyScope(params: {
   const origin = useApiOrigin();
   const disconnected = useClientDisconnected();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
-  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
+  const accountScope = useConnectionStore(selectPolicyAccountScope);
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
@@ -334,13 +410,20 @@ export function useSessionEffectiveAutonomyScope(params: {
     staleTime: 0,
     gcTime: 0,
     networkMode: "always",
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!params.sessionId) {
         return null;
       }
       const guard = captureConnectionResponseGuard();
+      const expectedAccountScope = selectPolicyAccountScope(useConnectionStore.getState());
       const sessions = await client.getSessions([params.sessionId]);
-      if (!isConnectionResponseGuardCurrent(guard)) {
+      const latestConn = useConnectionStore.getState();
+      if (
+        signal.aborted ||
+        !isConnectionResponseGuardCurrent(guard) ||
+        latestConn.checkingDrafts ||
+        selectPolicyAccountScope(latestConn) !== expectedAccountScope
+      ) {
         throw new Error("Connection scope changed while loading session permissions");
       }
       return sessions.find((session) => session.id === params.sessionId) ?? null;
