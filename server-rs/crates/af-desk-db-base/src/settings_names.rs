@@ -131,6 +131,7 @@ const SETTINGS: &[(&str, Rule)] = &[
         "af.workflowDefaults.*.steps.*.effort",
         Rule::Value(effort_or_null),
     ),
+    ("projects.*.approvedSkills", Rule::Known),
     ("projects.*.autonomy", Rule::Known),
     ("projects.*.provider", Rule::Known),
     ("projects.*.defaultProvider", Rule::Known),
