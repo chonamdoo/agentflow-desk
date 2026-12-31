@@ -38,6 +38,7 @@ export function matchingMessages(
 export interface BotMessageSearchHandle {
   open(): void;
   focusInput(): void;
+  dismiss(): void;
 }
 
 export function BotMessageSearch({
@@ -63,7 +64,7 @@ export function BotMessageSearch({
   hasOlder: boolean;
   triggerClassName?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
-  onBeforeOpen?: () => boolean | void;
+  onBeforeOpen?: () => boolean;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -77,7 +78,13 @@ export function BotMessageSearch({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
+  const dismiss = () => {
+    setQuery("");
+    setCurrent(null);
+    setOpen(false);
+  };
   useImperativeHandle(ref, () => ({
+    dismiss,
     open: () => {
       onBeforeOpen?.();
       if (open) input.current?.focus();
@@ -88,9 +95,7 @@ export function BotMessageSearch({
   const matches = matchingMessages(messages, botId, conversationId, query);
   const selected = matches.findIndex((m) => m.messageId === current?.id);
   const close = () => {
-    setQuery("");
-    setCurrent(null);
-    setOpen(false);
+    dismiss();
     if (trigger.current && trigger.current.getClientRects().length > 0) {
       trigger.current.focus();
     } else {

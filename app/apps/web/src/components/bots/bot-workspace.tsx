@@ -2141,6 +2141,9 @@ export function BotWorkspace({
     isWideDesktopViewport,
     () => true,
   );
+  useLayoutEffect(() => {
+    if (!isWideDesktop && inspectorOpen) messageSearchRef.current?.dismiss();
+  }, [inspectorOpen, isWideDesktop]);
   const closeInspectorOnCompact = () => {
     if (!isWideDesktop && inspectorOpen) {
       setInspectorOpen(false);
