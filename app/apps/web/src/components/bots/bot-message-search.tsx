@@ -51,6 +51,7 @@ export function BotMessageSearch({
   hasOlder,
   triggerClassName,
   returnFocusTo,
+  onBeforeOpen,
 }: {
   ref?: Ref<BotMessageSearchHandle>;
   badges: ReactNode;
@@ -62,6 +63,7 @@ export function BotMessageSearch({
   hasOlder: boolean;
   triggerClassName?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
+  onBeforeOpen?: () => void;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -76,7 +78,11 @@ export function BotMessageSearch({
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
   useImperativeHandle(ref, () => ({
-    open: () => (open ? input.current?.focus() : setOpen(true)),
+    open: () => {
+      onBeforeOpen?.();
+      if (open) input.current?.focus();
+      else setOpen(true);
+    },
     focusInput: () => input.current?.focus(),
   }));
   const matches = matchingMessages(messages, botId, conversationId, query);
@@ -143,7 +149,14 @@ export function BotMessageSearch({
           aria-expanded={open}
           aria-controls={open ? id : undefined}
           className={triggerClassName}
-          onClick={() => (open ? close() : setOpen(true))}
+          onClick={() => {
+            if (open) {
+              close();
+              return;
+            }
+            onBeforeOpen?.();
+            setOpen(true);
+          }}
         >
           <Search />
         </Button>
