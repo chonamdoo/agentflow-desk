@@ -1497,6 +1497,34 @@ pub fn dismiss_pending_pairing_request_in_list(
     Some(requests.remove(pos))
 }
 
+fn safe_pairing_request_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.to_ascii_lowercase().starts_with("afp_")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn format_code_only_request_label(
+    pair_id: &str,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    let base = lang.text(
+        "발급된 페어링 코드 · 기기 미확인",
+        "Issued pairing code · device unknown",
+    );
+    match safe_pairing_request_id(pair_id) {
+        Some(id) => format!("{base} ({id})"),
+        None => base.to_string(),
+    }
+}
+
 fn effective_active_pairings(status: &TailscaleStatus) -> &[desk_protocol::TailscaleActivePairing] {
     match status.active_pairings.as_deref() {
         Some(list) => list,
@@ -1917,9 +1945,7 @@ impl MobilePairingView {
             self.dismissed_pending_request_ids
                 .insert(removed.id.clone());
             let name = if removed.device_label.trim().is_empty() {
-                self.display_lang
-                    .text("발급된 페어링 코드", "Issued pairing code")
-                    .to_string()
+                format_code_only_request_label(&removed.id, self.display_lang)
             } else {
                 format_remote_device_name(&removed.device_label, self.display_lang)
             };
@@ -3889,11 +3915,7 @@ impl MobilePairingView {
             let ttl_label = format_remaining_ttl_ko(req.expires_at_secs, now_secs);
             let is_code_only = req.device_label.trim().is_empty();
             let display_name = if is_code_only {
-                lang.text(
-                    "발급된 페어링 코드 (기기 미확인)",
-                    "Issued pairing code (device unknown)",
-                )
-                .to_string()
+                format_code_only_request_label(&req.id, lang)
             } else {
                 format_remote_device_name(&req.device_label, lang)
             };
@@ -3924,6 +3946,8 @@ impl MobilePairingView {
                             render_wrap_row_tight_clamped()
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
