@@ -67,6 +67,15 @@ export function SetupFixDialog({
           dialog?.focus({ preventScroll: true });
         }}
         onCloseAutoFocus={(event) => {
+          const content = event.currentTarget;
+          if (
+            content instanceof Element &&
+            content.isConnected &&
+            content.getAttribute("data-state") !== "closed"
+          ) {
+            event.preventDefault();
+            return;
+          }
           const opener = openerRef.current;
           openerRef.current = null;
           if (!opener) return;

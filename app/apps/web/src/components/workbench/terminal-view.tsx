@@ -98,7 +98,6 @@ export function TerminalView({
     const offInput = term.onData((d) => channel.write(d));
     let disposed = false;
     let needsRemeasure = false;
-    let needsRefresh = false;
     let lastCols = 0;
     let lastRows = 0;
     const remeasureFont = () => {
@@ -110,11 +109,7 @@ export function TerminalView({
       if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
       if (needsRemeasure) {
         needsRemeasure = false;
-        needsRefresh = false;
         remeasureFont();
-      } else if (needsRefresh) {
-        needsRefresh = false;
-        if (term.rows > 0) term.refresh(0, term.rows - 1);
       }
       fit.fit();
       if (term.cols === lastCols && term.rows === lastRows) return;
@@ -153,11 +148,7 @@ export function TerminalView({
         void loadableFonts.load(TERMINAL_FONT_SPEC, TERMINAL_FONT_SYMBOL_SAMPLE).then(
           (faces) => {
             if (disposed || !faces.some((face) => face.status === "loaded")) return;
-            if (container.clientWidth === 0 || container.clientHeight === 0) {
-              needsRefresh = true;
-              return;
-            }
-            if (term.rows > 0) term.refresh(0, term.rows - 1);
+            scheduleRemeasure();
           },
           () => {},
         );
