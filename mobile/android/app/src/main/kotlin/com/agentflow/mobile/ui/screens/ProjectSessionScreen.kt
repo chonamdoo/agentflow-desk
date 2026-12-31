@@ -164,6 +164,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.SessionHtmlPreviewState
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.SessionCompactionPhase
+import com.agentflow.mobile.viewmodel.isCompactionDoneSuperseded
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -172,6 +173,26 @@ import com.agentflow.mobile.viewmodel.SecretRequestsUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import kotlinx.collections.immutable.persistentListOf
+
+internal fun resolveVisibleCompactionPhase(
+    state: ProjectSessionUiState,
+    effectiveOffline: Boolean,
+): NaraCompactionPhase = when (state.compaction.phase) {
+    SessionCompactionPhase.IDLE -> NaraCompactionPhase.IDLE
+    SessionCompactionPhase.BUSY ->
+        if (effectiveOffline) NaraCompactionPhase.INTERRUPTED else NaraCompactionPhase.BUSY
+    SessionCompactionPhase.DONE ->
+        if (
+            (state.messages.isEmpty() && state.isLoading) ||
+            isCompactionDoneSuperseded(state.compaction, state.messages)
+        ) {
+            NaraCompactionPhase.IDLE
+        } else {
+            NaraCompactionPhase.DONE
+        }
+    SessionCompactionPhase.FAILED -> NaraCompactionPhase.FAILED
+    SessionCompactionPhase.INTERRUPTED -> NaraCompactionPhase.INTERRUPTED
+}
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -1150,20 +1171,7 @@ fun ProjectSessionScreen(
             )
         }
         }
-        val latestMessageId = state.messages.lastOrNull()?.messageId
-        val isStaleDone = state.compaction.phase == SessionCompactionPhase.DONE &&
-            state.compaction.anchorMessageId != null &&
-            latestMessageId != null &&
-            latestMessageId != state.compaction.anchorMessageId
-        val compactionPhase = when (state.compaction.phase) {
-            SessionCompactionPhase.IDLE -> NaraCompactionPhase.IDLE
-            SessionCompactionPhase.BUSY ->
-                if (effectiveOffline) NaraCompactionPhase.INTERRUPTED else NaraCompactionPhase.BUSY
-            SessionCompactionPhase.DONE ->
-                if (isStaleDone) NaraCompactionPhase.IDLE else NaraCompactionPhase.DONE
-            SessionCompactionPhase.FAILED -> NaraCompactionPhase.FAILED
-            SessionCompactionPhase.INTERRUPTED -> NaraCompactionPhase.INTERRUPTED
-        }
+        val compactionPhase = resolveVisibleCompactionPhase(state, effectiveOffline)
         if (compactionPhase != NaraCompactionPhase.IDLE) {
             val canRetryCompact = !effectiveOffline &&
                 canSendRole &&

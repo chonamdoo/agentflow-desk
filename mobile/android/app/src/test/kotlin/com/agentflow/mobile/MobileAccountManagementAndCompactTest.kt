@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionPhase
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -36,6 +37,7 @@ import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.AccountImpact
 import com.agentflow.mobile.core.model.AccountManagementAccess
+import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
@@ -49,6 +51,7 @@ import com.agentflow.mobile.core.model.LoginAttemptState
 import com.agentflow.mobile.core.model.LoginInteraction
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderAccountCapabilities
 import com.agentflow.mobile.core.model.ProviderAccountItem
@@ -58,6 +61,7 @@ import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ProviderLoginAttempt
 import com.agentflow.mobile.core.model.QueuedSessionMessage
 import com.agentflow.mobile.core.model.SessionCompactReceipt
+import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
@@ -77,6 +81,7 @@ import com.agentflow.mobile.ui.screens.ManagedAccountsSection
 import com.agentflow.mobile.ui.screens.NaraPendingQueueBubble
 import com.agentflow.mobile.ui.screens.NaraQueuedMessageItem
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.resolveVisibleCompactionPhase
 import com.agentflow.mobile.viewmodel.AccountManagementViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -221,6 +226,7 @@ private class FixedHostRepo(profile: HostProfile) : HostConnectionRepository {
 
 private class CompactSessions(
     private val queued: List<QueuedSessionMessage> = emptyList(),
+    private val messagesFor: suspend (String) -> List<ProjectSessionMessage> = { emptyList() },
 ) : TestProjectSessionRepository {
     val queueCalls = mutableListOf<String>()
 
@@ -243,7 +249,7 @@ private class CompactSessions(
                 status = "idle",
                 provider = futureProvider.wire,
             ),
-            messages = persistentListOf(),
+            messages = messagesFor(sessionId).toImmutableList(),
             queuedMessages = queued.toImmutableList(),
         ),
     )
@@ -629,6 +635,110 @@ class MobileAccountManagementAndCompactViewModelTest {
             assertNull(vm.state.value.composerNotice)
             assertEquals("", vm.state.value.inputText)
         } finally {
+            vm.closeSession()
+        }
+    }
+
+    @Test
+    fun compactionDoneAnchorSurvivesSessionSwitchAndClearsOnNewReply() = runTest(dispatcher) {
+        val s1Messages = listOf(
+            ProjectSessionMessage("s1-m1", BotChatRole.USER, "hello"),
+            ProjectSessionMessage("s1-m2", BotChatRole.ASSISTANT, "reply"),
+        )
+        val messagesBySession = mutableMapOf(
+            "s1" to s1Messages + ProjectSessionMessage("s1-q1", BotChatRole.USER, "queued", turnState = SessionMessageTurnState.QUEUED),
+            "s2" to listOf(ProjectSessionMessage("s2-m1", BotChatRole.ASSISTANT, "other")),
+            "s0" to emptyList(),
+        )
+        val loadingGate = CompletableDeferred<Unit>()
+        val recorder = CompactRecorder()
+        val vm = ProjectSessionViewModel(
+            repository = CompactSessions(
+                messagesFor = { sid ->
+                    if (sid == "s3") loadingGate.await()
+                    messagesBySession[sid].orEmpty()
+                },
+            ),
+            hostRepository = FixedHostRepo(host()),
+            compactRepository = recorder,
+            maxActivePolls = 0,
+            idlePollIntervalMs = 3_600_000L,
+        )
+        suspend fun reopen(sessionId: String) {
+            vm.openSession("s2")
+            runCurrent()
+            vm.openSession(sessionId)
+            runCurrent()
+        }
+        suspend fun compactWhileViewingS2(
+            sessionId: String,
+            expectedAnchor: String?,
+            expectedCaptured: Boolean,
+            cachedSession: ProjectSessionSummary? = null,
+        ) {
+            val gate = CompletableDeferred<Unit>()
+            recorder.gate = gate
+            vm.openSession(sessionId = sessionId, cachedSession = cachedSession)
+            runCurrent()
+            vm.requestManualCompact(directory())
+            runCurrent()
+            assertEquals(SessionCompactionPhase.BUSY, vm.state.value.compaction.phase)
+            assertEquals(expectedAnchor, vm.state.value.compaction.anchorMessageId)
+            assertEquals(expectedCaptured, vm.state.value.compaction.anchorCaptured)
+            vm.openSession("s2")
+            runCurrent()
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+        }
+        try {
+            compactWhileViewingS2("s1", "s1-m2", true)
+            vm.openSession("s1")
+            runCurrent()
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertEquals("s1-m2", vm.state.value.compaction.anchorMessageId)
+            assertEquals(NaraCompactionPhase.DONE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
+            assertEquals(
+                NaraCompactionPhase.IDLE,
+                resolveVisibleCompactionPhase(vm.state.value.copy(messages = persistentListOf(), isLoading = true), effectiveOffline = false),
+            )
+            assertEquals(
+                NaraCompactionPhase.DONE,
+                resolveVisibleCompactionPhase(
+                    vm.state.value.copy(
+                        messages = (s1Messages + ProjectSessionMessage("s1-c1", BotChatRole.USER, "cancelled", turnState = SessionMessageTurnState.CANCELLED)).toImmutableList(),
+                    ),
+                    effectiveOffline = false,
+                ),
+            )
+            messagesBySession["s1"] = s1Messages + ProjectSessionMessage("s1-m3", BotChatRole.ASSISTANT, "new reply")
+            reopen("s1")
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.IDLE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
+
+            compactWhileViewingS2("s0", null, true)
+            vm.openSession("s0")
+            runCurrent()
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.DONE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
+            messagesBySession["s0"] = listOf(ProjectSessionMessage("s0-first", BotChatRole.ASSISTANT, "first"))
+            reopen("s0")
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+
+            compactWhileViewingS2(
+                sessionId = "s3",
+                expectedAnchor = null,
+                expectedCaptured = false,
+                cachedSession = ProjectSessionSummary("s3", "p", "s3", "idle", provider = futureProvider.wire),
+            )
+            loadingGate.complete(Unit)
+            vm.openSession("s3")
+            runCurrent()
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.IDLE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
+        } finally {
+            loadingGate.complete(Unit)
             vm.closeSession()
         }
     }

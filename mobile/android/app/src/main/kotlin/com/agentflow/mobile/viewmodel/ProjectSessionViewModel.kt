@@ -208,6 +208,7 @@ data class SessionCompactionUiState(
     val focus: String? = null,
     val requestSeq: Long = 0L,
     val anchorMessageId: String? = null,
+    val anchorCaptured: Boolean = false,
 )
 
 @Immutable
@@ -2552,11 +2553,14 @@ class ProjectSessionViewModel internal constructor(
         if (!compactingSessionIds.add(sessionId)) return
         val hostSessionKey = currentHostSessionKey(sessionId)
         val requestSeq = ++compactRequestSeq
+        val (initialAnchorId, initialAnchorCaptured) = captureCompactionAnchor(current, sessionId)
         val busyState = SessionCompactionUiState(
             phase = SessionCompactionPhase.BUSY,
             error = null,
             focus = focus.takeIf { it.isNotEmpty() },
             requestSeq = requestSeq,
+            anchorMessageId = initialAnchorId,
+            anchorCaptured = initialAnchorCaptured,
         )
         compactionBySession[sessionId] = busyState
         mutableState.value = current.copy(
@@ -2582,18 +2586,20 @@ class ProjectSessionViewModel internal constructor(
                 throw thrown
             }
             if (currentHostSessionKey(sessionId) != hostSessionKey) return@launch
-            if (compactionBySession[sessionId]?.requestSeq != requestSeq) return@launch
+            val recorded = compactionBySession[sessionId] ?: return@launch
+            if (recorded.requestSeq != requestSeq) return@launch
             val latest = mutableState.value
             val nextState = if (result.isSuccess) {
-                val anchorId = if (latest.sessionId == sessionId) {
-                    latest.messages.lastOrNull()?.messageId
+                val (anchorId, anchorCaptured) = if (recorded.anchorCaptured) {
+                    recorded.anchorMessageId to true
                 } else {
-                    null
+                    captureCompactionAnchor(latest, sessionId)
                 }
                 busyState.copy(
                     phase = SessionCompactionPhase.DONE,
                     error = null,
                     anchorMessageId = anchorId,
+                    anchorCaptured = anchorCaptured,
                 )
             } else {
                 busyState.copy(
@@ -4355,10 +4361,25 @@ class ProjectSessionViewModel internal constructor(
                 }
             }
         }
+        val existingCompaction = compactionBySession[targetSessionId] ?: SessionCompactionUiState()
+        val nextCompaction = when {
+            isCompactionDoneSuperseded(existingCompaction, detail.messages) -> {
+                compactionBySession.remove(targetSessionId)
+                SessionCompactionUiState()
+            }
+            existingCompaction.phase == SessionCompactionPhase.BUSY && !existingCompaction.anchorCaptured -> {
+                existingCompaction.copy(
+                    anchorMessageId = detail.messages.lastOrNull { it.turnState.isSent }?.messageId,
+                    anchorCaptured = true,
+                ).also { compactionBySession[targetSessionId] = it }
+            }
+            else -> existingCompaction
+        }
         mutableState.value = current.copy(
             historyEpoch = freshEpoch,
             session = mergedSession,
             messages = detail.messages,
+            compaction = nextCompaction,
             completionChecks = detail.completionChecks,
             automaticReturns = detail.automaticReturns,
             selectedModel = nextSelectedModel,
@@ -4609,5 +4630,27 @@ class ProjectSessionViewModel internal constructor(
         const val MAX_TERMINAL_TURN_IDS = 64
         const val MAX_SILENT_POLL_FAILURES = 3
         const val SIDE_CHAT_MAX_POLLS = 120
+
+        fun captureCompactionAnchor(
+            state: ProjectSessionUiState,
+            sessionId: String,
+        ): Pair<String?, Boolean> {
+            if (state.sessionId != sessionId) return null to false
+            if (state.messages.isEmpty() && state.isLoading) return null to false
+            return state.lastSentMessage?.messageId to true
+        }
+    }
+}
+
+internal fun isCompactionDoneSuperseded(
+    compaction: SessionCompactionUiState,
+    messages: List<ProjectSessionMessage>,
+): Boolean {
+    if (compaction.phase != SessionCompactionPhase.DONE) return false
+    if (!compaction.anchorCaptured) return true
+    val latestSentId = messages.lastOrNull { it.turnState.isSent }?.messageId
+    return when (val anchorId = compaction.anchorMessageId) {
+        null -> latestSentId != null
+        else -> latestSentId != null && latestSentId != anchorId
     }
 }

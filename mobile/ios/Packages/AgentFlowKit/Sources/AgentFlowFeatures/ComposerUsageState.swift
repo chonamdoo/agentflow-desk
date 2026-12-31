@@ -63,6 +63,7 @@ final class ComposerCompactionActionController {
     var noticeMessage: String?
     private var activeScope: ComposerUsageScope?
     private var mutationGeneration: UInt64 = 0
+    private var awaitingExternalCompactScope: ComposerUsageScope?
 
     func resetForConnectionChange(scope: ComposerUsageScope?) {
         guard activeScope != scope else { return }
@@ -71,6 +72,7 @@ final class ComposerCompactionActionController {
         isMutating = false
         errorMessage = nil
         noticeMessage = nil
+        awaitingExternalCompactScope = nil
     }
 
     func updatePolicy(
@@ -120,6 +122,69 @@ final class ComposerCompactionActionController {
         } catch {
             guard mutationGeneration == gen, activeScope == scope else { return false }
             errorMessage = BotDashboardMemoryPolicy.userFacingError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func beginReducerCompact(
+        scope: ComposerUsageScope,
+        canMutate: Bool,
+        busy: Bool,
+        disabledReason: String?,
+        handler: (ComposerUsageScope) -> Bool
+    ) -> Bool {
+        guard !isMutating else { return false }
+        guard canMutate else {
+            errorMessage = disabledReason ?? "보기 전용 연결에서는 문맥 압축을 실행할 수 없습니다."
+            return false
+        }
+        guard !busy else {
+            errorMessage = "답변이 진행 중일 때는 문맥 압축을 실행할 수 없습니다."
+            return false
+        }
+        activeScope = scope
+        mutationGeneration &+= 1
+        errorMessage = nil
+        noticeMessage = nil
+        awaitingExternalCompactScope = nil
+        guard handler(scope) else {
+            errorMessage = "현재 상태에서는 문맥 압축을 실행할 수 없습니다."
+            return false
+        }
+        awaitingExternalCompactScope = scope
+        return true
+    }
+
+    func handleCompactionPhaseChange(
+        _ nextPhase: SessionCompactionPhase?,
+        scope: ComposerUsageScope
+    ) -> Bool {
+        guard awaitingExternalCompactScope == scope, activeScope == scope else {
+            return false
+        }
+        switch nextPhase {
+        case .busy:
+            return false
+        case .done:
+            awaitingExternalCompactScope = nil
+            errorMessage = nil
+            noticeMessage = "문맥 압축을 요청했습니다. 다음 턴부터 압축된 문맥을 사용합니다."
+            return true
+        case .failed(let message):
+            awaitingExternalCompactScope = nil
+            noticeMessage = nil
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            errorMessage = trimmed.isEmpty ? "문맥 압축에 실패했습니다." : trimmed
+            return false
+        case .interrupted(let message):
+            awaitingExternalCompactScope = nil
+            noticeMessage = nil
+            let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            errorMessage = trimmed.isEmpty ? "대화 압축이 중단됐어요." : trimmed
+            return false
+        case .idle, .none:
+            awaitingExternalCompactScope = nil
             return false
         }
     }

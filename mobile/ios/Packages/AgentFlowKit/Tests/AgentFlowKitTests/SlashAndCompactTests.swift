@@ -1,3 +1,4 @@
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
 import XCTest
@@ -274,6 +275,84 @@ final class SessionCompactTests: XCTestCase {
             state: compacted, intent: .open(sessionId: "s2", projectName: "p", cachedSession: nil)
         )
         XCTAssertNil(opened.state.compactedSessionId)
+    }
+
+    func testCompactionDoneAnchorTracksRequestSessionAndClearsAfterNewReplyOnReturn() {
+        let reducer = ProjectSessionReducer()
+        let msg = { (id: String, role: BotChatRole, turnState: SessionMessageTurnState) in
+            ProjectSessionMessage(id: id, role: role, content: id, turnState: turnState)
+        }
+        let detail = { (sessionId: String, messages: [ProjectSessionMessage]) in
+            ProjectSessionDetail(
+                session: ProjectSessionSummary(id: sessionId, projectId: "p", title: sessionId, status: "idle"),
+                messages: messages
+            )
+        }
+        let completeWhileViewingOther = { (start: ProjectSessionState) -> ProjectSessionState in
+            let started = reducer.reduce(state: start, intent: .sendMessage)
+            let switched = reducer.reduce(state: started.state, intent: .open(sessionId: "s2", projectName: "p", cachedSession: nil))
+            let s2Loaded = reducer.reduce(
+                state: switched.state,
+                intent: .loaded(detail("s2", [msg("s2-m1", .assistant, .sent)]), generation: switched.state.loadGeneration)
+            )
+            let stale = reducer.reduce(state: s2Loaded.state, intent: .compactSucceeded(sessionId: "s1", sendToken: 99))
+            XCTAssertEqual(stale.state.compactionStatusBySessionId["s1"]?.phase, .busy(sendToken: 1))
+            let done = reducer.reduce(state: s2Loaded.state, intent: .compactSucceeded(sessionId: "s1", sendToken: 1))
+            XCTAssertEqual(done.state.compactionStatusBySessionId["s1"]?.phase, .done)
+            XCTAssertNil(done.state.compactionStatusBySessionId["s2"])
+            XCTAssertNil(done.state.compactedSessionId)
+            XCTAssertTrue(done.effects.isEmpty)
+            return done.state
+        }
+        let loadS1 = { (current: ProjectSessionState, messages: [ProjectSessionMessage]) -> ProjectSessionState in
+            let opened = reducer.reduce(state: current, intent: .open(sessionId: "s1", projectName: "p", cachedSession: nil))
+            return reducer.reduce(
+                state: opened.state,
+                intent: .loaded(detail("s1", messages), generation: opened.state.loadGeneration)
+            ).state
+        }
+
+        let s1Messages = [msg("s1-m1", .user, .sent), msg("s1-m2", .assistant, .sent)]
+        var initial = state("/compact")
+        initial.messages = s1Messages + [msg("s1-q1", .user, .queued)]
+        let doneAway = completeWhileViewingOther(initial)
+        XCTAssertEqual(doneAway.compactionStatusBySessionId["s1"]?.anchorMessageId, "s1-m2")
+        XCTAssertEqual(doneAway.compactionStatusBySessionId["s1"]?.anchorCaptured, true)
+        let returnedLoading = reducer.reduce(state: doneAway, intent: .open(sessionId: "s1", projectName: "p", cachedSession: nil)).state
+        XCTAssertNil(ProjectSessionView.mappedCompactionPhase(for: returnedLoading, isTurnInFlight: false, disconnected: false))
+        let sameQueued = loadS1(doneAway, s1Messages + [msg("s1-q1", .user, .queued)])
+        XCTAssertEqual(sameQueued.compactionStatusBySessionId["s1"]?.phase, .done)
+        XCTAssertEqual(ProjectSessionView.mappedCompactionPhase(for: sameQueued, isTurnInFlight: false, disconnected: false), .done)
+        let sameCancelled = loadS1(doneAway, s1Messages + [msg("s1-c1", .user, .cancelled)])
+        XCTAssertEqual(ProjectSessionView.mappedCompactionPhase(for: sameCancelled, isTurnInFlight: false, disconnected: false), .done)
+        let replied = loadS1(doneAway, s1Messages + [msg("s1-m3", .assistant, .sent)])
+        XCTAssertNil(replied.compactionStatusBySessionId["s1"])
+        XCTAssertNil(replied.compactedSessionId)
+        XCTAssertNil(ProjectSessionView.mappedCompactionPhase(for: replied, isTurnInFlight: false, disconnected: false))
+
+        let emptyDoneAway = completeWhileViewingOther(state("/compact"))
+        XCTAssertNil(emptyDoneAway.compactionStatusBySessionId["s1"]?.anchorMessageId)
+        XCTAssertEqual(emptyDoneAway.compactionStatusBySessionId["s1"]?.anchorCaptured, true)
+        XCTAssertEqual(loadS1(emptyDoneAway, []).compactionStatusBySessionId["s1"]?.phase, .done)
+        XCTAssertNil(loadS1(emptyDoneAway, [msg("s1-first", .assistant, .sent)]).compactionStatusBySessionId["s1"])
+
+        var loadingState = state("/compact")
+        loadingState.isFetching = true
+        let loadingDoneAway = completeWhileViewingOther(loadingState)
+        XCTAssertNil(loadingDoneAway.compactionStatusBySessionId["s1"]?.anchorMessageId)
+        XCTAssertEqual(loadingDoneAway.compactionStatusBySessionId["s1"]?.anchorCaptured, false)
+        let loadingReturned = loadS1(loadingDoneAway, [msg("s1-after", .assistant, .sent)])
+        XCTAssertNil(loadingReturned.compactionStatusBySessionId["s1"])
+        XCTAssertNil(ProjectSessionView.mappedCompactionPhase(for: loadingReturned, isTurnInFlight: false, disconnected: false))
+
+        let failStarted = reducer.reduce(state: initial, intent: .sendMessage)
+        let failed = reducer.reduce(state: failStarted.state, intent: .compactFailed(sessionId: "s1", message: "boom", sendToken: 1))
+        XCTAssertEqual(failed.state.compactionStatusBySessionId["s1"]?.phase, .failed(message: "boom"))
+        var beforeRetry = failed.state
+        beforeRetry.messages.append(msg("s1-m3", .assistant, .sent))
+        let retried = reducer.reduce(state: beforeRetry, intent: .retryCompaction)
+        XCTAssertEqual(retried.state.compactionStatusBySessionId["s1"]?.anchorMessageId, "s1-m3")
+        XCTAssertEqual(retried.state.compactionStatusBySessionId["s1"]?.anchorCaptured, true)
     }
 
     func testLockedKeychainStopsCompactBeforeTheRequest() async throws {

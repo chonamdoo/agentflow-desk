@@ -81,6 +81,8 @@ public struct ContextUsageDetailPanel: View {
     private let canMutate: Bool
     private let mutationDisabledReason: String?
     private let compactionRepository: (any SessionCompactionPolicyRepository)?
+    private let compactionPhase: SessionCompactionPhase?
+    private let onCompactNow: ((ComposerUsageScope) -> Bool)?
     private let onRefreshUsage: () -> Void
     @State private var actionController = ComposerCompactionActionController()
     @State private var thresholdDraft: String
@@ -95,6 +97,8 @@ public struct ContextUsageDetailPanel: View {
         canMutate: Bool = true,
         mutationDisabledReason: String? = nil,
         compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
+        compactionPhase: SessionCompactionPhase? = nil,
+        onCompactNow: ((ComposerUsageScope) -> Bool)? = nil,
         onRefreshUsage: @escaping () -> Void = {}
     ) {
         self.scope = scope
@@ -104,9 +108,18 @@ public struct ContextUsageDetailPanel: View {
         self.canMutate = canMutate
         self.mutationDisabledReason = mutationDisabledReason
         self.compactionRepository = compactionRepository
+        self.compactionPhase = compactionPhase
+        self.onCompactNow = onCompactNow
         self.onRefreshUsage = onRefreshUsage
         let initialThreshold = usage.compaction?.thresholdPercent.map(String.init) ?? "70"
         _thresholdDraft = State(initialValue: initialThreshold)
+    }
+
+    private var isReducerCompacting: Bool {
+        if case .busy = compactionPhase {
+            return true
+        }
+        return false
     }
 
     private var supportsSessionCompactionControls: Bool {
@@ -248,8 +261,9 @@ public struct ContextUsageDetailPanel: View {
                             .accessibilityIdentifier("context-compaction-counts")
 
                         if supportsSessionCompactionControls {
-                            let canEditControls = canMutate && compactionRepository != nil && !actionController.isMutating
-                            let canCompactControls = canEditControls && !busy
+                            let isBusy = actionController.isMutating || isReducerCompacting
+                            let canEditControls = canMutate && compactionRepository != nil && !isBusy
+                            let canCompactControls = canMutate && (onCompactNow != nil || compactionRepository != nil) && !isBusy && !busy
 
                             Divider()
 
@@ -348,6 +362,11 @@ public struct ContextUsageDetailPanel: View {
                                     .foregroundStyle(palette.fg3)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .accessibilityIdentifier("context-compaction-readonly-reason")
+                            } else if isReducerCompacting {
+                                Text("대화 문맥 압축을 요청하고 있습니다.")
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize(horizontal: false, vertical: true)
                             } else if busy {
                                 Text("답변이 진행 중일 때는 수동 문맥 압축을 실행할 수 없습니다.")
                                     .font(AgentFlowFont.xxxs)
@@ -376,11 +395,16 @@ public struct ContextUsageDetailPanel: View {
             }
             .padding(AgentFlowSpace.u4)
         }
-        .interactiveDismissDisabled(actionController.isMutating)
+        .interactiveDismissDisabled(actionController.isMutating || isReducerCompacting)
         .onChange(of: scope) { _, nextScope in
             thresholdFieldFocused = false
             pendingCompactScope = nil
             actionController.resetForConnectionChange(scope: nextScope)
+        }
+        .onChange(of: compactionPhase) { _, nextPhase in
+            if actionController.handleCompactionPhaseChange(nextPhase, scope: scope) {
+                onRefreshUsage()
+            }
         }
         .onChange(of: usage.compaction?.thresholdPercent) { _, nextPct in
             if let nextPct {
@@ -400,15 +424,29 @@ public struct ContextUsageDetailPanel: View {
             onPrimary: {
                 guard let capturedScope = pendingCompactScope else { return }
                 pendingCompactScope = nil
-                Task {
-                    let ok = await actionController.compactNow(
+                if let onCompactNow {
+                    if isReducerCompacting {
+                        actionController.errorMessage = "이미 대화 문맥 압축을 요청하고 있습니다."
+                        return
+                    }
+                    actionController.beginReducerCompact(
                         scope: capturedScope,
                         canMutate: canMutate,
                         busy: busy,
                         disabledReason: mutationDisabledReason,
-                        repository: compactionRepository
+                        handler: onCompactNow
                     )
-                    if ok { onRefreshUsage() }
+                } else {
+                    Task {
+                        let ok = await actionController.compactNow(
+                            scope: capturedScope,
+                            canMutate: canMutate,
+                            busy: busy,
+                            disabledReason: mutationDisabledReason,
+                            repository: compactionRepository
+                        )
+                        if ok { onRefreshUsage() }
+                    }
                 }
             },
             onSecondary: {
@@ -425,6 +463,8 @@ struct ComposerUsageButton: View {
     let busy: Bool
     let canMutate: Bool
     let mutationDisabledReason: String?
+    let compactionPhase: SessionCompactionPhase?
+    let onCompactNow: ((ComposerUsageScope) -> Bool)?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Binding private var state: ComposerUsageState
@@ -438,7 +478,9 @@ struct ComposerUsageButton: View {
         busy: Bool,
         state: Binding<ComposerUsageState>,
         canMutate: Bool = true,
-        mutationDisabledReason: String? = nil
+        mutationDisabledReason: String? = nil,
+        compactionPhase: SessionCompactionPhase? = nil,
+        onCompactNow: ((ComposerUsageScope) -> Bool)? = nil
     ) {
         self.repository = repository
         self.compactionRepository = compactionRepository ?? (repository as? any SessionCompactionPolicyRepository)
@@ -447,6 +489,8 @@ struct ComposerUsageButton: View {
         self._state = state
         self.canMutate = canMutate
         self.mutationDisabledReason = mutationDisabledReason
+        self.compactionPhase = compactionPhase
+        self.onCompactNow = onCompactNow
     }
 
     private struct RefreshTrigger: Equatable {
@@ -514,6 +558,8 @@ struct ComposerUsageButton: View {
                             canMutate: canMutate,
                             mutationDisabledReason: mutationDisabledReason,
                             compactionRepository: compactionRepository,
+                            compactionPhase: compactionPhase,
+                            onCompactNow: onCompactNow,
                             onRefreshUsage: { refresh += 1 }
                         )
                     }

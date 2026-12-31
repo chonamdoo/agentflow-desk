@@ -2633,11 +2633,70 @@ enum CompactionPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum CompactionAnchor {
+    Unknown,
+    Empty,
+    Item(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompactionStatusState {
     request_seq: u64,
     phase: CompactionPhase,
     expanded: bool,
-    anchor_item_id: Option<String>,
+    anchor: CompactionAnchor,
+}
+
+fn compaction_anchor_for(
+    session_id: &str,
+    active_session_id: Option<&str>,
+    displayed_session_id: Option<&str>,
+    loading: bool,
+    items: &[ThreadItemView],
+) -> CompactionAnchor {
+    if active_session_id != Some(session_id)
+        || displayed_session_id != Some(session_id)
+        || (items.is_empty() && loading)
+    {
+        return CompactionAnchor::Unknown;
+    }
+    items.last().map_or(CompactionAnchor::Empty, |it| {
+        CompactionAnchor::Item(it.id.clone())
+    })
+}
+
+fn is_compaction_done_superseded(anchor: &CompactionAnchor, items: &[ThreadItemView]) -> bool {
+    match (anchor, items.last()) {
+        (CompactionAnchor::Unknown, _) => true,
+        (CompactionAnchor::Item(anchor_id), Some(latest)) => latest.id != *anchor_id,
+        (CompactionAnchor::Empty, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn next_compaction_status_on_finish(
+    existing: Option<&CompactionStatusState>,
+    request_seq: u64,
+    error: Option<String>,
+    fallback_anchor: CompactionAnchor,
+) -> CompactionStatusState {
+    let phase = match error {
+        Some(err) => CompactionPhase::Failed(err),
+        None => CompactionPhase::Done,
+    };
+    let anchor = if matches!(phase, CompactionPhase::Done) {
+        existing
+            .filter(|s| s.request_seq == request_seq && s.anchor != CompactionAnchor::Unknown)
+            .map_or(fallback_anchor, |s| s.anchor.clone())
+    } else {
+        CompactionAnchor::Unknown
+    };
+    CompactionStatusState {
+        request_seq,
+        phase,
+        expanded: false,
+        anchor,
+    }
 }
 
 pub fn resolve_floating_dock_mode(
@@ -5193,13 +5252,20 @@ impl ThreadPane {
         let request_seq = self.compact_pending_seq;
         self.compact_pending_sessions
             .insert(session_id.clone(), request_seq);
+        let anchor = compaction_anchor_for(
+            &session_id,
+            self.session_id.as_deref(),
+            self.displayed_session_id.as_deref(),
+            self.loading,
+            &self.items,
+        );
         self.compact_status_sessions.insert(
             session_id.clone(),
             CompactionStatusState {
                 request_seq,
                 phase: CompactionPhase::Busy,
                 expanded: false,
-                anchor_item_id: None,
+                anchor,
             },
         );
         self.error_message = None;
@@ -5221,28 +5287,21 @@ impl ThreadPane {
         if matched {
             self.compact_pending_sessions.remove(session_id);
         }
-        let status_matches = self
+        let existing = self
             .compact_status_sessions
             .get(session_id)
-            .is_some_and(|s| s.request_seq == request_seq);
-        if status_matches || matched {
-            let phase = match error {
-                Some(err) => CompactionPhase::Failed(err),
-                None => CompactionPhase::Done,
-            };
-            let anchor_item_id = (matches!(phase, CompactionPhase::Done)
-                && self.session_id.as_deref() == Some(session_id))
-            .then(|| self.items.last().map(|it| it.id.clone()))
-            .flatten();
-            self.compact_status_sessions.insert(
-                session_id.to_string(),
-                CompactionStatusState {
-                    request_seq,
-                    phase,
-                    expanded: false,
-                    anchor_item_id,
-                },
+            .filter(|s| s.request_seq == request_seq);
+        if existing.is_some() || matched {
+            let fallback = compaction_anchor_for(
+                session_id,
+                self.session_id.as_deref(),
+                self.displayed_session_id.as_deref(),
+                self.loading,
+                &self.items,
             );
+            let next = next_compaction_status_on_finish(existing, request_seq, error, fallback);
+            self.compact_status_sessions
+                .insert(session_id.to_string(), next);
         }
         cx.notify();
     }
@@ -5258,20 +5317,38 @@ impl ThreadPane {
         }
     }
 
+    fn visible_compaction_status(&self) -> Option<&CompactionStatusState> {
+        let sid = self.session_id.as_deref()?;
+        let status = self.compact_status_sessions.get(sid)?;
+        if matches!(status.phase, CompactionPhase::Done)
+            && (self.displayed_session_id.as_deref() != Some(sid)
+                || (self.items.is_empty() && self.loading)
+                || is_compaction_done_superseded(&status.anchor, &self.items))
+        {
+            return None;
+        }
+        Some(status)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn visible_compaction_phase(&self) -> Option<&'static str> {
+        let status = self.visible_compaction_status()?;
+        let disconnected = self.send_connection().is_none();
+        Some(match &status.phase {
+            CompactionPhase::Busy if disconnected => "interrupted",
+            CompactionPhase::Busy => "busy",
+            CompactionPhase::Done => "done",
+            CompactionPhase::Failed(_) => "failed",
+            CompactionPhase::Interrupted(_) => "interrupted",
+        })
+    }
+
     fn render_compaction_status_bar(
         &self,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let sid = self.session_id.as_deref()?;
-        let status = self.compact_status_sessions.get(sid)?;
-        if matches!(status.phase, CompactionPhase::Done)
-            && let (Some(anchor_id), Some(latest_item)) =
-                (status.anchor_item_id.as_deref(), self.items.last())
-            && latest_item.id != anchor_id
-        {
-            return None;
-        }
+        let status = self.visible_compaction_status()?;
         let is_ko = matches!(
             self.display_lang,
             crate::ui_components::nara::NaraDisplayLang::Ko
@@ -10176,6 +10253,23 @@ impl ThreadPane {
                         .filter(|item| is_visible_thread_item_for(item, show_cc)),
                 );
             }
+        }
+        let mut clear_done_compaction = false;
+        if let Some(status) = self.compact_status_sessions.get_mut(&sid) {
+            match status.phase {
+                CompactionPhase::Done if is_compaction_done_superseded(&status.anchor, &items) => {
+                    clear_done_compaction = true;
+                }
+                CompactionPhase::Busy if status.anchor == CompactionAnchor::Unknown => {
+                    status.anchor = items.last().map_or(CompactionAnchor::Empty, |it| {
+                        CompactionAnchor::Item(it.id.clone())
+                    });
+                }
+                _ => {}
+            }
+        }
+        if clear_done_compaction {
+            self.compact_status_sessions.remove(&sid);
         }
         self.displayed_session_id = Some(sid);
         self.items = items;
@@ -29189,6 +29283,73 @@ mod tests {
             live_stream_unsupported_label_ko(Unsupported, Unsupported),
             Some("실시간 할 일·하위 작업 미지원")
         );
+    }
+
+    #[test]
+    fn compaction_done_anchor_tracks_request_session_across_switch_and_empty_states() {
+        let item = |id: &str| ThreadItemView {
+            id: id.to_string(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "reply".to_string(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        };
+        let s1 = vec![item("s1-m1"), item("s1-m2")];
+        let s1_replied = vec![item("s1-m1"), item("s1-m2"), item("s1-m3")];
+        let s2 = vec![item("s2-m1")];
+
+        let anchor = compaction_anchor_for("s1", Some("s1"), Some("s1"), false, &s1);
+        assert_eq!(anchor, CompactionAnchor::Item("s1-m2".to_string()));
+        let busy = CompactionStatusState {
+            request_seq: 1,
+            phase: CompactionPhase::Busy,
+            expanded: false,
+            anchor,
+        };
+        let away_fallback = compaction_anchor_for("s1", Some("s2"), Some("s2"), false, &s2);
+        assert_eq!(away_fallback, CompactionAnchor::Unknown);
+        let done = next_compaction_status_on_finish(Some(&busy), 1, None, away_fallback);
+        assert_eq!(done.anchor, CompactionAnchor::Item("s1-m2".to_string()));
+        assert!(!is_compaction_done_superseded(&done.anchor, &[]));
+        assert!(!is_compaction_done_superseded(&done.anchor, &s1));
+        assert!(is_compaction_done_superseded(&done.anchor, &s1_replied));
+
+        let empty = compaction_anchor_for("s0", Some("s0"), Some("s0"), false, &[]);
+        assert_eq!(empty, CompactionAnchor::Empty);
+        assert!(!is_compaction_done_superseded(&empty, &[]));
+        assert!(is_compaction_done_superseded(&empty, &[item("s0-first")]));
+
+        let loading = compaction_anchor_for("s3", Some("s3"), Some("s3"), true, &[]);
+        assert_eq!(loading, CompactionAnchor::Unknown);
+        let loading_done = next_compaction_status_on_finish(
+            Some(&CompactionStatusState {
+                request_seq: 2,
+                anchor: loading,
+                ..busy.clone()
+            }),
+            2,
+            None,
+            compaction_anchor_for("s3", Some("s2"), Some("s2"), false, &s2),
+        );
+        assert_eq!(loading_done.anchor, CompactionAnchor::Unknown);
+        assert!(is_compaction_done_superseded(&loading_done.anchor, &[]));
+        assert!(is_compaction_done_superseded(&loading_done.anchor, &s2));
+
+        let mismatched =
+            next_compaction_status_on_finish(Some(&busy), 2, None, CompactionAnchor::Unknown);
+        assert_eq!(mismatched.anchor, CompactionAnchor::Unknown);
+
+        let failed = next_compaction_status_on_finish(
+            Some(&busy),
+            1,
+            Some("network".to_string()),
+            CompactionAnchor::Item("s1-m2".to_string()),
+        );
+        assert_eq!(failed.phase, CompactionPhase::Failed("network".to_string()));
+        assert_eq!(failed.anchor, CompactionAnchor::Unknown);
     }
 
     #[test]
