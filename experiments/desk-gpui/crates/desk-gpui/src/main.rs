@@ -6197,6 +6197,10 @@ impl DeskApp {
             pane.on_pages = Some(Arc::new(move |bot, page, serial| {
                 pages.load_bot_pages(bot, page, serial)
             }));
+            let reconnect_tx = backend.ui_tx.clone();
+            pane.on_reconnect = Some(Arc::new(move || {
+                let _ = reconnect_tx.try_send(BackendMsg::RetryRemoteAttach);
+            }));
             let pages_revoke = backend.clone();
             pane.on_pages_revoke = Some(Arc::new(move |bot, page_id, serial| {
                 pages_revoke.revoke_bot_page(bot, page_id, serial);
@@ -6205,6 +6209,11 @@ impl DeskApp {
             pane.on_load_bot_dashboard = Some(Arc::new(move |bot, serial| {
                 dash_backend.load_bot_dashboard(bot, serial);
             }));
+            let board_backend = backend.clone();
+            pane.on_load_bot_work_board =
+                Some(Arc::new(move |bot, scope_key, serial, bucket, cursor| {
+                    board_backend.load_bot_work_board(bot, scope_key, serial, bucket, cursor);
+                }));
             let dash_action_backend = backend.clone();
             pane.on_dashboard_action = Some(Arc::new(move |bot, action, sha, serial| {
                 dash_action_backend.run_bot_dashboard_action(bot, action, sha, serial);
@@ -19892,6 +19901,17 @@ impl DeskApp {
             } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.receive_page_revoked(&bot_id, &page_id, serial, result, cx)
+                });
+            }
+            BackendMsg::BotWorkBoardLoaded {
+                bot_id,
+                scope_key,
+                serial,
+                append,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_work_board_result(&bot_id, &scope_key, serial, append, result, cx);
                 });
             }
             BackendMsg::BotDashboardLoaded {

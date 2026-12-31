@@ -2082,6 +2082,185 @@ struct BotSingleEnvelope {
     bot: Option<BotSummary>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkBoardBucket {
+    NeedsYou,
+    InProgress,
+    Planned,
+    Closed,
+    Automations,
+}
+
+impl WorkBoardBucket {
+    pub const ALL: [Self; 5] = [
+        Self::NeedsYou,
+        Self::InProgress,
+        Self::Planned,
+        Self::Closed,
+        Self::Automations,
+    ];
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "needs_you",
+            Self::InProgress => "in_progress",
+            Self::Planned => "planned",
+            Self::Closed => "closed",
+            Self::Automations => "automations",
+        }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "확인 필요",
+            Self::InProgress => "진행 중",
+            Self::Planned => "예정",
+            Self::Closed => "완료",
+            Self::Automations => "자동",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkBoardQuery {
+    pub bot_id: Option<String>,
+    pub bucket: Option<WorkBoardBucket>,
+    pub search: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkBoardStopReason {
+    #[serde(rename_all = "camelCase")]
+    ProviderBackoff {
+        #[serde(default)]
+        retry_at: Option<u64>,
+        #[serde(default)]
+        auto_resume_eligible: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    BudgetHalt {
+        message_ko: String,
+    },
+    HumanHold {
+        mode: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Estop {
+        estop_epoch: u64,
+    },
+    CapabilityUnavailable {
+        capability: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "truth", rename_all = "snake_case")]
+pub enum WorkBoardRow {
+    #[serde(rename_all = "camelCase")]
+    Af {
+        row_id: String,
+        bucket: WorkBoardBucket,
+        #[serde(default)]
+        bot_id: Option<String>,
+        #[serde(default)]
+        delegation_id: Option<String>,
+        project_id: String,
+        #[serde(default)]
+        af_run_id: Option<String>,
+        card_key: String,
+        card_state: String,
+        title: String,
+        #[serde(default)]
+        unread: bool,
+        updated_at: u64,
+        #[serde(default)]
+        stop_reason: Option<WorkBoardStopReason>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Bot {
+        row_id: String,
+        bucket: WorkBoardBucket,
+        bot_id: String,
+        run_id: String,
+        bot_run_state: String,
+        #[serde(default)]
+        deliverable_sealed: bool,
+        title: String,
+        #[serde(default)]
+        unread: bool,
+        updated_at: u64,
+        #[serde(default)]
+        stop_reason: Option<WorkBoardStopReason>,
+    },
+}
+
+impl WorkBoardRow {
+    pub fn row_id(&self) -> &str {
+        match self {
+            Self::Af { row_id, .. } | Self::Bot { row_id, .. } => row_id,
+        }
+    }
+
+    pub fn bucket(&self) -> WorkBoardBucket {
+        match self {
+            Self::Af { bucket, .. } | Self::Bot { bucket, .. } => *bucket,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Af { title, .. } | Self::Bot { title, .. } => title,
+        }
+    }
+
+    pub fn state_code(&self) -> &str {
+        match self {
+            Self::Af { card_state, .. } => card_state,
+            Self::Bot { bot_run_state, .. } => bot_run_state,
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<&WorkBoardStopReason> {
+        match self {
+            Self::Af { stop_reason, .. } | Self::Bot { stop_reason, .. } => stop_reason.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkBoardBotSummary {
+    pub bot_id: String,
+    pub display_name: String,
+    pub working_count: u64,
+    pub needs_you_count: u64,
+    #[serde(default)]
+    pub active_ring: bool,
+    #[serde(default)]
+    pub estopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkBoardSnapshot {
+    pub kind: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub as_of: u64,
+    pub working_count: u64,
+    pub needs_you_count: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub bots: Vec<WorkBoardBotSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub rows: Vec<WorkBoardRow>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct BotApprovalsEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -2472,6 +2651,57 @@ impl DeskClient {
             .bots_send_json(Method::GET, url, Option::<&()>::None)
             .await?;
         Ok(envelope.cards)
+    }
+
+    pub async fn get_work_board_snapshot(
+        &self,
+        query: &WorkBoardQuery,
+    ) -> Result<WorkBoardSnapshot, DeskError> {
+        let mut url = self.config().http_url("api/bots/board")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("view", "snapshot");
+            if let Some(bot_id) = query
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("botId", bot_id);
+            }
+            if let Some(bucket) = query.bucket {
+                pairs.append_pair("bucket", bucket.as_wire());
+            }
+            if let Some(search) = query
+                .search
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("search", search);
+            }
+            if let Some(cursor) = query
+                .cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                pairs.append_pair("cursor", cursor);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.clamp(1, 200).to_string());
+            }
+        }
+        let snapshot: WorkBoardSnapshot = self
+            .bots_send_json(Method::GET, url, Option::<&()>::None)
+            .await?;
+        if snapshot.kind != "snapshot" {
+            return Err(DeskError::Protocol(format!(
+                "expected work board kind='snapshot', got '{}'",
+                snapshot.kind
+            )));
+        }
+        Ok(snapshot)
     }
 
     /// Calls `GET /api/bots/:id/messages` to fetch persistent multi-turn chat messages.

@@ -1312,6 +1312,13 @@ pub enum BackendMsg {
         revoked: bool,
         forbidden: bool,
     },
+    BotWorkBoardLoaded {
+        bot_id: String,
+        scope_key: String,
+        serial: u64,
+        append: bool,
+        result: Result<desk_protocol::WorkBoardSnapshot, String>,
+    },
     BotMemoryLoaded {
         bot_id: String,
         serial: u64,
@@ -1924,6 +1931,7 @@ impl BackendMsg {
                 | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
+                | Self::BotWorkBoardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
                 | Self::BotMemoryMutationFailed { .. }
                 | Self::ProjectPmStartedFresh { .. }
@@ -10784,6 +10792,47 @@ impl BackendController {
                     bot_id,
                     page_id,
                     serial,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub(crate) fn load_bot_work_board(
+        &self,
+        bot_id: String,
+        scope_key: String,
+        serial: u64,
+        bucket: Option<desk_protocol::WorkBoardBucket>,
+        cursor: Option<String>,
+    ) {
+        let append = cursor.is_some();
+        let (client, tx) = self.scoped_client();
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
+        let query = desk_protocol::WorkBoardQuery {
+            bot_id: Some(bot_id.clone()),
+            bucket,
+            cursor,
+            ..Default::default()
+        };
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client
+                    .get_work_board_snapshot(&query)
+                    .await
+                    .map_err(|err| err.to_string()),
+                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            };
+            if rt_gen_ref.load(Ordering::Acquire) != connection {
+                return;
+            }
+            let _ = tx
+                .send(BackendMsg::BotWorkBoardLoaded {
+                    bot_id,
+                    scope_key,
+                    serial,
+                    append,
                     result,
                 })
                 .await;

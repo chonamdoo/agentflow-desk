@@ -188,8 +188,9 @@ pub use bots::{
     InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
     PatchBotRoutineRequest, RemoveBotToneResponse, RoomDelegateAfRequest, RoutineQuietHours,
     SplitAgentPreview, ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest,
-    UploadBotToneResult, is_final_phase, merge_bot_chat_messages_preserving_revision,
-    should_replace_bot_message,
+    UploadBotToneResult, WorkBoardBotSummary, WorkBoardBucket, WorkBoardQuery, WorkBoardRow,
+    WorkBoardSnapshot, WorkBoardStopReason, is_final_phase,
+    merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
 };
 pub use client::{
     ArtifactHtmlPreviewResponse, DeskClient, FactorySettings, SelfImprovementLesson,
