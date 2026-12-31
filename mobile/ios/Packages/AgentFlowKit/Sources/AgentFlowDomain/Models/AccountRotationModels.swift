@@ -44,7 +44,9 @@ extension ProviderAccountItem {
     }
 
     public var isConnectedSubscriptionAccount: Bool {
-        isConnectedAccount && isSubscriptionCli
+        enabled && isSubscriptionCli && verificationState != "needs_login"
+            && (authState == "error" || !Self.signedOutAuthStates.contains(authState ?? ""))
+            && failureClass != "account_org_mismatch"
     }
 
     public var isUsable: Bool {
