@@ -339,6 +339,7 @@ CACHE_STATUS="skip"
 VERDICT="fail"
 SHEET_DIGEST="none"
 BASE_TREE_JSON=""
+BASE_INPUT=--base-tree
 
 if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]; then
   if [ -z "$SCALE" ]; then
@@ -358,7 +359,8 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
     if [ -s "$CACHE_FILE" ]; then
       CACHE_STATUS="hit"
       BASE_TREE_JSON="$CACHE_FILE"
-    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ] && [ "$COPY_LOCK_RC" -eq 0 ]; then
+    elif [ "$BASE_EQUALS_WORKTREE" -eq 1 ] && [ "$CHECK_RC" -eq 0 ] && [ "$CHECK2_RC" -eq 0 ] \
+      && [ "$COPY_LOCK_RC" -eq 0 ] && [ "$STATIC_RC" -eq 0 ] && [ "$SELFTEST_RC" -eq 0 ]; then
       CACHE_TMP=$(mktemp "$CACHE_ROOT/${CACHE_KEY}.tmp.XXXXXX" 2>/dev/null || true)
       if [ -n "$CACHE_TMP" ] && cp "$OUT/tree-1.json" "$CACHE_TMP" && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
         CACHE_TMP=""
@@ -432,6 +434,20 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
         if [ "$BASE_CHECK_RC" -eq 0 ] && [ "${BASE_ITEMS:-0}" -gt 0 ] && [ "$BASE_SCALE" = "$SCALE" ] && [ -s "$CACHE_TMP" ] && mv "$CACHE_TMP" "$CACHE_FILE"; then
           CACHE_TMP=""
           BASE_TREE_JSON="$CACHE_FILE"
+        elif [ -n "$CACHE_TMP" ] && [ "$BASE_CHECK_RC" -eq 1 ] && [ ! -s "$CACHE_TMP" ] \
+          && [ "$(cat "$OUT/base-check.log")" = 'FAIL no-items no gallery item matches the selection' ] \
+          && { [ "$ONLY" != '*' ] || [ -n "$VIEWPORT$THEME" ]; }; then
+          rm -f "$CACHE_TMP"
+          CACHE_TMP=""
+          run_with_filter "$BASE_BIN" "$OUT/base-list.log" --gallery list
+          if [ "$?" -eq 1 ] && [ "$(cat "$OUT/base-list.log")" = 'gallery list: items=0' ]; then
+            BASE_INPUT=--empty-base-list
+            BASE_TREE_JSON="$OUT/base-list.log"
+            CACHE_STATUS=unmatched
+          else
+            echo "gallery-gate: FAIL baseline list did not confirm an empty selection" >&2
+            BASE_RC=1
+          fi
         else
           [ -n "$CACHE_TMP" ] && rm -f "$CACHE_TMP"
           CACHE_TMP=""
@@ -461,7 +477,7 @@ if [ "$BASE_RC" -eq 0 ] && [ -n "$BASE_TREE_JSON" ] && [ -s "$OUT/tree-1.json" ]
   [ "$LOCK_RC" -ne 0 ] && HARD_FAILURES=$((HARD_FAILURES + 1))
 
   set -- --gallery diff \
-    --base-tree "$BASE_TREE_JSON" \
+    "$BASE_INPUT" "$BASE_TREE_JSON" \
     --head-tree "$OUT/tree-1.json" \
     --base-sha "$BASE_SHA" \
     --head-sha "$HEAD_SHA" \
