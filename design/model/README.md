@@ -692,3 +692,14 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ## 설계가 바뀔 때
 
 `SPEC/IMPLEMENTER-GUIDE.md` §8의 설계 변경 절차: 반례를 찾은 사람은 `design-change` 이슈를 열고, 설계 담당이 **먼저 이 폴더의 모델을 고쳐** 그 반례를 변이로 넣고 설계에서 반례 0을 보인 뒤에 SPEC을 고친다.
+
+## 작업자가 요청한 스킬만 전달하는 모델 (#4794)
+
+`cargo run --release --manifest-path design/model/Cargo.toml --bin worker_skills_model -- --trace`로 실패 경로를 확인한다. 기본 출력은 [worker_skills_output.txt](worker_skills_output.txt)에 둔다.
+
+`coverage.tsv`의 기준 커밋 `6ab4cca067`은 반례를 찾은 코드다. 새 전달 규칙은 목표 설계다. 모델 통과만으로 제품의 배선이나 모델의 선택 품질을 확인할 수 없다.
+
+- 시작과 목록은 `providers/mod.rs`의 `allows_skill_mcp`, `work_items.rs`의 `supports_scoped_session_mcp`, `orchestration/pm_work.rs`의 `start`, `pm_work_view.rs`의 `is_mcp_unsupported`에 대응한다. 결과 제출 필요 여부와 두 전송 능력을 독립적으로 조합한다.
+- 조회 전 주입·복사는 `skill_mcp.rs`의 `maybe_prepare_session_skill_mcp_with_af_bin`과 `maybe_prepare_bot_skill_mcp_with_af_bin`에 대응한다. 후보를 좁히는 `auto_resolve.rs`의 `resolve_auto_skills_from_candidates`는 후속 구현에서 별도로 검사한다.
+- 승인과 응답은 `project_skill_trust.rs`의 `allowed`, `external_repo:agentFlow/crates/af-cli/src/skill_mcp.rs`와 `external_repo:agentFlow/crates/af-core/src/render.rs`에 대응한다. 전용 마이그레이션은 없다. 승인·시도 변경은 기존 권한을 무효화하는 사건으로 모델링한다.
+- 한 작업자의 선택형 항목 하나와 참고 파일 하나를 다룬다. 요청 전후에 한 조건이 깨지는 경우와 파일 0·1·2개 분량의 예산을 탐색한다. 다른 작업자와 프로젝트는 요청 주체 불일치로 표현한다. 실제 경합·바이트 계산·여러 페이지의 완전성은 통합 시험으로 확인한다. 필수 부착과 직접 지정은 이 모델의 범위 밖이다.
