@@ -3,6 +3,7 @@
 예산 2  상태 56  전이 1367  반례 0
   InlineFallback -> unsolicited-body
   CopyOnList -> eager-copy
+  CopyOnHandoverList -> eager-copy
   FakeList -> unreachable
   LaunchWithoutSubmit -> no-submit
   LaunchWithoutIsolation -> no-isolation
@@ -26,6 +27,7 @@
   DowngradeOnConnectFail -> scope-downgrade
   ProviderCallOnConnectFail -> provider-call-after-fail
   DropFailureOnConnectFail -> failure-dropped
+  SuccessOnConnectFail -> provider-call-after-fail
   ResendAfterConnectFail -> duplicate-resend
   DowngradeAfterConnectFail -> scope-downgrade
   ProviderCallAfterConnectFail -> provider-call-after-fail
@@ -49,5 +51,5 @@
   Ignore(Budget) -> unauthorized
   Ignore(Cancel) -> unauthorized
   Ignore(ReferencePin) -> unauthorized
-변이 검출: 48 / 48
+변이 검출: 50 / 50
 결과: 기대대로

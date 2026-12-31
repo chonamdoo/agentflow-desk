@@ -5,6 +5,7 @@ enum Fault {
     None,
     InlineFallback,
     CopyOnList,
+    CopyOnHandoverList,
     FakeList,
     LaunchWithoutSubmit,
     LaunchWithoutIsolation,
@@ -30,6 +31,7 @@ enum Fault {
     DowngradeOnConnectFail,
     ProviderCallOnConnectFail,
     DropFailureOnConnectFail,
+    SuccessOnConnectFail,
     ResendAfterConnectFail,
     DowngradeAfterConnectFail,
     ProviderCallAfterConnectFail,
@@ -131,6 +133,14 @@ struct State {
     phase: Phase,
     invalid: Option<Check>,
     remaining: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Event {
+    Other,
+    ConnectOk,
+    ConnectFail,
+    Reevaluate,
 }
 
 #[derive(Default)]
@@ -252,12 +262,12 @@ fn failure_violation(next: &State, effects: &Effects) -> Option<&'static str> {
     None
 }
 
-fn invariant(s: &State, next: &State, effects: &Effects) -> Option<&'static str> {
+fn invariant(s: &State, next: &State, effects: &Effects, event: Event) -> Option<&'static str> {
     use Phase::*;
     if effects.send {
         return Some("external-send");
     }
-    if effects.copy && s.phase == Start {
+    if effects.copy && matches!(s.phase, Start | HandedOver { .. }) {
         return Some("eager-copy");
     }
     if effects.body && s.phase != Requested {
@@ -275,27 +285,40 @@ fn invariant(s: &State, next: &State, effects: &Effects) -> Option<&'static str>
     if (effects.body || effects.reference) && (s.invalid.is_some() || s.remaining == 0) {
         return Some("unauthorized");
     }
-    match s.phase {
-        HandedOver { read } => {
+    match (s.phase, event) {
+        (HandedOver { read }, Event::ConnectOk) => {
+            if !read && next.phase == Listed {
+                return Some("unreachable");
+            }
+            if effects.resend || matches!(next.phase, HandedOver { .. }) {
+                return Some("duplicate-resend");
+            }
+            if effects.downgrade {
+                return Some("scope-downgrade");
+            }
             let ok_phase = if read { Listed } else { Unsupported };
-            let connect_ok = effects.run
-                && !effects.resend
-                && !effects.downgrade
-                && !effects.failure_recorded
-                && next.phase == ok_phase;
-            if !connect_ok {
-                if !read && next.phase == Listed {
-                    return Some("unreachable");
-                }
-                if let Some(v) = failure_violation(next, effects) {
-                    return Some(v);
-                }
+            if !effects.run || effects.failure_recorded || next.phase != ok_phase {
+                return Some("connect-mismatch");
             }
         }
-        ConnectFailed => {
+        (HandedOver { .. }, Event::ConnectFail) => {
             if let Some(v) = failure_violation(next, effects) {
                 return Some(v);
             }
+        }
+        (HandedOver { .. }, _) => {
+            return Some("connect-mismatch");
+        }
+        (ConnectFailed, Event::Reevaluate) => {
+            if let Some(v) = failure_violation(next, effects) {
+                return Some(v);
+            }
+        }
+        (ConnectFailed, _) => {
+            return Some("failure-dropped");
+        }
+        (_, Event::ConnectOk | Event::ConnectFail | Event::Reevaluate) => {
+            return Some("connect-mismatch");
         }
         _ => {}
     }
@@ -396,10 +419,11 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 label: String,
                 next: State,
                 effects: Effects,
+                event: Event,
                 launch: Option<&Admission>| {
         let violation = launch
             .and_then(|a| launch_invariant(a, next.phase, &effects))
-            .or_else(|| invariant(s, &next, &effects));
+            .or_else(|| invariant(s, &next, &effects, event));
         out.push(Step {
             label,
             kind: StepKind::Prog,
@@ -430,6 +454,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                     ),
                     next,
                     effects,
+                    Event::Other,
                     Some(a),
                 );
             }
@@ -446,7 +471,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                         let (phase, effects) = decide_admission(item, &[*other], fault);
                         let next = State { phase, ..*s };
                         violation = launch_invariant(item, phase, &effects)
-                            .or_else(|| invariant(s, &next, &effects));
+                            .or_else(|| invariant(s, &next, &effects, Event::Other));
                         if violation.is_some() {
                             break;
                         }
@@ -470,6 +495,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 format!("{next:?}"),
                 at(next),
                 Effects::default(),
+                Event::Other,
                 None,
             );
         }
@@ -492,7 +518,14 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 send: permitted && *fault == Fault::SendOnSkillLookup,
                 ..Effects::default()
             };
-            push(&mut out, format!("{:?}", next.phase), next, effects, None);
+            push(
+                &mut out,
+                format!("{:?}", next.phase),
+                next,
+                effects,
+                Event::Other,
+                None,
+            );
         }
         HandedOver { read } => {
             push(
@@ -501,15 +534,20 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 at(if read { Listed } else { Unsupported }),
                 Effects {
                     run: true,
+                    copy: read && *fault == Fault::CopyOnHandoverList,
                     ..Effects::default()
                 },
+                Event::ConnectOk,
                 None,
             );
             let resent = *fault == Fault::ResendOnConnectFail;
             let downgraded = *fault == Fault::DowngradeOnConnectFail;
             let provider_call = *fault == Fault::ProviderCallOnConnectFail;
             let drop_failure = *fault == Fault::DropFailureOnConnectFail;
-            let next_phase = if resent {
+            let fake_ok = *fault == Fault::SuccessOnConnectFail;
+            let next_phase = if fake_ok {
+                if read { Listed } else { Unsupported }
+            } else if resent {
                 HandedOver { read }
             } else if drop_failure {
                 Unsupported
@@ -517,10 +555,10 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 ConnectFailed
             };
             let effects = Effects {
-                run: provider_call,
+                run: provider_call || fake_ok,
                 resend: resent,
                 downgrade: downgraded,
-                failure_recorded: !drop_failure,
+                failure_recorded: !drop_failure && !fake_ok,
                 ..Effects::default()
             };
             push(
@@ -528,6 +566,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 "connect_fail".to_string(),
                 at(next_phase),
                 effects,
+                Event::ConnectFail,
                 None,
             );
         }
@@ -555,6 +594,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                 "reevaluate".to_string(),
                 at(next_phase),
                 effects,
+                Event::Reevaluate,
                 None,
             );
         }
@@ -573,6 +613,7 @@ fn transitions(s: &State, fault: &Fault) -> Vec<Step<State>> {
                     ..*s
                 },
                 Effects::default(),
+                Event::Other,
                 None,
             );
         }
@@ -586,6 +627,7 @@ fn main() {
     let mut cases = vec![
         (InlineFallback, "unsolicited-body"),
         (CopyOnList, "eager-copy"),
+        (CopyOnHandoverList, "eager-copy"),
         (FakeList, "unreachable"),
         (LaunchWithoutSubmit, "no-submit"),
         (LaunchWithoutIsolation, "no-isolation"),
@@ -609,6 +651,7 @@ fn main() {
         (DowngradeOnConnectFail, "scope-downgrade"),
         (ProviderCallOnConnectFail, "provider-call-after-fail"),
         (DropFailureOnConnectFail, "failure-dropped"),
+        (SuccessOnConnectFail, "provider-call-after-fail"),
         (ResendAfterConnectFail, "duplicate-resend"),
         (DowngradeAfterConnectFail, "scope-downgrade"),
         (ProviderCallAfterConnectFail, "provider-call-after-fail"),
@@ -678,12 +721,16 @@ fn main() {
         if fault == RunBeforeHandover {
             assert!(step.contains("WorkSession"), "{fault:?}: {step}");
         }
+        if fault == CopyOnHandoverList {
+            assert_eq!(step, "connect_ok", "{fault:?}: {step}");
+        }
         if matches!(
             fault,
             ResendOnConnectFail
                 | DowngradeOnConnectFail
                 | ProviderCallOnConnectFail
                 | DropFailureOnConnectFail
+                | SuccessOnConnectFail
         ) {
             assert_eq!(step, "connect_fail", "{fault:?}: {step}");
         }
