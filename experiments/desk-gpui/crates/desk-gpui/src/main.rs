@@ -3389,6 +3389,7 @@ pub struct DeskApp {
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
+    saved_fold_overview_override: Option<(CenterMode, bool)>,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -3657,6 +3658,7 @@ pub struct DeskApp {
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     live_surface_width_px: f32,
     live_surface_resize_drag: Option<(f32, f32)>,
+    live_surface_resize_settled: bool,
     live_surface_resize_focus: FocusHandle,
     last_viewport_width: f32,
     last_viewport_height: f32,
@@ -7208,6 +7210,7 @@ impl DeskApp {
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
+            saved_fold_overview_override: None,
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -7492,6 +7495,7 @@ impl DeskApp {
             live_surface_panel,
             live_surface_width_px: LIVE_SURFACE_DEFAULT_WIDTH_PX,
             live_surface_resize_drag: None,
+            live_surface_resize_settled: false,
             live_surface_resize_focus: cx.focus_handle().tab_stop(true),
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
@@ -9504,6 +9508,7 @@ impl DeskApp {
         self.media_lightbox.close();
         self.pending_media_lightbox_focus = false;
         self.live_surface_resize_drag = None;
+        self.live_surface_resize_settled = false;
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -25502,6 +25507,7 @@ impl DeskApp {
     fn clear_saved_fold_panels(&mut self) {
         self.saved_fold_image_preview = None;
         self.saved_fold_workflow_drawer = None;
+        self.saved_fold_overview_override = None;
     }
 
     fn current_foldable_right_panel(
@@ -25556,8 +25562,12 @@ impl DeskApp {
         }
         if collapse_overview {
             if live_surface_changed && preserve_for_restore {
+                if matches!(self.overview_override, Some((_, true))) {
+                    self.saved_fold_overview_override = self.overview_override;
+                }
                 self.overview_override = None;
             } else {
+                self.saved_fold_overview_override = None;
                 self.overview_override = Some((self.center_mode, false));
             }
         } else if matches!(self.overview_override, Some((_, true))) {
@@ -25619,12 +25629,28 @@ impl DeskApp {
                         }
                     }
                     FoldableRightPanel::LiveSurface => {
+                        let saved_overview = self.saved_fold_overview_override.take();
+                        if self.overview_override.is_none()
+                            && let Some((mode, open)) = saved_overview
+                            && mode == self.center_mode
+                        {
+                            self.overview_override = Some((mode, open));
+                        }
                         if !self.live_surface_panel.read(cx).state.dismissed {
                             self.right_panel.open_live_surface();
                             let app = cx.weak_entity();
                             cx.defer(move |cx| {
                                 let _ = app.update(cx, |this, cx| {
-                                    this.sync_live_surface_slot_collapsed(cx);
+                                    if this.right_panel.live_surface_open {
+                                        let slot = &this.right_panel;
+                                        this.live_surface_panel.update(cx, |panel, cx| {
+                                            if apply_slot_restore_if_owned(slot, &mut panel.state) {
+                                                panel.sync_after_slot_restore(cx);
+                                            }
+                                        });
+                                    } else {
+                                        this.sync_live_surface_slot_collapsed(cx);
+                                    }
                                 });
                             });
                         }
@@ -32547,6 +32573,7 @@ impl DeskApp {
                             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.live_surface_resize_drag =
                                     Some((f32::from(event.position.x), width_px));
+                                this.live_surface_resize_settled = true;
                                 this.live_surface_resize_focus.focus(window);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -32596,6 +32623,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32617,6 +32645,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32630,6 +32659,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32640,6 +32670,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32659,6 +32690,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32682,7 +32714,7 @@ impl DeskApp {
                         .child(panel)
                         .child(resize_handle)
                         .into_any_element();
-                    if is_dragging {
+                    if is_dragging || self.live_surface_resize_settled {
                         let drawer_slot = div()
                             .h_full()
                             .min_h_0()
@@ -34936,38 +34968,37 @@ impl Render for DeskApp {
             .text_color(rgb(palette.fg))
             .when(self.live_surface_resize_drag.is_some(), |root| {
                 root.on_mouse_move(
-                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
                         let Some((start_x, start_w)) = this.live_surface_resize_drag else {
                             return;
                         };
+                        let viewport = window.viewport_size();
+                        let vw = f32::from(viewport.width);
+                        let vh = f32::from(viewport.height);
                         let delta_x = start_x - f32::from(event.position.x);
                         let desired_w = start_w + delta_x;
                         let overview_w = if overview_rail::overview_placement(
-                            this.overview_open(viewport_width, this.last_viewport_height),
-                            viewport_width,
-                            this.last_viewport_height,
+                            this.overview_open(vw, vh),
+                            vw,
+                            vh,
                         ) == overview_rail::OverviewPlacement::Side
                         {
-                            theme::nara_layout::thread_dock_width_px(viewport_width)
+                            theme::nara_layout::thread_dock_width_px(vw)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let base_sidebar = if this.show_sidebar {
-                            theme::nara_layout::sidebar_width_for_viewport(
-                                viewport_width,
-                                this.last_viewport_height,
-                            )
+                            theme::nara_layout::sidebar_width_for_viewport(vw, vh)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let eff_sidebar = live_surface_effective_sidebar_width(
-                            viewport_width,
+                            vw,
                             base_sidebar,
                             overview_w,
                             desired_w,
                         );
-                        let avail =
-                            available_workspace_width(viewport_width, eff_sidebar + overview_w);
+                        let avail = available_workspace_width(vw, eff_sidebar + overview_w);
                         let next_w = clamp_right_drawer_width(
                             avail,
                             desired_w,
@@ -37003,6 +37034,22 @@ fn apply_slot_collapse_if_unowned(
     {
         state.collapse_to_pip();
         return true;
+    }
+    false
+}
+
+fn apply_slot_restore_if_owned(
+    slot: &RightPanelSlotState,
+    state: &mut features::live_surface::state::LiveSurfaceViewState,
+) -> bool {
+    if slot.live_surface_open
+        && !state.dismissed
+        && state.active_surface_id.is_some()
+        && state.has_live_surface_capability()
+        && state.mode != features::live_surface::state::LiveSurfacePanelMode::RightPanel
+    {
+        state.expand_to_right_panel();
+        return state.mode == features::live_surface::state::LiveSurfacePanelMode::RightPanel;
     }
     false
 }
@@ -43402,10 +43449,20 @@ mod tests {
 
         state.expand_to_right_panel();
         slot.open_live_surface();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
         slot.close_live_surface();
         assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
         assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
         assert!(!apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+
+        slot.open_live_surface();
+        assert!(apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::RightPanel);
+
+        state.dismiss();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Hidden);
     }
 
     #[test]
