@@ -1,12 +1,19 @@
 import type { Session } from "@codeden/contracts";
-import { beforeEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { RightPanel } from "@/components/workbench/right-panel";
+import { createMockClient } from "@/lib/api/mock";
 import { hasOverviewPanel } from "@/lib/session-workspace";
 import { useLayoutStore } from "@/stores/layout";
+import { renderWithClient } from "./utils";
 
 function makeSession(overrides: Partial<Session>): Session {
   return {
     id: "s-base",
     projectId: "p-1",
+    scope: { projectId: "p-1" },
+    startedBy: { kind: "user" },
+    autonomy: "supervised",
     role: "agent",
     title: "Test",
     purpose: "Test",
@@ -35,9 +42,14 @@ describe("conversation status panel (#4275)", () => {
       rightOpen: true,
       rightSheetOpen: false,
       savedRightPanel: null,
+      rightTab: "diff",
       activeRightSessionId: "s-1",
       dismissedRightForSession: {},
     });
+  });
+
+  afterEach(() => {
+    cleanup();
   });
 
   it("exposes overview panel for both work and general conversations", () => {
@@ -66,5 +78,88 @@ describe("conversation status panel (#4275)", () => {
 
     useLayoutStore.getState().setActiveRightSessionId("s-1");
     expect(useLayoutStore.getState().rightOpen).toBe(true);
+  });
+
+  it("restores an auto-folded right thread for mirror without overriding user-hidden state", () => {
+    useLayoutStore.setState({
+      rightOpen: false,
+      rightSheetOpen: false,
+      rightTab: "diff",
+      savedRightPanel: "work-items",
+    });
+    useLayoutStore.getState().restoreSavedRightForMirror();
+    expect(useLayoutStore.getState()).toMatchObject({
+      rightOpen: true,
+      rightSheetOpen: false,
+      rightTab: "work-items",
+      savedRightPanel: null,
+    });
+
+    useLayoutStore.getState().toggleRight(false, "s-1");
+    useLayoutStore.getState().restoreSavedRightForMirror();
+    expect(useLayoutStore.getState()).toMatchObject({
+      rightOpen: false,
+      savedRightPanel: null,
+    });
+  });
+
+  it("shows dock title when no tabs exist and preserves per-session scroll across toggles", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const orchA = makeSession({
+      id: "s-orch-a",
+      projectId: null,
+      role: "orchestrator",
+      title: "General A",
+      purpose: "General A",
+      rootThreadId: null,
+    });
+    const orchB = makeSession({
+      id: "s-orch-b",
+      projectId: null,
+      role: "orchestrator",
+      title: "General B",
+      purpose: "General B",
+      rootThreadId: null,
+    });
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        sessions: [...baseSnap.sessions, orchA, orchB],
+      }),
+    };
+
+    const first = renderWithClient(<RightPanel sessionId={orchA.id} width={380} fill />, client, {
+      withRouter: true,
+    });
+    await screen.findByTestId("overview-session-status");
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(first.container.querySelector('[data-part="dock"] b')?.textContent).toBeTruthy();
+
+    const scrollA = first.container.querySelector<HTMLElement>(".overflow-y-auto");
+    expect(scrollA).toBeTruthy();
+    if (scrollA) {
+      scrollA.scrollTop = 180;
+      fireEvent.scroll(scrollA);
+    }
+    first.unmount();
+
+    const second = renderWithClient(<RightPanel sessionId={orchB.id} width={380} fill />, client, {
+      withRouter: true,
+    });
+    await screen.findByTestId("overview-session-status");
+    const scrollB = second.container.querySelector<HTMLElement>(".overflow-y-auto");
+    expect(scrollB?.scrollTop).toBe(0);
+    second.unmount();
+
+    const restored = renderWithClient(
+      <RightPanel sessionId={orchA.id} width={380} fill />,
+      client,
+      { withRouter: true },
+    );
+    await screen.findByTestId("overview-session-status");
+    const scrollARestored = restored.container.querySelector<HTMLElement>(".overflow-y-auto");
+    await waitFor(() => expect(scrollARestored?.scrollTop).toBe(180));
   });
 });

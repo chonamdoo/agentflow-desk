@@ -73,6 +73,33 @@ import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
 
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
+const RIGHT_PANEL_SCROLL_CACHE_LIMIT = 64;
+const rightPanelScrollPositions = new Map<string, number>();
+
+function saveRightPanelScroll(key: string, scrollTop: number) {
+  if (rightPanelScrollPositions.has(key)) rightPanelScrollPositions.delete(key);
+  rightPanelScrollPositions.set(key, scrollTop);
+  if (rightPanelScrollPositions.size > RIGHT_PANEL_SCROLL_CACHE_LIMIT) {
+    const oldest = rightPanelScrollPositions.keys().next().value;
+    if (oldest !== undefined) rightPanelScrollPositions.delete(oldest);
+  }
+}
+
+function findScrollableBodyChild(root: HTMLElement): HTMLElement | null {
+  const candidates = root.querySelectorAll<HTMLElement>("*");
+  for (const candidate of candidates) {
+    if (
+      candidate.scrollHeight > candidate.clientHeight ||
+      candidate.classList.contains("overflow-y-auto")
+    ) {
+      return candidate;
+    }
+    const overflowY =
+      typeof window !== "undefined" ? window.getComputedStyle(candidate).overflowY : "";
+    if (overflowY === "auto" || overflowY === "scroll") return candidate;
+  }
+  return null;
+}
 
 function formatTabCount(count: number): string {
   return count > 99 ? "99+" : String(count);
@@ -647,16 +674,6 @@ export function RightPanel({
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
   const [browserOpen, setBrowserOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const observeBrowser = useCallback((node: HTMLDivElement | null) => {
-    bodyRef.current = node;
-    if (!node) return;
-    const sync = () => setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
-    sync();
-    const observer =
-      typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
-    observer?.observe(node, { childList: true, subtree: true });
-    return () => observer?.disconnect();
-  }, []);
   const workItemsQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
@@ -787,6 +804,58 @@ export function RightPanel({
         : (tabs.find((item) => item.id === active)?.label ??
           (locale === "ko" ? "세부 정보" : "Details"));
 
+  const scrollKey = `${sessionId}:${active}`;
+  const skipScrollRestore = active === "thread" && Boolean(child?.focusItemId);
+  const observeBrowser = useCallback(
+    (node: HTMLDivElement | null) => {
+      bodyRef.current = node;
+      if (!node) return;
+      const sync = () =>
+        setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
+      sync();
+      const onScroll = (event: Event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !node.contains(target)) return;
+        if (
+          target.scrollHeight > target.clientHeight ||
+          target.scrollTop > 0 ||
+          target.classList.contains("overflow-y-auto")
+        ) {
+          saveRightPanelScroll(scrollKey, target.scrollTop);
+        }
+      };
+      node.addEventListener("scroll", onScroll, { capture: true, passive: true });
+      let raf: number | null = null;
+      if (!skipScrollRestore) {
+        const saved = rightPanelScrollPositions.get(scrollKey);
+        if (saved && saved > 0) {
+          const apply = () => {
+            const scrollable = findScrollableBodyChild(node);
+            if (scrollable && scrollable.scrollTop === 0) {
+              scrollable.scrollTop = saved;
+            }
+          };
+          apply();
+          if (typeof requestAnimationFrame === "function") {
+            raf = requestAnimationFrame(apply);
+          }
+        }
+      }
+      const observer =
+        typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+      observer?.observe(node, { childList: true, subtree: true });
+      return () => {
+        node.removeEventListener("scroll", onScroll, true);
+        if (raf !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(raf);
+        }
+        observer?.disconnect();
+      };
+    },
+    [scrollKey, skipScrollRestore],
+  );
+
+  const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
     : null;
@@ -807,38 +876,40 @@ export function RightPanel({
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"
       headerContent={
-        <div
-          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
-          role="tablist"
-        >
-          {showSideChat && (
-            <TabButton
-              active={active === "side-chat"}
-              onClick={() => selectTab("side-chat")}
-              icon={MessageSquareText}
-              label={t("sideChat.title")}
-            />
-          )}
-          {showChild && (
-            <TabButton
-              active={active === "thread"}
-              onClick={() => selectTab("thread")}
-              icon={Bot}
-              label={locale === "ko" ? "서브에이전트" : "Subagent"}
-            />
-          )}
-          {visibleTabs.map((item) => (
-            <TabButton
-              key={item.id}
-              active={active === item.id}
-              onClick={() => selectTab(item.id)}
-              icon={item.icon}
-              label={item.label}
-              count={item.count}
-              compact={typeof width === "number" && width < 470}
-            />
-          ))}
-        </div>
+        hasHeaderTabs ? (
+          <div
+            className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
+            role="tablist"
+          >
+            {showSideChat && (
+              <TabButton
+                active={active === "side-chat"}
+                onClick={() => selectTab("side-chat")}
+                icon={MessageSquareText}
+                label={t("sideChat.title")}
+              />
+            )}
+            {showChild && (
+              <TabButton
+                active={active === "thread"}
+                onClick={() => selectTab("thread")}
+                icon={Bot}
+                label={locale === "ko" ? "서브에이전트" : "Subagent"}
+              />
+            )}
+            {visibleTabs.map((item) => (
+              <TabButton
+                key={item.id}
+                active={active === item.id}
+                onClick={() => selectTab(item.id)}
+                icon={item.icon}
+                label={item.label}
+                count={item.count}
+                compact={typeof width === "number" && width < 470}
+              />
+            ))}
+          </div>
+        ) : undefined
       }
       headerActions={
         active === "browser" && hasWorkbench && canPinPip && browserOpen ? (

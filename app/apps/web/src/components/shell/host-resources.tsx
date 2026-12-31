@@ -387,7 +387,7 @@ export function HostResourcesBar({
     (Boolean(pressureKind) || showMobileServerTrigger);
 
   const handleOpenDetails = () => {
-    if (inlineDockOpen && sessionId && viewportWidth >= 1180) {
+    if (inlineDockOpen && hasWorkbench && sessionId && viewportWidth >= 1180) {
       toggleRight(false, sessionId);
       return;
     }
