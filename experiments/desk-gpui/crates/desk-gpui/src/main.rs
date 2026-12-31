@@ -11798,6 +11798,9 @@ impl DeskApp {
         if page == SettingsPage::Native(SettingsTab::UpdatesNetwork)
             || page == SettingsPage::Devices
         {
+            self.mobile_pairing_view.update(cx, |view, _| {
+                view.begin_network_refresh(false);
+            });
             self.backend.refresh_network_status();
         }
         if page == SettingsPage::Native(SettingsTab::About)
@@ -15483,6 +15486,7 @@ impl DeskApp {
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.set_modal_open(true, cx);
                     view.set_loading(true, cx);
+                    view.begin_network_refresh(false);
                 });
                 self.backend.refresh_network_status();
                 cx.notify();
@@ -15592,11 +15596,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.mobile_pairing_view.update(cx, |view, cx| {
-                        if request_gen == 0 || request_gen >= view.network_status_gen {
-                            view.loading = false;
-                            view.error_message = Some(err);
-                            cx.notify();
-                        }
+                        view.apply_network_error_with_gen(request_gen, err, cx);
                     });
                 }
             },
