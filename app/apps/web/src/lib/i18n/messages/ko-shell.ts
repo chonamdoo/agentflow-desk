@@ -435,7 +435,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "원격 작업 상태 요청이 실패했거나 응답 형식이 올바르지 않아요.",
   "executionComputer.laneCloudWeb": "승인된 전용 클라우드 웹 검사",
   "executionComputer.laneCloudWebNote":
-    "Mac 기기 검사와 분리돼요. 현재 cloud_sandbox 고정 실행기 계약은 없어요.",
+    "Mac 기기 검사와 분리돼요. 고정 실행기를 식별만 하며 이 화면에서는 직접 배정할 수 없어요.",
   "executionComputer.laneMacDevice": "Mac 기기 검사",
   "executionComputer.laneMacDeviceNote":
     "클라우드 웹 검사와 분리돼요. 역할별 허용된 고정 실행기만 실행할 수 있어요.",
@@ -445,7 +445,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.executorLabel": "고정 실행기",
   "executionComputer.recommend.matched": "추천 온라인 기기: {nodeId}",
   "executionComputer.recommend.noExecutorContract":
-    "클라우드 웹 검사 고정 실행기 계약이 없어 실행할 수 없어요. 자동 대체는 금지돼요.",
+    "클라우드 웹 검사에는 고정 실행기 계약이 적용돼요. 이 화면에서는 직접 배정하거나 다른 실행기로 대체할 수 없어요.",
   "executionComputer.recommend.noWorkersInLane":
     "이 구분에 등록된 기기가 없어요. 자동 대체는 금지돼요.",
   "executionComputer.recommend.noOnlineWorker":
