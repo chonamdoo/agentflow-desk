@@ -4733,6 +4733,28 @@ impl DeskDb {
         prior: &PriorFlagNarrow<'_>,
         side_chat_delivery: &Value,
     ) -> Result<Value, DbError> {
+        self.append_session_turn_from_side_chat_on_tx(
+            session_id,
+            body,
+            role_guard,
+            prior,
+            side_chat_delivery,
+            SessionTurnHooks {
+                on_tx: None,
+                publish: None,
+            },
+        )
+    }
+
+    pub fn append_session_turn_from_side_chat_on_tx(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        prior: &PriorFlagNarrow<'_>,
+        side_chat_delivery: &Value,
+        hooks: SessionTurnHooks<'_, '_>,
+    ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
             session_id,
             "messages",
@@ -4742,7 +4764,16 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (role_guard, Some(prior), None, None, None, None, false, None),
+            (
+                role_guard,
+                Some(prior),
+                hooks.publish,
+                hooks.on_tx,
+                None,
+                None,
+                false,
+                None,
+            ),
             (
                 (TurnOrigin::Host, false, None),
                 (None, Some(side_chat_delivery)),
@@ -5431,6 +5462,14 @@ impl DeskDb {
                 if !should_queue {
                     let interrupt_sql = if interrupt_queued {
                         record_dropped_turns(tx, &sid, &now)?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key IN (
+                                 SELECT 'queued_turn_prov:' || session_id || ':' || id
+                                 FROM turns
+                                 WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL
+                                   AND COALESCE(kind, '') <> ?2)",
+                            params![sid, crate::completion_checks::COMPLETION_CHECK_TURN_KIND],
+                        )?;
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2), stop_reason = ?3 \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued') \
                            AND (status <> 'queued' OR held_state IS NULL)"

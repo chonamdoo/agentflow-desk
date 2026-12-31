@@ -1815,9 +1815,20 @@ async fn dispatch_session_turn_action_locked_inner(
         };
         let now_ms = chrono::Utc::now().timestamp_millis();
         let models = (selection.as_ref(), &effort_patch, &service_tier_patch);
+        let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
+        let has_prompt = extract_prompt_text(&body).is_some();
+        let last_prov_val = (!is_control && has_prompt).then(|| turn_provenance.encode());
+        let mut record_last_prov_on_tx =
+            |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                if resp.get("status").and_then(Value::as_str) == Some("running")
+                    && let Some(value) = last_prov_val.as_deref()
+                {
+                    af_desk_db::write::set_policy_flag_on_tx(tx, &prov_key, value, now_ms)?;
+                }
+                Ok(())
+            };
         let mut claimed_queued: Option<QueuedMessageClaim> = None;
         let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
-            let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
             let narrow = |previous: &str| {
                 crate::policy_shadow::narrow_encoded_turn_provenance(previous, turn_provenance)
             };
@@ -1827,6 +1838,7 @@ async fn dispatch_session_turn_action_locked_inner(
             };
             let mut register_on_tx =
                 |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                    record_last_prov_on_tx(tx, resp)?;
                     if !is_control
                         && resp.get("status").and_then(Value::as_str) == Some("running")
                         && (clear_auto_pause || origin == TurnOrigin::Owner)
@@ -1880,8 +1892,7 @@ async fn dispatch_session_turn_action_locked_inner(
                 claimed_queued = Some((popped, remaining));
                 v
             })
-        } else if !is_control && (pending.has_uploads() || extract_prompt_text(&body).is_some()) {
-            let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
+        } else if !is_control && (pending.has_uploads() || has_prompt) {
             let narrow = |previous: &str| {
                 crate::policy_shadow::narrow_encoded_turn_provenance(previous, turn_provenance)
             };
@@ -1890,10 +1901,21 @@ async fn dispatch_session_turn_action_locked_inner(
                 narrow: &narrow,
             };
             if let Some(ref meta) = side_chat_delivery_for_db {
-                db.append_session_turn_from_side_chat(&sid_c, &body, role_guard.as_ref(), &prior, meta)
+                db.append_session_turn_from_side_chat_on_tx(
+                    &sid_c,
+                    &body,
+                    role_guard.as_ref(),
+                    &prior,
+                    meta,
+                    af_desk_db::write_sessions::SessionTurnHooks {
+                        on_tx: Some(&mut record_last_prov_on_tx),
+                        publish: None,
+                    },
+                )
             } else {
                 let mut register_on_tx =
                     |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                        record_last_prov_on_tx(tx, resp)?;
                         if !is_control
                             && resp.get("status").and_then(Value::as_str) == Some("running")
                             && (clear_auto_pause || origin == TurnOrigin::Owner)
@@ -2005,7 +2027,6 @@ async fn dispatch_session_turn_action_locked_inner(
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
             && let Some(prompt) = extract_prompt_text(&body)
         {
-            crate::policy_shadow::record_last_turn_provenance_db(db, &sid_c, turn_provenance)?;
             let session = db.get_session(&sid_c)?;
             let attachments = if !resolved_attachments.is_empty() {
                 resolved_attachments
@@ -2057,9 +2078,6 @@ async fn dispatch_session_turn_action_locked_inner(
             }
             let did_interrupt_queued = interrupts_queued
                 && val.get("status").and_then(Value::as_str) != Some("queued");
-            if did_interrupt_queued {
-                crate::held_queue::clear_provenance_for_turn_ids(db, &sid_c, &cancelled_turn_ids)?;
-            }
             Ok(Ok((
                 val,
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
@@ -2090,7 +2108,7 @@ async fn dispatch_session_turn_action_locked_inner(
             let did_interrupt_queued = !is_duplicate
                 && interrupts_queued
                 && val.get("status").and_then(Value::as_str) != Some("queued");
-            if did_interrupt_queued {
+            if is_control && did_interrupt_queued {
                 crate::held_queue::clear_provenance_for_turn_ids(db, &sid_c, &cancelled_turn_ids)?;
             }
             Ok(Ok((
