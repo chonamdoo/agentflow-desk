@@ -559,6 +559,10 @@ export const enSettings = {
     "Turned on only items needing action. Regular completion alerts are 0.",
   "settings.notifications.summarySavedNeedsYou4":
     "Turned on only items needing action. On older servers, regular completions are included in Needs you.",
+  "settings.notifications.summarySavedChanged":
+    "Saved, though another screen's change leaves the summary at '{preset}'.",
+  "settings.notifications.saveMismatch":
+    "The server did not apply the requested category change; showing the current confirmed values.",
   "settings.notifications.saveFailedRevert":
     "Couldn't save, so only the items you just changed were reverted.",
   "settings.notifications.retry": "Retry",

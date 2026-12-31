@@ -548,6 +548,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "조치가 필요한 항목만 켰어요. 일반 성공 알림은 0건이에요.",
   "settings.notifications.summarySavedNeedsYou4":
     "조치가 필요한 항목만 켰어요. 구형 서버에서는 일반 대화 완료도 확인 필요에 포함돼요.",
+  "settings.notifications.summarySavedChanged":
+    "저장했지만 다른 화면의 변경이 있어 현재 요약은 '{preset}' 상태예요.",
+  "settings.notifications.saveMismatch":
+    "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
   "settings.notifications.saveFailedRevert": "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
   "settings.notifications.retry": "다시 시도",
   "settings.notifications.summaryRefTitle": "분류 요약 구성표",

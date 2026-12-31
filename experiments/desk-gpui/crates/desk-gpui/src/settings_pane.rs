@@ -1797,6 +1797,7 @@ pub struct SettingsPane {
     pub notice: Option<(String, bool)>,
     notif_summary_notice: Option<(String, bool)>,
     notif_failed_patch: Option<FailedNotificationPatch>,
+    pending_notif_patches: VecDeque<FailedNotificationPatch>,
     pub active_field: Option<SettingsTextField>,
     pub response_style_custom_input: ComposerBuffer,
     pub global_compaction_threshold_input: ComposerBuffer,
@@ -1893,6 +1894,7 @@ impl SettingsPane {
             notice: None,
             notif_summary_notice: None,
             notif_failed_patch: None,
+            pending_notif_patches: VecDeque::new(),
             active_field: None,
             response_style_custom_input: ComposerBuffer::default(),
             global_compaction_threshold_input: {
@@ -2148,11 +2150,15 @@ impl SettingsPane {
     }
 
     fn notification_category_disabled(&self, category: NotificationCategoryKey) -> bool {
-        !self.settings_loaded || self.pending_patch_kinds.has_notification_category(category)
+        !self.settings_loaded
+            || self.server_switched_unverified
+            || self.pending_patch_kinds.has_notification_category(category)
     }
 
     fn notification_summary_disabled(&self) -> bool {
-        !self.settings_loaded || self.pending_patch_kinds.has_any_notification_category()
+        !self.settings_loaded
+            || self.server_switched_unverified
+            || self.pending_patch_kinds.has_any_notification_category()
     }
 
     pub(crate) fn toggle_notification_category(
@@ -2160,16 +2166,27 @@ impl SettingsPane {
         category: NotificationCategoryKey,
         cx: &mut Context<Self>,
     ) -> bool {
+        if category == NotificationCategoryKey::TurnCompleted
+            && !self.supports_turn_completed_category()
+        {
+            return false;
+        }
         let kind = PendingSettingsPatchKind::NotificationCategory(category);
         if self.notification_category_disabled(category) {
             return false;
         }
         let next = !category.get(&self.settings.notifications.categories);
         let patch = category.patch_value(next);
-        let accepted = self.dispatch_settings_patch_with_kind(patch.clone(), kind, None);
+        let record = FailedNotificationPatch {
+            patch: patch.clone(),
+            updates: vec![(category, next)],
+            kind,
+        };
+        let accepted = self.dispatch_settings_patch_with_kind(patch, kind, None);
         if accepted {
             self.notif_summary_notice = None;
             self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(record);
             category.set(&mut self.settings.notifications.categories, next);
         } else {
             self.notif_summary_notice = Some((
@@ -2181,11 +2198,7 @@ impl SettingsPane {
                     .to_string(),
                 true,
             ));
-            self.notif_failed_patch = Some(FailedNotificationPatch {
-                patch,
-                updates: vec![(category, next)],
-                kind,
-            });
+            self.notif_failed_patch = Some(record);
         }
         cx.notify();
         accepted
@@ -2234,10 +2247,16 @@ impl SettingsPane {
             preset,
             supports_turn_completed,
         };
-        let accepted = self.dispatch_settings_patch_with_kind(patch.clone(), kind, None);
+        let record = FailedNotificationPatch {
+            patch: patch.clone(),
+            updates: updates.clone(),
+            kind,
+        };
+        let accepted = self.dispatch_settings_patch_with_kind(patch, kind, None);
         if accepted {
             self.notif_summary_notice = None;
             self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(record);
             for (category, next) in updates {
                 category.set(&mut self.settings.notifications.categories, next);
             }
@@ -2250,11 +2269,7 @@ impl SettingsPane {
                 .to_string(),
                 true,
             ));
-            self.notif_failed_patch = Some(FailedNotificationPatch {
-                patch,
-                updates,
-                kind,
-            });
+            self.notif_failed_patch = Some(record);
         }
         cx.notify();
         accepted
@@ -2282,6 +2297,7 @@ impl SettingsPane {
         if accepted {
             self.notif_summary_notice = None;
             self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(failed.clone());
             for (category, next) in failed.updates {
                 category.set(&mut self.settings.notifications.categories, next);
             }
@@ -2796,46 +2812,101 @@ impl SettingsPane {
             supports_turn_completed,
             ..
         }) = popped_kind
-            && !self.pending_patch_kinds.has_any_notification_category()
         {
-            self.notif_failed_patch = None;
-            let matched = NotificationSummaryPreset::derive(
-                &self.settings.notifications.categories,
-                supports_turn_completed,
-            ) == preset;
-            let msg = if matched {
-                match preset {
-                    NotificationSummaryPreset::All => self.display_lang.text(
-                        "지원하는 모든 분류를 켰어요.",
-                        "Turned on all supported categories.",
-                    ),
-                    NotificationSummaryPreset::NeedsYou if supports_turn_completed => {
-                        self.display_lang.text(
-                            "조치가 필요한 항목만 켰어요. 일반 성공 알림은 0건이에요.",
-                            "Turned on only items needing action. Regular completion alerts are 0.",
+            let settled_patch = self.pending_notif_patches.pop_front();
+            if !self.pending_patch_kinds.has_any_notification_category() {
+                self.notif_failed_patch = None;
+                let confirmed_cats = &self.settings_sync.confirmed.notifications.categories;
+                let updates_applied = settled_patch.as_ref().is_none_or(|p| {
+                    p.updates.iter().all(|(cat, next)| {
+                        if *cat == NotificationCategoryKey::TurnCompleted
+                            && confirmed_cats.turn_completed.is_none()
+                        {
+                            return false;
+                        }
+                        cat.get(confirmed_cats) == *next
+                    })
+                });
+                let lang = self.display_lang;
+                if !updates_applied {
+                    self.notif_summary_notice = Some((
+                        lang.text(
+                            "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
+                            "The server did not apply the requested category change; showing the current confirmed values.",
                         )
-                    }
-                    NotificationSummaryPreset::NeedsYou => self.display_lang.text(
-                        "조치가 필요한 항목만 켰어요. 구형 서버에서는 일반 대화 완료도 확인 필요에 포함돼요.",
-                        "Turned on only items needing action. On older servers, regular completions are included in Needs you.",
-                    ),
-                    NotificationSummaryPreset::Custom => self.display_lang.text(
-                        "아래 세부 분류를 바꾸면 직접 선택으로 전환돼요.",
-                        "Change any category below to switch to Custom.",
-                    ),
+                        .to_string(),
+                        true,
+                    ));
+                } else {
+                    let actual =
+                        NotificationSummaryPreset::derive(confirmed_cats, supports_turn_completed);
+                    let msg = if actual == preset {
+                        match preset {
+                            NotificationSummaryPreset::All => lang
+                                .text(
+                                    "지원하는 모든 분류를 켰어요.",
+                                    "Turned on all supported categories.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::NeedsYou if supports_turn_completed => lang
+                                .text(
+                                    "조치가 필요한 항목만 켰어요. 일반 성공 알림은 0건이에요.",
+                                    "Turned on only items needing action. Regular completion alerts are 0.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::NeedsYou => lang
+                                .text(
+                                    "조치가 필요한 항목만 켰어요. 구형 서버에서는 일반 대화 완료도 확인 필요에 포함돼요.",
+                                    "Turned on only items needing action. On older servers, regular completions are included in Needs you.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::Custom => lang
+                                .text(
+                                    "아래 세부 분류를 바꾸면 직접 선택으로 전환돼요.",
+                                    "Change any category below to switch to Custom.",
+                                )
+                                .to_string(),
+                        }
+                    } else {
+                        let actual_label = actual.label(lang);
+                        lang_format!(
+                            lang,
+                            "저장했지만 다른 화면의 변경이 있어 현재 요약은 '{actual_label}' 상태예요.",
+                            "Saved, though another screen's change leaves the summary at '{actual_label}'."
+                        )
+                    };
+                    self.notif_summary_notice = Some((msg, false));
                 }
-            } else {
-                self.display_lang.text(
-                    "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
-                    "Couldn't save, so only the items you just changed were reverted.",
-                )
-            };
-            self.notif_summary_notice = Some((msg.to_string(), !matched));
-        } else if let Some(PendingSettingsPatchKind::NotificationCategory(_)) = popped_kind
-            && !self.pending_patch_kinds.has_any_notification_category()
-        {
-            self.notif_failed_patch = None;
-            self.notif_summary_notice = None;
+            }
+        } else if let Some(PendingSettingsPatchKind::NotificationCategory(_)) = popped_kind {
+            let settled_patch = self.pending_notif_patches.pop_front();
+            if !self.pending_patch_kinds.has_any_notification_category() {
+                self.notif_failed_patch = None;
+                let confirmed_cats = &self.settings_sync.confirmed.notifications.categories;
+                let updates_applied = settled_patch.as_ref().is_none_or(|p| {
+                    p.updates.iter().all(|(cat, next)| {
+                        if *cat == NotificationCategoryKey::TurnCompleted
+                            && confirmed_cats.turn_completed.is_none()
+                        {
+                            return false;
+                        }
+                        cat.get(confirmed_cats) == *next
+                    })
+                });
+                if updates_applied {
+                    self.notif_summary_notice = None;
+                } else {
+                    self.notif_summary_notice = Some((
+                        self.display_lang
+                            .text(
+                                "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
+                                "The server did not apply the requested category change; showing the current confirmed values.",
+                            )
+                            .to_string(),
+                        true,
+                    ));
+                }
+            }
         }
         self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
@@ -2885,6 +2956,7 @@ impl SettingsPane {
                         | PendingSettingsPatchKind::NotificationCategoryBatch { .. }
                 )
             ) {
+                self.notif_failed_patch = self.pending_notif_patches.pop_front();
                 self.notif_summary_notice = Some((
                     self.display_lang
                         .text(
@@ -3298,6 +3370,7 @@ impl SettingsPane {
             .turn_completed = None;
         self.notif_summary_notice = None;
         self.notif_failed_patch = None;
+        self.pending_notif_patches.clear();
         self.settings_sync.pending_patches = 0;
         self.pending_patch_kinds.items.clear();
         self.language_sync.clear_pending();
@@ -8018,7 +8091,14 @@ this.spawn_computer_action(cx, async move {
             )),
         );
         if let Some((msg, true)) = &self.notif_summary_notice {
-            let can_retry = self.notif_failed_patch.is_some() && !summary_disabled;
+            let retry_supported = self.notif_failed_patch.as_ref().is_some_and(|failed| {
+                supports_turn_completed
+                    || !failed
+                        .updates
+                        .iter()
+                        .any(|(cat, _)| *cat == NotificationCategoryKey::TurnCompleted)
+            });
+            let can_retry = retry_supported && !summary_disabled;
             let mut err_row = div()
                 .w_full()
                 .px(px(space::S3U))
@@ -8039,7 +8119,7 @@ this.spawn_computer_action(cx, async move {
                         .text_color(rgb(palette.failed))
                         .child(msg.clone()),
                 );
-            if self.notif_failed_patch.is_some() {
+            if retry_supported {
                 err_row = err_row.child(Self::render_action_button_with_disabled(
                     "settings-notif-retry",
                     lang.text("다시 시도", "Retry"),

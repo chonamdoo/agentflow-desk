@@ -136,6 +136,17 @@ function categoryPatch(id: NotificationCategoryKey, on: boolean): NotificationCa
   }
 }
 
+function presetLabelKey(preset: NotificationSummaryPreset): MessageKey {
+  switch (preset) {
+    case "all":
+      return "settings.notifications.summaryAll";
+    case "needs_you":
+      return "settings.notifications.summaryNeedsYou";
+    case "custom":
+      return "settings.notifications.summaryCustom";
+  }
+}
+
 interface PendingCategoryRequest {
   id: number;
   serverGuard: ArchiveConnectionGuard;
@@ -145,10 +156,11 @@ interface PendingCategoryRequest {
 interface CategoryNotice {
   serverGuard: ArchiveConnectionGuard;
   messageKey: MessageKey;
+  messageParams?: Record<string, string>;
   isError: boolean;
   retryPatch: NotificationCategoriesPatch | null;
   retryKeys: readonly NotificationCategoryKey[];
-  retrySuccessKey: MessageKey | null;
+  retryPreset: Exclude<NotificationSummaryPreset, "custom"> | null;
 }
 
 function matchesConnectionGuard(
@@ -223,7 +235,7 @@ export function NotificationSettings() {
   const commitCategories = async (
     patch: NotificationCategoriesPatch,
     keys: readonly NotificationCategoryKey[],
-    successKey: MessageKey | null,
+    preset: Exclude<NotificationSummaryPreset, "custom"> | null,
   ) => {
     if (!serverConfirmed || keys.length === 0) return;
     if (!supportsTurnCompleted && keys.includes("turn_completed")) {
@@ -235,17 +247,59 @@ export function NotificationSettings() {
     setCategoryNotice(null);
     setPendingRequests((prev) => [...prev, { id: reqId, serverGuard, keys }]);
     try {
-      await updateAsync({ notifications: { categories: patch } });
+      const nextSettings = await updateAsync({ notifications: { categories: patch } });
       if (hasSettingsServerSwitched(serverGuard)) return;
-      if (successKey) {
+      const nextCategories = nextSettings.notifications.categories;
+      const updatesApplied = keys.every((key) => {
+        const expected = patch[key];
+        if (expected === undefined) return false;
+        if (key === "turn_completed" && nextCategories.turn_completed === undefined) {
+          return false;
+        }
+        return readCategory(nextCategories, key) === expected;
+      });
+      if (!updatesApplied) {
         setCategoryNotice({
           serverGuard,
-          messageKey: successKey,
-          isError: false,
+          messageKey: "settings.notifications.saveMismatch",
+          isError: true,
           retryPatch: null,
           retryKeys: [],
-          retrySuccessKey: null,
+          retryPreset: null,
         });
+        return;
+      }
+      if (preset !== null) {
+        const actualPreset = deriveSummaryPreset(
+          nextCategories,
+          getVisibleCategories(supportsTurnCompleted),
+        );
+        if (actualPreset === preset) {
+          const messageKey: MessageKey =
+            preset === "all"
+              ? "settings.notifications.summarySavedAll"
+              : supportsTurnCompleted
+                ? "settings.notifications.summarySavedNeedsYou5"
+                : "settings.notifications.summarySavedNeedsYou4";
+          setCategoryNotice({
+            serverGuard,
+            messageKey,
+            isError: false,
+            retryPatch: null,
+            retryKeys: [],
+            retryPreset: null,
+          });
+        } else {
+          setCategoryNotice({
+            serverGuard,
+            messageKey: "settings.notifications.summarySavedChanged",
+            messageParams: { preset: t(presetLabelKey(actualPreset)) },
+            isError: false,
+            retryPatch: null,
+            retryKeys: [],
+            retryPreset: null,
+          });
+        }
       }
     } catch {
       if (hasSettingsServerSwitched(serverGuard)) return;
@@ -255,7 +309,7 @@ export function NotificationSettings() {
         isError: true,
         retryPatch: patch,
         retryKeys: keys,
-        retrySuccessKey: successKey,
+        retryPreset: preset,
       });
     } finally {
       setPendingRequests((prev) => prev.filter((req) => req.id !== reqId));
@@ -271,7 +325,7 @@ export function NotificationSettings() {
         isError: false,
         retryPatch: null,
         retryKeys: [],
-        retrySuccessKey: null,
+        retryPreset: null,
       });
       return;
     }
@@ -283,17 +337,11 @@ export function NotificationSettings() {
         isError: false,
         retryPatch: null,
         retryKeys: [],
-        retrySuccessKey: null,
+        retryPreset: null,
       });
       return;
     }
-    const successKey: MessageKey =
-      next === "all"
-        ? "settings.notifications.summarySavedAll"
-        : supportsTurnCompleted
-          ? "settings.notifications.summarySavedNeedsYou5"
-          : "settings.notifications.summarySavedNeedsYou4";
-    void commitCategories(patch, keys, successKey);
+    void commitCategories(patch, keys, next);
   };
 
   return (
@@ -411,25 +459,26 @@ export function NotificationSettings() {
                 data-testid="notifications-save-error"
                 className="flex flex-wrap items-center justify-between gap-[var(--s2u)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-failed"
               >
-                <span>{t(activeNotice.messageKey)}</span>
-                {activeNotice.retryPatch && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    data-testid="notifications-retry-btn"
-                    disabled={!serverConfirmed || activeSavingKeys.size > 0}
-                    onClick={() => {
-                      if (!activeNotice.retryPatch) return;
-                      void commitCategories(
-                        activeNotice.retryPatch,
-                        activeNotice.retryKeys,
-                        activeNotice.retrySuccessKey,
-                      );
-                    }}
-                  >
-                    {t("settings.notifications.retry")}
-                  </Button>
-                )}
+                <span>{t(activeNotice.messageKey, activeNotice.messageParams)}</span>
+                {activeNotice.retryPatch &&
+                  (supportsTurnCompleted || !activeNotice.retryKeys.includes("turn_completed")) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      data-testid="notifications-retry-btn"
+                      disabled={!serverConfirmed || activeSavingKeys.size > 0}
+                      onClick={() => {
+                        if (!activeNotice.retryPatch) return;
+                        void commitCategories(
+                          activeNotice.retryPatch,
+                          activeNotice.retryKeys,
+                          activeNotice.retryPreset,
+                        );
+                      }}
+                    >
+                      {t("settings.notifications.retry")}
+                    </Button>
+                  )}
               </div>
             )}
             {(allChannelsOff || allCategoriesOff) && (
@@ -496,7 +545,7 @@ export function NotificationSettings() {
                 data-testid="notifications-summary-status"
                 className="px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
               >
-                {t(activeNotice.messageKey)}
+                {t(activeNotice.messageKey, activeNotice.messageParams)}
               </p>
             )}
           </SettingsSection>
