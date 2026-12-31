@@ -277,7 +277,12 @@ pub(crate) fn apply_migrations_to_staging_conn(
          PRAGMA busy_timeout = 5000;",
     )?;
     reject_unknown_migrations(conn, migrations_dir)?;
-    migrate_directory(conn, migrations_dir)?;
+    let install_origin = if has_existing_schema_before_migration(conn)? {
+        Some(af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedExistingInstall)
+    } else {
+        None
+    };
+    migrate_directory_with_origin(conn, migrations_dir, install_origin)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA wal_checkpoint(TRUNCATE);
@@ -312,6 +317,18 @@ fn open_connection_plain(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<(Connection, bool), DbError> {
+    if fs::symlink_metadata(db_path).is_ok() {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        reject_unknown_migrations(&conn, migrations_dir)?;
+        if has_existing_schema_before_migration(&conn)? {
+            let origin_probe =
+                af_desk_db_base::settings::probe_limit_resume_install_origin(true, true, data_dir);
+            let ready =
+                init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe))?;
+            return Ok((conn, ready));
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     {
         let (conn, seeded) = template::open(db_path, migrations_dir)?;
@@ -732,10 +749,6 @@ pub(crate) fn unknown_migrations(conn: &Connection, dir: &Path) -> Result<Vec<St
         }
     }
     Ok(unknown.into_iter().map(|(name, _)| name).collect())
-}
-
-fn migrate_directory(conn: &Connection, migrations_dir: Option<&Path>) -> Result<(), DbError> {
-    migrate_directory_with_origin(conn, migrations_dir, None)
 }
 
 fn migrate_directory_with_origin(
@@ -1898,6 +1911,131 @@ mod tests {
             plain
                 .read_limit_resume_install_origin()
                 .expect("plain origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
+        );
+    }
+
+    #[test]
+    fn staging_migration_and_legacy_open_preserve_pre_upgrade_origin_without_guessing() {
+        let root = template::PrivateDir::new().expect("temp dir");
+        let pre_mig = root.0.join("pre-migrations");
+        copy_migrations_filtered(
+            &pre_mig,
+            |name| name < LIMIT_RESUME_NOTIFICATIONS_MIGRATION,
+            |_, sql| sql,
+        );
+        let migrations = crate::test_support::migrations_dir();
+
+        let staged_dir = root.0.join("staged-pre");
+        fs::create_dir_all(&staged_dir).expect("mkdir staged");
+        let staged_db_path = staged_dir.join("agentflow.db");
+        let pre_db = DeskDb::open(&staged_db_path, Some(&pre_mig)).expect("seed pre db");
+        pre_db.close().expect("close pre db");
+        drop(pre_db);
+
+        let conn = Connection::open(&staged_db_path).expect("open staged conn");
+        apply_migrations_to_staging_conn(&conn, Some(&migrations))
+            .expect("staging migration succeeds");
+        drop(conn);
+
+        let reopened = DeskDb::open(&staged_db_path, Some(&migrations)).expect("reopen staged db");
+        assert_eq!(
+            reopened
+                .read_limit_resume_install_origin()
+                .expect("staged origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        let policy = reopened.resolve_effective_sessions_limit_policy(&staged_dir);
+        assert!(policy.allows_auto_resume());
+        reopened.close().expect("close reopened");
+        drop(reopened);
+
+        let lost_dir = root.0.join("staged-lost");
+        fs::create_dir_all(&lost_dir).expect("mkdir lost");
+        let lost_db_path = lost_dir.join("agentflow.db");
+        let lost_db = DeskDb::open(&lost_db_path, Some(&migrations)).expect("seed migrated db");
+        lost_db
+            .with_conn(|c| {
+                c.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [af_desk_db_base::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+                )?;
+                Ok(())
+            })
+            .expect("delete marker");
+        lost_db.close().expect("close lost db");
+        drop(lost_db);
+
+        let lost_conn = Connection::open(&lost_db_path).expect("open lost conn");
+        apply_migrations_to_staging_conn(&lost_conn, Some(&migrations))
+            .expect("staging migration on migrated db");
+        assert_eq!(
+            af_desk_db_base::write::read_limit_resume_install_origin_on_conn(&lost_conn)
+                .expect("lost origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
+        );
+        drop(lost_conn);
+
+        let empty_staged_path = root.0.join("empty-staged.db");
+        let empty_conn = Connection::open(&empty_staged_path).expect("open empty staged");
+        apply_migrations_to_staging_conn(&empty_conn, Some(&migrations))
+            .expect("staging migration on empty db");
+        assert_eq!(
+            af_desk_db_base::write::read_limit_resume_install_origin_on_conn(&empty_conn)
+                .expect("empty origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
+        );
+        drop(empty_conn);
+
+        let legacy_dir = root.0.join("legacy-pre");
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let legacy_db_path = legacy_dir.join("agentflow.db");
+        let legacy_seed =
+            DeskDb::open(&legacy_db_path, Some(&pre_mig)).expect("seed legacy pre db");
+        legacy_seed.close().expect("close legacy seed");
+        drop(legacy_seed);
+
+        let legacy_opened =
+            DeskDb::open_without_install_origin_init(&legacy_db_path, Some(&migrations))
+                .expect("legacy open upgrades pre db");
+        assert_eq!(
+            legacy_opened
+                .read_limit_resume_install_origin()
+                .expect("legacy upgraded origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        legacy_opened.close().expect("close legacy opened");
+        drop(legacy_opened);
+
+        let legacy_reopened =
+            DeskDb::open(&legacy_db_path, Some(&migrations)).expect("normal boot after legacy");
+        assert_eq!(
+            legacy_reopened
+                .read_limit_resume_install_origin()
+                .expect("reopened legacy origin"),
+            af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        let legacy_policy = legacy_reopened.resolve_effective_sessions_limit_policy(&legacy_dir);
+        assert!(legacy_policy.allows_auto_resume());
+        legacy_reopened
+            .with_conn(|c| {
+                c.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [af_desk_db_base::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+                )?;
+                Ok(())
+            })
+            .expect("delete marker after legacy");
+        legacy_reopened.close().expect("close after delete");
+        drop(legacy_reopened);
+
+        let legacy_lost =
+            DeskDb::open_without_install_origin_init(&legacy_db_path, Some(&migrations))
+                .expect("legacy open with lost marker");
+        assert_eq!(
+            legacy_lost
+                .read_limit_resume_install_origin()
+                .expect("legacy lost origin"),
             af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
         );
     }

@@ -1147,6 +1147,25 @@ pub fn inspect_legacy_server_rollback_on_conn(
     Ok(plan)
 }
 
+fn restored_after_legacy_use(
+    conn: &Connection,
+    record: &crate::settings::LegacyServerRollbackRecord,
+) -> Result<bool, DbError> {
+    if record.baseline_events_max_seq <= 0
+        || read_limit_resume_install_origin_on_conn(conn)?.as_flag_value()
+            != Some(record.origin.as_str())
+        || read_limit_resume_settings_generation_on_conn(conn)? != record.settings_generation
+    {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE seq = ?1 AND type = 'settings.updated')
+            AND EXISTS(SELECT 1 FROM events WHERE seq > ?1)",
+        [record.baseline_events_max_seq],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn execute_legacy_server_rollback_with_plan_on_conn<F>(
     conn: &Connection,
     data_dir: &Path,
@@ -1159,6 +1178,7 @@ where
     let origin = validate_legacy_rollback_plan(plan)?;
     if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
         && existing.active
+        && !restored_after_legacy_use(conn, &existing)?
     {
         let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
         if !rollback_record_matches_plan(&verified, plan) {
@@ -1615,7 +1635,7 @@ where
             "DELETE FROM desk_flags WHERE key = ?1",
             [crate::settings::LIMIT_RESUME_ROLLBACK_RECORD_KEY],
         )?;
-        persist_settings_on_conn(tx, data_dir, &next_settings)?;
+        persist_settled_settings_on_conn_with_reply_style(tx, data_dir, &next_settings, false)?;
         Ok((closed, next_gen))
     })?;
 

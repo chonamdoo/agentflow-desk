@@ -8664,6 +8664,26 @@ mod automation_actor_tests {
         assert_eq!(replay.record, report.record);
         assert_eq!(replay.closed_unconsented_exec_resumes, 0);
 
+        let legacy = Connection::open(&restored_db_path).expect("open old server backup");
+        let after_legacy_start = af_desk_db_core::append_serialized_event_on_conn(
+            &legacy,
+            None,
+            "server.started",
+            &json!({}),
+        )
+        .expect("record legacy start");
+        drop(legacy);
+        assert!(verify_legacy_server_rollback_offline(&restored_db_path, &dir).is_err());
+        assert!(execute_legacy_server_rollback_offline(&restored_db_path, &dir, None).is_err());
+        let next = execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
+            .expect("prepare the restored backup after a later upgrade failed");
+        assert!(next.record.baseline_events_max_seq > after_legacy_start);
+        assert!(!next.record.combined_legacy_auto_retry);
+        assert_eq!(
+            verify_legacy_server_rollback_offline(&restored_db_path, &dir).unwrap(),
+            next.record
+        );
+
         let check = Connection::open(&restored_db_path).expect("reopen restored db");
         let schema_after: Vec<String> = check
             .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")

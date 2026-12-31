@@ -316,12 +316,11 @@ pub fn change_owner_settings(
         if b2.personal.enabled.load(Ordering::Acquire) {
             match b2.personal.release.verify_live(db) {
                 Ok(SafetyAccessVerdict::Allowed) => {
-                    return af_desk_db::settings::try_read_settings_json_with_reply_style(
-                        data_dir, true,
-                    )
-                    .inspect_err(|_| {
-                        b2.personal.stop(db, None);
-                    });
+                    return db
+                        .try_read_settings_json_for_limit_resume(data_dir, true)
+                        .inspect_err(|_| {
+                            b2.personal.stop(db, None);
+                        });
                 }
                 Ok(SafetyAccessVerdict::Blocked(block)) => {
                     b2.personal

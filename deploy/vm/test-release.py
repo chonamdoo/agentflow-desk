@@ -35,6 +35,8 @@ version = json.load(open(f"{here}/release.json"))["version"]
 home = f"{root}/home/afdesk/.agentflow-desk"
 with open(f"{root}/opened.log", "a") as log:
     log.write(f"{traits['name']}\n")
+if traits.get("crashBeforeDb"):
+    sys.exit(1)
 db = sqlite3.connect(f"{home}/agentflow.db", isolation_level=None)
 known = {name for name in os.listdir(f"{here}/drizzle") if os.path.isdir(f"{here}/drizzle/{name}")}
 applied = {row[0] for row in db.execute("SELECT name FROM __drizzle_migrations")}
@@ -55,6 +57,12 @@ if traits.get("writeSettings") is not None:
     if not os.path.exists(settings_path):
         with open(settings_path, "w", encoding="utf-8") as sf:
             json.dump(traits["writeSettings"], sf)
+if traits.get("emitEvent") or os.path.exists(f"{root}/emit-event-on-start"):
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "events" in tables:
+        db.execute(
+            "INSERT INTO events(session_id, type, payload, ts) VALUES (NULL, 'server.started', '{}', '2026-12-31T00:00:01Z')"
+        )
 db.execute("INSERT INTO notes(body) VALUES (?)", (traits["name"],))
 db.close()
 if traits.get("crash"):
@@ -112,6 +120,15 @@ elif args[:2] == ["host", "prepare-legacy-rollback"]:
     if os.path.exists(f"{root}/rollback-cli-fails"):
         print("injected rollback cli failure", file=sys.stderr)
         sys.exit(1)
+    lock_path = f"{home}/desk.server.lock"
+    if os.path.exists(lock_path):
+        try:
+            pid = int(open(lock_path, encoding="utf-8").read().strip())
+            os.kill(pid, 0)
+            print(f"Cannot prepare legacy server rollback while Nara server is active (pid {pid})", file=sys.stderr)
+            sys.exit(1)
+        except (ValueError, ProcessLookupError, OSError):
+            pass
     inspect = "--inspect" in args
     verify_only = "--verify-only" in args
     plan_arg = json.loads(args[args.index("--plan-json") + 1]) if "--plan-json" in args else None
@@ -1237,7 +1254,7 @@ def legacy_rollback_failures_halt_without_starting_old_server(desk):
     finally:
         db.close()
     write(f"{desk.root}/no-stop-post", "")
-    desk.settings(killAt=6)
+    desk.settings(killAt=7)
     desk.hostctl("rollback")
     desk.settings()
     os.unlink(f"{desk.root}/no-stop-post")
@@ -1277,7 +1294,7 @@ def interrupted_returning_after_select_verifies_via_saved_helper(desk):
     )
     expect(desk.deploy(v2).returncode, 0)
     write(f"{desk.root}/no-stop-post", "")
-    desk.settings(killAt=7)
+    desk.settings(killAt=8)
     desk.hostctl("rollback")
     desk.settings()
     os.unlink(f"{desk.root}/no-stop-post")
@@ -1286,6 +1303,125 @@ def interrupted_returning_after_select_verifies_via_saved_helper(desk):
     done = desk.hostctl("deploy-recover")
     expect(done.returncode, 0, done.stderr)
     expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
+
+
+def crash_before_db_open_returns_to_legacy_for_deploy_rollback_and_restore(desk):
+    seed_limit_resume_tables(desk, with_pending=False)
+    v2_same = desk.bundle("v2same", 2, crashBeforeDb=True, legacyRollbackCli=True)
+    done = desk.deploy(v2_same)
+    expect(done.returncode, 3, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
+
+    v2_mig = desk.bundle(
+        "v2mig",
+        3,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crashBeforeDb=True,
+        legacyRollbackCli=True,
+    )
+    expect(desk.deploy(v2_mig).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v2_mig))
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.hostctl("resume").returncode, 0)
+
+    v2_mig2 = desk.bundle(
+        "v2mig2",
+        4,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crashBeforeDb=True,
+        legacyRollbackCli=True,
+    )
+    expect(desk.deploy(v2_mig2).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v2_mig2))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+
+
+def wait_ready(desk):
+    for _ in range(200):
+        try:
+            urlopen(desk).close()
+            return
+        except OSError:
+            time.sleep(0.02)
+    raise AssertionError("server did not become ready in time")
+
+
+def max_event_seq(desk):
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        return db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+    finally:
+        db.close()
+
+
+def post_start_return_recovery_and_subsequent_failed_deploy_succeed(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    write(f"{desk.root}/emit-event-on-start", "")
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=10)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    wait_ready(desk)
+    expect(desk.record["phase"], "returning")
+    expect(desk.running, desk.v1)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect(max_event_seq(desk) > rec["baselineEventsMaxSeq"], True)
+    done = desk.hostctl("deploy-recover")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.running, desk.v1)
+
+    v3 = desk.bundle("v3", 3, crashBeforeDb=True, legacyRollbackCli=True)
+    done = desk.deploy(v3)
+    expect(done.returncode, 3, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
+    expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((rec["active"], rec["combinedLegacyAutoRetry"]), (True, False))
+
+
+def post_start_return_reboot_after_legacy_events_recovers(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    write(f"{desk.root}/emit-event-on-start", "")
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=10)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    wait_ready(desk)
+    expect(desk.record["phase"], "returning")
+    expect(desk.running, desk.v1)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect(max_event_seq(desk) > rec["baselineEventsMaxSeq"], True)
+    done = desk.reboot()
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
     expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
 
 
@@ -1377,6 +1513,9 @@ SCENARIOS = (
     legacy_rollback_failures_halt_without_starting_old_server,
     missing_rollback_cli_with_limit_resume_state_halts,
     interrupted_returning_after_select_verifies_via_saved_helper,
+    crash_before_db_open_returns_to_legacy_for_deploy_rollback_and_restore,
+    post_start_return_recovery_and_subsequent_failed_deploy_succeed,
+    post_start_return_reboot_after_legacy_events_recovers,
     rollback_between_limit_resume_aware_releases_preserves_split_settings,
 )
 FIRST_RELEASE = (moves_the_installed_server_into_the_layout, installs_the_first_release_of_a_new_host)
