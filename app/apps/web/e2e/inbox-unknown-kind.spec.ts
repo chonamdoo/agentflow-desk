@@ -24,7 +24,10 @@ for (const { width, height } of [
       await post("/setup/complete", {});
       const path = join(server.userHome, "busy-shop");
       mkdirSync(path);
-      const { project } = await post("/projects", { source: { type: "local", path }, projectMode: "coding" });
+      const { project } = await post("/projects", {
+        source: { type: "local", path },
+        projectMode: "coding",
+      });
 
       const write = (run: (db: DatabaseSync) => void) => {
         const db = new DatabaseSync(join(server.home, "agentflow.db"));
@@ -93,7 +96,11 @@ for (const { width, height } of [
 
       await page.goto(`${server.url}/projects/${project.id}?tab=work`);
       await expect(page.getByRole("heading", { name: "busy-shop" }).first()).toBeVisible();
-      await expect(page.getByTestId("project-section-conversations").getByRole("link", { name: "Fix the cart" })).toBeVisible();
+      await expect(
+        page
+          .getByTestId("project-section-conversations")
+          .getByRole("link", { name: "Fix the cart" }),
+      ).toBeVisible();
     } finally {
       await server.stop();
     }
