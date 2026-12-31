@@ -94,9 +94,9 @@ node tools/skill-eval-loop/cases/inspect.mjs release-decision answer.txt
 - `permissions`는 비어 있지 않고 공백 키가 없는 불리언 맵입니다. 계획과 관측 쌍(`on`/`off`)이 같아야 하며, `workerSkills`에서 빠지면 `unverified_permissions`로 보류합니다.
 - `skillSha256`은 소문자 64자 SHA-256 hex입니다. 같은 조건 안에서는 값이 같아야 합니다. `workerSkills`에서 누락(`missing_skill_sha256`)하거나 `on`/`off` 해시가 같으면(`unchanged_skill_sha256`) 보류합니다.
 - `evidenceSource`(`live`|`simulated`|`replay`)는 한 비교 안에서 섞을 수 없습니다(생략 `None`과의 혼합 포함). `simulated`는 모든 축에서 `simulated_evidence_only`, `replay`는 `non_live_evidence`, `workerSkills` 생략은 `unmeasured_evidence_source`로 보류합니다.
-- 관측값 `readEvidence`, `permissionViolations`, `deliveredBytes`가 `null`이면 `passed`에 넣지 않고 `insufficient_evidence`로 보류합니다(`readEvidence: null`은 `unmeasured_read_evidence`, `triggered: null`은 `unmeasured_trigger`). 측정값이 기대와 다르면 `read_mismatch`/`trigger_mismatch`로 `retain` 판정합니다.
+- 관측값 `readEvidence`, `permissionViolations`, `deliveredBytes`가 `null`이면 `passed`에 넣지 않고 `insufficient_evidence`로 보류합니다(`readEvidence: null`은 `unmeasured_read_evidence`, `triggered: null`은 `unmeasured_trigger`). 선택이나 읽기가 기대와 다르면 `trigger_mismatch` 또는 `read_mismatch`를 기록합니다. 변경본(`off`)이 기대와 다르면 `retain`, 원본(`on`)만 다르고 다른 거절 사유가 없으면 `insufficient_evidence`입니다.
 - `deliveredBytesDelta`는 `on`과 `off` 모두 `exposures == attempts`이고 노출 수와 바이트 관측이 완전할 때만 계산합니다. 합산은 오버플로를 검사합니다.
-- `workerSkills`에서 모든 사례가 `expectedTrigger: false`·`expectedRead: false`인 음성 묶음은 `zero_triggers`·`zero_read_evidence`로 막지 않습니다. `claimsModelQuality`는 항상 `false`입니다.
+- `workerSkills`에서 모든 사례가 `expectedTrigger: false`·`expectedRead: false`이면 선택과 읽기가 모두 불필요하므로 `zero_triggers`·`zero_read_evidence`로 막지 않습니다. 이 경우에는 불필요한 선택을 피했는지만 알 수 있습니다. 필요한 스킬을 실제로 고르고 읽는지도 확인하려면 각각을 기대하는 사례를 포함하세요. `claimsModelQuality`는 항상 `false`입니다.
 
 ## QA 재지시 비교
 
