@@ -1,29 +1,114 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
+use clap::Parser;
 use desk_protocol::{
     BrokenExecutable, BrokenExecutableCode, ProviderDescriptorDto, ProviderRegistry, SetupCheck,
     SetupCheckState, SetupCommand, SetupStatusResponse,
 };
-use gpui::{IntoElement, ScrollHandle, px, size};
+use gpui::{AppContext, Context, Entity, IntoElement, Render, ScrollHandle, Window, px, size};
 
-use super::{gallery_entries, sv};
-use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use super::{rt, sv};
+use crate::backend::BackendController;
+use crate::cli::Args;
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
 use crate::setup_view::{SetupProject, SetupStep, SetupViewState, render_onboarding};
-use crate::theme::{ThemePalette, dim};
+use crate::theme::{ThemeMode, ThemePalette, dim};
+use crate::{BenchTracker, CenterMode, ConnectionMode, DeskApp};
 
-const SOURCES: &[&str] = &["setup_view.rs"];
+const SOURCES: &[&str] = &["setup_view.rs", "ui_components/page.rs"];
+const WINDOW_SOURCES: &[&str] = &["onboarding.rs", "setup_view.rs", "ui_components/page.rs"];
 
-pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SetupView, SOURCES;
-    "typical", Typical, typical, || sv(&["사용할 도구를 연결하세요", "Claude Code", "Codex CLI", "로그인", "건너뛰기", "다음"]), None;
-    "empty", Empty, empty, || sv(&["확인하지 못함", "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요."]), None;
-    "loading", Busy, loading, || sv(&["확인 중…", "설치와 로그인 상태를 확인하고 있어요."]), None;
-    "error", Blocked, error, || sv(&["도구 상태를 확인하지 못했어요", "CLI 상태 점검에 실패했습니다.", "다시 확인"]), None;
-    "long-text", LongText, long_text, || sv(&["매우긴커스텀도구이름-사내인증게이트웨이CLI-01", "platform-oncall@internal.example.com"]), None;
-    "broken-install", Blocked, broken_install, || sv(&["깨진 설치", "다시 설치", "터미널에서 열기", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]), None;
-    "first-project", Empty, first_project, || sv(&["첫 프로젝트를 추가하세요", "아직 프로젝트가 없어요", "이전", "건너뛰기", "프로젝트 추가"]), None;
-    "save-failed", Blocked, save_failed, || sv(&["우리 동네 지도", "설정을 저장하지 못했어요", "서버 저장 실패 (500)", "다시 시도", "시작하기"]), None;
-    "reopened", Typical, reopened, || sv(&["닫기", "사용할 도구를 연결하세요", "다음"]), None;
+macro_rules! setup_entries {
+    ($($st:literal, $cls:ident, $src:expr, $b:expr, $e:expr;)*) => {
+        &[$(GalleryEntry {
+            screen: ScreenId::SetupView,
+            state: $st,
+            class: StateClass::$cls,
+            build: $b,
+            viewports: ViewportSet::DEFAULT,
+            themes: ThemeSet::DEFAULT,
+            sources: $src,
+            expect: Some($e),
+            min_nodes: None,
+        }),*]
+    };
+}
+
+pub const ENTRIES: &[GalleryEntry] = setup_entries!(
+    "typical", Typical, SOURCES, typical, || sv(&["사용할 도구를 연결하세요", "Claude Code", "Codex CLI", "로그인", "건너뛰기", "다음"]);
+    "window", Typical, WINDOW_SOURCES, onboarding_window, || sv(&["id:desk-app-root", "사용할 도구를 연결하세요", "Claude Code", "Codex CLI", "로그인", "건너뛰기", "다음"]);
+    "empty", Empty, SOURCES, empty, || sv(&["확인하지 못함", "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요."]);
+    "loading", Busy, SOURCES, loading, || sv(&["확인 중…", "설치와 로그인 상태를 확인하고 있어요."]);
+    "error", Blocked, SOURCES, error, || sv(&["도구 상태를 확인하지 못했어요", "CLI 상태 점검에 실패했습니다.", "다시 확인"]);
+    "long-text", LongText, SOURCES, long_text, || sv(&["매우긴커스텀도구이름-사내인증게이트웨이CLI-01", "platform-oncall@internal.example.com"]);
+    "broken-install", Blocked, SOURCES, broken_install, || sv(&["깨진 설치", "다시 설치", "터미널에서 열기", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]);
+    "first-project", Empty, SOURCES, first_project, || sv(&["첫 프로젝트를 추가하세요", "아직 프로젝트가 없어요", "이전", "건너뛰기", "프로젝트 추가"]);
+    "save-failed", Blocked, SOURCES, save_failed, || sv(&["우리 동네 지도", "설정을 저장하지 못했어요", "서버 저장 실패 (500)", "다시 시도", "시작하기"]);
+    "reopened", Typical, SOURCES, reopened, || sv(&["닫기", "사용할 도구를 연결하세요", "다음"]);
 );
+
+struct OnboardingWindowPreview {
+    desk: Option<Entity<DeskApp>>,
+    theme: ThemeMode,
+    state: SetupViewState,
+}
+
+impl Render for OnboardingWindowPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let theme = self.theme;
+        let state = self.state.clone();
+        let desk = self.desk.get_or_insert_with(|| {
+            let (ui_tx, ui_rx) = async_channel::unbounded();
+            let backend = Arc::new(BackendController::new(rt(), ui_tx));
+            let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+                std::time::Instant::now(),
+                None,
+                None,
+            )));
+            let args = Args::parse_from(["desk-gpui", "--home", "/nonexistent-af-gallery-home"]);
+            cx.new(|cx| {
+                let mut app = DeskApp::new(
+                    window,
+                    cx,
+                    &args,
+                    backend,
+                    bench,
+                    ui_rx,
+                    Some("offline".to_string()),
+                    ConnectionMode::Local {
+                        is_standalone: false,
+                        identity: None,
+                    },
+                    None,
+                    None,
+                );
+                app.theme_mode = theme;
+                app.center_mode = CenterMode::Setup;
+                app.setup_state = state;
+                app.pending_setup_focus = false;
+                app
+            })
+        });
+        desk.update(cx, |app, cx| {
+            app.render_onboarding_window(palette, window, cx)
+        })
+    }
+}
+
+fn onboarding_window(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let state = typical_state();
+    let preview = fx.app.new(|_| OnboardingWindowPreview {
+        desk: None,
+        theme,
+        state,
+    });
+    Box::new(move || preview.clone().into_any_element())
+}
 
 fn broken_install(fx: &mut FixtureCx) -> GalleryView {
     let mut claude = check(

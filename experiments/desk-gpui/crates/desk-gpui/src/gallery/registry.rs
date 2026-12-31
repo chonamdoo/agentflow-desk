@@ -158,6 +158,18 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked],
     },
+    SessionHtmlView => {
+        key: "thread.session-html",
+        entries: fixtures::session_html_view::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
+    PmWorkTasks => {
+        key: "thread.pm-work-tasks",
+        entries: fixtures::pm_work_tasks::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText, Blocked, Busy],
+    },
     ConnectionsOverview => {
         key: "connections.overview",
         entries: fixtures::connections_overview::ENTRIES,
@@ -760,7 +772,16 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals, ThreadSecretRequest, TodoList, CompletionCheck],
+    Chat => [
+        ThreadComposer,
+        ThreadWorkingCard,
+        ThreadApprovals,
+        ThreadSecretRequest,
+        TodoList,
+        CompletionCheck,
+        SessionHtmlView,
+        PmWorkTasks,
+    ],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });

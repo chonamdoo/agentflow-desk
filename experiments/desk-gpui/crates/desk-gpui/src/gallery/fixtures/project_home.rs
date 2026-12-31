@@ -20,6 +20,7 @@ const SOURCES: &[&str] = &[
     "previous_problem.rs",
 ];
 const LONG_PROJECT: &str = "결제 서비스 정산 파이프라인 재구성 및 월말 마감 자동화 검증 프로젝트";
+const TYPICAL_DRAFT: &str = "월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책을 정리해 주세요.";
 const LONG_DRAFT: &str = "지난주 배포 이후 월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책과 알림 기준을 함께 정리해서 이번 주 안에 PR로 올려 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHome, SOURCES;
@@ -30,8 +31,23 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHome, SOURCES;
 );
 
 pub const MODAL_ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHomeDraftModal, SOURCES;
-    "typical", Typical, modal_typical, || sv(&["현재 작성 중인 초안", "이어 붙이기", "덮어쓰기", "취소"]), None;
-    "long-text", LongText, modal_long_text, || sv(&["현재 작성 중인 초안", LONG_DRAFT]), None;
+    "typical", Typical, modal_typical, || sv(&[
+        "id:starter-draft-protection-dialog",
+        "현재 작성 중인 초안",
+        TYPICAL_DRAFT,
+        "첨부 파일 2개는 이어 붙이기·덮어쓰기·되돌리기 모두에서 그대로 유지돼요.",
+        "이어 붙이기",
+        "덮어쓰기",
+        "취소",
+    ]), None;
+    "long-text", LongText, modal_long_text, || sv(&[
+        "id:starter-draft-protection-dialog",
+        "현재 작성 중인 초안",
+        LONG_DRAFT,
+        "이어 붙이기",
+        "덮어쓰기",
+        "취소",
+    ]), None;
 );
 
 fn callbacks() -> StarterSurfaceCallbacks {
@@ -148,7 +164,7 @@ fn modal_view(fx: &mut FixtureCx, preview: &'static str) -> GalleryView {
             prompt: "아래 글을 더 읽기 쉽게 다듬어 주세요.",
             existing_draft_preview: preview.to_string(),
             existing_text_empty: false,
-            attachment_count: 1,
+            attachment_count: 2,
         };
         render_draft_protection_modal(
             &pending,
@@ -166,7 +182,7 @@ fn modal_view(fx: &mut FixtureCx, preview: &'static str) -> GalleryView {
 }
 
 fn modal_typical(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, "회의록 요약 초안")
+    modal_view(fx, TYPICAL_DRAFT)
 }
 
 fn modal_long_text(fx: &mut FixtureCx) -> GalleryView {
