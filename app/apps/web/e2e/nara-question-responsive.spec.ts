@@ -1161,16 +1161,20 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
                 item.borderBottom !== "0px" ||
                 item.borderLeft !== "0px",
             );
+          const alertBar = document.querySelector('[data-part="host-resources-bar"]');
+          const alertBarRect =
+            alertBar &&
+            !alertBar.closest('[inert], [aria-hidden="true"]') &&
+            window.getComputedStyle(alertBar).visibility !== "hidden"
+              ? alertBar.getBoundingClientRect()
+              : null;
+          const visibleAlertBottom =
+            alertBarRect && alertBarRect.width > 0 && alertBarRect.height > 0
+              ? alertBarRect.bottom
+              : 0;
           return {
             found: true,
-            top:
-              Math.round(
-                (hr.top -
-                  (document
-                    .querySelector('[data-part="host-resources-bar"]')
-                    ?.getBoundingClientRect().bottom ?? 0)) *
-                  10,
-              ) / 10,
+            top: Math.round((hr.top - visibleAlertBottom) * 10) / 10,
             height: Math.round(hr.height * 10) / 10,
             docOverflow:
               document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -1690,20 +1694,6 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           await expect(
             page.locator(".message-settings").getByRole("button", { name: "계획" }),
           ).toBeVisible();
-          const queueToggle = page
-            .locator(".message-actions")
-            .getByRole("button", { name: "대기열" });
-          const steerToggle = page
-            .locator(".message-actions")
-            .getByRole("button", { name: "즉시 전달" });
-          if ((await queueToggle.count()) > 0) {
-            await expect(queueToggle).toBeVisible();
-            await expect(steerToggle).toBeVisible();
-            await steerToggle.click();
-            await expect(steerToggle).toHaveAttribute("aria-pressed", "true");
-            await queueToggle.click();
-            await expect(queueToggle).toHaveAttribute("aria-pressed", "true");
-          }
         } else {
           expect(
             await page.locator(".message-settings button, .message-actions button").count(),

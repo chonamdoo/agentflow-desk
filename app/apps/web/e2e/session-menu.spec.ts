@@ -100,7 +100,14 @@ test("archive a session from the sidebar, find it under archived, unarchive it, 
     await page
       .getByRole("button", { name: new RegExp(`^(?:Unarchive|보관 해제) ${title}$`) })
       .click();
-    await expect(page.getByText("Session restored to the sidebar")).toBeVisible();
+    await expect(
+      page.getByText(
+        (await page.locator("html").getAttribute("lang")) === "ko"
+          ? "대화를 사이드바에 복구했어요"
+          : "Session restored to the sidebar",
+        { exact: true },
+      ),
+    ).toBeVisible();
     await expect(row).toBeVisible();
     await expect(page.locator("main").getByText(title)).toHaveCount(0);
     expect(await archivedCount(page, project)).toBe(before);
@@ -108,6 +115,7 @@ test("archive a session from the sidebar, find it under archived, unarchive it, 
 
   await test.step("the archive dialog fits a phone-width screen", async () => {
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects`);
     await page.getByRole("button", { name: /^(?:메뉴 열기|Open menu)$/ }).click();
     await page
       .getByTestId(`sidebar-project-task-delete-${started.sessionId}`)
