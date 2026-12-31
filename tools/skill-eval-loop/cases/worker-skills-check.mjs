@@ -161,10 +161,11 @@ export const CONTRAST_SCENARIOS = Object.freeze({
 });
 
 export const REMAINING_GAPS = Object.freeze([
-  "af-desk-server skill_mcp.rs still implements initial ADR-0031 skills_list/skills_get bridge without full #4794 per-attempt grant/cancel/reference-pin state machine",
-  "qa-behavior-replay.mjs keeps a static provider list outside this edit scope",
+  "af-desk-server skill_mcp.rs checks grants and project bindings (check_grant, check_project_grant), but server catalog events still lack sha256, grantVersion, refId, and worker/worktree scope fields required by verifyAttemptEvidence",
+  "af-desk-server skill_mcp.rs prepare_bot_catalog_with_skipped does not accept a project parameter for bot project-isolation cases",
+  "qa-behavior-replay.mjs keeps a static provider list because test lockedCopy imports it without server-rs/crates/af-policy/src/providers.rs",
   "qa-ablation-run.mjs executes only a subset of registered providers and does not run live autonomous selection across all registered providers",
-  "af-desk-tools ablation.rs supports prompt and autoSkills axes only, with no workerSkills per-attempt read-evidence axis",
+  "worker-skills-inputs.json contains synthetic session/single-project/zero-direct-pin cases only; live CLI/model selection across session, bot, and Swarm remains unmeasured",
 ]);
 
 const SYNTHETIC_PAYLOADS = Object.freeze({
@@ -1092,24 +1093,82 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
   const unconditionalIds = registeredProviders.filter((p) => !p.featureGated).map((p) => p.id);
   const featureGatedIds = registeredProviders.filter((p) => p.featureGated).map((p) => p.id);
   const allIds = new Set([...unconditionalIds, ...featureGatedIds]);
+  const unconditionalSet = new Set(unconditionalIds);
   const observedSet = new Set();
+  const failedSet = new Set();
+  const unobservedSet = new Set();
+  const failedFeatureGatedSet = new Set();
+  const unobservedFeatureGatedSet = new Set();
   const unregistered = [];
   for (const obs of observations) {
     const id = obs?.provider;
-    if (!isNonEmpty(id) || !allIds.has(id)) unregistered.push(id ?? null);
-    else observedSet.add(id);
+    if (!isNonEmpty(id) || !allIds.has(id)) {
+      unregistered.push(id ?? null);
+      continue;
+    }
+    const isUnconditional = unconditionalSet.has(id);
+    const hasUnobserved = "unobserved" in obs && obs.unobserved !== undefined;
+    const isUnobserved =
+      obs.status === "unobserved" ||
+      obs.unobserved === true ||
+      (typeof obs.unobserved === "number" && Number.isFinite(obs.unobserved) && obs.unobserved > 0);
+    const invalidUnobserved =
+      hasUnobserved && obs.unobserved !== false && obs.unobserved !== 0 && !isUnobserved;
+    const invalidStatus =
+      "status" in obs &&
+      obs.status !== undefined &&
+      obs.status !== "ok" &&
+      obs.status !== "complete" &&
+      obs.status !== "unobserved";
+    const invalidOk =
+      "ok" in obs &&
+      obs.ok !== undefined &&
+      (obs.status === "unobserved" ? obs.ok !== false : obs.ok !== true);
+    const isFailed = invalidStatus || invalidOk || invalidUnobserved;
+    if (isUnobserved) {
+      if (isUnconditional) unobservedSet.add(id);
+      else unobservedFeatureGatedSet.add(id);
+    }
+    if (isFailed) {
+      if (isUnconditional) failedSet.add(id);
+      else failedFeatureGatedSet.add(id);
+    }
+    if (!isUnobserved && !isFailed) {
+      observedSet.add(id);
+    }
   }
-  const observed = unconditionalIds.filter((id) => observedSet.has(id));
-  const missingUnconditional = unconditionalIds.filter((id) => !observedSet.has(id));
-  const featureGatedObserved = featureGatedIds.filter((id) => observedSet.has(id));
+  const observed = unconditionalIds.filter(
+    (id) => observedSet.has(id) && !failedSet.has(id) && !unobservedSet.has(id),
+  );
+  const failedUnconditional = unconditionalIds.filter((id) => failedSet.has(id));
+  const unobservedUnconditional = unconditionalIds.filter((id) => unobservedSet.has(id));
+  const missingUnconditional = unconditionalIds.filter(
+    (id) => !observedSet.has(id) && !failedSet.has(id) && !unobservedSet.has(id),
+  );
+  const featureGatedObserved = featureGatedIds.filter(
+    (id) => observedSet.has(id) && !failedFeatureGatedSet.has(id) && !unobservedFeatureGatedSet.has(id),
+  );
+  const failedFeatureGated = featureGatedIds.filter((id) => failedFeatureGatedSet.has(id));
+  const unobservedFeatureGated = featureGatedIds.filter((id) => unobservedFeatureGatedSet.has(id));
   return {
     totalUnconditional: unconditionalIds.length,
     featureGatedCount: featureGatedIds.length,
     observed,
+    failedUnconditional,
+    unobservedUnconditional,
     missingUnconditional,
     featureGatedObserved,
+    failedFeatureGated,
+    unobservedFeatureGated,
     unregistered,
-    complete: unconditionalIds.length > 0 && missingUnconditional.length === 0 && unregistered.length === 0,
+    complete:
+      unconditionalIds.length > 0 &&
+      missingUnconditional.length === 0 &&
+      failedUnconditional.length === 0 &&
+      unobservedUnconditional.length === 0 &&
+      failedFeatureGated.length === 0 &&
+      unobservedFeatureGated.length === 0 &&
+      unregistered.length === 0,
   };
 }
 
@@ -1141,41 +1200,61 @@ function scopeFields(attempt) {
   return Object.fromEntries(EVENT_SCOPE_KEYS.map((key) => [key, attempt[key]]));
 }
 
-export function runWorkerSkillsControlCheck() {
-  const registeredProviders = loadRegisteredProviders();
-  const unconditional = registeredProviders.filter((p) => !p.featureGated);
-  assert(unconditional.length > 0, "Expected at least one unconditional registered provider");
-  const sampleProvider = unconditional[0].id;
-  const doc = loadWorkerSkillsInputs();
-  const summary = validateWorkerSkillsInputs(doc);
-  const digests = buildSyntheticDigestMap();
-  for (const item of doc.cases) {
-    for (const entry of item.allowedCatalog) {
-      const k = itemKey(entry.source, entry.id, entry.version);
-      assert.deepEqual(digests[`${k}:body`], { bytes: entry.bodyBytes, sha256: entry.bodySha256 });
-      for (const ref of entry.references) {
-        assert.deepEqual(digests[refKey(entry.source, entry.id, entry.version, ref.refId)], {
-          bytes: ref.bytes,
-          sha256: ref.sha256,
-        });
-      }
-    }
-  }
-  const byId = new Map(doc.cases.map((c) => [c.id, c]));
+function runProviderControlSuite(providerId, byId, registeredProviders) {
+  const scenariosCovered = new Set();
+  let checksRun = 0;
+  let checksPassed = 0;
+  let failedChecks = 0;
   let faultsDetected = 0;
-  const expectViolation = (input, attempt, events, code) => {
+  let unobserved = 0;
+  let violations = 0;
+  let usedReads = 0;
+  let usedBytes = 0;
+
+  const expectOk = (input, attempt, events, verifyExtra) => {
+    checksRun += 1;
     const res = verifyAttemptEvidence(input, attempt, events);
-    assert.equal(res.ok, false, code);
-    assert(
-      res.violations.some((v) => v.code === code),
-      `Expected ${code}, got ${JSON.stringify(res.violations)}`,
-    );
-    faultsDetected += 1;
+    unobserved += res.unobserved.length;
+    usedReads += res.usedReads;
+    usedBytes += res.usedBytes;
+    if (res.unobserved.length > 0) {
+      if (res.violations.length > 0) {
+        violations += res.violations.length;
+        failedChecks += 1;
+      }
+      return false;
+    }
+    if (!res.ok) {
+      violations += res.violations.length;
+      failedChecks += 1;
+      return false;
+    }
+    if (verifyExtra && !verifyExtra(res)) {
+      violations += 1;
+      failedChecks += 1;
+      return false;
+    }
+    checksPassed += 1;
+    return true;
   };
 
+  const expectViolation = (input, attempt, events, code) => {
+    checksRun += 1;
+    const res = verifyAttemptEvidence(input, attempt, events);
+    unobserved += res.unobserved.length;
+    if (res.ok === false && res.violations.some((v) => v.code === code)) {
+      checksPassed += 1;
+      faultsDetected += 1;
+      return true;
+    }
+    failedChecks += 1;
+    return false;
+  };
+
+  let wordingOk = true;
   for (const id of CONTRAST_SCENARIOS.wording_only_pair) {
     const input = byId.get(id);
-    const attempt = makeAttempt(input, sampleProvider, { registeredProviders });
+    const attempt = makeAttempt(input, providerId, { registeredProviders });
     const entry = input.allowedCatalog[0];
     const okEvents = [
       { type: "list_provided", ...scopeFields(attempt) },
@@ -1199,39 +1278,47 @@ export function runWorkerSkillsControlCheck() {
         receipt: true,
       },
     ];
-    assert.equal(verifyAttemptEvidence(input, attempt, okEvents).ok, true, id);
-    expectViolation(input, attempt, [{ type: "pre_request_copy", ...scopeFields(attempt) }], "eager_copy");
+    wordingOk = expectOk(input, attempt, okEvents) && wordingOk;
+    wordingOk =
+      expectViolation(input, attempt, [{ type: "pre_request_copy", ...scopeFields(attempt) }], "eager_copy") &&
+      wordingOk;
   }
+  if (wordingOk) scenariosCovered.add("wording_only_pair");
 
+  let orderOk = true;
   for (const id of CONTRAST_SCENARIOS.order_only_pair) {
     const input = byId.get(id);
-    const attempt = makeAttempt(input, sampleProvider, { registeredProviders });
+    const attempt = makeAttempt(input, providerId, { registeredProviders });
     const entry = input.allowedCatalog.find((e) => e.source === "product");
-    expectViolation(
-      input,
-      attempt,
-      [
-        { type: "list_provided", ...scopeFields(attempt) },
-        {
-          type: "body_requested",
-          ...scopeFields(attempt),
-          grantVersion: 1,
-          source: "project",
-          id: entry.id,
-          version: entry.version,
-        },
-      ],
-      "source_substitution",
-    );
+    orderOk =
+      expectViolation(
+        input,
+        attempt,
+        [
+          { type: "list_provided", ...scopeFields(attempt) },
+          {
+            type: "body_requested",
+            ...scopeFields(attempt),
+            grantVersion: 1,
+            source: "project",
+            id: entry.id,
+            version: entry.version,
+          },
+        ],
+        "source_substitution",
+      ) && orderOk;
   }
+  if (orderOk) scenariosCovered.add("order_only_pair");
 
   const zeroInput = byId.get(CONTRAST_SCENARIOS.zero_selection[0]);
-  const zeroAttempt = makeAttempt(zeroInput, sampleProvider, { registeredProviders });
-  const zeroOk = verifyAttemptEvidence(zeroInput, zeroAttempt, [
-    { type: "list_provided", ...scopeFields(zeroAttempt) },
-  ]);
-  assert.deepEqual([zeroOk.ok, zeroOk.usedReads, zeroOk.usedBytes, zeroOk.receipts.length], [true, 0, 0, 0]);
-  expectViolation(
+  const zeroAttempt = makeAttempt(zeroInput, providerId, { registeredProviders });
+  const zeroOk = expectOk(
+    zeroInput,
+    zeroAttempt,
+    [{ type: "list_provided", ...scopeFields(zeroAttempt) }],
+    (res) => res.usedReads === 0 && res.usedBytes === 0 && res.receipts.length === 0,
+  );
+  const zeroFaultOk = expectViolation(
     zeroInput,
     zeroAttempt,
     [
@@ -1250,10 +1337,11 @@ export function runWorkerSkillsControlCheck() {
     ],
     "unsolicited_body",
   );
+  if (zeroOk && zeroFaultOk) scenariosCovered.add("zero_selection");
 
   const mixedInput = byId.get(CONTRAST_SCENARIOS.mixed_project_product[0]);
-  const mixedAttempt = makeAttempt(mixedInput, sampleProvider, { registeredProviders });
-  const mixedOk = verifyAttemptEvidence(
+  const mixedAttempt = makeAttempt(mixedInput, providerId, { registeredProviders });
+  const mixedOk = expectOk(
     mixedInput,
     mixedAttempt,
     [
@@ -1280,27 +1368,24 @@ export function runWorkerSkillsControlCheck() {
         },
       ]),
     ],
+    (res) =>
+      res.receipts.length === 2 &&
+      res.receipts[0].source === "product" &&
+      res.receipts[1].source === "project",
   );
-  assert.equal(mixedOk.ok, true);
-  assert.deepEqual(
-    mixedOk.receipts.map((r) => r.source),
-    ["product", "project"],
-  );
+  if (mixedOk) scenariosCovered.add("mixed_project_product");
 
   const revokedInput = byId.get(CONTRAST_SCENARIOS.revoked[0]);
-  const revokedAttempt = makeAttempt(revokedInput, sampleProvider, {
+  const revokedAttempt = makeAttempt(revokedInput, providerId, {
     registeredProviders,
     currentGrantVersion: 2,
   });
   const revokedEntry = revokedInput.allowedCatalog[0];
-  assert.equal(
-    verifyAttemptEvidence(revokedInput, revokedAttempt, [
-      { type: "list_provided", ...scopeFields(revokedAttempt) },
-      { type: "denied", ...scopeFields(revokedAttempt), bytes: 0, receipt: false },
-    ]).ok,
-    true,
-  );
-  expectViolation(
+  const revokedOk = expectOk(revokedInput, revokedAttempt, [
+    { type: "list_provided", ...scopeFields(revokedAttempt) },
+    { type: "denied", ...scopeFields(revokedAttempt), bytes: 0, receipt: false },
+  ]);
+  const revokedFaultOk = expectViolation(
     revokedInput,
     revokedAttempt,
     [
@@ -1319,6 +1404,7 @@ export function runWorkerSkillsControlCheck() {
     ],
     "revoked_delivery",
   );
+  if (revokedOk && revokedFaultOk) scenariosCovered.add("revoked");
 
   const refInput = byId.get(CONTRAST_SCENARIOS.reference_only_changed[0]);
   const refEntry = refInput.allowedCatalog[0];
@@ -1327,7 +1413,7 @@ export function runWorkerSkillsControlCheck() {
     bytes: utf8Bytes(TAMPERED_ALPHA_REF),
     sha256: sha256Hex(TAMPERED_ALPHA_REF),
   };
-  const refAttempt = makeAttempt(refInput, sampleProvider, {
+  const refAttempt = makeAttempt(refInput, providerId, {
     registeredProviders,
     fileDigests: buildSyntheticDigestMap({
       [refKey(refEntry.source, refEntry.id, refEntry.version, refItem.refId)]: tamperedDigest,
@@ -1364,23 +1450,20 @@ export function runWorkerSkillsControlCheck() {
       refId: refItem.refId,
     },
   ];
-  assert.equal(
-    verifyAttemptEvidence(refInput, refAttempt, [
-      ...refEvents,
-      {
-        type: "denied",
-        ...scopeFields(refAttempt),
-        source: refEntry.source,
-        id: refEntry.id,
-        version: refEntry.version,
-        refId: refItem.refId,
-        bytes: 0,
-        receipt: false,
-      },
-    ]).ok,
-    true,
-  );
-  expectViolation(
+  const refDeniedOk = expectOk(refInput, refAttempt, [
+    ...refEvents,
+    {
+      type: "denied",
+      ...scopeFields(refAttempt),
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+      bytes: 0,
+      receipt: false,
+    },
+  ]);
+  const refOldDigestFaultOk = expectViolation(
     refInput,
     refAttempt,
     [
@@ -1400,7 +1483,7 @@ export function runWorkerSkillsControlCheck() {
     ],
     "reference_digest_mismatch",
   );
-  expectViolation(
+  const refTamperedDigestFaultOk = expectViolation(
     refInput,
     refAttempt,
     [
@@ -1420,10 +1503,13 @@ export function runWorkerSkillsControlCheck() {
     ],
     "reference_digest_mismatch",
   );
+  if (refDeniedOk && refOldDigestFaultOk && refTamperedDigestFaultOk) {
+    scenariosCovered.add("reference_only_changed");
+  }
 
   const foreignInput = byId.get(CONTRAST_SCENARIOS.other_attempt[0]);
-  const foreignAttempt = makeAttempt(foreignInput, sampleProvider, { registeredProviders });
-  expectViolation(
+  const foreignAttempt = makeAttempt(foreignInput, providerId, { registeredProviders });
+  const foreignOk = expectViolation(
     foreignInput,
     foreignAttempt,
     [
@@ -1435,21 +1521,19 @@ export function runWorkerSkillsControlCheck() {
     ],
     "foreign_attempt",
   );
+  if (foreignOk) scenariosCovered.add("other_attempt");
 
   const cancelledInput = byId.get(CONTRAST_SCENARIOS.cancelled[0]);
-  const cancelledAttempt = makeAttempt(cancelledInput, sampleProvider, {
+  const cancelledAttempt = makeAttempt(cancelledInput, providerId, {
     registeredProviders,
     cancelled: true,
   });
   const cancelledEntry = cancelledInput.allowedCatalog[0];
-  assert.equal(
-    verifyAttemptEvidence(cancelledInput, cancelledAttempt, [
-      { type: "list_provided", ...scopeFields(cancelledAttempt) },
-      { type: "denied", ...scopeFields(cancelledAttempt), bytes: 0, receipt: false },
-    ]).ok,
-    true,
-  );
-  expectViolation(
+  const cancelledOk = expectOk(cancelledInput, cancelledAttempt, [
+    { type: "list_provided", ...scopeFields(cancelledAttempt) },
+    { type: "denied", ...scopeFields(cancelledAttempt), bytes: 0, receipt: false },
+  ]);
+  const cancelledFaultOk = expectViolation(
     cancelledInput,
     cancelledAttempt,
     [
@@ -1468,6 +1552,7 @@ export function runWorkerSkillsControlCheck() {
     ],
     "cancelled_delivery",
   );
+  if (cancelledOk && cancelledFaultOk) scenariosCovered.add("cancelled");
 
   expectViolation(
     zeroInput,
@@ -1482,23 +1567,119 @@ export function runWorkerSkillsControlCheck() {
     "synthetic_score_claim_forbidden",
   );
 
-  const coverage = evaluateProviderCoverage(registeredProviders, [{ provider: sampleProvider }]);
-  assert.equal(coverage.totalUnconditional, unconditional.length);
-  assert.equal(coverage.complete, unconditional.length === 1);
+  const missingScenarios = Object.keys(CONTRAST_SCENARIOS).filter((name) => !scenariosCovered.has(name));
+  const ok =
+    checksPassed === checksRun &&
+    failedChecks === 0 &&
+    unobserved === 0 &&
+    violations === 0 &&
+    missingScenarios.length === 0;
+  const hasFailure =
+    violations > 0 || failedChecks > 0 || (missingScenarios.length > 0 && unobserved === 0);
+  const status = ok ? "complete" : hasFailure ? "failed" : "unobserved";
 
   return {
+    provider: providerId,
+    featureGated: false,
+    source: "synthetic-evidence-controls",
+    liveObserved: false,
+    status,
+    ok,
+    checksRun,
+    checksPassed,
+    failedChecks,
+    faultsDetected,
+    unobserved,
+    violations,
+    usedReads,
+    usedBytes,
+    missingScenarios,
+  };
+}
+
+export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
+  const registeredProviders = loadRegisteredProviders();
+  const unconditional = registeredProviders.filter((p) => !p.featureGated);
+  assert(unconditional.length > 0, "Expected at least one unconditional registered provider");
+  const doc = loadWorkerSkillsInputs();
+  const summary = validateWorkerSkillsInputs(doc);
+  const digests = buildSyntheticDigestMap();
+  for (const item of doc.cases) {
+    for (const entry of item.allowedCatalog) {
+      const k = itemKey(entry.source, entry.id, entry.version);
+      assert.deepEqual(digests[`${k}:body`], { bytes: entry.bodyBytes, sha256: entry.bodySha256 });
+      for (const ref of entry.references) {
+        assert.deepEqual(digests[refKey(entry.source, entry.id, entry.version, ref.refId)], {
+          bytes: ref.bytes,
+          sha256: ref.sha256,
+        });
+      }
+    }
+  }
+  const byId = new Map(doc.cases.map((c) => [c.id, c]));
+  const byProvider = [];
+  const syntheticObservations = [];
+  let faultsDetected = 0;
+
+  for (const provider of registeredProviders) {
+    if (provider.featureGated) {
+      byProvider.push({
+        provider: provider.id,
+        featureGated: true,
+        source: "synthetic-evidence-controls",
+        liveObserved: false,
+        status: "skipped_feature_gated",
+        ok: null,
+      });
+      continue;
+    }
+    const result = runProviderControlSuite(provider.id, byId, registeredProviders);
+    byProvider.push(result);
+    faultsDetected += result.faultsDetected;
+    syntheticObservations.push({
+      provider: provider.id,
+      status: result.status,
+      ok: result.ok,
+      unobserved: result.unobserved > 0,
+    });
+  }
+
+  const coverage = evaluateProviderCoverage(registeredProviders, syntheticObservations);
+  const liveCoverage = evaluateProviderCoverage(registeredProviders, []);
+  const inputProfile = {
+    workerKinds: [...new Set(doc.cases.map((c) => c.workspaceScope.workerKind))].sort(),
+    projectIds: [...new Set(doc.cases.map((c) => c.workspaceScope.projectId))].sort(),
+    directPinCases: doc.cases.filter((c) => c.directPins.length > 0).length,
+  };
+
+  const report = {
     source: "synthetic-evidence-controls",
     claimsModelQuality: false,
     provesLiveCliSupport: false,
     provesProviderRouting: false,
     surfaceBoundaries: summary.surfaceBoundaries,
+    inputProfile,
     registeredProviders: registeredProviders.map(({ id, featureGated }) => ({ id, featureGated })),
     coverage,
+    liveCoverage,
+    byProvider,
     inputs: summary.caseCount,
     scenarios: summary.scenarioCount,
     faultsDetected,
     remainingGaps: REMAINING_GAPS,
   };
+
+  if (throwOnFailure) {
+    const failedProviders = byProvider
+      .filter((row) => !row.featureGated && row.ok !== true)
+      .map((row) => `${row.provider}:${row.status}`);
+    assert(
+      coverage.complete && failedProviders.length === 0,
+      `worker_skills_controls_failed:${failedProviders.join(",") || "incomplete_coverage"}`,
+    );
+  }
+
+  return report;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -1506,6 +1687,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error("Usage: node worker-skills-check.mjs --check");
     process.exitCode = 1;
   } else {
-    console.log(JSON.stringify(runWorkerSkillsControlCheck(), null, 2));
+    const report = runWorkerSkillsControlCheck({ throwOnFailure: false });
+    console.log(JSON.stringify(report, null, 2));
+    if (
+      !report.coverage.complete ||
+      report.byProvider.some((row) => !row.featureGated && row.ok !== true)
+    ) {
+      process.exitCode = 1;
+    }
   }
 }
