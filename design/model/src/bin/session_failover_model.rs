@@ -1,3 +1,5 @@
+#[path = "session_failover_model/limit_resume_policy.rs"]
+mod limit_resume_policy;
 #[path = "session_failover_model/voice_stt.rs"]
 mod voice_stt;
 
@@ -1666,6 +1668,7 @@ fn main() -> ExitCode {
         ok &= check_case(name, &cfg, must, show);
     }
     ok &= voice_stt::run_all(show);
+    ok &= limit_resume_policy::run_all(show);
     if ok {
         println!("결과: 기대대로");
         ExitCode::SUCCESS
@@ -1953,5 +1956,10 @@ mod tests {
     #[test]
     fn voice_stt_submodel_passes_all_invariants_and_mutations() {
         voice_stt::assert_all_clean();
+    }
+
+    #[test]
+    fn limit_resume_policy_submodel_passes_all_invariants_and_mutations() {
+        limit_resume_policy::assert_all_clean();
     }
 }
