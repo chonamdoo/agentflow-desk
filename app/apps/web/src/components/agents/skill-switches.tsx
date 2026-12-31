@@ -25,10 +25,7 @@ export function useSkillSwitches(projectId: string | null) {
   });
 
   const byFile = new Map(
-    (unauthorized || list.isError ? [] : (list.data?.skills ?? [])).map((s) => [
-      fileKey(s.file),
-      s,
-    ]),
+    (unauthorized ? [] : (list.data?.skills ?? [])).map((s) => [fileKey(s.file), s]),
   );
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
@@ -53,5 +50,13 @@ export function useSkillSwitches(projectId: string | null) {
     };
   };
 
-  return { addon, dialog: null, isPending: list.isPending, refetch: () => list.refetch() };
+  return {
+    addon,
+    dialog: null,
+    isPending: list.isPending,
+    refetch: async () => {
+      if (useConnectionStore.getState().auth === "unauthorized") return undefined;
+      return list.refetch();
+    },
+  };
 }
