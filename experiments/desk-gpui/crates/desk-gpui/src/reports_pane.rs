@@ -2499,7 +2499,8 @@ fn report_quota_reading(
             &window.status
         },
         window.used_percent,
-        is_rate_limit_expired_at(window, now),
+        window.status.eq_ignore_ascii_case("expired")
+            || quota_reset_passed(window.resets_at.as_deref(), now),
         warn_percent as f64,
         lang,
     )
@@ -4575,6 +4576,23 @@ mod tests {
                 crate::ui_components::nara::NaraDisplayLang::Ko
             ),
             (Some(8), "주의", StatusTone::Needs)
+        );
+
+        let mut stale = UsageRateLimitWindowRecord {
+            status: "stale".into(),
+            resets_at: None,
+            ..win.clone()
+        };
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        assert_eq!(
+            report_quota_reading(&stale, 85, now_secs, lang),
+            (None, "최신 한도 미확인", StatusTone::Idle)
+        );
+        stale.stale = true;
+        stale.status = "expired".into();
+        assert_eq!(
+            report_quota_reading(&stale, 85, now_secs, lang),
+            (None, "초기화 후 미확인", StatusTone::Idle)
         );
 
         let expired_status_win = UsageRateLimitWindowRecord {

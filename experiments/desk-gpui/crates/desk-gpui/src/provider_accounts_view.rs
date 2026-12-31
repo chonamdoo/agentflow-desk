@@ -31,7 +31,7 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::{
-    quota_measured_at_label, quota_period_label, quota_period_name, quota_reading,
+    quota_measured_at_label_at, quota_period_label, quota_period_name, quota_reading,
     quota_reset_countdown, quota_reset_label, quota_reset_passed,
 };
 
@@ -1858,10 +1858,7 @@ fn subscription_meter(
                 .resets_at
                 .as_deref()
                 .and_then(|raw| quota_reset_countdown(raw, now, lang)),
-            measured_at: entry
-                .observed_at
-                .as_deref()
-                .and_then(|raw| quota_measured_at_label(raw, offset, lang)),
+            measured_at: None,
             is_limited,
             ..Default::default()
         }
@@ -1888,11 +1885,22 @@ fn subscription_meter(
     }
 }
 
+fn window_reset(w: &RateLimitWindow, now: i64) -> bool {
+    w.status.eq_ignore_ascii_case("expired") || quota_reset_passed(w.resets_at.as_deref(), now)
+}
+
+fn window_measured_at(
+    w: &RateLimitWindow,
+    now: i64,
+    offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    w.used_percent?;
+    quota_measured_at_label_at(w.used_percent_at.as_deref()?, now, offset, lang)
+}
+
 fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
-    w.stale
-        || w.status.eq_ignore_ascii_case("expired")
-        || w.status.eq_ignore_ascii_case("stale")
-        || quota_reset_passed(w.resets_at.as_deref(), now)
+    w.stale || w.status.eq_ignore_ascii_case("stale") || window_reset(w, now)
 }
 
 fn insert_quota_window<'a>(
@@ -1928,7 +1936,7 @@ fn build_status_bar_window(
     let (remaining_percent, state, tone) = quota_reading(
         if w.stale { "stale" } else { &w.status },
         w.used_percent,
-        window_expired(w, now),
+        window_reset(w, now),
         80.0,
         lang,
     );
@@ -1956,7 +1964,7 @@ fn build_status_bar_window(
             .resets_at
             .as_deref()
             .and_then(|t| quota_reset_countdown(t, now, lang)),
-        measured_at: quota_measured_at_label(&w.observed_at, offset, lang),
+        measured_at: window_measured_at(w, now, offset, lang),
         severity_label,
         is_limited: tone == StatusTone::Failed,
         is_warning: tone == StatusTone::Needs,
@@ -2060,7 +2068,7 @@ pub(crate) fn account_quota_detail_with_mode(
         let (pct, state, tone) = quota_reading(
             if w.stale { "stale" } else { &w.status },
             w.used_percent,
-            window_expired(w, now),
+            window_reset(w, now),
             80.0,
             lang,
         );
@@ -2085,7 +2093,7 @@ pub(crate) fn account_quota_detail_with_mode(
             };
             text.push_str(&format!(" ({suffix})"));
         }
-        if let Some(measured) = quota_measured_at_label(&w.observed_at, None, lang) {
+        if let Some(measured) = window_measured_at(w, now, None, lang) {
             text.push_str(&format!(" · {measured}"));
         }
         parts.push(text);
@@ -5264,7 +5272,10 @@ mod tests {
         assert_eq!(claude_p.window_label, "주간 남음");
         assert_eq!(claude_p.remaining_percent, Some(0));
         assert_eq!(claude_p.severity_label.as_deref(), Some("없음"));
-        assert_eq!(claude_p.resets_at_short.as_deref(), Some("12/1 13:00"));
+        assert_eq!(
+            claude_p.resets_at_short.as_deref(),
+            Some("12/1 13:00 UTC+9")
+        );
         assert!(claude_p.is_limited);
         assert!(!claude_p.is_warning);
 
@@ -5273,7 +5284,7 @@ mod tests {
         assert_eq!(codex_p.window_label, "주간 남음");
         assert_eq!(codex_p.remaining_percent, Some(45));
         assert_eq!(codex_p.severity_label, None);
-        assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52"));
+        assert_eq!(codex_p.resets_at_short.as_deref(), Some("12/3 15:52 UTC+9"));
 
         assert_eq!(meters[2].label, "Gemini");
         assert_eq!(meters[2].windows.len(), 2);
@@ -5282,14 +5293,14 @@ mod tests {
         assert_eq!(meters[2].windows[0].severity_label.as_deref(), Some("적음"));
         assert_eq!(
             meters[2].windows[0].resets_at_short.as_deref(),
-            Some("12/3 00:00")
+            Some("12/3 00:00 UTC+9")
         );
         assert!(meters[2].windows[0].is_warning);
         assert_eq!(meters[2].windows[1].window_label, "5시간 남음");
         assert_eq!(meters[2].windows[1].remaining_percent, Some(74));
         assert_eq!(
             meters[2].windows[1].resets_at_short.as_deref(),
-            Some("11/30 13:30")
+            Some("11/30 13:30 UTC+9")
         );
         assert_eq!(meters[2].windows[1].severity_label, None);
 
@@ -5303,6 +5314,23 @@ mod tests {
         stale_week.window_id = "seven_day".into();
         stale_week.stale = true;
         stale_week.observed_at = "2026-11-30T01:00:00Z".into();
+        let offset = chrono::FixedOffset::east_opt(540 * 60);
+        let lang = NaraDisplayLang::Ko;
+        let mut undated = stale_week.clone();
+        undated.resets_at = None;
+        undated.used_percent_at = None;
+        let meter = build_status_bar_window(&undated, now, offset, lang);
+        assert_eq!(meter.severity_label.as_deref(), Some("최신 한도 미확인"));
+        assert_eq!(meter.measured_at, None);
+        let detail = account_quota_detail(&[&undated], true, now);
+        assert!(detail.contains("최신 한도 미확인"));
+        assert!(!detail.contains("잰 시각"));
+        undated.used_percent_at = Some("2026-11-30T00:15:00Z".into());
+        undated.resets_at = Some("2026-11-30T00:45:00Z".into());
+        let reset = build_status_bar_window(&undated, now, offset, lang);
+        assert_eq!(reset.severity_label.as_deref(), Some("초기화 후 미확인"));
+        assert_eq!(reset.measured_at.as_deref(), Some("잰 시각 09:15 UTC+9"));
+        assert!(account_quota_detail(&[&undated], true, now).contains("초기화 후 미확인"));
         updated.accounts[1]
             .status
             .quota_snapshot

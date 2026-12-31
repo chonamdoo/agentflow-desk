@@ -919,25 +919,6 @@ pub(crate) fn quota_reset_countdown(
     })
 }
 
-pub(crate) fn quota_measured_at_label(
-    raw: &str,
-    offset: Option<chrono::FixedOffset>,
-    lang: NaraDisplayLang,
-) -> Option<String> {
-    let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
-    let local = match offset {
-        Some(offset) => instant.with_timezone(&offset),
-        None => instant.with_timezone(&chrono::Local).fixed_offset(),
-    };
-    let tz = format_utc_offset(*local.offset());
-    Some(lang_format!(
-        lang,
-        "잰 시각 {} {tz}",
-        "Measured at {} {tz}",
-        local.format("%H:%M")
-    ))
-}
-
 pub(crate) fn quota_measured_at_label_at(
     raw: &str,
     now_secs: i64,
@@ -3716,8 +3697,11 @@ mod tests {
 
         let kst = chrono::FixedOffset::east_opt(9 * 3600);
         assert_eq!(
-            quota_measured_at_label(
+            quota_measured_at_label_at(
                 "2026-12-27T05:23:00Z",
+                chrono::DateTime::parse_from_rfc3339("2026-12-27T06:00:00Z")
+                    .unwrap()
+                    .timestamp(),
                 kst,
                 crate::ui_components::nara::NaraDisplayLang::Ko
             )
