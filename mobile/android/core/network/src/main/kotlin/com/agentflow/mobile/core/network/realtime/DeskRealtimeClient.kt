@@ -295,6 +295,16 @@ object DeskRealtimeEventParser {
                     val hasArchivedField = sessionObj != null && (sessionObj.containsKey("archivedAt") || sessionObj.containsKey("archived_at"))
                     val pinnedAt = sessionObj?.optionalString("pinnedAt") ?: sessionObj?.optionalString("pinned_at")
                     val archivedAt = sessionObj?.optionalString("archivedAt") ?: sessionObj?.optionalString("archived_at")
+                    val matchedSessionObj = sessionObj?.takeIf { (it.optionalString("id") ?: sessionId) == sessionId }
+                    val eventProvider = matchedSessionObj?.optionalString("provider")
+                    val hasAccountIdField = matchedSessionObj?.containsKey("accountId") == true
+                    val eventAccountId = matchedSessionObj?.optionalString("accountId")
+                    val eventAccountMissing = matchedSessionObj?.let {
+                        !hasAccountIdField || it["accountId"] is JsonNull
+                    } == true
+                    val eventHostLoginInUse = eventAccountMissing &&
+                        eventProvider != null &&
+                        matchedSessionObj.strictTrueBoolean("hostLoginInUse")
                     DeskRealtimeEvent.SessionUpdated(
                         sessionId = sessionId,
                         status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
@@ -306,6 +316,10 @@ object DeskRealtimeEventParser {
                         hasSessionPatch = hasPinnedField || hasArchivedField,
                         hasPinnedField = hasPinnedField,
                         hasArchivedField = hasArchivedField,
+                        provider = eventProvider,
+                        accountId = eventAccountId,
+                        hasAccountIdField = hasAccountIdField,
+                        hostLoginInUse = eventHostLoginInUse,
                     )
                 }
             }
@@ -784,6 +798,11 @@ object DeskRealtimeEventParser {
 
     private fun JsonObject.optionalBoolean(key: String): Boolean? =
         this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.booleanOrNull
+
+    private fun JsonObject.strictTrueBoolean(key: String): Boolean {
+        val primitive = this[key] as? JsonPrimitive ?: return false
+        return !primitive.isString && primitive.booleanOrNull == true
+    }
 }
 
 class DeskRealtimeClient(

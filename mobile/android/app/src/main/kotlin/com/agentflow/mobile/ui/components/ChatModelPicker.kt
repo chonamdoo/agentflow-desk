@@ -60,6 +60,14 @@ import com.agentflow.mobile.core.model.ProviderAccountDirectory
 import com.agentflow.mobile.core.model.ProviderDirectory
 import kotlinx.coroutines.ensureActive
 
+private const val SERVER_DEFAULT_LOGIN_LABEL = "서버 기본 로그인"
+private const val SERVER_DEFAULT_LOGIN_BADGE = "@"
+
+private fun isExplicitLegacyDefaultAccountId(providerKey: String, accountId: String): Boolean {
+    val cleanId = accountId.trim()
+    return providerKey.isNotEmpty() && cleanId == "default:$providerKey"
+}
+
 internal data class ResolvedActiveAccount(
     val providerKey: String? = null,
     val accountId: String? = null,
@@ -67,6 +75,7 @@ internal data class ResolvedActiveAccount(
     val displayName: String? = null,
     val isMultiAccount: Boolean = false,
     val isUnknown: Boolean = false,
+    val isHostDefault: Boolean = false,
 )
 
 internal fun rawAccountLabelsFor(
@@ -115,7 +124,7 @@ internal fun buildProviderAccountEntries(
         if (id.isEmpty() || !seenIds.add(id)) return@forEach
         val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, id, providers)
         if (!accountDirectory.isLoaded || isHostDefault) {
-            val fallbackName = if (isHostDefault) "기본 로그인" else "#${rawEntries.size + 1}"
+            val fallbackName = if (isHostDefault) SERVER_DEFAULT_LOGIN_LABEL else "#${rawEntries.size + 1}"
             rawEntries.add(Triple(id, null, fallbackName))
         }
     }
@@ -157,6 +166,7 @@ internal fun resolveActiveAccountInfo(
     providers: ProviderDirectory,
     accountDirectory: ProviderAccountDirectory,
     choices: List<ChatModelOption> = emptyList(),
+    hostLoginInUse: Boolean = false,
 ): ResolvedActiveAccount {
     val cleanProvider = activeProvider?.trim()?.takeIf { it.isNotEmpty() }
     val cleanAccountId = activeAccountId?.trim()?.takeIf { it.isNotEmpty() }
@@ -174,7 +184,30 @@ internal fun resolveActiveAccountInfo(
     val providerKey = providers.keyOf(cleanProvider)
     val entries = buildProviderAccountEntries(providerKey, providers, accountDirectory, choices)
     val isMulti = entries.size >= 2
+    val providerAccounts = accountDirectory.accountsFor(providerKey, providers)
     if (cleanAccountId == null) {
+        if (hostLoginInUse) {
+            if (!accountDirectory.isLoaded) {
+                return ResolvedActiveAccount(
+                    providerKey = providerKey,
+                    isHostDefault = true,
+                )
+            }
+            if (providerAccounts.isEmpty()) {
+                return ResolvedActiveAccount(
+                    providerKey = providerKey,
+                    isHostDefault = true,
+                )
+            }
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                badge = SERVER_DEFAULT_LOGIN_BADGE,
+                displayName = SERVER_DEFAULT_LOGIN_LABEL,
+                isMultiAccount = true,
+                isUnknown = false,
+                isHostDefault = true,
+            )
+        }
         return if (isMulti) {
             ResolvedActiveAccount(
                 providerKey = providerKey,
@@ -187,18 +220,21 @@ internal fun resolveActiveAccountInfo(
             ResolvedActiveAccount(providerKey = providerKey)
         }
     }
-    val matched = entries.firstOrNull { it.id == cleanAccountId }
-    if (matched != null) {
-        return ResolvedActiveAccount(
-            providerKey = providerKey,
-            accountId = matched.id,
-            badge = matched.badge.takeIf { it.isNotEmpty() },
-            displayName = matched.displayName.takeIf { isMulti },
-            isMultiAccount = isMulti,
-            isUnknown = false,
-        )
+    val hasRegisteredSameId = providerAccounts.any { it.id == cleanAccountId }
+    val isExplicitLegacyDefault = isExplicitLegacyDefaultAccountId(providerKey, cleanAccountId)
+    if (!isExplicitLegacyDefault || hasRegisteredSameId) {
+        val matched = entries.firstOrNull { it.id == cleanAccountId }
+        if (matched != null) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = matched.id,
+                badge = matched.badge.takeIf { it.isNotEmpty() },
+                displayName = matched.displayName.takeIf { isMulti },
+                isMultiAccount = isMulti,
+                isUnknown = false,
+            )
+        }
     }
-    val providerAccounts = accountDirectory.accountsFor(providerKey, providers)
     val directActive = providerAccounts.firstOrNull { it.id == cleanAccountId && it.enabled }
     if (directActive != null) {
         return resolveSyntheticOrDirectAccount(
@@ -209,30 +245,30 @@ internal fun resolveActiveAccountInfo(
             entries = entries,
         )
     }
-    if (accountDirectory.isHostDefaultAccount(providerKey, cleanAccountId, providers)) {
-        val hostEntry = entries.firstOrNull {
-            accountDirectory.isHostDefaultAccount(providerKey, it.id, providers)
-        }
-        if (hostEntry != null) {
+    if (!hasRegisteredSameId && isExplicitLegacyDefault) {
+        if (!accountDirectory.isLoaded) {
             return ResolvedActiveAccount(
                 providerKey = providerKey,
-                accountId = hostEntry.id,
-                badge = hostEntry.badge.takeIf { it.isNotEmpty() },
-                displayName = hostEntry.displayName.takeIf { isMulti },
-                isMultiAccount = isMulti,
-                isUnknown = false,
+                accountId = cleanAccountId,
+                isHostDefault = true,
             )
         }
-        val hasRegisteredHostDefault = providerAccounts.any { it.isSubscriptionCli && it.isHostDefaultIsolation }
-        if (choices.isEmpty() && !hasRegisteredHostDefault) {
-            return resolveSyntheticOrDirectAccount(
+        if (providerAccounts.isEmpty()) {
+            return ResolvedActiveAccount(
                 providerKey = providerKey,
                 accountId = cleanAccountId,
-                alias = null,
-                displayName = "기본 로그인",
-                entries = entries,
+                isHostDefault = true,
             )
         }
+        return ResolvedActiveAccount(
+            providerKey = providerKey,
+            accountId = cleanAccountId,
+            badge = SERVER_DEFAULT_LOGIN_BADGE,
+            displayName = SERVER_DEFAULT_LOGIN_LABEL,
+            isMultiAccount = true,
+            isUnknown = false,
+            isHostDefault = true,
+        )
     }
     val canJudgeUnknown = accountDirectory.isLoaded || entries.isNotEmpty()
     if (!canJudgeUnknown) {
@@ -634,13 +670,15 @@ internal fun ChatModelPickerChips(
     currentAccountId: String? = null,
     choices: List<ChatModelOption> = emptyList(),
     showAccountContext: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
     val accountDirectory = LocalProviderAccounts.current
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
+    val activeHostLoginInUse = selected == null && currentHostLoginInUse && currentAccountId.isNullOrBlank()
+    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, activeHostLoginInUse, providers, accountDirectory, choices) {
         if (!showAccountContext) {
             ResolvedActiveAccount()
         } else {
@@ -650,6 +688,7 @@ internal fun ChatModelPickerChips(
                 providers = providers,
                 accountDirectory = accountDirectory,
                 choices = choices,
+                hostLoginInUse = activeHostLoginInUse,
             )
         }
     }
@@ -682,10 +721,12 @@ internal fun ChatModelPickerChips(
         } else {
             labelText
         }
-        val actionLabel = if (!showEffort && !selected?.efforts.isNullOrEmpty()) {
-            "모델 및 생각하는 정도 선택, ${formatEffortLabelKo(selected?.effort)}"
-        } else {
-            "모델 선택"
+        val actionLabel = when {
+            !showEffort && !selected?.efforts.isNullOrEmpty() ->
+                "모델 및 생각하는 정도 선택, ${formatEffortLabelKo(selected?.effort)}"
+            activeAccount.isMultiAccount || activeAccount.isUnknown ->
+                "모델과 계정 선택"
+            else -> "모델 선택"
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -828,6 +869,7 @@ internal fun ChatModelPicker(
     currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -878,6 +920,7 @@ internal fun ChatModelPicker(
         currentProvider = currentProvider,
         currentAccountId = currentAccountId,
         choices = result?.getOrNull().orEmpty(),
+        currentHostLoginInUse = currentHostLoginInUse,
     )
 
     if (open) {
@@ -916,6 +959,7 @@ internal fun ChatModelPicker(
             currentAccountId = currentAccountId,
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
+            currentHostLoginInUse = currentHostLoginInUse,
         )
     }
 

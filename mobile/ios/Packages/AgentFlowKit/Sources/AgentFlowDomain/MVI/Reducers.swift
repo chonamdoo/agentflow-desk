@@ -1967,6 +1967,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var sessionStatus: String?
     public var currentProvider: String?
     public var currentAccountId: String?
+    public var currentHostLoginInUse: Bool
     public var currentModel: String?
     public var currentAutonomy: SessionAutonomy?
     public var selectedModel: ComposerModel?
@@ -2017,6 +2018,7 @@ public struct OrchestratorState: Sendable, Equatable {
         sessionStatus: String? = nil,
         currentProvider: String? = nil,
         currentAccountId: String? = nil,
+        currentHostLoginInUse: Bool = false,
         currentModel: String? = nil,
         currentAutonomy: SessionAutonomy? = nil,
         selectedModel: ComposerModel? = nil,
@@ -2057,6 +2059,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.sessionStatus = sessionStatus
         self.currentProvider = currentProvider
         self.currentAccountId = currentAccountId
+        self.currentHostLoginInUse = currentHostLoginInUse
         self.currentModel = currentModel
         self.currentAutonomy = currentAutonomy
         self.selectedModel = selectedModel
@@ -2229,6 +2232,9 @@ public struct OrchestratorReducer: MviReducer {
             next.sessionStatus = detail.session.status
             next.currentProvider = detail.session.provider
             next.currentAccountId = detail.session.accountId
+            let hasAccountId = detail.session.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let hasProvider = detail.session.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            next.currentHostLoginInUse = detail.session.hostLoginInUse && !hasAccountId && hasProvider
             next.currentModel = detail.session.model
             next.currentAutonomy = detail.session.autonomy
             if next.selectedModel?.isDefaultReset == true {

@@ -72,6 +72,7 @@ export interface ModelPickerProps {
   accounts?: readonly ProviderAccountWithStatus[];
   sessionAccount?: { disabled: boolean; select: (id: string) => void };
   trackAccountSelection?: boolean;
+  hostLoginInUse?: boolean;
   defaultAccountId?: string | null;
   /** The current choice; `null` shows `placeholder` (e.g. "Auto"). */
   value: ModelChoice | null;
@@ -429,6 +430,7 @@ function ConnectedModelPicker({
   accounts,
   sessionAccount,
   trackAccountSelection = false,
+  hostLoginInUse = false,
   defaultAccountId = null,
   value,
   onChange,
@@ -844,43 +846,100 @@ function ConnectedModelPicker({
   const triggerAccountConnected = foundTriggerAccount
     ? isActiveConnectedAccount(foundTriggerAccount)
     : false;
-  const isDefaultAccountId = Boolean(effectiveTriggerAccountId?.trim().startsWith("default:"));
+  const rawValueAccountId = value?.accountId;
+  const rawShownAccountId = shown?.accountId;
+  const sameShownAndValueProvider = Boolean(
+    value !== null &&
+      shown !== null &&
+      normShownProvider !== "" &&
+      normalizeAccountFailoverProvider(value.provider) === normShownProvider &&
+      (!lockedProvider || normalizeAccountFailoverProvider(lockedProvider) === normShownProvider),
+  );
+  const canonicalDefaultAccountId = normShownProvider ? `default:${normShownProvider}` : "";
+  const isDefaultAccountId = Boolean(
+    canonicalDefaultAccountId && effectiveTriggerAccountId === canonicalDefaultAccountId,
+  );
+  const isExplicitDefaultAccountId = Boolean(
+    canonicalDefaultAccountId &&
+      sameShownAndValueProvider &&
+      !foundTriggerAccount &&
+      rawValueAccountId === canonicalDefaultAccountId &&
+      rawShownAccountId === canonicalDefaultAccountId,
+  );
+  const isExplicitHostLoginFlag = Boolean(
+    hostLoginInUse === true &&
+      sameShownAndValueProvider &&
+      (rawValueAccountId === null || rawValueAccountId === undefined) &&
+      (rawShownAccountId === null || rawShownAccountId === undefined) &&
+      (defaultAccountId === null || defaultAccountId === undefined),
+  );
+  const accountsLoaded =
+    accounts !== undefined || (accountsQuery.data !== undefined && !accountsQuery.isError);
+  const triggerHasRegisteredAccounts = triggerSameProviderAccounts.length > 0;
+  const triggerMulti = triggerActiveAccounts.length > 1;
+  const triggerHostLoginPending = Boolean(
+    trackAccountSelection &&
+      accountLabelOverride === undefined &&
+      !accountsLoaded &&
+      (isExplicitHostLoginFlag || isExplicitDefaultAccountId),
+  );
+  const triggerHostLogin = Boolean(
+    trackAccountSelection &&
+      accountLabelOverride === undefined &&
+      accountsLoaded &&
+      triggerHasRegisteredAccounts &&
+      (isExplicitHostLoginFlag || isExplicitDefaultAccountId),
+  );
+  const isLegacySingleHostLogin = Boolean(
+    accountsLoaded &&
+      !triggerHasRegisteredAccounts &&
+      (isExplicitHostLoginFlag || isExplicitDefaultAccountId),
+  );
   const triggerAccountMissing = Boolean(
     effectiveTriggerAccountId &&
       !foundTriggerAccount &&
-      !(isDefaultAccountId && triggerActiveAccounts.length === 0),
+      !triggerHostLogin &&
+      !(isDefaultAccountId && accountsLoaded && !triggerHasRegisteredAccounts),
   );
+  const hostLoginLabel = lang === "ko" ? "서버 기본 로그인" : "Server default login";
   const triggerAccountNeedsAttention = Boolean(
     accountLabelOverride === undefined && foundTriggerAccount && !triggerAccountConnected,
   );
   const triggerAccountAmbiguous = Boolean(
-    trackAccountSelection && !effectiveTriggerAccountId && triggerActiveAccounts.length > 1,
+    trackAccountSelection &&
+      !effectiveTriggerAccountId &&
+      triggerActiveAccounts.length > 1 &&
+      !triggerHostLogin,
   );
   const triggerAccountUnknown =
-    accountLabelOverride === undefined && (triggerAccountMissing || triggerAccountAmbiguous);
-  const triggerMulti = triggerActiveAccounts.length > 1;
+    accountLabelOverride === undefined &&
+    (triggerAccountMissing || triggerAccountAmbiguous || triggerHostLoginPending);
   const triggerBadges = computeAccountBadges(triggerActiveAccounts);
   const triggerAccountBadge: AccountBadgeState | null =
     accountLabelOverride !== undefined
       ? null
       : triggerAccountUnknown
         ? { text: "?", kind: "unknown" }
-        : foundTriggerAccount && triggerMulti
-          ? {
-              text: triggerBadges.get(foundTriggerAccount.account.id) || "?",
-              kind: triggerAccountConnected ? "multi" : "unknown",
-            }
-          : null;
+        : triggerHostLogin
+          ? { text: "@", kind: "host" }
+          : foundTriggerAccount && triggerMulti
+            ? {
+                text: triggerBadges.get(foundTriggerAccount.account.id) || "?",
+                kind: triggerAccountConnected ? "multi" : "unknown",
+              }
+            : null;
   const triggerAccountLabel: string | null =
     accountLabelOverride !== undefined
       ? accountLabelOverride
       : triggerAccountUnknown
         ? "계정 미확인"
-        : foundTriggerAccount
-          ? triggerAccountConnected
-            ? accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)
-            : `${accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)}${accountStatusSuffix(foundTriggerAccount)}`
-          : null;
+        : triggerHostLogin
+          ? hostLoginLabel
+          : foundTriggerAccount
+            ? triggerAccountConnected
+              ? accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)
+              : `${accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)}${accountStatusSuffix(foundTriggerAccount)}`
+            : null;
   const accountId = accountMatchesActiveProvider ? shown.accountId : null;
   const selectedAccount =
     accountId && normTargetProvider !== ""
@@ -1037,6 +1096,7 @@ function ConnectedModelPicker({
     accountLabelOverride === undefined &&
     provider !== undefined &&
     ((trackAccountSelection && triggerMulti) ||
+      triggerHostLogin ||
       triggerAccountUnknown ||
       triggerAccountNeedsAttention);
   const resolvedModelText = modelName(resolved);
@@ -1160,6 +1220,17 @@ function ConnectedModelPicker({
           className="border-b border-[var(--line)] bg-[var(--ambs)]/50 px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-[var(--amb)]"
         >
           계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.
+        </div>
+      )}
+      {showAccountSummary && !triggerAccountUnknown && triggerHostLogin && (
+        <div
+          role="status"
+          data-testid="model-picker-account-host"
+          className="border-b border-[var(--line)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-[var(--fg3)]"
+        >
+          {lang === "ko"
+            ? "서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요."
+            : "Using Server default login. Separate from the project default account."}
         </div>
       )}
       {showAccountSummary &&
@@ -1322,9 +1393,11 @@ function ConnectedModelPicker({
         ))}
       {!hideFooterOptions &&
         (providerAccounts.length > 1 ||
-          Boolean(accountId && !hasConnectedSelectedAccount) ||
+          Boolean(accountId && !hasConnectedSelectedAccount && !isLegacySingleHostLogin) ||
           Boolean(pendingAccountForTarget) ||
-          (sessionAccount && (accountId || providerAccounts.length > 0))) && (
+          (triggerHostLogin && accountMatchesActiveProvider) ||
+          (sessionAccount &&
+            ((accountId && !isLegacySingleHostLogin) || providerAccounts.length > 0))) && (
           <div className="space-y-[var(--s1_5u)] border-t border-[var(--line)] px-[var(--s3u)] py-[var(--s2u)] text-xs">
             <div className="flex items-center gap-[var(--s2u)]">
               <span className="shrink-0 text-muted-foreground">계정</span>
@@ -1341,14 +1414,26 @@ function ConnectedModelPicker({
                 }}
                 className="h-7 min-w-0 flex-1 rounded bg-[var(--s2)] px-[var(--s2u)] text-xs text-foreground"
               >
-                {(!sessionAccount || !accountId) && <option value="">프로젝트 기본 계정</option>}
-                {accountId && !hasListedSelectedAccount && (
-                  <option disabled value={accountId}>
-                    {selectedAccount
-                      ? `${accountPickerName(selectedAccount, sameProviderAccounts)}${accountStatusSuffix(selectedAccount)}`
-                      : "계정 미확인"}
+                {triggerHostLogin && accountMatchesActiveProvider ? (
+                  <option disabled value={accountId ?? ""}>
+                    {hostLoginLabel}
                   </option>
+                ) : triggerHostLoginPending && accountMatchesActiveProvider && !accountId ? (
+                  <option disabled value="">
+                    계정 미확인
+                  </option>
+                ) : (
+                  (!sessionAccount || !accountId) && <option value="">프로젝트 기본 계정</option>
                 )}
+                {accountId &&
+                  !hasListedSelectedAccount &&
+                  !(triggerHostLogin && accountMatchesActiveProvider) && (
+                    <option disabled value={accountId}>
+                      {selectedAccount
+                        ? `${accountPickerName(selectedAccount, sameProviderAccounts)}${accountStatusSuffix(selectedAccount)}`
+                        : "계정 미확인"}
+                    </option>
+                  )}
                 {providerAccounts.map((entry) => {
                   const displayName = accountPickerName(entry, sameProviderAccounts);
                   return (
@@ -1366,16 +1451,26 @@ function ConnectedModelPicker({
             </div>
             {trackAccountSelection && targetProvider && (
               <>
-                {providerAccounts.length > 1 && (
+                {(providerAccounts.length > 1 ||
+                  (triggerHostLogin &&
+                    accountMatchesActiveProvider &&
+                    providerAccounts.length > 0)) && (
                   <fieldset
                     aria-label="계정 목록"
                     className="flex max-h-28 flex-col gap-[var(--s1u)] overflow-y-auto"
                   >
                     {providerAccounts.map((entry) => {
                       const displayName = accountPickerName(entry, sameProviderAccounts);
-                      const badgeText = targetProviderBadges.get(entry.account.id) || "?";
+                      const rawBadgeText = targetProviderBadges.get(entry.account.id);
                       const statusText = accountStatusSuffix(entry).trim();
                       const connected = isAccountConnected(entry);
+                      const rowBadge: AccountBadgeState | null = !connected
+                        ? { text: rawBadgeText || "?", kind: "unknown" }
+                        : rawBadgeText
+                          ? { text: rawBadgeText, kind: "multi" }
+                          : providerAccounts.length > 1
+                            ? { text: "?", kind: "unknown" }
+                            : null;
                       const isSelected = pendingAccountForTarget
                         ? pendingAccountForTarget.accountId === entry.account.id
                         : (accountId ??
@@ -1403,10 +1498,7 @@ function ConnectedModelPicker({
                               provider={entry.account.providerKind}
                               className="size-4"
                             />
-                            <AccountCornerBadge
-                              badge={{ text: badgeText, kind: connected ? "multi" : "unknown" }}
-                              surface="s1"
-                            />
+                            {rowBadge && <AccountCornerBadge badge={rowBadge} surface="s1" />}
                           </span>
                           <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
                             {displayName}

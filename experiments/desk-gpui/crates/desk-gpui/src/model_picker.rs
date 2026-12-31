@@ -994,16 +994,22 @@ pub struct AccountIndicator {
     pub badge: String,
     pub is_multi: bool,
     pub is_unknown: bool,
+    pub is_host: bool,
 }
 
 impl AccountIndicator {
     pub fn shows_badge(&self) -> bool {
-        self.is_unknown || self.is_multi
+        self.is_unknown || self.is_host || self.is_multi
     }
 
     pub fn display_text(&self, lang: NaraDisplayLang) -> Option<String> {
         if self.is_unknown {
             Some(lang.text("계정 미확인", "Account unverified").to_string())
+        } else if self.is_host {
+            Some(
+                lang.text("서버 기본 로그인", "Server default login")
+                    .to_string(),
+            )
         } else if self.is_multi {
             self.alias.clone()
         } else {
@@ -2146,9 +2152,15 @@ pub fn render_model_picker_popover_full(
             && extras
                 .active_account_indicator
                 .is_some_and(|ind| ind.is_unknown);
+        let rail_host = is_indicator_provider
+            && extras
+                .active_account_indicator
+                .is_some_and(|ind| ind.is_host);
         let rail_current = provider_accts.iter().copied().find(|a| a.is_current);
         let rail_badge = if rail_unknown {
             Some(("?".to_string(), true))
+        } else if rail_host {
+            Some(("@".to_string(), false))
         } else if provider_accts.len() >= 2 {
             if let Some(cur) = rail_current {
                 Some((cur.badge.clone(), false))
@@ -2158,7 +2170,12 @@ pub fn render_model_picker_popover_full(
         } else {
             None
         };
-        let tab_tooltip = if let Some(cur) = rail_current.filter(|_| provider_accts.len() >= 2) {
+        let tab_tooltip = if rail_host {
+            format!(
+                "{tab_tooltip} · {}",
+                lang.text("서버 기본 로그인", "Server default login")
+            )
+        } else if let Some(cur) = rail_current.filter(|_| provider_accts.len() >= 2) {
             format!("{tab_tooltip} · {}", cur.alias)
         } else if rail_unknown {
             format!(
@@ -2547,6 +2564,10 @@ pub fn render_model_picker_popover_full(
             Some(ind) if ind.is_unknown => Some(
                 lang.text("계정 미확인", "Account unverified").to_string(),
             ),
+            Some(ind) if ind.is_host => Some(
+                lang.text("서버 기본 로그인", "Server default login")
+                    .to_string(),
+            ),
             Some(ind) if ind.is_multi => ind.alias.clone(),
             _ => prov_accounts
                 .iter()
@@ -2573,6 +2594,7 @@ pub fn render_model_picker_popover_full(
                 .child(header_text),
         );
         let is_unknown_for_prov = active_ind_for_prov.is_some_and(|ind| ind.is_unknown);
+        let is_host_for_prov = active_ind_for_prov.is_some_and(|ind| ind.is_host);
         let can_pick_here = account_picker.interactive
             && account_picker.on_preview_account.is_some()
             && !prov_accounts.is_empty()
@@ -2600,8 +2622,27 @@ pub fn render_model_picker_popover_full(
                         )
                     }),
             );
+        } else if is_host_for_prov {
+            list_inner = list_inner.child(
+                div()
+                    .w_full()
+                    .mb(px(space::S1U))
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(lang.text(
+                        "서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.",
+                        "Using Server default login. This is separate from the project default account.",
+                    )),
+            );
         }
-        if prov_accounts.len() >= 2 || (is_unknown_for_prov && can_pick_here) {
+        if prov_accounts.len() >= 2
+            || (is_unknown_for_prov && can_pick_here)
+            || (is_host_for_prov && !prov_accounts.is_empty())
+        {
             let can_pick_acct =
                 account_picker.interactive && account_picker.on_preview_account.is_some();
             let mut acct_strip = div()
@@ -3228,7 +3269,9 @@ pub fn render_model_picker_popover_full(
             .map(|p| p.display_name.as_str())
             .unwrap_or(&ind.provider_id);
         let acct_text = ind.display_text(lang).unwrap_or_default();
-        let summary_text = if acct_text.is_empty() {
+        let summary_text = if provider_display.is_empty() {
+            acct_text
+        } else if acct_text.is_empty() {
             provider_display.to_string()
         } else {
             format!("{provider_display} · {acct_text}")

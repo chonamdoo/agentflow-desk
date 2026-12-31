@@ -7642,6 +7642,14 @@ impl ThreadPane {
             self.display_lang
                 .text("계정 미확인", "Account unverified")
                 .to_string()
+        } else if self
+            .active_account_indicator
+            .as_ref()
+            .is_some_and(|ind| ind.is_host)
+        {
+            self.display_lang
+                .text("서버 기본 로그인", "Server default login")
+                .to_string()
         } else {
             self.active_account_label.clone()?
         };

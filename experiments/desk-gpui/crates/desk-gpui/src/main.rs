@@ -2208,6 +2208,7 @@ pub(crate) struct SessionModelMeta {
     pub(crate) effort: Option<String>,
     pub(crate) service_tier: Option<String>,
     pub(crate) account_id: Option<String>,
+    pub(crate) host_login_in_use: Option<bool>,
     pub(crate) autonomy: Option<String>,
     pub(crate) effective_autonomy: Option<String>,
     pub(crate) project_id: Option<String>,
@@ -2609,6 +2610,7 @@ pub(crate) fn apply_session_model_patch_confirmed(
             meta.effort = confirmed.effort;
             meta.service_tier = confirmed.service_tier;
             meta.account_id = confirmed.account_id;
+            meta.host_login_in_use = None;
         }
         if !normalized_provider.is_empty() {
             session_providers.insert(confirmed.session_id.to_string(), normalized_provider);
@@ -10564,19 +10566,42 @@ impl DeskApp {
             grouped.entry(norm).or_default().push(item);
         }
         let is_existing_session = self.active_session_id.is_some();
+        let accounts_loaded_ok = self.provider_accounts_state.account_list_loaded != Some(false);
+        let session_meta = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions_meta.get(sid));
         let scope_project_id = if self.center_mode == CenterMode::Project {
             self.active_project_id.clone()
         } else {
             None
         };
-        let provider_id = self
-            .active_session_id
+        let project_matches = scope_project_id
             .as_deref()
-            .and_then(|sid| self.sessions_meta.get(sid))
-            .map(|m| m.provider.as_str())
-            .or_else(|| selection.map(|s| s.provider.as_str()));
-        let (label, can_switch, indicator) = match provider_id {
-            None => (None, false, None),
+            .is_none_or(|pid| session_meta.is_some_and(|m| m.project_id.as_deref() == Some(pid)));
+        let provider_id = if is_existing_session {
+            session_meta
+                .map(|m| m.provider.as_str())
+                .filter(|p| !p.trim().is_empty())
+        } else {
+            selection.map(|s| s.provider.as_str())
+        };
+        let (label, can_switch, indicator, display_active_id) = match provider_id {
+            None if is_existing_session => (
+                None,
+                false,
+                Some(crate::model_picker::AccountIndicator {
+                    provider_id: String::new(),
+                    account_id: None,
+                    alias: None,
+                    badge: "?".to_string(),
+                    is_multi: false,
+                    is_unknown: true,
+                    is_host: false,
+                }),
+                None,
+            ),
+            None => (None, false, None, None),
             Some(provider_raw) => {
                 let norm_provider = self.provider_registry.normalize_or_raw(provider_raw);
                 let same_provider: Vec<&desk_protocol::ProviderAccountWithStatus> = grouped
@@ -10586,18 +10611,89 @@ impl DeskApp {
                 let badges =
                     crate::provider_accounts_view::account_badges_for_provider(&same_provider);
                 let is_multi = same_provider.len() >= 2;
-                let (target_label, target_indicator) = if is_existing_session {
-                    let session_acct_id = self
-                        .active_session_id
-                        .as_deref()
-                        .and_then(|sid| self.sessions_meta.get(sid))
-                        .and_then(|m| m.account_id.as_deref());
-                    if let Some(tid) = session_acct_id {
-                        if let Some(item) = same_provider
+                let host_login_indicator = |lang: NaraDisplayLang| {
+                    let host_label = lang
+                        .text("서버 기본 로그인", "Server default login")
+                        .to_string();
+                    (
+                        Some(host_label.clone()),
+                        Some(crate::model_picker::AccountIndicator {
+                            provider_id: norm_provider.clone(),
+                            account_id: None,
+                            alias: Some(host_label),
+                            badge: "@".to_string(),
+                            is_multi: false,
+                            is_unknown: false,
+                            is_host: true,
+                        }),
+                        None,
+                    )
+                };
+                let (target_label, target_indicator, target_display_id) = if is_existing_session {
+                    let expected_default_id = format!("default:{norm_provider}");
+                    let mut valid_default_count = 0usize;
+                    let mut invalid_default = false;
+                    for a in self
+                        .provider_accounts_state
+                        .accounts
+                        .iter()
+                        .filter(|a| a.account.id == expected_default_id)
+                    {
+                        let valid = a.account.archived_at.is_none()
+                            && a.account.enabled
+                            && self
+                                .provider_registry
+                                .normalize_or_raw(&a.account.provider_kind)
+                                .eq_ignore_ascii_case(&norm_provider)
+                            && a.account.auth_mode
+                                == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
+                            && a.account.profile_isolation
+                                == desk_protocol::ProfileIsolation::HostDefault;
+                        if valid {
+                            valid_default_count += 1;
+                        } else {
+                            invalid_default = true;
+                        }
+                    }
+                    let default_id_conflict = valid_default_count > 1 || invalid_default;
+                    let has_any_for_provider =
+                        self.provider_accounts_state.accounts.iter().any(|a| {
+                            a.account.archived_at.is_none()
+                                && self
+                                    .provider_registry
+                                    .normalize_or_raw(&a.account.provider_kind)
+                                    .eq_ignore_ascii_case(&norm_provider)
+                        });
+                    let session_acct_id = session_meta.and_then(|m| m.account_id.as_deref());
+                    let host_login_in_use = accounts_loaded_ok
+                        && project_matches
+                        && session_meta.is_some_and(|m| {
+                            m.account_id.is_none() && m.host_login_in_use == Some(true)
+                        });
+                    if !accounts_loaded_ok {
+                        (
+                            None,
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: None,
+                                alias: None,
+                                badge: "?".to_string(),
+                                is_multi,
+                                is_unknown: true,
+                                is_host: false,
+                            }),
+                            None,
+                        )
+                    } else if let Some(tid) = session_acct_id {
+                        let matches: Vec<&desk_protocol::ProviderAccountWithStatus> = same_provider
                             .iter()
                             .copied()
-                            .find(|a| a.account.id == tid)
-                        {
+                            .filter(|a| a.account.id == tid)
+                            .collect();
+                        let valid_match = matches.len() == 1
+                            && (tid != expected_default_id || !default_id_conflict);
+                        if valid_match {
+                            let item = matches[0];
                             let alias =
                                 crate::provider_accounts_view::effective_account_display_name(
                                     item,
@@ -10613,8 +10709,19 @@ impl DeskApp {
                                     badge,
                                     is_multi,
                                     is_unknown: false,
+                                    is_host: false,
                                 }),
+                                Some(item.account.id.clone()),
                             )
+                        } else if tid == expected_default_id
+                            && matches.is_empty()
+                            && !default_id_conflict
+                        {
+                            if same_provider.is_empty() && !has_any_for_provider {
+                                (None, None, None)
+                            } else {
+                                host_login_indicator(self.display_lang)
+                            }
                         } else {
                             (
                                 None,
@@ -10625,21 +10732,32 @@ impl DeskApp {
                                     badge: "?".to_string(),
                                     is_multi,
                                     is_unknown: true,
+                                    is_host: false,
                                 }),
+                                None,
                             )
                         }
+                    } else if host_login_in_use {
+                        if default_id_conflict {
+                            (
+                                None,
+                                Some(crate::model_picker::AccountIndicator {
+                                    provider_id: norm_provider.clone(),
+                                    account_id: None,
+                                    alias: None,
+                                    badge: "?".to_string(),
+                                    is_multi,
+                                    is_unknown: true,
+                                    is_host: false,
+                                }),
+                                None,
+                            )
+                        } else if same_provider.is_empty() && !has_any_for_provider {
+                            (None, None, None)
+                        } else {
+                            host_login_indicator(self.display_lang)
+                        }
                     } else if same_provider.is_empty() {
-                        let has_any_for_provider = self
-                            .provider_accounts_state
-                            .accounts
-                            .iter()
-                            .any(|a| {
-                                a.account.archived_at.is_none()
-                                    && self
-                                        .provider_registry
-                                        .normalize_or_raw(&a.account.provider_kind)
-                                        == norm_provider
-                            });
                         if has_any_for_provider {
                             (
                                 None,
@@ -10650,10 +10768,12 @@ impl DeskApp {
                                     badge: "?".to_string(),
                                     is_multi: false,
                                     is_unknown: true,
+                                    is_host: false,
                                 }),
+                                None,
                             )
                         } else {
-                            (None, None)
+                            (None, None, None)
                         }
                     } else if same_provider.len() == 1 {
                         let item = same_provider[0];
@@ -10670,7 +10790,9 @@ impl DeskApp {
                                 badge: String::new(),
                                 is_multi: false,
                                 is_unknown: false,
+                                is_host: false,
                             }),
+                            Some(item.account.id.clone()),
                         )
                     } else {
                         (
@@ -10682,7 +10804,9 @@ impl DeskApp {
                                 badge: "?".to_string(),
                                 is_multi: true,
                                 is_unknown: true,
+                                is_host: false,
                             }),
+                            None,
                         )
                     }
                 } else {
@@ -10724,7 +10848,9 @@ impl DeskApp {
                                 badge,
                                 is_multi,
                                 is_unknown: false,
+                                is_host: false,
                             }),
+                            Some(item.account.id.clone()),
                         )
                     } else if same_provider.is_empty() {
                         let has_any_for_provider = self
@@ -10736,7 +10862,7 @@ impl DeskApp {
                                     && self
                                         .provider_registry
                                         .normalize_or_raw(&a.account.provider_kind)
-                                        == norm_provider
+                                        .eq_ignore_ascii_case(&norm_provider)
                             });
                         if has_any_for_provider {
                             (
@@ -10748,10 +10874,12 @@ impl DeskApp {
                                     badge: "?".to_string(),
                                     is_multi: false,
                                     is_unknown: true,
+                                    is_host: false,
                                 }),
+                                None,
                             )
                         } else {
-                            (None, None)
+                            (None, None, None)
                         }
                     } else {
                         (
@@ -10763,20 +10891,27 @@ impl DeskApp {
                                 badge: "?".to_string(),
                                 is_multi,
                                 is_unknown: true,
+                                is_host: false,
                             }),
+                            None,
                         )
                     }
                 };
                 let can_switch = self.provider_accounts_state.multi_account_login_available
                     && same_provider.len() > 1;
-                (target_label, can_switch, target_indicator)
+                (
+                    target_label,
+                    can_switch,
+                    target_indicator,
+                    target_display_id,
+                )
             }
         };
         let active_pair = indicator.as_ref().and_then(|ind| {
             if ind.is_unknown {
                 None
             } else {
-                ind.account_id
+                display_active_id
                     .as_deref()
                     .map(|aid| (ind.provider_id.as_str(), aid))
             }
@@ -16374,6 +16509,25 @@ impl DeskApp {
                                 meta.effective_autonomy = payload.effective_autonomy.clone();
                                 session_autonomy_changed = true;
                             }
+                            let meta_provider_norm = normalize_session_provider_id(
+                                &self.provider_registry,
+                                &meta.provider,
+                            );
+                            let payload_provider_norm = normalize_session_provider_id(
+                                &self.provider_registry,
+                                &payload_provider,
+                            );
+                            let same_provider = !meta_provider_norm.is_empty()
+                                && !payload_provider_norm.is_empty()
+                                && meta_provider_norm.eq_ignore_ascii_case(&payload_provider_norm);
+                            meta.host_login_in_use = if meta.account_id.is_none()
+                                && same_provider
+                                && payload.host_login_in_use == Some(true)
+                            {
+                                Some(true)
+                            } else {
+                                None
+                            };
                         }
                         let session_ctx = self.active_permission_scope_session(cx);
                         self.settings_pane.update(cx, |p, cx| {
@@ -16527,6 +16681,7 @@ impl DeskApp {
                         }
                         self.sync_diff_pane_guard_context(cx);
                         self.sync_thread_side_chat_context(cx);
+                        self.sync_thread_model_picker(cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -16546,6 +16701,10 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.active_session_usage_sync.clear();
+                        if let Some(meta) = self.sessions_meta.get_mut(&session_id) {
+                            meta.host_login_in_use = None;
+                        }
+                        self.sync_thread_model_picker(cx);
                         if self
                             .opened_home_session
                             .as_ref()
@@ -18287,6 +18446,7 @@ impl DeskApp {
                                     effort: sub.effort,
                                     service_tier: None,
                                     account_id: sub.account_id,
+                                    host_login_in_use: None,
                                     autonomy: None,
                                     effective_autonomy: None,
                                     project_id: sub.project_id,
@@ -21422,6 +21582,7 @@ impl DeskApp {
                 Err(err) => {
                     self.provider_accounts_state.account_list_loaded = Some(false);
                     self.provider_accounts_state.error_message = Some(err);
+                    self.sync_thread_model_picker(cx);
                     cx.notify();
                 }
             },
@@ -23879,6 +24040,9 @@ impl DeskApp {
                         effort: s.effort.clone(),
                         service_tier: s.service_tier.clone(),
                         account_id: s.account_id.clone(),
+                        host_login_in_use: (s.account_id.is_none()
+                            && s.host_login_in_use == Some(true))
+                        .then_some(true),
                         autonomy: s.autonomy.clone(),
                         effective_autonomy: s.effective_autonomy.clone(),
                         project_id: s.project_id.clone(),
@@ -39056,6 +39220,7 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 project_id: Some("p-beta".to_string()),
@@ -39075,6 +39240,7 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 project_id: None,
@@ -39352,6 +39518,7 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 limit_resume: None,
@@ -40452,6 +40619,7 @@ mod tests {
             model: None,
             effort: Some("high".to_string()),
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             project_id: None,
@@ -42977,6 +43145,7 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             project_id: None,
@@ -44348,6 +44517,7 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             project_id: project_id.map(str::to_string),
@@ -44708,6 +44878,7 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: Some("full".to_string()),
                 effective_autonomy: Some("supervised".to_string()),
                 project_id: Some("proj-a".to_string()),
@@ -45214,6 +45385,7 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: Some("read_only".to_string()),
                 effective_autonomy: Some("read_only".to_string()),
                 project_id: Some("proj-ro".to_string()),
@@ -45423,6 +45595,7 @@ mod tests {
                 effort: None,
                 service_tier: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 project_id: None,
@@ -45507,6 +45680,7 @@ mod tests {
                 effort: None,
                 service_tier: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 project_id: None,
@@ -45777,6 +45951,7 @@ mod tests {
                 effort: None,
                 service_tier: None,
                 account_id: None,
+                host_login_in_use: None,
                 autonomy: None,
                 effective_autonomy: None,
                 project_id: Some("p-gen".to_string()),
@@ -45827,6 +46002,7 @@ mod tests {
             effort: None,
             service_tier: None,
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             project_id: None,

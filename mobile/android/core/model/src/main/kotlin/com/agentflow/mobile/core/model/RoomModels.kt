@@ -416,6 +416,10 @@ sealed interface DeskRealtimeEvent {
         val hasSessionPatch: Boolean = false,
         val hasPinnedField: Boolean = false,
         val hasArchivedField: Boolean = false,
+        val provider: String? = null,
+        val accountId: String? = null,
+        val hasAccountIdField: Boolean = false,
+        val hostLoginInUse: Boolean = false,
     ) : DeskRealtimeEvent {
         val isActiveTurn: Boolean
             get() = ProjectSessionSummary.isActiveTurnStatus(status)

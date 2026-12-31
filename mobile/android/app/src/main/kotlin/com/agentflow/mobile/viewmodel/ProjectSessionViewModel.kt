@@ -1316,14 +1316,29 @@ class ProjectSessionViewModel internal constructor(
                                 } else {
                                     existing.pinnedAt
                                 }
+                                val existingProvider = existing.provider?.trim()?.lowercase().orEmpty()
+                                val eventProvider = event.provider?.trim()?.lowercase().orEmpty()
+                                val nextHostLoginInUse = when {
+                                    event.hasAccountIdField && event.accountId != null -> false
+                                    eventProvider.isNotEmpty() &&
+                                        existingProvider.isNotEmpty() &&
+                                        existingProvider != eventProvider -> false
+                                    event.hostLoginInUse &&
+                                        existing.accountId.isNullOrBlank() &&
+                                        existingProvider.isNotEmpty() &&
+                                        existingProvider == eventProvider -> true
+                                    else -> existing.hostLoginInUse
+                                }
                                 if (nextAutonomy != existing.autonomy ||
                                     nextEffective != existing.effectiveAutonomy ||
-                                    nextPinnedAt != existing.pinnedAt
+                                    nextPinnedAt != existing.pinnedAt ||
+                                    nextHostLoginInUse != existing.hostLoginInUse
                                 ) {
                                     existing.copy(
                                         autonomy = nextAutonomy,
                                         effectiveAutonomy = nextEffective,
                                         pinnedAt = nextPinnedAt,
+                                        hostLoginInUse = nextHostLoginInUse,
                                     )
                                 } else {
                                     existing

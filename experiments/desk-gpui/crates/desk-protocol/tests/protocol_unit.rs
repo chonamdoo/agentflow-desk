@@ -209,6 +209,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         model: None,
         effort: None,
         account_id: None,
+        host_login_in_use: None,
         autonomy: Some("auto".to_string()),
         effective_autonomy: None,
         limit_resume: None,

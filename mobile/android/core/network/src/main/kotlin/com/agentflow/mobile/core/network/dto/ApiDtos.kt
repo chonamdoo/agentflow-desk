@@ -371,6 +371,7 @@ data class SessionDto(
     val sessionMode: String? = null,
     val worktreeRemovedAt: String? = null,
     val parentSessionId: String? = null,
+    val hostLoginInUse: JsonElement? = null,
 )
 
 @Serializable

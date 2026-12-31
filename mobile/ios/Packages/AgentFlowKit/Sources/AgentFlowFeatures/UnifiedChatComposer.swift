@@ -35,6 +35,7 @@ struct UnifiedComposerModelConfig {
     let target: ComposerModelTarget?
     let currentProvider: String?
     let currentAccountId: String?
+    let currentHostLoginInUse: Bool
     let currentModel: String?
     let currentServiceTier: String?
     let autonomy: SessionAutonomy?
@@ -46,6 +47,7 @@ struct UnifiedComposerModelConfig {
         target: ComposerModelTarget?,
         currentProvider: String? = nil,
         currentAccountId: String? = nil,
+        currentHostLoginInUse: Bool = false,
         currentModel: String?,
         currentServiceTier: String? = nil,
         autonomy: SessionAutonomy? = nil,
@@ -56,6 +58,7 @@ struct UnifiedComposerModelConfig {
         self.target = target
         self.currentProvider = currentProvider
         self.currentAccountId = currentAccountId
+        self.currentHostLoginInUse = currentHostLoginInUse
         self.currentModel = currentModel
         self.currentServiceTier = currentServiceTier
         self.autonomy = autonomy

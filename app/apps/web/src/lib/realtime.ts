@@ -769,6 +769,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
       invalidateOtherQueries();
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
       justReconnected = true;
     } else if (state === "open" && !stopped && !conn().hostOriginExpired) {
       refreshActiveSwarmBatches(queryClient);

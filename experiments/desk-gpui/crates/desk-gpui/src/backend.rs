@@ -175,6 +175,7 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub provider: String,
+    pub host_login_in_use: Option<bool>,
     pub autonomy: Option<String>,
     pub effective_autonomy: Option<String>,
     pub limit_resume: Option<desk_protocol::LimitResume>,
@@ -4902,6 +4903,9 @@ impl BackendController {
                     };
                     let forked_from = snap.session.forked_from.clone();
                     let provider = snap.session.provider.clone();
+                    let host_login_in_use = (snap.session.account_id.is_none()
+                        && snap.session.host_login_in_use == Some(true))
+                    .then_some(true);
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
                     let limit_resume = snap.session.limit_resume.clone();
@@ -4933,6 +4937,7 @@ impl BackendController {
                         title,
                         status,
                         provider,
+                        host_login_in_use,
                         autonomy,
                         effective_autonomy,
                         limit_resume,
@@ -20402,6 +20407,7 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             limit_resume: None,

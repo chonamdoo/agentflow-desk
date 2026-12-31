@@ -669,32 +669,29 @@ struct ComposerAccountChipState: Equatable {
     let badgeKind: ProviderAccountBadgeKind
     let accountSuffix: String?
     let isUnknown: Bool
+    var isHostDefault: Bool = false
 
     static func resolve(
         selection: ComposerModel?,
         currentProvider: String?,
         currentAccountId: String?,
         directory: ComposerAccountDirectory,
-        providers: ProviderDirectory
+        providers: ProviderDirectory,
+        currentHostLoginInUse: Bool = false
     ) -> ComposerAccountChipState {
-        let activeProvider: String? = {
-            if let selection, !selection.isDefaultReset {
-                return selection.provider
-            }
-            return currentProvider
-        }()
-        let activeAccountId: String? = {
-            if let selection, !selection.isDefaultReset {
-                return selection.accountId
-            }
-            return currentAccountId
-        }()
+        let usesSelection = selection.map { !$0.isDefaultReset } ?? false
+        let activeProvider: String? = usesSelection ? selection?.provider : currentProvider
+        let activeAccountId: String? = usesSelection ? selection?.accountId : currentAccountId
+        let activeHostLoginInUse = !usesSelection
+            && currentHostLoginInUse
+            && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
         return resolve(
             provider: activeProvider,
             accountId: activeAccountId,
             directory: directory,
             providers: providers,
-            providerLabel: selection?.providerLabel
+            providerLabel: selection?.providerLabel,
+            hostLoginInUse: activeHostLoginInUse
         )
     }
 
@@ -703,7 +700,8 @@ struct ComposerAccountChipState: Equatable {
         accountId: String?,
         directory: ComposerAccountDirectory,
         providers: ProviderDirectory,
-        providerLabel: String? = nil
+        providerLabel: String? = nil,
+        hostLoginInUse: Bool = false
     ) -> ComposerAccountChipState {
         let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
@@ -721,14 +719,25 @@ struct ComposerAccountChipState: Equatable {
             providerLabel: providerLabel,
             providers: providers
         )
-        switch directory.resolve(provider: cleanProvider, accountId: accountId) {
+        let normalizedProvider = providers.key(for: cleanProvider)
+        let cleanAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isRegisteredSameId = !cleanAccountId.isEmpty
+            && directory.isRegisteredAccount(provider: normalizedProvider, accountId: cleanAccountId)
+        let isExplicitHostDefault = directory.hasLoaded && (
+            (cleanAccountId.isEmpty && hostLoginInUse)
+                || (!cleanAccountId.isEmpty
+                    && !isRegisteredSameId
+                    && ComposerAccountDirectory.isExplicitLegacyDefaultAccountId(cleanAccountId, provider: normalizedProvider))
+        )
+        switch directory.resolve(provider: normalizedProvider, accountId: accountId, hostLoginInUse: hostLoginInUse) {
         case .single:
             return ComposerAccountChipState(
                 provider: cleanProvider,
                 providerName: providerName,
                 badgeKind: .none,
                 accountSuffix: nil,
-                isUnknown: false
+                isUnknown: false,
+                isHostDefault: isExplicitHostDefault
             )
         case .multi(let info):
             return ComposerAccountChipState(
@@ -736,7 +745,8 @@ struct ComposerAccountChipState: Equatable {
                 providerName: providerName,
                 badgeKind: .multi(info.badge),
                 accountSuffix: info.displayName,
-                isUnknown: false
+                isUnknown: false,
+                isHostDefault: isExplicitHostDefault
             )
         case .unknown:
             return ComposerAccountChipState(
@@ -744,7 +754,8 @@ struct ComposerAccountChipState: Equatable {
                 providerName: providerName,
                 badgeKind: .unknown,
                 accountSuffix: "계정 미확인",
-                isUnknown: true
+                isUnknown: true,
+                isHostDefault: false
             )
         case .unspecified:
             return ComposerAccountChipState(
@@ -752,7 +763,8 @@ struct ComposerAccountChipState: Equatable {
                 providerName: providerName,
                 badgeKind: .none,
                 accountSuffix: nil,
-                isUnknown: false
+                isUnknown: false,
+                isHostDefault: false
             )
         }
     }
@@ -778,6 +790,7 @@ struct ComposerModelChipLabel: View {
     let title: String
     var provider: String? = nil
     var accountId: String? = nil
+    var currentHostLoginInUse: Bool = false
     let isDisabled: Bool
     var accountDirectoryOverride: ComposerAccountDirectory? = nil
 
@@ -793,7 +806,8 @@ struct ComposerModelChipLabel: View {
             provider: cleanProvider,
             accountId: accountId,
             directory: resolvedDirectory,
-            providers: providers
+            providers: providers,
+            hostLoginInUse: currentHostLoginInUse
         )
         let strippedAccountTitle = chipState.accountSuffix.map {
             ComposerModelFormatters.strippingSegmentPrefix(shortTitle, matching: $0)
@@ -836,6 +850,7 @@ struct ComposerModelControlLabel: View {
     let title: String
     var provider: String? = nil
     var accountId: String? = nil
+    var currentHostLoginInUse: Bool = false
     let compact: Bool
     let isDisabled: Bool
     var accountDirectoryOverride: ComposerAccountDirectory? = nil
@@ -851,7 +866,8 @@ struct ComposerModelControlLabel: View {
             provider: provider,
             accountId: accountId,
             directory: resolvedDirectory,
-            providers: providers
+            providers: providers,
+            hostLoginInUse: currentHostLoginInUse
         )
         if compact {
             Group {
@@ -890,6 +906,7 @@ struct ComposerModelControlLabel: View {
                 title: title,
                 provider: provider,
                 accountId: accountId,
+                currentHostLoginInUse: currentHostLoginInUse,
                 isDisabled: isDisabled,
                 accountDirectoryOverride: resolvedDirectory
             )
@@ -1002,6 +1019,7 @@ struct ComposerModelPicker: View {
     let target: ComposerModelTarget
     var currentProvider: String? = nil
     var currentAccountId: String? = nil
+    var currentHostLoginInUse: Bool = false
     let currentModel: String?
     var currentServiceTier: String? = nil
     var autonomy: SessionAutonomy? = nil
@@ -1075,13 +1093,18 @@ struct ComposerModelPicker: View {
         let chipProvider = [selection?.provider, currentProvider]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
+        let usesSelection = selection.map { !$0.isDefaultReset } ?? false
         let chipAccountId = selection.flatMap { $0.isDefaultReset ? nil : $0.accountId } ?? currentAccountId
+        let chipHostLoginInUse = !usesSelection
+            && currentHostLoginInUse
+            && (currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
         let chipState = ComposerAccountChipState.resolve(
             selection: selection,
             currentProvider: currentProvider,
             currentAccountId: currentAccountId,
             directory: effectiveDirectory,
-            providers: providers
+            providers: providers,
+            currentHostLoginInUse: currentHostLoginInUse
         )
         let accessibilitySummary = chipState.summaryText(modelTitle: chipTitle)
         Button {
@@ -1092,6 +1115,7 @@ struct ComposerModelPicker: View {
                 title: chipTitle,
                 provider: chipProvider,
                 accountId: chipAccountId,
+                currentHostLoginInUse: chipHostLoginInUse,
                 compact: compact,
                 isDisabled: !isEnabled,
                 accountDirectoryOverride: effectiveDirectory
@@ -1107,6 +1131,7 @@ struct ComposerModelPicker: View {
                 target: target,
                 currentProvider: currentProvider,
                 currentAccountId: currentAccountId,
+                currentHostLoginInUse: currentHostLoginInUse,
                 currentModel: currentModel,
                 currentServiceTier: currentServiceTier,
                 autonomy: autonomy,
@@ -1193,7 +1218,8 @@ enum ComposerModelRailTab: Hashable {
         currentAccountId: String?,
         isCurrentUnknown: Bool,
         groups: [ComposerAccountModelGroup],
-        providers: ProviderDirectory
+        providers: ProviderDirectory,
+        isCurrentHostDefaultMulti: Bool = false
     ) -> ComposerModelRailTab? {
         if let selectedProvider, let selectedAccountId,
            let matched = groups.first(where: {
@@ -1202,7 +1228,7 @@ enum ComposerModelRailTab: Hashable {
            }) {
             return .account(provider: matched.provider, accountId: matched.accountId)
         }
-        if isCurrentUnknown {
+        if isCurrentUnknown || isCurrentHostDefaultMulti {
             return nil
         }
         if let currentProvider, let currentAccountId, !currentAccountId.isEmpty,
@@ -1266,6 +1292,7 @@ struct ComposerModelSheet: View {
     let target: ComposerModelTarget
     let currentProvider: String?
     var currentAccountId: String? = nil
+    var currentHostLoginInUse: Bool = false
     let currentModel: String?
     var currentServiceTier: String? = nil
     let autonomy: SessionAutonomy?
@@ -1279,6 +1306,7 @@ struct ComposerModelSheet: View {
         target: ComposerModelTarget,
         currentProvider: String?,
         currentAccountId: String? = nil,
+        currentHostLoginInUse: Bool = false,
         currentModel: String?,
         currentServiceTier: String? = nil,
         autonomy: SessionAutonomy?,
@@ -1291,6 +1319,7 @@ struct ComposerModelSheet: View {
         self.target = target
         self.currentProvider = currentProvider
         self.currentAccountId = currentAccountId
+        self.currentHostLoginInUse = currentHostLoginInUse
         self.currentModel = currentModel
         self.currentServiceTier = currentServiceTier
         self.autonomy = autonomy
@@ -1327,7 +1356,8 @@ struct ComposerModelSheet: View {
             currentProvider: currentProvider,
             currentAccountId: currentAccountId,
             directory: directory,
-            providers: providers
+            providers: providers,
+            currentHostLoginInUse: currentHostLoginInUse
         )
     }
 
@@ -1337,7 +1367,8 @@ struct ComposerModelSheet: View {
             currentProvider: currentProvider,
             currentAccountId: currentAccountId,
             directory: directory,
-            providers: providers
+            providers: providers,
+            currentHostLoginInUse: currentHostLoginInUse
         )
     }
 
@@ -1354,7 +1385,8 @@ struct ComposerModelSheet: View {
             currentAccountId: currentAccountId,
             isCurrentUnknown: activeState.isUnknown,
             groups: groups,
-            providers: providers
+            providers: providers,
+            isCurrentHostDefaultMulti: activeState.isHostDefault && activeState.badgeKind != .none
         )
         let tab: ComposerModelRailTab? = {
             guard let pickedTab else { return homeTab }
@@ -1384,6 +1416,7 @@ struct ComposerModelSheet: View {
             providers: providers
         )
         let showUnknownNotice = activeState.isUnknown && draftState.isUnknown
+        let showHostDefaultNotice = activeState.isHostDefault && draftState.isHostDefault
 
         GeometryReader { proxy in
             let pinsOptions = proxy.size.height >= Self.pinnedOptionsMinHeight && !dynamicTypeSize.isAccessibilitySize
@@ -1407,10 +1440,19 @@ struct ComposerModelSheet: View {
                         .accessibilityHidden(true)
                     ScrollView {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            if showHostDefaultNotice {
+                                hostDefaultNoticeBanner(palette)
+                            }
                             if showUnknownNotice {
                                 unknownNoticeBanner(palette)
                             }
-                            modelList(groups: groups, tab: tab, directory: activeDirectory, palette: palette)
+                            modelList(
+                                groups: groups,
+                                tab: tab,
+                                directory: activeDirectory,
+                                isHostDefault: activeState.isHostDefault,
+                                palette: palette
+                            )
                             if !pinsOptions { optionsCard(palette) }
                         }
                         .padding(.horizontal, AgentFlowSpace.u2)
@@ -1473,6 +1515,17 @@ struct ComposerModelSheet: View {
         .padding(.vertical, AgentFlowSpace.u1)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("composer-model-current-summary")
+    }
+
+    private func hostDefaultNoticeBanner(_ palette: AgentFlowPalette) -> some View {
+        Text("서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.")
+            .font(AgentFlowFont.xxs)
+            .foregroundStyle(palette.fg2)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(AgentFlowSpace.u2_5)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
+            .accessibilityIdentifier("composer-account-host-notice")
     }
 
     private func unknownNoticeBanner(_ palette: AgentFlowPalette) -> some View {
@@ -1628,6 +1681,7 @@ struct ComposerModelSheet: View {
         groups: [ComposerAccountModelGroup],
         tab: ComposerModelRailTab?,
         directory: ComposerAccountDirectory,
+        isHostDefault: Bool,
         palette: AgentFlowPalette
     ) -> some View {
         let shown = ComposerModelFormatters.visibleAccountGroups(
@@ -1652,7 +1706,7 @@ struct ComposerModelSheet: View {
                 if tab == nil {
                     EmptyView()
                 } else if searchText.isEmpty, tab != .favorites {
-                    defaultRow(palette)
+                    defaultRow(palette, isHostDefault: isHostDefault)
                 } else {
                     Text(emptyMessage(tab: tab))
                         .font(AgentFlowFont.xxs)
@@ -1687,7 +1741,7 @@ struct ComposerModelSheet: View {
                 .padding(.top, AgentFlowSpace.u2)
                 .padding(.bottom, AgentFlowSpace.u1)
                 if index == 0, searchText.isEmpty, tab != .favorites {
-                    defaultRow(palette)
+                    defaultRow(palette, isHostDefault: isHostDefault)
                 }
                 ForEach(dedupedModels, id: \.self) {
                     modelRow($0, group: group, directory: directory, showAccountSubtitle: showAccountBadgeOnRow && group.isMultiAccount, palette: palette)
@@ -1712,8 +1766,8 @@ struct ComposerModelSheet: View {
         return "호스트에 사용 가능한 구독 모델이 없습니다."
     }
 
-    private func defaultRow(_ palette: AgentFlowPalette) -> some View {
-        let isSelected = draftSelection == nil || draftSelection?.isDefaultReset == true
+    private func defaultRow(_ palette: AgentFlowPalette, isHostDefault: Bool) -> some View {
+        let isSelected = (draftSelection == nil && !isHostDefault) || draftSelection?.isDefaultReset == true
         return radioButton(
             title: "자동",
             subtitle: "일에 맞춰 골라요",

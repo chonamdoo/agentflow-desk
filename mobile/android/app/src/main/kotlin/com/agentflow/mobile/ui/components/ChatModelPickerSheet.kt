@@ -272,6 +272,7 @@ internal fun ChatModelPickerSheet(
     currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val controller = LocalNaraSheetController.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -309,6 +310,7 @@ internal fun ChatModelPickerSheet(
             currentAccountId = currentAccountId,
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
+            currentHostLoginInUse = currentHostLoginInUse,
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 560.dp)
@@ -339,6 +341,7 @@ internal fun ChatModelPickerContent(
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
     showAccountContext: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
@@ -453,7 +456,8 @@ internal fun ChatModelPickerContent(
     }
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, rawChoices) {
+    val activeHostLoginInUse = selected == null && currentHostLoginInUse && currentAccountId.isNullOrBlank()
+    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, activeHostLoginInUse, providers, accountDirectory, rawChoices) {
         if (!showAccountContext) {
             ResolvedActiveAccount()
         } else {
@@ -463,6 +467,7 @@ internal fun ChatModelPickerContent(
                 providers = providers,
                 accountDirectory = accountDirectory,
                 choices = rawChoices,
+                hostLoginInUse = activeHostLoginInUse,
             )
         }
     }
@@ -477,17 +482,29 @@ internal fun ChatModelPickerContent(
         if (cleanAccount != null) {
             railItems.firstOrNull { it.providerId == pKey && it.accountId == cleanAccount }?.let { return it.tabKey }
             if (accountDirectory.isHostDefaultAccount(pKey, cleanAccount, providers)) {
+                val registeredAccounts = accountDirectory.accountsFor(pKey, providers)
                 railItems.firstOrNull {
                     it.providerId == pKey &&
                         it.accountId != null &&
-                        accountDirectory.isHostDefaultAccount(pKey, it.accountId, providers)
+                        accountDirectory.isHostDefaultAccount(pKey, it.accountId, providers) &&
+                        registeredAccounts.none { acc -> acc.id == it.accountId }
                 }?.let { return it.tabKey }
             }
         }
         return railItems.firstOrNull { it.providerId == pKey }?.tabKey
     }
+    val hostDefaultTab = activeAccount.providerKey?.takeIf { activeHostLoginInUse }?.let { activeKey ->
+        val providerAccounts = accountDirectory.accountsFor(activeKey, providers)
+        railItems.firstOrNull { item ->
+            item.providerId == activeKey &&
+                item.accountId != null &&
+                accountDirectory.isHostDefaultAccount(activeKey, item.accountId, providers) &&
+                providerAccounts.none { acc -> acc.id == item.accountId }
+        }?.tabKey
+    }
     val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
         ?: choices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
+        ?: hostDefaultTab
         ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
         ?: activeAccount.providerKey?.let { railTabFor(it, activeAccount.accountId) }
         ?: railItems.firstOrNull()?.tabKey
@@ -570,6 +587,18 @@ internal fun ChatModelPickerContent(
                         }
                     }
                 }
+                if (activeAccount.isHostDefault && selected == null) {
+                    item(key = "host-default-notice") {
+                        NoticeBox(
+                            title = "서버 기본 로그인",
+                            body = "서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.",
+                            tone = NoticeTone.INFO,
+                            modifier = Modifier
+                                .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
+                                .testTag("model-picker-host-default-notice"),
+                        )
+                    }
+                }
                 if (activeAccount.isUnknown) {
                     item(key = "unknown-account-notice") {
                         NoticeBox(
@@ -588,7 +617,7 @@ internal fun ChatModelPickerContent(
                         ModelRadioRow(
                             title = "자동",
                             caption = formatDefaultModelCaption(defaultModel, currentEffort),
-                            selected = selected == null && !activeAccount.isUnknown,
+                            selected = selected == null && !activeAccount.isUnknown && !activeAccount.isHostDefault,
                             isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },
                         )
