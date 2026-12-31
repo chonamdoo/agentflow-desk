@@ -34,11 +34,12 @@ DISTRIBUTION_VERSION="$(python3 -I - "$INFO_PLIST" <<'PY'
 import plistlib
 import re
 import sys
+import xml.parsers.expat
 
 with open(sys.argv[1], "rb") as f:
     try:
         info = plistlib.load(f)
-    except (ValueError, plistlib.InvalidFileException):
+    except (ValueError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError):
         sys.exit("ERROR: invalid Info.plist")
 if not isinstance(info, dict):
     sys.exit("ERROR: invalid Info.plist")
@@ -169,5 +170,6 @@ awk -v dist_ver="$DISTRIBUTION_VERSION" '
   printf '%s\n' "ERROR: failed to stamp Distribution version into generated notices" >&2
   exit 1
 }
+chmod 0644 "$TMP_STAMPED"
 mv "$TMP_STAMPED" "$OUT_NOTICES"
 rm -f "$TMP_NOTICES"

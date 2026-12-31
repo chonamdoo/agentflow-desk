@@ -811,6 +811,19 @@ fn assert_refused(fixture: &AppFixture, names: &[&str]) {
 fn mac_app_carries_license_and_notices_built_from_the_shipped_parts() {
     let fixture = app_fixture("app-notices");
     let notices = bundled_notices(&fixture);
+    let notices_mode = fs::metadata(
+        fixture
+            .app
+            .join("Contents/Resources/THIRD_PARTY_NOTICES.txt"),
+    )
+    .expect("stat bundled notices")
+    .permissions()
+    .mode()
+        & 0o777;
+    assert_eq!(
+        notices_mode, 0o644,
+        "unexpected notices mode: {notices_mode:o}"
+    );
     assert!(
         notices.starts_with(
             "Nara Third-Party Notices\n==================================\nDistribution version: 0.7.14 (6)\n"
@@ -1252,6 +1265,13 @@ fn mac_app_notices_fail_without_valid_bundle_version() {
     let missing_plist = app_fixture("missing-plist");
     fs::remove_file(missing_plist.app.join("Contents/Info.plist")).expect("remove Info.plist");
     assert_refused(&missing_plist, &["Info.plist"]);
+
+    let malformed_plist = app_fixture("malformed-plist");
+    write_file(
+        &malformed_plist.app.join("Contents/Info.plist"),
+        "<plist><dict><key>CFBundleShortVersionString</key>",
+    );
+    assert_refused(&malformed_plist, &["ERROR: invalid Info.plist"]);
 
     let bad_short = app_fixture("bad-short-version");
     write_file(
