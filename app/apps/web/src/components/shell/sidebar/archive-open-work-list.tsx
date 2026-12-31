@@ -7,7 +7,7 @@ import {
 } from "@codeden/contracts";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { useState } from "react";
+import { type RefObject, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertDialog,
@@ -30,6 +30,7 @@ import {
   captureArchiveConnectionGuard,
 } from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+import { hasOpenModalDialog, isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { useI18n } from "@/lib/i18n";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -132,7 +133,7 @@ export function ArchiveOpenWorkList({
         <div
           role="alert"
           data-testid={`${testId}-check-error`}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-destructive/40 bg-destructive/5 px-2.5 py-2 text-destructive"
+          className="flex flex-wrap items-center justify-between gap-2 py-2 text-destructive"
         >
           <span className="font-medium">남은 작업을 확인하지 못했어요.</span>
           {onRetryCheck && (
@@ -184,6 +185,57 @@ export function ArchiveOpenWorkList({
   );
 }
 
+export function useArchiveDialogFocus(returnFocusTo?: RefObject<HTMLElement | null>) {
+  const capturedOpenerRef = useRef<HTMLElement | null>(null);
+  const skipReturnFocusRef = useRef(false);
+
+  const onOpenAutoFocus = (event: Event) => {
+    skipReturnFocusRef.current = false;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const content = event.currentTarget;
+    if (active instanceof Node && content instanceof Node && content.contains(active)) {
+      return;
+    }
+    capturedOpenerRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
+  };
+
+  const onCloseAutoFocus = (event: Event) => {
+    const content = event.currentTarget;
+    if (
+      content instanceof Element &&
+      content.isConnected &&
+      content.getAttribute("data-state") !== "closed"
+    ) {
+      return;
+    }
+    const skip = skipReturnFocusRef.current;
+    skipReturnFocusRef.current = false;
+    const target = returnFocusTo ? returnFocusTo.current : capturedOpenerRef.current;
+    capturedOpenerRef.current = null;
+    event.preventDefault();
+    if (skip || !target) return;
+    const inside = content instanceof Element ? content : null;
+    if (hasOpenModalDialog(target)) return;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const focusInClosing = inside !== null && active instanceof Node && inside.contains(active);
+    if (!isFocusLostToDocument() && !focusInClosing) return;
+    if (isSafelyFocusable(target)) {
+      target.focus({ preventScroll: true });
+    }
+  };
+
+  const skipNextReturnFocus = () => {
+    skipReturnFocusRef.current = true;
+  };
+
+  return { onOpenAutoFocus, onCloseAutoFocus, skipNextReturnFocus };
+}
+
 export function ArchiveSessionDialog({
   sessionId,
   projectId,
@@ -192,6 +244,7 @@ export function ArchiveSessionDialog({
   active = false,
   open,
   onOpenChange,
+  returnFocusTo,
 }: {
   readonly sessionId: string;
   readonly projectId: string | null;
@@ -200,6 +253,7 @@ export function ArchiveSessionDialog({
   readonly active?: boolean;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
   const { t } = useI18n();
   const client = useClient();
@@ -207,6 +261,8 @@ export function ArchiveSessionDialog({
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
+  const { onOpenAutoFocus, onCloseAutoFocus, skipNextReturnFocus } =
+    useArchiveDialogFocus(returnFocusTo);
   const [busy, setBusy] = useState(false);
   const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
   const capabilities = useCapabilities();
@@ -412,17 +468,20 @@ export function ArchiveSessionDialog({
       switch (outcome.kind) {
         case "archived":
         case "recovered_archived":
+          skipNextReturnFocus();
           setNotStoppedCount(null);
           onOpenChange(false);
           applyArchivedResult(outcome.result, workTasks);
           navigateAfterArchive();
           return;
         case "server_switched":
+          skipNextReturnFocus();
           setNotStoppedCount(null);
           onOpenChange(false);
           toast.warning(t("sidebar.archiveChatServerSwitched"));
           return;
         case "status_unknown":
+          skipNextReturnFocus();
           setNotStoppedCount(null);
           onOpenChange(false);
           handleStatusUnknown(guard, wasArchived, workTasks, true, outcome.error);
@@ -464,7 +523,12 @@ export function ArchiveSessionDialog({
         }
       }}
     >
-      <AlertDialogContent className="sm:max-w-lg" data-testid={`delete-task-dialog-${sessionId}`}>
+      <AlertDialogContent
+        className="sm:max-w-lg"
+        data-testid={`delete-task-dialog-${sessionId}`}
+        onOpenAutoFocus={onOpenAutoFocus}
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{t("sidebar.archiveChat")}</AlertDialogTitle>
           <AlertDialogDescription>

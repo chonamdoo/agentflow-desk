@@ -1,5 +1,8 @@
 import type { BotTemplateListingV1 } from "@codeden/contracts";
-import { useState } from "react";
+import { X } from "lucide-react";
+import { useId, useState } from "react";
+import { useDialogBehavior } from "@/components/nara/nara-sheet";
+import { Button } from "@/components/ui/button";
 import { BotAvatar, BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
   AF_BTN_ACTION,
@@ -111,6 +114,8 @@ export function BotTemplatesModal({
   onDuplicateBot,
   onPreviewReady,
 }: BotTemplatesModalProps) {
+  const dialogId = useId();
+  const dialogRef = useDialogBehavior(dialogId, onClose);
   const [selectedCategory, setSelectedCategory] = useState<PickerCategoryFilter>("all");
   const [search, setSearch] = useState("");
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
@@ -204,14 +209,16 @@ export function BotTemplatesModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
+        className="flex max-h-[88dvh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-y-auto rounded-[var(--r-xl)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)] outline-none md:overflow-hidden"
       >
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
-          <div>
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 pb-3">
+          <div className="min-w-0">
             <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">봇 고르기</h2>
             <p className="text-xs text-muted-foreground">
               내 봇과 템플릿을 한 창에서 비교하고, 추가 전 어떤 동작과 연결이 포함되는지 미리
@@ -235,9 +242,9 @@ export function BotTemplatesModal({
             >
               + 빈 봇
             </button>
-            <button type="button" onClick={onClose} className={AF_BTN_SECONDARY}>
-              닫기
-            </button>
+            <Button type="button" variant="ghost" size="icon" aria-label="닫기" onClick={onClose}>
+              <X className="size-4" />
+            </Button>
           </div>
         </header>
 
@@ -249,7 +256,7 @@ export function BotTemplatesModal({
           />
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
             <BotFilterButton
               active={selectedCategory === "my_bots"}
@@ -277,12 +284,12 @@ export function BotTemplatesModal({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="내 봇과 템플릿 찾기"
-            className={`${AF_INPUT_CLASS} max-w-60`}
+            className={`${AF_INPUT_CLASS} min-w-0 max-w-60`}
           />
         </div>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden md:grid-cols-[1.05fr_1.2fr]">
-          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto bg-popover pr-1 pb-6 scroll-pb-6 scroll-thin">
+        <div className="grid grid-cols-1 gap-3 md:min-h-0 md:flex-1 md:grid-cols-[1.05fr_1.2fr] md:overflow-hidden">
+          <div className="flex min-w-0 flex-col gap-2 bg-popover pr-1 pb-6 scroll-pb-6 scroll-thin md:min-h-0 md:overflow-y-auto">
             {showMyBots ? (
               <div className="flex flex-col gap-1.5">
                 <p className="px-1 text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
@@ -412,7 +419,7 @@ export function BotTemplatesModal({
             ) : null}
           </div>
 
-          <div className="flex min-h-0 min-w-0 flex-col justify-between gap-3 overflow-y-auto rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 pb-6 text-xs scroll-pb-6 scroll-thin">
+          <div className="flex min-w-0 flex-col justify-between gap-3 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 pb-6 text-xs scroll-pb-6 scroll-thin md:min-h-0 md:overflow-y-auto">
             {activeSelection?.kind === "bot" ? (
               (() => {
                 const myBot = activeSelection.bot;
@@ -660,7 +667,7 @@ export function BotTemplatesModal({
                       </div>
                     </div>
 
-                    <div className="flex flex-col gap-2 border-t border-[var(--line,var(--border))] pt-3">
+                    <div className="flex flex-col gap-2 pt-3">
                       {errorMsg ? (
                         <p
                           role="alert"
