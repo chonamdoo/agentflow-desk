@@ -8,6 +8,8 @@ import type {
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
   AutonomyLevel,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -39,6 +41,7 @@ import type {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  LimitResumeMutationResponse,
   LoginCommandResponse,
   LoginToolId,
   MaterialRef,
@@ -321,6 +324,14 @@ export interface CodeDenClient extends AfCompositionsApi {
     opts?: { materialRef?: MaterialRef; clientMessageId?: string; serviceTier?: string | null },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
+  cancelLimitResume?(
+    sessionId: string,
+    body: CancelLimitResumeRequest,
+  ): Promise<LimitResumeMutationResponse>;
+  changeLimitResume?(
+    sessionId: string,
+    body: ChangeLimitResumeRequest,
+  ): Promise<LimitResumeMutationResponse>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
    * "Compact now": the next turn starts from a handoff of the conversation. A running turn is

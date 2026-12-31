@@ -18,6 +18,8 @@ import { GitHubRepo, Project, ProjectMode } from "./entities/project";
 import {
   EverydayLens,
   ItemRecord,
+  LimitNotification,
+  LimitResume,
   Session,
   SessionMode,
   SessionStatus,
@@ -1102,6 +1104,30 @@ export const TranscriptResyncMessage = z.object({
 });
 
 /** Everything the server may send over `/ws`. */
+export const LimitResumeChangeMode = z.enum(["notify", "auto_resume"]);
+export type LimitResumeChangeMode = z.infer<typeof LimitResumeChangeMode>;
+
+export const CancelLimitResumeRequest = z.object({
+  failedTurnId: Id,
+});
+export type CancelLimitResumeRequest = z.infer<typeof CancelLimitResumeRequest>;
+
+export const ChangeLimitResumeRequest = z.object({
+  failedTurnId: Id,
+  mode: LimitResumeChangeMode,
+  expectedRevision: z.string().min(1),
+});
+export type ChangeLimitResumeRequest = z.infer<typeof ChangeLimitResumeRequest>;
+
+export const LimitResumeMutationResponse = z.object({
+  ok: z.literal(true),
+  sessionId: Id,
+  failedTurnId: Id,
+  limitResume: LimitResume.nullable(),
+  limitNotification: LimitNotification.nullable().optional(),
+});
+export type LimitResumeMutationResponse = z.infer<typeof LimitResumeMutationResponse>;
+
 export const UiServerMessage = z.discriminatedUnion("type", [
   ...ServerToClientMessage.options,
   TranscriptMessage,

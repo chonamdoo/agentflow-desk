@@ -539,5 +539,6 @@ export const settings = (() => {
   s.notifications.browser = true;
   s.compaction.idleCompactEnabled = false;
   s.compaction.idleCompactMinUsedPercent = 50;
+  s.sessions.limitResumeMode = "notify";
   return s;
 })();

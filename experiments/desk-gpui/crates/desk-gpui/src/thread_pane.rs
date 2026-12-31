@@ -2679,6 +2679,14 @@ pub struct ThreadPane {
     pub session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub default_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub session_limit_resume: Option<desk_protocol::LimitResume>,
+    pub session_limit_notification: Option<desk_protocol::LimitNotification>,
+    pub limit_resume_split_available: bool,
+    pub limit_resume_connection_generation: u64,
+    pub(crate) limit_resume_action_state: LimitResumeActionState,
+    limit_resume_clear_failure_on_load: bool,
+    pub on_cancel_limit_reservation: Option<Arc<dyn Fn(u64, String, String) + Send + Sync>>,
+    pub on_open_limit_settings: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_recheck_limit_status: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
     pub item_error_resets_at: HashMap<String, String>,
@@ -3061,6 +3069,14 @@ impl ThreadPane {
             session_effective_autonomy: None,
             default_autonomy: None,
             session_limit_resume: None,
+            session_limit_notification: None,
+            limit_resume_split_available: false,
+            limit_resume_connection_generation: 0,
+            limit_resume_action_state: LimitResumeActionState::Idle,
+            limit_resume_clear_failure_on_load: false,
+            on_cancel_limit_reservation: None,
+            on_open_limit_settings: None,
+            on_recheck_limit_status: None,
             latest_turn_id: None,
             latest_limit_resets_at: None,
             item_error_resets_at: HashMap::new(),
@@ -8116,7 +8132,34 @@ impl ThreadPane {
     }
 
     pub fn has_limit_resume(&self) -> bool {
-        self.session_limit_resume.is_some()
+        self.session_limit_resume.is_some() || self.session_limit_notification.is_some()
+    }
+
+    pub fn set_limit_resume_split_available(
+        &mut self,
+        available: bool,
+        connection: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let connection_changed = self.limit_resume_connection_generation != connection;
+        let availability_changed = self.limit_resume_split_available != available;
+        if connection_changed {
+            self.limit_resume_connection_generation = connection;
+            self.clear_limit_resume_state();
+        }
+        self.limit_resume_split_available = available;
+        if !available {
+            self.limit_resume_action_state = LimitResumeActionState::Idle;
+        }
+        if connection_changed || availability_changed {
+            cx.notify();
+        }
+    }
+
+    pub fn reset_limit_resume_for_connection(&mut self, connection: u64) {
+        self.limit_resume_connection_generation = connection;
+        self.limit_resume_split_available = false;
+        self.clear_limit_resume_state();
     }
 
     pub fn set_limit_resume_state(
@@ -8126,17 +8169,180 @@ impl ThreadPane {
         latest_limit_resets_at: Option<String>,
         item_error_resets_at: HashMap<String, String>,
     ) {
+        self.set_limit_resume_state_with_notification(
+            limit_resume,
+            None,
+            latest_turn_id,
+            latest_limit_resets_at,
+            item_error_resets_at,
+        );
+    }
+
+    pub fn mark_limit_resume_recheck_requested(&mut self) {
+        self.limit_resume_clear_failure_on_load = true;
+    }
+
+    pub fn set_limit_resume_state_with_notification(
+        &mut self,
+        limit_resume: Option<desk_protocol::LimitResume>,
+        limit_notification: Option<desk_protocol::LimitNotification>,
+        latest_turn_id: Option<String>,
+        latest_limit_resets_at: Option<String>,
+        item_error_resets_at: HashMap<String, String>,
+    ) {
         self.session_limit_resume = limit_resume;
+        self.session_limit_notification = limit_notification;
         self.latest_turn_id = latest_turn_id;
         self.latest_limit_resets_at = latest_limit_resets_at;
         self.item_error_resets_at = item_error_resets_at;
+        let clear_failure_from_recheck =
+            std::mem::take(&mut self.limit_resume_clear_failure_on_load);
+        let current_sid = self.session_id.as_deref();
+        let current_tid = self.latest_turn_id.as_deref();
+        let current_conn = self.limit_resume_connection_generation;
+        match &self.limit_resume_action_state {
+            LimitResumeActionState::Idle => {}
+            LimitResumeActionState::RunningConflict {
+                connection,
+                session_id,
+                ..
+            } => {
+                if *connection != current_conn || current_sid != Some(session_id.as_str()) {
+                    self.limit_resume_action_state = LimitResumeActionState::Idle;
+                }
+            }
+            LimitResumeActionState::Cancelling {
+                connection,
+                session_id,
+                failed_turn_id,
+            } => {
+                if *connection != current_conn
+                    || current_sid != Some(session_id.as_str())
+                    || current_tid != Some(failed_turn_id.as_str())
+                    || (self.session_limit_resume.is_none()
+                        && self.session_limit_notification.is_none())
+                {
+                    self.limit_resume_action_state = LimitResumeActionState::Idle;
+                }
+            }
+            LimitResumeActionState::Failed {
+                connection,
+                session_id,
+                failed_turn_id,
+                ..
+            } => {
+                if clear_failure_from_recheck
+                    || *connection != current_conn
+                    || current_sid != Some(session_id.as_str())
+                    || current_tid != Some(failed_turn_id.as_str())
+                    || (self.session_limit_resume.is_none()
+                        && self.session_limit_notification.is_none())
+                {
+                    self.limit_resume_action_state = LimitResumeActionState::Idle;
+                }
+            }
+        }
     }
 
     pub fn clear_limit_resume_state(&mut self) {
         self.session_limit_resume = None;
+        self.session_limit_notification = None;
+        self.limit_resume_action_state = LimitResumeActionState::Idle;
+        self.limit_resume_clear_failure_on_load = false;
         self.latest_turn_id = None;
         self.latest_limit_resets_at = None;
         self.item_error_resets_at.clear();
+    }
+
+    pub fn request_cancel_limit_reservation(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(failed_turn_id) = self.latest_turn_id.clone() else {
+            return false;
+        };
+        self.request_cancel_limit_reservation_for_turn(failed_turn_id, cx)
+    }
+
+    pub fn request_cancel_limit_reservation_for_turn(
+        &mut self,
+        failed_turn_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.limit_resume_split_available
+            || !self.connected
+            || self.session_archived
+            || self.new_task_draft
+        {
+            return false;
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return false;
+        };
+        if self.latest_turn_id.as_deref() != Some(failed_turn_id.as_str()) {
+            return false;
+        }
+        let has_scheduled = self
+            .session_limit_resume
+            .as_ref()
+            .is_some_and(|r| r.matches_turn(Some(&failed_turn_id)) && r.is_scheduled())
+            || self
+                .session_limit_notification
+                .as_ref()
+                .is_some_and(|n| n.matches_turn(Some(&failed_turn_id)) && n.is_scheduled());
+        if !has_scheduled {
+            return false;
+        }
+        let connection = self.limit_resume_connection_generation;
+        if matches!(
+            &self.limit_resume_action_state,
+            LimitResumeActionState::Cancelling {
+                connection: c,
+                session_id: s,
+                failed_turn_id: t,
+            } if *c == connection && s == &session_id && t == &failed_turn_id
+        ) {
+            return false;
+        }
+        let Some(cb) = self.on_cancel_limit_reservation.clone() else {
+            return false;
+        };
+        self.limit_resume_action_state = LimitResumeActionState::Cancelling {
+            connection,
+            session_id: session_id.clone(),
+            failed_turn_id: failed_turn_id.clone(),
+        };
+        cx.notify();
+        cb(connection, session_id, failed_turn_id);
+        true
+    }
+
+    pub fn apply_limit_resume_cancel_result(
+        &mut self,
+        connection: u64,
+        session_id: &str,
+        failed_turn_id: &str,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: self.limit_resume_connection_generation,
+                current_session_id: self.session_id.as_deref(),
+                current_turn_id: self.latest_turn_id.as_deref(),
+                response_connection: connection,
+                response_session_id: session_id,
+                response_failed_turn_id: failed_turn_id,
+            },
+            result,
+            &mut self.session_limit_resume,
+            &mut self.session_limit_notification,
+            &mut self.limit_resume_action_state,
+        ) {
+            return false;
+        }
+        cx.notify();
+        true
     }
 
     pub fn relogin_provider_id(&self) -> Option<String> {
@@ -16764,16 +16970,23 @@ impl Render for ThreadPane {
         }
 
         if !self.new_task_draft
-            && self.session_id.is_some()
-            && let Some(banner) = format_limit_resume_banner(
-                self.session_limit_resume.as_ref(),
-                self.latest_turn_id.as_deref(),
-                self.latest_limit_resets_at.as_deref(),
-                self.session_archived,
-                is_turn_active,
-                chrono::Utc::now().timestamp(),
-                self.display_lang,
-            )
+            && let Some(active_sid) = self.session_id.clone()
+            && let Some(banner) = format_limit_resume_card(LimitResumeCardInput {
+                resume: self.session_limit_resume.as_ref(),
+                notification: self.session_limit_notification.as_ref(),
+                latest_turn_id: self.latest_turn_id.as_deref(),
+                latest_limit_resets_at: self.latest_limit_resets_at.as_deref(),
+                account_label: self.active_account_label.as_deref(),
+                session_id: Some(active_sid.as_str()),
+                connection: self.limit_resume_connection_generation,
+                split_supported: self.limit_resume_split_available,
+                connected: self.connected,
+                session_archived: self.session_archived,
+                turn_active: is_turn_active,
+                action_state: &self.limit_resume_action_state,
+                now_secs: chrono::Utc::now().timestamp(),
+                lang: self.display_lang,
+            })
         {
             root = root.child(
                 div()
@@ -16781,9 +16994,9 @@ impl Render for ThreadPane {
                     .flex_shrink_0()
                     .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(render_limit_resume_banner(
-                        &banner, palette,
-                    ))),
+                    .child(centered_reading_row(
+                        self.render_limit_resume_banner(&banner, active_sid, palette, cx),
+                    )),
             );
         }
 
@@ -18771,11 +18984,141 @@ fn is_composer_send_enabled(
     lookup || (can_send && has_draft && !sending && (!turn_active || running))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum LimitResumeActionState {
+    #[default]
+    Idle,
+    Cancelling {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+    },
+    Failed {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        kind: desk_protocol::LimitResumeMutationErrorKind,
+    },
+    RunningConflict {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitResumeBannerTone {
+    Neutral,
+    Warning,
+    Danger,
+    Info,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LimitResumeBannerView {
     pub scheduled: bool,
+    pub notify_scheduled: bool,
+    pub notify_sent: bool,
+    pub running_conflict: bool,
+    pub cancel_failed: bool,
+    pub cancelling: bool,
+    pub can_cancel_reservation: bool,
+    pub cancel_is_notify_only: bool,
+    pub show_stop_turn: bool,
+    pub show_recheck: bool,
+    pub tone: LimitResumeBannerTone,
     pub badge: &'static str,
     pub message: String,
+    pub details: Vec<(String, String)>,
+    pub inline_notice: Option<(String, bool)>,
+    pub failed_turn_id: Option<String>,
+}
+
+pub(crate) struct LimitResumeCardInput<'a> {
+    pub resume: Option<&'a desk_protocol::LimitResume>,
+    pub notification: Option<&'a desk_protocol::LimitNotification>,
+    pub latest_turn_id: Option<&'a str>,
+    pub latest_limit_resets_at: Option<&'a str>,
+    pub account_label: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub connection: u64,
+    pub split_supported: bool,
+    pub connected: bool,
+    pub session_archived: bool,
+    pub turn_active: bool,
+    pub action_state: &'a LimitResumeActionState,
+    pub now_secs: i64,
+    pub lang: crate::ui_components::nara::NaraDisplayLang,
+}
+
+pub(crate) struct LimitResumeCancelTarget<'a> {
+    pub current_connection: u64,
+    pub current_session_id: Option<&'a str>,
+    pub current_turn_id: Option<&'a str>,
+    pub response_connection: u64,
+    pub response_session_id: &'a str,
+    pub response_failed_turn_id: &'a str,
+}
+
+pub(crate) fn apply_limit_resume_cancel_outcome(
+    target: LimitResumeCancelTarget<'_>,
+    result: Result<
+        desk_protocol::LimitResumeMutationResponse,
+        desk_protocol::LimitResumeMutationErrorKind,
+    >,
+    session_limit_resume: &mut Option<desk_protocol::LimitResume>,
+    session_limit_notification: &mut Option<desk_protocol::LimitNotification>,
+    action_state: &mut LimitResumeActionState,
+) -> bool {
+    if target.current_connection != target.response_connection
+        || target.current_session_id != Some(target.response_session_id)
+    {
+        return false;
+    }
+    let turn_matches = target.current_turn_id == Some(target.response_failed_turn_id);
+    match result {
+        Ok(receipt) => {
+            if !turn_matches {
+                return false;
+            }
+            if !receipt.ok
+                || receipt.session_id != target.response_session_id
+                || receipt.failed_turn_id != target.response_failed_turn_id
+            {
+                *action_state = LimitResumeActionState::Failed {
+                    connection: target.response_connection,
+                    session_id: target.response_session_id.to_string(),
+                    failed_turn_id: target.response_failed_turn_id.to_string(),
+                    kind: desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed,
+                };
+                return true;
+            }
+            *session_limit_resume = receipt.limit_resume;
+            *session_limit_notification = receipt.limit_notification;
+            *action_state = LimitResumeActionState::Idle;
+            true
+        }
+        Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted) => {
+            *action_state = LimitResumeActionState::RunningConflict {
+                connection: target.response_connection,
+                session_id: target.response_session_id.to_string(),
+                failed_turn_id: target.response_failed_turn_id.to_string(),
+            };
+            true
+        }
+        Err(kind) => {
+            if !turn_matches {
+                return false;
+            }
+            *action_state = LimitResumeActionState::Failed {
+                connection: target.response_connection,
+                session_id: target.response_session_id.to_string(),
+                failed_turn_id: target.response_failed_turn_id.to_string(),
+                kind,
+            };
+            true
+        }
+    }
 }
 
 fn format_remaining_duration(
@@ -18877,6 +19220,106 @@ pub(crate) fn format_error_row_reset_note(
     format_resets_at_note(raw, now_secs, lang)
 }
 
+fn limit_resume_cancel_failure_message(
+    kind: desk_protocol::LimitResumeMutationErrorKind,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    match (kind, lang) {
+        (
+            desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "이미 알림이 발송되어 취소할 수 없습니다. 취소 성공으로 처리하지 않았습니다."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "The reset notification was already sent and cannot be cancelled. Not marked as cancelled."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::NotPending,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "이미 끝났거나 대기 중인 예약이 아니어서 취소 성공으로 처리하지 않았습니다. 최신 상태를 다시 확인하세요."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::NotPending,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "This reservation is no longer pending, so it was not marked as cancelled. Recheck the latest status."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::OwnerRequired
+            | desk_protocol::LimitResumeMutationErrorKind::Forbidden,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "현재 권한으로 예약을 취소할 수 없습니다. 취소 성공으로 처리하지 않았습니다."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::OwnerRequired
+            | desk_protocol::LimitResumeMutationErrorKind::Forbidden,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "Your current permission cannot cancel this reservation. Not marked as cancelled."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::Unsupported,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "연결된 서버가 이번 예약 취소를 지원하지 않습니다. 취소 성공으로 처리하지 않았습니다."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::Unsupported,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "The connected server does not support cancelling a single reservation. Not marked as cancelled."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::SettingsUnreadable,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "서버 설정을 읽지 못해 예약을 취소하지 못했습니다. 취소 성공으로 처리하지 않았습니다."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::SettingsUnreadable,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "The server could not read settings to cancel this reservation. Not marked as cancelled."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "재개 턴이 이미 시작되어 예약 취소로 되돌릴 수 없습니다. 아래 실행 중단을 사용하세요."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "The resumed turn has already started and cannot be cancelled as a reservation. Use Stop run below."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) => "서버 연결이 끊겼거나 취소 요청이 실패했습니다. 취소 성공으로 처리하지 않았으니 다시 연결된 뒤 상태를 확인하세요."
+            .to_string(),
+        (
+            desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed,
+            crate::ui_components::nara::NaraDisplayLang::En,
+        ) => "The server disconnected or the cancel request failed. Not marked as cancelled; recheck status once reconnected."
+            .to_string(),
+    }
+}
+
+fn format_timestamp_with_remaining(
+    raw: &str,
+    now_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    let instant = chrono::DateTime::parse_from_rfc3339(trimmed).ok()?;
+    let label = crate::ui_components::quota_reset_label_at(trimmed, now_secs, None, lang)?;
+    let delta = instant.timestamp() - now_secs;
+    if delta > 0 {
+        let remaining = format_remaining_duration(delta, lang);
+        Some(format!("{label} ({remaining})"))
+    } else {
+        Some(match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => format!("{label} (지남)"),
+            crate::ui_components::nara::NaraDisplayLang::En => format!("{label} (passed)"),
+        })
+    }
+}
+
 pub(crate) fn format_limit_resume_banner(
     resume: Option<&desk_protocol::LimitResume>,
     latest_turn_id: Option<&str>,
@@ -18886,23 +19329,184 @@ pub(crate) fn format_limit_resume_banner(
     now_secs: i64,
     lang: crate::ui_components::nara::NaraDisplayLang,
 ) -> Option<LimitResumeBannerView> {
-    if session_archived || turn_active {
+    format_limit_resume_card(LimitResumeCardInput {
+        resume,
+        notification: None,
+        latest_turn_id,
+        latest_limit_resets_at,
+        account_label: None,
+        session_id: None,
+        connection: 0,
+        split_supported: false,
+        connected: true,
+        session_archived,
+        turn_active,
+        action_state: &LimitResumeActionState::Idle,
+        now_secs,
+        lang,
+    })
+}
+
+pub(crate) fn format_limit_resume_card(
+    input: LimitResumeCardInput<'_>,
+) -> Option<LimitResumeBannerView> {
+    let lang = input.lang;
+    if input.session_archived {
         return None;
     }
-    let resume = resume?;
-    if !resume.matches_turn(latest_turn_id) {
+
+    let running_conflict_turn_id = match input.action_state {
+        LimitResumeActionState::RunningConflict {
+            connection,
+            session_id,
+            failed_turn_id,
+        } if *connection == input.connection
+            && input.session_id.is_some_and(|sid| sid == session_id.as_str()) =>
+        {
+            Some(failed_turn_id.as_str())
+        }
+        _ => None,
+    };
+
+    if let Some(conflict_turn_id) = running_conflict_turn_id {
+        if !input.turn_active
+            && input
+                .resume
+                .is_none_or(|r| !r.matches_turn(input.latest_turn_id))
+            && input
+                .notification
+                .is_none_or(|n| !n.matches_turn(input.latest_turn_id))
+        {
+            return None;
+        }
+        let mut details = Vec::new();
+        details.push((
+            lang.text("현재 상태", "Current status").to_string(),
+            lang.text(
+                "재개 턴 실행 중 (예약 소비됨)",
+                "Resumed turn running (reservation consumed)",
+            )
+            .to_string(),
+        ));
+        if let Some(acct) = input
+            .account_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            details.push((
+                lang.text("대상 계정", "Target account").to_string(),
+                acct.to_string(),
+            ));
+        }
+        details.push((
+            lang.text("취소 가능 여부", "Cancellation").to_string(),
+            lang.text("불가 · 중단 경로 사용", "Unavailable · use Stop run")
+                .to_string(),
+        ));
+        return Some(LimitResumeBannerView {
+            scheduled: false,
+            notify_scheduled: false,
+            notify_sent: false,
+            running_conflict: true,
+            cancel_failed: false,
+            cancelling: false,
+            can_cancel_reservation: false,
+            cancel_is_notify_only: false,
+            show_stop_turn: true,
+            show_recheck: !input.turn_active,
+            tone: LimitResumeBannerTone::Info,
+            badge: lang.text("이미 실행 중", "Already running"),
+            message: lang
+                .text(
+                    "예약이 이미 시작되어 '이번 예약만 취소'로 되돌릴 수 없습니다. 멈추려면 아래 실행 중단을 사용하세요.",
+                    "The resumed turn has already started and can no longer be cancelled as a reservation. Use Stop run below to stop it.",
+                )
+                .to_string(),
+            details,
+            inline_notice: None,
+            failed_turn_id: Some(conflict_turn_id.to_string()),
+        });
+    }
+
+    if input.turn_active {
         return None;
     }
-    if let Some(resume_at) = resume.scheduled_resume_at() {
-        let instant = chrono::DateTime::parse_from_rfc3339(resume_at).ok()?;
-        let label = crate::ui_components::quota_reset_label_at(resume_at, now_secs, None, lang)?;
-        let delta = instant.timestamp() - now_secs;
+
+    let active_resume = input
+        .resume
+        .filter(|r| r.matches_turn(input.latest_turn_id));
+    let active_notification = if input.split_supported {
+        input
+            .notification
+            .filter(|n| n.matches_turn(input.latest_turn_id))
+    } else {
+        None
+    };
+
+    if active_resume.is_none() && active_notification.is_none() {
+        return None;
+    }
+
+    let failed_turn_id = active_resume
+        .map(|r| r.failed_turn_id.as_str())
+        .or_else(|| active_notification.map(|n| n.failed_turn_id.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let cancelling = matches!(
+        input.action_state,
+        LimitResumeActionState::Cancelling {
+            connection,
+            session_id,
+            failed_turn_id: action_tid,
+        } if *connection == input.connection
+            && input.session_id.is_some_and(|sid| sid == session_id.as_str())
+            && failed_turn_id.as_deref() == Some(action_tid.as_str())
+    );
+    let failure_kind = match input.action_state {
+        LimitResumeActionState::Failed {
+            connection,
+            session_id,
+            failed_turn_id: action_tid,
+            kind,
+        } if *connection == input.connection
+            && input.session_id.is_some_and(|sid| sid == session_id.as_str())
+            && failed_turn_id.as_deref() == Some(action_tid.as_str()) =>
+        {
+            Some(*kind)
+        }
+        _ => None,
+    };
+
+    let account_label = input
+        .account_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let reset_value = input
+        .latest_limit_resets_at
+        .and_then(|raw| format_timestamp_with_remaining(raw, input.now_secs, lang))
+        .unwrap_or_else(|| {
+            lang.text("미상 (서버 값 없음)", "Unknown (not provided by server)")
+                .to_string()
+        });
+
+    if let Some(resume) = active_resume
+        && let Some(resume_at) = resume.scheduled_resume_at()
+        && let Ok(instant) = chrono::DateTime::parse_from_rfc3339(resume_at)
+        && let Some(label) =
+            crate::ui_components::quota_reset_label_at(resume_at, input.now_secs, None, lang)
+    {
+        let delta = instant.timestamp() - input.now_secs;
         let suffix = if delta > 0 {
             format!(" ({})", format_remaining_duration(delta, lang))
         } else {
             String::new()
         };
-        let reset_note = latest_limit_resets_at
+        let reset_note = input
+            .latest_limit_resets_at
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|raw_reset| {
@@ -18910,8 +19514,12 @@ pub(crate) fn format_limit_resume_banner(
                 if reset_dt.timestamp() == instant.timestamp() {
                     return None;
                 }
-                let reset_label =
-                    crate::ui_components::quota_reset_label_at(raw_reset, now_secs, None, lang)?;
+                let reset_label = crate::ui_components::quota_reset_label_at(
+                    raw_reset,
+                    input.now_secs,
+                    None,
+                    lang,
+                )?;
                 Some(match lang {
                     crate::ui_components::nara::NaraDisplayLang::Ko => {
                         format!(" · 한도 초기화: {reset_label}")
@@ -18922,35 +19530,289 @@ pub(crate) fn format_limit_resume_banner(
                 })
             })
             .unwrap_or_default();
-        let (badge, message) = match lang {
-            crate::ui_components::nara::NaraDisplayLang::Ko => (
-                "자동 이어 하기 예약됨",
-                format!("Nara를 켜 두면 {label}에 저절로 이어서 해요.{suffix}{reset_note}"),
-            ),
-            crate::ui_components::nara::NaraDisplayLang::En => (
-                "Auto-continue scheduled",
+        let scheduled_value = format!("{label}{suffix}");
+        let badge = if failure_kind.is_some() {
+            lang.text("취소 미확인", "Cancellation not confirmed")
+        } else if input.split_supported {
+            lang.text("자동 실행 예약됨", "Auto-continue scheduled")
+        } else {
+            lang.text("자동 이어 하기 예약됨", "Auto-continue scheduled")
+        };
+        let message = match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => {
+                format!("Nara를 켜 두면 {label}에 저절로 이어서 해요.{suffix}{reset_note}")
+            }
+            crate::ui_components::nara::NaraDisplayLang::En => {
                 format!(
                     "Continues automatically at {label} while Nara is running.{suffix}{reset_note}"
-                ),
+                )
+            }
+        };
+        let mut details = vec![
+            (
+                lang.text("한도 해제 예상 시각", "Estimated limit reset")
+                    .to_string(),
+                reset_value,
             ),
+            (
+                lang.text("실행 예정 시각", "Scheduled run time")
+                    .to_string(),
+                scheduled_value,
+            ),
+        ];
+        if let Some(acct) = account_label {
+            details.push((lang.text("대상 계정", "Target account").to_string(), acct));
+        }
+        if input.split_supported {
+            details.push((
+                lang.text("예약 범위", "Reservation scope").to_string(),
+                lang.text(
+                    "이 대화의 이번 요청 1건만",
+                    "Only this single request in this conversation",
+                )
+                .to_string(),
+            ));
+        } else {
+            details.push((
+                lang.text("이번 예약 취소", "Single cancel").to_string(),
+                lang.text(
+                    "구형 서버 미지원",
+                    "Not supported by legacy server",
+                )
+                .to_string(),
+            ));
+        }
+        let inline_notice = if let Some(kind) = failure_kind {
+            Some((limit_resume_cancel_failure_message(kind, lang), true))
+        } else if input.split_supported {
+            Some((
+                lang.text(
+                    "비용 주의: 자동 실행 시 추가 모델 요청과 사용량·비용이 발생할 수 있습니다.",
+                    "Cost notice: Auto-continue can trigger additional model requests and usage.",
+                )
+                .to_string(),
+                false,
+            ))
+        } else {
+            Some((
+                lang.text(
+                    "구형 서버 안내: 이 서버는 '이번 예약만 취소' 분리 조작을 지원하지 않습니다.",
+                    "Legacy server notice: This server does not support cancelling a single reservation.",
+                )
+                .to_string(),
+                false,
+            ))
         };
         return Some(LimitResumeBannerView {
             scheduled: true,
+            notify_scheduled: false,
+            notify_sent: false,
+            running_conflict: false,
+            cancel_failed: failure_kind.is_some(),
+            cancelling,
+            can_cancel_reservation: input.split_supported && input.connected,
+            cancel_is_notify_only: false,
+            show_stop_turn: false,
+            show_recheck: failure_kind.is_some(),
+            tone: if failure_kind.is_some() {
+                LimitResumeBannerTone::Danger
+            } else {
+                LimitResumeBannerTone::Warning
+            },
             badge,
             message,
+            details,
+            inline_notice,
+            failed_turn_id,
         });
     }
-    let reason = crate::ui_components::nara::NaraLimitResumeReason::from_wire(resume.reason_code());
+
+    if let Some(notification) = active_notification
+        && let Some(notify_at) = notification.scheduled_notify_at()
+        && let Some(scheduled_value) =
+            format_timestamp_with_remaining(notify_at, input.now_secs, lang)
+    {
+        let mut details = vec![
+            (
+                lang.text("한도 해제 예상 시각", "Estimated limit reset")
+                    .to_string(),
+                reset_value,
+            ),
+            (
+                lang.text("알림 예정 시각", "Scheduled notification")
+                    .to_string(),
+                scheduled_value,
+            ),
+        ];
+        if let Some(acct) = account_label {
+            details.push((lang.text("대상 계정", "Target account").to_string(), acct));
+        }
+        details.push((
+            lang.text("자동 실행", "Automatic runs").to_string(),
+            lang.text("0건 (알림만)", "0 (notify only)").to_string(),
+        ));
+        let inline_notice = if let Some(kind) = failure_kind {
+            Some((limit_resume_cancel_failure_message(kind, lang), true))
+        } else {
+            Some((
+                lang.text(
+                    "기기 알림 권한을 거부해도 이 한도 카드와 확인함에서 해제 시각과 예약 상태를 계속 볼 수 있습니다.",
+                    "Even if device notifications are denied, you can still check reset times and status in this card and Inbox.",
+                )
+                .to_string(),
+                false,
+            ))
+        };
+        return Some(LimitResumeBannerView {
+            scheduled: false,
+            notify_scheduled: true,
+            notify_sent: false,
+            running_conflict: false,
+            cancel_failed: failure_kind.is_some(),
+            cancelling,
+            can_cancel_reservation: input.connected,
+            cancel_is_notify_only: true,
+            show_stop_turn: false,
+            show_recheck: failure_kind.is_some(),
+            tone: if failure_kind.is_some() {
+                LimitResumeBannerTone::Danger
+            } else {
+                LimitResumeBannerTone::Info
+            },
+            badge: if failure_kind.is_some() {
+                lang.text("취소 미확인", "Cancellation not confirmed")
+            } else {
+                lang.text("알림만 예약됨", "Notification scheduled")
+            },
+            message: lang
+                .text(
+                    "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
+                    "You will be notified when the limit resets. Work stays paused until you continue.",
+                )
+                .to_string(),
+            details,
+            inline_notice,
+            failed_turn_id,
+        });
+    }
+
+    if let Some(notification) = active_notification
+        && let Some(notified_at) = notification.confirmed_notified_at()
+        && let Some(notified_value) =
+            format_timestamp_with_remaining(notified_at, input.now_secs, lang)
+    {
+        let mut details = vec![
+            (
+                lang.text("한도 해제 예상 시각", "Estimated limit reset")
+                    .to_string(),
+                reset_value,
+            ),
+            (
+                lang.text("알림 발송 시각", "Notification sent").to_string(),
+                notified_value,
+            ),
+        ];
+        if let Some(acct) = account_label {
+            details.push((lang.text("대상 계정", "Target account").to_string(), acct));
+        }
+        details.push((
+            lang.text("자동 실행", "Automatic runs").to_string(),
+            lang.text("0건 (알림만)", "0 (notify only)").to_string(),
+        ));
+        let inline_notice = failure_kind
+            .map(|kind| (limit_resume_cancel_failure_message(kind, lang), true));
+        return Some(LimitResumeBannerView {
+            scheduled: false,
+            notify_scheduled: false,
+            notify_sent: true,
+            running_conflict: false,
+            cancel_failed: failure_kind.is_some(),
+            cancelling: false,
+            can_cancel_reservation: false,
+            cancel_is_notify_only: false,
+            show_stop_turn: false,
+            show_recheck: failure_kind.is_some(),
+            tone: if failure_kind.is_some() {
+                LimitResumeBannerTone::Danger
+            } else {
+                LimitResumeBannerTone::Neutral
+            },
+            badge: lang.text("초기화 알림 발송됨", "Reset notification sent"),
+            message: lang
+                .text(
+                    "한도 초기화 알림을 보냈습니다. 직접 이어서 보내면 작업을 재개합니다.",
+                    "The reset notification was sent. Send a message when you are ready to continue.",
+                )
+                .to_string(),
+            details,
+            inline_notice,
+            failed_turn_id,
+        });
+    }
+
+    let is_cancelled = active_resume
+        .and_then(|r| r.reason_code())
+        == Some("cancelled")
+        || active_notification.and_then(|n| n.reason_code()) == Some("cancelled");
+    if is_cancelled && failure_kind.is_none() {
+        let mut details = vec![
+            (
+                lang.text("한도 해제 예상 시각", "Estimated limit reset")
+                    .to_string(),
+                reset_value,
+            ),
+            (
+                lang.text("예약 상태", "Reservation status").to_string(),
+                lang.text("취소됨 (이 대화 1건만)", "Cancelled (this conversation only)")
+                    .to_string(),
+            ),
+        ];
+        if let Some(acct) = account_label {
+            details.push((lang.text("대상 계정", "Target account").to_string(), acct));
+        }
+        details.push((
+            lang.text("전역 한도 설정", "Global limit setting").to_string(),
+            lang.text("변경 없음", "Unchanged").to_string(),
+        ));
+        return Some(LimitResumeBannerView {
+            scheduled: false,
+            notify_scheduled: false,
+            notify_sent: false,
+            running_conflict: false,
+            cancel_failed: false,
+            cancelling: false,
+            can_cancel_reservation: false,
+            cancel_is_notify_only: false,
+            show_stop_turn: false,
+            show_recheck: false,
+            tone: LimitResumeBannerTone::Neutral,
+            badge: lang.text("취소됨", "Cancelled"),
+            message: lang
+                .text(
+                    "이 대화의 이번 예약 1건을 취소했어요. 다른 기기와 서버 재시작 뒤에도 같은 상태가 유지되며, 전역 한도 설정과 다른 대화의 예약은 바뀌지 않았어요.",
+                    "Cancelled this single reservation for this conversation. This stays consistent across devices and server restarts, and your global limit setting and other conversations were not changed.",
+                )
+                .to_string(),
+            details,
+            inline_notice: None,
+            failed_turn_id,
+        });
+    }
+
+    let wire_reason = active_resume
+        .and_then(|r| r.reason_code())
+        .or_else(|| active_notification.and_then(|n| n.reason_code()));
+    let reason = crate::ui_components::nara::NaraLimitResumeReason::from_wire(wire_reason);
     let reason_text = reason.message(lang);
     let usable_prefix = if !matches!(
         reason,
         crate::ui_components::nara::NaraLimitResumeReason::ResetUnknown
             | crate::ui_components::nara::NaraLimitResumeReason::AccountChanged
-    ) && let Some(raw_reset) = latest_limit_resets_at.map(str::trim)
+    ) && let Some(raw_reset) = input.latest_limit_resets_at.map(str::trim)
         && let Ok(reset_dt) = chrono::DateTime::parse_from_rfc3339(raw_reset)
-        && reset_dt.timestamp() > now_secs
+        && reset_dt.timestamp() > input.now_secs
         && let Some(label) =
-            crate::ui_components::quota_reset_label_at(raw_reset, now_secs, None, lang)
+            crate::ui_components::quota_reset_label_at(raw_reset, input.now_secs, None, lang)
     {
         match lang {
             crate::ui_components::nara::NaraDisplayLang::Ko => {
@@ -18963,70 +19825,353 @@ pub(crate) fn format_limit_resume_banner(
     } else {
         String::new()
     };
-    let badge = match lang {
-        crate::ui_components::nara::NaraDisplayLang::Ko => "자동 이어 하기 예약 안 됨",
-        crate::ui_components::nara::NaraDisplayLang::En => "Auto-continue not scheduled",
+    let mut details = Vec::new();
+    if reason != crate::ui_components::nara::NaraLimitResumeReason::AccountChanged {
+        details.push((
+            lang.text("한도 해제 예상 시각", "Estimated limit reset")
+                .to_string(),
+            reset_value,
+        ));
+    }
+    details.push((
+        lang.text("알림 · 실행 예정 시각", "Scheduled notification / run")
+            .to_string(),
+        lang.text("예약 없음", "Not scheduled").to_string(),
+    ));
+    if reason != crate::ui_components::nara::NaraLimitResumeReason::AccountChanged
+        && let Some(acct) = account_label
+    {
+        details.push((lang.text("대상 계정", "Target account").to_string(), acct));
+    }
+    if reason == crate::ui_components::nara::NaraLimitResumeReason::ResetUnknown {
+        details.push((
+            lang.text("직접 확인 방법", "How to check directly")
+                .to_string(),
+            lang.text(
+                "프로바이더 계정 사용량 확인 후 직접 재전송",
+                "Check provider account usage directly, then send again",
+            )
+            .to_string(),
+        ));
+    }
+    let badge = if failure_kind.is_some() {
+        lang.text("취소 미확인", "Cancellation not confirmed")
+    } else {
+        match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => "자동 이어 하기 예약 안 됨",
+            crate::ui_components::nara::NaraDisplayLang::En => "Auto-continue not scheduled",
+        }
     };
+    let inline_notice =
+        failure_kind.map(|kind| (limit_resume_cancel_failure_message(kind, lang), true));
     Some(LimitResumeBannerView {
         scheduled: false,
+        notify_scheduled: false,
+        notify_sent: false,
+        running_conflict: false,
+        cancel_failed: failure_kind.is_some(),
+        cancelling: false,
+        can_cancel_reservation: false,
+        cancel_is_notify_only: false,
+        show_stop_turn: false,
+        show_recheck: failure_kind.is_some(),
+        tone: LimitResumeBannerTone::Danger,
         badge,
         message: format!("{usable_prefix}{reason_text}"),
+        details,
+        inline_notice,
+        failed_turn_id,
     })
 }
 
-fn render_limit_resume_banner(
-    banner: &LimitResumeBannerView,
-    palette: &'static ThemePalette,
-) -> gpui::Stateful<Div> {
-    let (badge_fg, card_bg, card_border) = if banner.scheduled {
-        (
-            Hsla::from(rgb(palette.fg)),
-            Hsla::from(rgb(palette.s2)),
-            Hsla::from(rgba(palette.line)),
-        )
-    } else {
-        let (fg, bg, border) = danger_pill_colors(palette);
-        (Hsla::from(fg), Hsla::from(bg), Hsla::from(border))
-    };
-    let icon = if banner.scheduled {
-        IconName::History
-    } else {
-        IconName::Alert
-    };
-    div()
-        .id("thread-limit-resume-banner")
-        .w_full()
-        .min_w_0()
-        .px(px(space::S3_5U))
-        .py(px(space::S2_5U))
-        .rounded(px(radius::MD))
-        .bg(card_bg)
-        .border_1()
-        .border_color(card_border)
-        .flex()
-        .flex_col()
-        .gap(px(space::S1U))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
+impl ThreadPane {
+    fn render_limit_resume_banner(
+        &self,
+        banner: &LimitResumeBannerView,
+        active_session_id: String,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let lang = self.display_lang;
+        let (badge_fg, card_bg, card_border) = match banner.tone {
+            LimitResumeBannerTone::Neutral => (
+                Hsla::from(rgb(palette.fg)),
+                Hsla::from(rgb(palette.s2)),
+                Hsla::from(rgba(palette.line)),
+            ),
+            LimitResumeBannerTone::Warning => (
+                Hsla::from(rgb(palette.fg)),
+                Hsla::from(palette.tint_bg(palette.needs)),
+                Hsla::from(palette.tint_border(palette.needs)),
+            ),
+            LimitResumeBannerTone::Info => (
+                Hsla::from(rgb(palette.fg)),
+                Hsla::from(rgb(palette.s2)),
+                Hsla::from(rgba(palette.line)),
+            ),
+            LimitResumeBannerTone::Danger => {
+                let (fg, bg, border_c) = danger_pill_colors(palette);
+                (Hsla::from(fg), Hsla::from(bg), Hsla::from(border_c))
+            }
+        };
+        let icon = if banner.running_conflict {
+            IconName::Refresh
+        } else if banner.cancel_failed {
+            IconName::Alert
+        } else if banner.notify_scheduled || banner.notify_sent {
+            IconName::Bell
+        } else if banner.scheduled {
+            IconName::History
+        } else if banner.tone == LimitResumeBannerTone::Neutral {
+            IconName::Check
+        } else {
+            IconName::Alert
+        };
+        let mut details_col = div().w_full().flex().flex_col().gap(px(space::S1U));
+        for (label, value) in &banner.details {
+            details_col = details_col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(dim::legacy::D140))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(value.clone()),
+                    ),
+            );
+        }
+
+        let mut actions_row = div()
+            .w_full()
+            .pt(px(space::S1U))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U));
+        let mut has_actions = false;
+
+        if banner.can_cancel_reservation
+            && let Some(cancel_turn_id) = banner.failed_turn_id.clone()
+        {
+            has_actions = true;
+            let cancel_label = if banner.cancelling {
+                lang.text("취소 중...", "Cancelling...")
+            } else if banner.cancel_is_notify_only {
+                lang.text("이번 알림만 취소", "Cancel this notification")
+            } else {
+                lang.text("이번 예약만 취소", "Cancel this reservation")
+            };
+            let btn = div()
+                .id("thread-limit-resume-cancel-btn")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.bg))
+                .border(px(border::HAIRLINE))
+                .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(badge_fg)
-                .child(icon_svg(icon, 13.0, badge_fg))
-                .child(banner.badge),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .text_size(px(type_scale::legacy::T12))
-                .line_height(px(type_scale::legacy::LH_19))
                 .text_color(rgb(palette.fg))
-                .child(banner.message.clone()),
-        )
+                .child(cancel_label);
+            actions_row = actions_row.child(if banner.cancelling {
+                btn.opacity(crate::theme::opacity::MUTED)
+            } else {
+                btn.hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ =
+                            this.request_cancel_limit_reservation_for_turn(cancel_turn_id.clone(), cx);
+                    }))
+            });
+        }
+
+        if banner.show_stop_turn {
+            has_actions = true;
+            let stop_sid = active_session_id.clone();
+            let (d_fg, d_bg, d_border) = danger_pill_colors(palette);
+            actions_row = actions_row.child(
+                div()
+                    .id("thread-limit-resume-stop-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(d_bg)
+                    .border(px(border::HAIRLINE))
+                    .border_color(d_border)
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(d_fg)
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        (this.on_stop_session)(stop_sid.clone());
+                    }))
+                    .child(icon_svg(IconName::Stop, 12.0, Hsla::from(d_fg)))
+                    .child(lang.text("실행 중단", "Stop run")),
+            );
+        }
+
+        if banner.show_recheck && let Some(recheck_cb) = self.on_recheck_limit_status.clone() {
+            has_actions = true;
+            let recheck_sid = active_session_id.clone();
+            actions_row = actions_row.child(
+                div()
+                    .id("thread-limit-resume-recheck-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.bg))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        recheck_cb(recheck_sid.clone());
+                    }))
+                    .child(icon_svg(
+                        IconName::Refresh,
+                        12.0,
+                        Hsla::from(rgb(palette.fg2)),
+                    ))
+                    .child(lang.text("상태 다시 확인", "Recheck status")),
+            );
+        }
+
+        if let Some(open_settings_cb) = self.on_open_limit_settings.clone() {
+            has_actions = true;
+            actions_row = actions_row.child(
+                div()
+                    .id("thread-limit-resume-settings-btn")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.fg2))
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        open_settings_cb();
+                    }))
+                    .child(lang.text("한도 설정", "Limit settings")),
+            );
+        }
+
+        let mut card = div()
+            .id("thread-limit-resume-banner")
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(space::S3_5U))
+            .py(px(space::S2_5U))
+            .rounded(px(radius::MD))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(badge_fg)
+                    .child(icon_svg(icon, 13.0, badge_fg))
+                    .child(banner.badge),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(type_scale::legacy::T12))
+                    .line_height(px(type_scale::legacy::LH_19))
+                    .text_color(rgb(palette.fg))
+                    .child(banner.message.clone()),
+            );
+
+        if !banner.details.is_empty() {
+            card = card.child(details_col);
+        }
+
+        if let Some((notice_text, is_error)) = &banner.inline_notice {
+            let (n_fg, n_bg, n_border) = if *is_error {
+                let (fg, bg, b) = danger_pill_colors(palette);
+                (Hsla::from(fg), Hsla::from(bg), Hsla::from(b))
+            } else {
+                (
+                    Hsla::from(rgb(palette.fg2)),
+                    Hsla::from(rgb(palette.bg)),
+                    Hsla::from(rgba(palette.line)),
+                )
+            };
+            card = card.child(
+                div()
+                    .id("thread-limit-resume-inline-notice")
+                    .w_full()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(n_bg)
+                    .border(px(border::HAIRLINE))
+                    .border_color(n_border)
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(n_fg)
+                    .child(notice_text.clone()),
+            );
+        }
+
+        if has_actions {
+            card = card.child(actions_row);
+        }
+
+        card
+    }
 }
 
 pub(crate) fn capture_start_with_draft_autonomy(
@@ -27402,6 +28547,7 @@ mod tests {
             failed_turn_id: "turn-1".to_string(),
             resume_at: Some("2026-12-27T12:00:00Z".to_string()),
             reason: None,
+            revision: None,
         };
         let ko = format_limit_resume_banner(
             Some(&scheduled),
@@ -27488,6 +28634,7 @@ mod tests {
             failed_turn_id: "turn-1".to_string(),
             resume_at: None,
             reason: Some("account_changed".to_string()),
+            revision: None,
         };
         let ac_banner = format_limit_resume_banner(
             Some(&account_changed),
@@ -27548,6 +28695,7 @@ mod tests {
             failed_turn_id: "turn-1".to_string(),
             resume_at: None,
             reason: Some("setting_off".to_string()),
+            revision: None,
         };
         let so_banner = format_limit_resume_banner(
             Some(&setting_off),
@@ -27568,6 +28716,7 @@ mod tests {
             failed_turn_id: "turn-1".to_string(),
             resume_at: Some("2026-12-27T12:00:00Z".to_string()),
             reason: None,
+            revision: None,
         };
         let unk_banner = format_limit_resume_banner(
             Some(&unknown),
@@ -27581,6 +28730,293 @@ mod tests {
         .expect("unknown state fails closed");
         assert!(!unk_banner.scheduled);
         assert!(unk_banner.message.contains("저절로 이어 하지 않아요"));
+    }
+
+    #[test]
+    fn format_limit_resume_card_gates_cancel_and_prevents_false_success() {
+        use crate::ui_components::nara::NaraDisplayLang;
+        use desk_protocol::{
+            LimitNotification, LimitNotificationState, LimitResume,
+            LimitResumeMutationErrorKind, LimitResumeMutationResponse, LimitResumeState,
+        };
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-31T10:00:00Z")
+            .unwrap()
+            .timestamp();
+        let scheduled = LimitResume {
+            state: LimitResumeState::Scheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: Some("2026-12-31T12:02:00Z".to_string()),
+            reason: None,
+            revision: Some("rev-a".to_string()),
+        };
+
+        let legacy_card = format_limit_resume_card(LimitResumeCardInput {
+            resume: Some(&scheduled),
+            notification: None,
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: None,
+            session_id: Some("sess-1"),
+            connection: 1,
+            split_supported: false,
+            connected: true,
+            session_archived: false,
+            turn_active: false,
+            action_state: &LimitResumeActionState::Idle,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("legacy scheduled card");
+        assert!(legacy_card.scheduled);
+        assert!(!legacy_card.can_cancel_reservation);
+        assert!(legacy_card.details.iter().any(|(k, _)| k == "한도 해제 예상 시각"));
+        assert!(legacy_card.details.iter().any(|(k, _)| k == "실행 예정 시각"));
+        assert!(legacy_card.details.iter().all(|(k, _)| k != "대상 계정"));
+
+        let split_card = format_limit_resume_card(LimitResumeCardInput {
+            resume: Some(&scheduled),
+            notification: None,
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: Some("Personal"),
+            session_id: Some("sess-1"),
+            connection: 1,
+            split_supported: true,
+            connected: true,
+            session_archived: false,
+            turn_active: false,
+            action_state: &LimitResumeActionState::Idle,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("split scheduled card");
+        assert!(split_card.can_cancel_reservation);
+        assert!(!split_card.cancel_is_notify_only);
+        assert!(split_card
+            .inline_notice
+            .as_ref()
+            .is_some_and(|(m, err)| !err && m.contains("추가 모델 요청")));
+        assert!(split_card
+            .details
+            .iter()
+            .any(|(k, v)| k == "대상 계정" && v == "Personal"));
+
+        let notify_only_resume = LimitResume {
+            state: LimitResumeState::NotScheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: None,
+            reason: Some("notify_only".to_string()),
+            revision: None,
+        };
+        let notify_sched = LimitNotification {
+            state: LimitNotificationState::Scheduled,
+            failed_turn_id: "turn-1".to_string(),
+            notify_at: Some("2026-12-31T12:01:00Z".to_string()),
+            notified_at: None,
+            reason: None,
+            revision: Some("rev-n".to_string()),
+        };
+        let legacy_hides_notify = format_limit_resume_card(LimitResumeCardInput {
+            resume: Some(&notify_only_resume),
+            notification: Some(&notify_sched),
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: None,
+            session_id: Some("sess-1"),
+            connection: 1,
+            split_supported: false,
+            connected: true,
+            session_archived: false,
+            turn_active: false,
+            action_state: &LimitResumeActionState::Idle,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("legacy hides notification reservation");
+        assert!(!legacy_hides_notify.notify_scheduled);
+        assert!(!legacy_hides_notify.can_cancel_reservation);
+
+        let split_notify = format_limit_resume_card(LimitResumeCardInput {
+            resume: Some(&notify_only_resume),
+            notification: Some(&notify_sched),
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: Some("Personal"),
+            session_id: Some("sess-1"),
+            connection: 1,
+            split_supported: true,
+            connected: true,
+            session_archived: false,
+            turn_active: false,
+            action_state: &LimitResumeActionState::Idle,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("split notification card");
+        assert!(split_notify.notify_scheduled);
+        assert!(split_notify.can_cancel_reservation);
+        assert!(split_notify.cancel_is_notify_only);
+        assert!(split_notify
+            .inline_notice
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("확인함")));
+
+        let mut lr = Some(scheduled.clone());
+        let mut ln = None;
+        let mut action = LimitResumeActionState::Cancelling {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+        };
+        let cancelled_receipt = LimitResumeMutationResponse {
+            ok: true,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+            limit_resume: Some(LimitResume {
+                state: LimitResumeState::NotScheduled,
+                failed_turn_id: "turn-1".to_string(),
+                resume_at: None,
+                reason: Some("cancelled".to_string()),
+                revision: None,
+            }),
+            limit_notification: None,
+        };
+        assert!(!apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 3,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+            },
+            Ok(cancelled_receipt.clone()),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert!(!apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-2"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+            },
+            Ok(cancelled_receipt.clone()),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert!(lr.as_ref().is_some_and(|r| r.is_scheduled()));
+
+        assert!(apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+            },
+            Err(LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert!(lr.as_ref().is_some_and(|r| r.is_scheduled()));
+        let failed_card = format_limit_resume_card(LimitResumeCardInput {
+            resume: lr.as_ref(),
+            notification: ln.as_ref(),
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: None,
+            session_id: Some("sess-1"),
+            connection: 2,
+            split_supported: true,
+            connected: false,
+            session_archived: false,
+            turn_active: false,
+            action_state: &action,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("failed cancel card");
+        assert!(failed_card.cancel_failed);
+        assert!(failed_card.show_recheck);
+        assert_eq!(failed_card.badge, "취소 미확인");
+
+        assert!(apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+            },
+            Err(LimitResumeMutationErrorKind::AlreadyStarted),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        let running_card = format_limit_resume_card(LimitResumeCardInput {
+            resume: None,
+            notification: None,
+            latest_turn_id: Some("turn-2"),
+            latest_limit_resets_at: None,
+            account_label: Some("Personal"),
+            session_id: Some("sess-1"),
+            connection: 2,
+            split_supported: true,
+            connected: true,
+            session_archived: false,
+            turn_active: true,
+            action_state: &action,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("running conflict card");
+        assert!(running_card.running_conflict);
+        assert!(running_card.show_stop_turn);
+        assert!(!running_card.can_cancel_reservation);
+
+        assert!(apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+            },
+            Ok(cancelled_receipt),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert_eq!(action, LimitResumeActionState::Idle);
+        let cancelled_card = format_limit_resume_card(LimitResumeCardInput {
+            resume: lr.as_ref(),
+            notification: ln.as_ref(),
+            latest_turn_id: Some("turn-1"),
+            latest_limit_resets_at: Some("2026-12-31T12:00:00Z"),
+            account_label: None,
+            session_id: Some("sess-1"),
+            connection: 2,
+            split_supported: true,
+            connected: true,
+            session_archived: false,
+            turn_active: false,
+            action_state: &action,
+            now_secs: now,
+            lang: NaraDisplayLang::Ko,
+        })
+        .expect("server-confirmed cancelled card");
+        assert_eq!(cancelled_card.badge, "취소됨");
+        assert!(!cancelled_card.can_cancel_reservation);
     }
 
     #[test]

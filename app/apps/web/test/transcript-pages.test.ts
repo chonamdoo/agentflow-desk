@@ -170,4 +170,32 @@ describe("transcripts store", () => {
     load(next);
     expect(loaded().limitResume).toEqual(stopped);
   });
+
+  it("adopts a changed limitNotification or revision at the same seq", () => {
+    const { load } = useTranscriptsStore.getState();
+    const scheduled = {
+      state: "scheduled" as const,
+      failedTurnId: "u9",
+      notifyAt: at(30),
+      notifiedAt: null,
+      reason: null,
+      revision: "rev-a",
+    };
+    const cancelled = {
+      state: "not_scheduled" as const,
+      failedTurnId: "u9",
+      notifyAt: null,
+      notifiedAt: null,
+      reason: "cancelled",
+    };
+    const basePage = page(10, 6, 9);
+    load({ ...basePage, session: { ...basePage.session, limitNotification: scheduled } });
+    const next: SessionSnapshot = {
+      ...basePage,
+      session: { ...basePage.session, limitNotification: cancelled },
+    };
+    expect(coversTranscript(loaded(), transcriptFromSnapshot(next))).toBe(false);
+    load(next);
+    expect(loaded().limitNotification).toEqual(cancelled);
+  });
 });

@@ -17,8 +17,10 @@ import { captureArchiveConnectionGuard, isWorktreeSaveAborted } from "@/lib/api/
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
@@ -94,7 +96,24 @@ function formatSettingsSaveError(e: unknown): string {
   ) {
     return t("settings.utility.oneShotUnavailableError");
   }
+  if (e instanceof ApiRequestError && e.code === "owner_required") {
+    return t("settings.sessions.ownerRequiredError");
+  }
+  if (e instanceof ApiRequestError && e.code === "settings_unreadable") {
+    return t("settings.sessions.unreadableError");
+  }
   return e instanceof Error ? e.message : String(e);
+}
+
+function sameSettingsConnection(
+  captured: { hostInstanceId: string | null; connectionPeriod: number },
+  current: { hostInstanceId: string | null; connectionPeriod: number },
+): boolean {
+  if (current.connectionPeriod !== captured.connectionPeriod) return false;
+  if (captured.hostInstanceId !== null && current.hostInstanceId !== captured.hostInstanceId) {
+    return false;
+  }
+  return true;
 }
 
 /** Current settings plus a patch function (validated server-side by re-parsing). */
@@ -121,16 +140,41 @@ export function useSettings(): {
       useLocaleStore.getState().setLanguage(language);
     }
     const worktreeScope = patch.worktrees ? captureArchiveConnectionGuard() : null;
-    return { patch, seq, themeGeneration: getThemeRuntimeMeta().choiceGeneration, worktreeScope };
+    const conn = useConnectionStore.getState();
+    return {
+      patch,
+      seq,
+      themeGeneration: getThemeRuntimeMeta().choiceGeneration,
+      worktreeScope,
+      hostInstanceId: conn.hostInstanceId,
+      connectionPeriod: conn.connectionPeriod,
+    };
   }
   const m = useMutation({
-    mutationFn: async ({ patch, themeGeneration, seq }: ReturnType<typeof prepare>) => {
+    mutationFn: async ({
+      patch,
+      themeGeneration,
+      seq,
+      hostInstanceId,
+      connectionPeriod,
+    }: ReturnType<typeof prepare>) => {
       const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
-      return { next, hasThemePatch, themeGeneration, seq };
+      return { next, hasThemePatch, themeGeneration, seq, hostInstanceId, connectionPeriod };
     },
-    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }, { patch, worktreeScope }) => {
+    onSuccess: async (
+      { next, hasThemePatch, themeGeneration, seq, hostInstanceId, connectionPeriod },
+      { patch, worktreeScope },
+    ) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
+      if (
+        !sameSettingsConnection(
+          { hostInstanceId, connectionPeriod },
+          useConnectionStore.getState(),
+        )
+      ) {
+        return;
+      }
       const change = languageMutationByClient.get(queryClient);
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
@@ -196,9 +240,23 @@ export function useSettings(): {
         queryClient.invalidateQueries({ queryKey: ["draft-policy"] }),
         queryClient.invalidateQueries({ queryKey: ["draft-policy-options"] }),
       ]);
+      if (
+        patch.sessions?.limitResumeMode !== undefined ||
+        patch.sessions?.autoRetry !== undefined
+      ) {
+        invalidateLimitResumeSessions(queryClient);
+      }
     },
-    onError: async (e, { patch, seq, worktreeScope }) => {
+    onError: async (e, { patch, seq, worktreeScope, hostInstanceId, connectionPeriod }) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
+      if (
+        !sameSettingsConnection(
+          { hostInstanceId, connectionPeriod },
+          useConnectionStore.getState(),
+        )
+      ) {
+        return;
+      }
       if (patch.appearance?.language !== undefined) {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;

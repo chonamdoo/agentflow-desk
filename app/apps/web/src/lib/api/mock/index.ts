@@ -2,7 +2,12 @@ import {
   AF_INBOX_READ_ONLY_CODE,
   AfAttachRetryRequest,
   type AfAttachRetryResponse,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   FeatureStatusResponseSchema,
+  type LimitNotification,
+  type LimitResume,
+  LimitResumeMutationResponse,
   type MessageSender,
   Settings,
   type SettingsPatch,
@@ -193,6 +198,164 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         });
       }
       world.updateSession(sessionId, { status: "idle" });
+    },
+    async cancelLimitResume(sessionId, body) {
+      const parsed = CancelLimitResumeRequest.parse(body);
+      const session = world.session(sessionId);
+      if (!session) {
+        throw new ApiRequestError(404, "session_not_found", `No such session ${sessionId}`);
+      }
+      if (running.has(sessionId) || session.status === "running") {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_already_started",
+          "Limit resume turn has already started.",
+        );
+      }
+      const currentResume = session.limitResume ?? null;
+      const currentNotification = session.limitNotification ?? null;
+      const resumeMatches = currentResume?.failedTurnId === parsed.failedTurnId;
+      const notificationMatches = currentNotification?.failedTurnId === parsed.failedTurnId;
+      if (notificationMatches && currentNotification?.state === "notified") {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_already_notified",
+          "Limit reset notification has already been sent.",
+        );
+      }
+      const alreadyCancelled =
+        (resumeMatches &&
+          currentResume?.state === "not_scheduled" &&
+          currentResume.reason === "cancelled") ||
+        (notificationMatches &&
+          currentNotification?.state === "not_scheduled" &&
+          currentNotification.reason === "cancelled");
+      if (alreadyCancelled) {
+        return LimitResumeMutationResponse.parse({
+          ok: true,
+          sessionId,
+          failedTurnId: parsed.failedTurnId,
+          limitResume: currentResume,
+          ...(currentNotification !== null ? { limitNotification: currentNotification } : {}),
+        });
+      }
+      const resumePending = resumeMatches && currentResume?.state === "scheduled";
+      const notificationPending = notificationMatches && currentNotification?.state === "scheduled";
+      if (!resumePending && !notificationPending) {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_not_pending",
+          "Limit resume reservation is no longer pending.",
+        );
+      }
+      const nextResume: LimitResume = {
+        state: "not_scheduled",
+        failedTurnId: parsed.failedTurnId,
+        resumeAt: null,
+        reason: "cancelled",
+      };
+      const nextNotification: LimitNotification | null = notificationPending
+        ? {
+            state: "not_scheduled",
+            failedTurnId: parsed.failedTurnId,
+            notifyAt: null,
+            notifiedAt: null,
+            reason: "cancelled",
+          }
+        : currentNotification;
+      world.updateSession(sessionId, {
+        limitResume: nextResume,
+        limitNotification: nextNotification,
+      });
+      return LimitResumeMutationResponse.parse({
+        ok: true,
+        sessionId,
+        failedTurnId: parsed.failedTurnId,
+        limitResume: nextResume,
+        ...(nextNotification !== null ? { limitNotification: nextNotification } : {}),
+      });
+    },
+    async changeLimitResume(sessionId, body) {
+      const parsed = ChangeLimitResumeRequest.parse(body);
+      const session = world.session(sessionId);
+      if (!session) {
+        throw new ApiRequestError(404, "session_not_found", `No such session ${sessionId}`);
+      }
+      if (running.has(sessionId) || session.status === "running") {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_already_started",
+          "Limit resume turn has already started.",
+        );
+      }
+      const currentResume = session.limitResume ?? null;
+      const currentNotification = session.limitNotification ?? null;
+      if (
+        currentNotification?.failedTurnId === parsed.failedTurnId &&
+        currentNotification.state === "notified"
+      ) {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_already_notified",
+          "Limit reset notification has already been sent.",
+        );
+      }
+      const scheduledResume =
+        currentResume?.failedTurnId === parsed.failedTurnId && currentResume.state === "scheduled"
+          ? currentResume
+          : null;
+      const scheduledNotification =
+        currentNotification?.failedTurnId === parsed.failedTurnId &&
+        currentNotification.state === "scheduled"
+          ? currentNotification
+          : null;
+      const currentRevision = scheduledResume?.revision ?? scheduledNotification?.revision;
+      const scheduledAt = scheduledResume?.resumeAt ?? scheduledNotification?.notifyAt;
+      if (!scheduledAt || !currentRevision || currentRevision !== parsed.expectedRevision) {
+        throw new ApiRequestError(
+          409,
+          "limit_resume_not_pending",
+          "Limit resume reservation is no longer pending.",
+        );
+      }
+      const nextRevision = uid("lrev");
+      const nextResume: LimitResume =
+        parsed.mode === "auto_resume"
+          ? {
+              state: "scheduled",
+              failedTurnId: parsed.failedTurnId,
+              resumeAt: scheduledAt,
+              reason: null,
+              revision: nextRevision,
+            }
+          : {
+              state: "not_scheduled",
+              failedTurnId: parsed.failedTurnId,
+              resumeAt: null,
+              reason: "notify_only",
+            };
+      const nextNotification: LimitNotification | null =
+        parsed.mode === "notify"
+          ? {
+              state: "scheduled",
+              failedTurnId: parsed.failedTurnId,
+              notifyAt: scheduledAt,
+              notifiedAt: null,
+              reason: null,
+              revision: nextRevision,
+            }
+          : null;
+      world.updateSession(sessionId, {
+        limitResume: nextResume,
+        limitNotification: nextNotification,
+      });
+      return LimitResumeMutationResponse.parse({
+        ok: true,
+        sessionId,
+        failedTurnId: parsed.failedTurnId,
+        limitResume: nextResume,
+        ...(nextNotification !== null ? { limitNotification: nextNotification } : {}),
+      });
     },
     async stopSubagent(sessionId, body) {
       const t = world.transcript(sessionId);

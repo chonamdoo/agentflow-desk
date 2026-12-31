@@ -2075,6 +2075,47 @@ impl DeskClient {
         Ok(receipt)
     }
 
+    pub async fn cancel_session_limit_resume(
+        &self,
+        session_id: &str,
+        failed_turn_id: &str,
+    ) -> Result<crate::types::LimitResumeMutationResponse, DeskError> {
+        let sid = session_id.trim();
+        let tid = failed_turn_id.trim();
+        if sid.is_empty() || sid != session_id || sid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "session_id must be a valid identifier".to_string(),
+            ));
+        }
+        if tid.is_empty() || tid != failed_turn_id || tid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "failed_turn_id must be a valid identifier".to_string(),
+            ));
+        }
+        let url = self.session_path_url(sid, &["limit-resume", "cancel"])?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CancelLimitResumeBody<'a> {
+            failed_turn_id: &'a str,
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&CancelLimitResumeBody {
+                failed_turn_id: tid,
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let receipt: crate::types::LimitResumeMutationResponse =
+            decode_json_response(response).await?;
+        if !receipt.ok || receipt.session_id != sid || receipt.failed_turn_id != tid {
+            return Err(DeskError::Protocol(
+                "invalid limit resume cancel receipt".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
     /// Calls `POST /api/inbox/:id/resolve`, preserving exact server errors (e.g. `af:` guard).
     pub async fn resolve_inbox_item(
         &self,
@@ -2599,16 +2640,29 @@ impl DeskClient {
     }
 
     pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+        self.session_path_url(session_id, &[suffix])
+    }
+
+    pub(crate) fn session_path_url(
+        &self,
+        session_id: &str,
+        segments: &[&str],
+    ) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),
             ));
         }
         let mut url = self.config.http_url("api/sessions")?;
-        url.path_segments_mut()
-            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
-            .push(session_id)
-            .push(suffix);
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?;
+            path.push(session_id);
+            for segment in segments {
+                path.push(segment);
+            }
+        }
         Ok(url)
     }
 

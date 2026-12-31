@@ -1152,4 +1152,106 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     await screen.findByTestId("settings-pr-feedback-row");
     expect(screen.queryByTestId("settings-followups-auto-help")).toBeNull();
   });
+
+  it("shows legacy combined retry explanation when split capabilities or limitResumeMode are absent and opens split policy only when both exist (#4730/#4740)", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const legacy = makeClientWithPr9Capabilities(false, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "unavailable", reason: "disabled" },
+        "sessions.limit_reset_notify": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const legacyUpdate = vi.spyOn(legacy.client, "updateSettings");
+    const legacyView = renderWithClient(<GeneralSettings />, legacy.client, { withRouter: true });
+    await legacy.waitLoaded();
+    const legacyBlock = await screen.findByTestId("limit-policy-legacy");
+    expect(legacyBlock.textContent).toContain("켬:");
+    expect(legacyBlock.textContent).toContain("끔:");
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    expect(legacyUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("limit-policy-legacy-switch"));
+    await waitFor(() =>
+      expect(legacyUpdate).toHaveBeenCalledExactlyOnceWith({ sessions: { autoRetry: false } }),
+    );
+    legacyView.unmount();
+
+    const partial = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const partialView = renderWithClient(<GeneralSettings />, partial.client, { withRouter: true });
+    await partial.waitLoaded();
+    expect(await screen.findByTestId("limit-policy-legacy")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    partialView.unmount();
+
+    const missingField = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "available" },
+      },
+    });
+    const origMissingSnapshot = missingField.client.getSnapshot.bind(missingField.client);
+    vi.spyOn(missingField.client, "getSnapshot").mockImplementation(async () => {
+      const snap = await origMissingSnapshot();
+      const { limitResumeMode: _omitted, ...restSessions } = snap.settings.sessions;
+      return {
+        ...snap,
+        settings: { ...snap.settings, sessions: restSessions },
+      };
+    });
+    const missingFieldView = renderWithClient(<GeneralSettings />, missingField.client, {
+      withRouter: true,
+    });
+    expect(await screen.findByTestId("limit-policy-legacy")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    missingFieldView.unmount();
+
+    const supported = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "available" },
+      },
+    });
+    const splitUpdate = vi.spyOn(supported.client, "updateSettings");
+    const supportedView = renderWithClient(<GeneralSettings />, supported.client, {
+      withRouter: true,
+    });
+    await supported.waitLoaded();
+    expect(await screen.findByTestId("limit-policy-supported")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-legacy")).toBeNull();
+    expect(
+      screen.getByTestId("limit-policy-choice-notify").getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByTestId("limit-policy-notif-note")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("limit-policy-choice-auto_resume"));
+    await waitFor(() =>
+      expect(splitUpdate).toHaveBeenCalledWith({
+        sessions: { limitResumeMode: "auto_resume" },
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("limit-policy-auto-warning")).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId("limit-policy-transient-switch"));
+    await waitFor(() =>
+      expect(splitUpdate).toHaveBeenCalledWith({
+        sessions: { autoRetry: false, limitResumeMode: "auto_resume" },
+      }),
+    );
+
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    splitUpdate.mockRejectedValueOnce(
+      new ApiRequestError(403, "owner_required", "owner required"),
+    );
+    fireEvent.click(screen.getByTestId("limit-policy-choice-manual"));
+    await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
+    expect(
+      screen.getByTestId("limit-policy-choice-auto_resume").getAttribute("aria-pressed"),
+    ).toBe("true");
+    toastErrorSpy.mockRestore();
+    supportedView.unmount();
+  });
 });

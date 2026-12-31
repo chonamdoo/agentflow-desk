@@ -296,6 +296,8 @@ pub enum NaraLimitResumeReason {
     Expired,
     AccountChanged,
     PolicyDenied,
+    NotifyOnly,
+    Cancelled,
     Unknown,
 }
 
@@ -309,6 +311,8 @@ impl NaraLimitResumeReason {
             "expired" => Self::Expired,
             "account_changed" => Self::AccountChanged,
             "policy_denied" => Self::PolicyDenied,
+            "notify_only" => Self::NotifyOnly,
+            "cancelled" => Self::Cancelled,
             _ => Self::Unknown,
         }
     }
@@ -322,10 +326,10 @@ impl NaraLimitResumeReason {
                 "Auto-continue is off. Send your message again yourself."
             }
             (Self::ResetUnknown, NaraDisplayLang::Ko) => {
-                "언제 풀리는지 몰라서 이어 하지 않아요. 직접 다시 보내 주세요."
+                "언제 풀리는지 몰라서 이어 하지 않아요. 프로바이더의 계정 사용량 화면에서 직접 확인한 뒤 다시 보내 주세요."
             }
             (Self::ResetUnknown, NaraDisplayLang::En) => {
-                "Reset time is unknown, so it won't auto-continue. Send again yourself."
+                "Reset time is unknown, so it won't auto-continue. Check your provider account usage directly, then send again."
             }
             (Self::AttemptsExhausted, NaraDisplayLang::Ko) => {
                 "연속으로 한도에 닿아 이어 하지 않아요. 직접 다시 보내 주세요."
@@ -356,6 +360,18 @@ impl NaraLimitResumeReason {
             }
             (Self::PolicyDenied, NaraDisplayLang::En) => {
                 "Current policy or settings block auto-continue. Send again yourself."
+            }
+            (Self::NotifyOnly, NaraDisplayLang::Ko) => {
+                "한도 후 동작이 '알림만'으로 설정되어 자동으로 이어 하지 않아요. 직접 이어 갈 때까지 작업은 멈춰 있어요."
+            }
+            (Self::NotifyOnly, NaraDisplayLang::En) => {
+                "Set to notify only, so it won't auto-continue. Work stays paused until you continue."
+            }
+            (Self::Cancelled, NaraDisplayLang::Ko) => {
+                "이 대화의 이번 예약 1건을 취소했어요. 전역 한도 설정과 다른 대화의 예약은 바뀌지 않았어요."
+            }
+            (Self::Cancelled, NaraDisplayLang::En) => {
+                "Cancelled this single reservation for this conversation. Your global limit setting and other conversations were not changed."
             }
             (Self::Unknown, NaraDisplayLang::Ko) => {
                 "저절로 이어 하지 않아요. 직접 다시 보내 주세요."
@@ -472,6 +488,8 @@ mod tests {
             ("expired", NaraLimitResumeReason::Expired),
             ("account_changed", NaraLimitResumeReason::AccountChanged),
             ("policy_denied", NaraLimitResumeReason::PolicyDenied),
+            ("notify_only", NaraLimitResumeReason::NotifyOnly),
+            ("cancelled", NaraLimitResumeReason::Cancelled),
             ("future_reason", NaraLimitResumeReason::Unknown),
         ];
         for (raw, expected) in cases {

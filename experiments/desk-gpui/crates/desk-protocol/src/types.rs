@@ -92,6 +92,8 @@ pub fn resolve_capability_state(
 }
 
 pub const PROJECTS_MODES_CAPABILITY_ID: &str = "projects.modes";
+pub const SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID: &str = "sessions.limit_resume_policy";
+pub const SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID: &str = "sessions.limit_reset_notify";
 
 pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) -> bool {
     matches!(
@@ -109,6 +111,33 @@ pub fn is_projects_modes_available(caps: Option<&Capabilities>) -> bool {
             caps.items.get(PROJECTS_MODES_CAPABILITY_ID),
             Some(CapabilityState::Available)
         )
+}
+
+pub fn is_sessions_limit_resume_policy_available(caps: Option<&Capabilities>) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    caps.schema == CAPABILITIES_SCHEMA
+        && matches!(
+            caps.items.get(SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID),
+            Some(CapabilityState::Available)
+        )
+}
+
+pub fn is_sessions_limit_reset_notify_available(caps: Option<&Capabilities>) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    caps.schema == CAPABILITIES_SCHEMA
+        && matches!(
+            caps.items.get(SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID),
+            Some(CapabilityState::Available)
+        )
+}
+
+pub fn is_limit_resume_split_available(caps: Option<&Capabilities>) -> bool {
+    is_sessions_limit_resume_policy_available(caps)
+        && is_sessions_limit_reset_notify_available(caps)
 }
 
 pub fn filter_af_efforts(efforts: Vec<String>, allow_max: bool) -> Vec<String> {
@@ -892,6 +921,8 @@ pub struct LimitResume {
     pub resume_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 impl LimitResume {
@@ -925,6 +956,13 @@ impl LimitResume {
             LimitResumeState::Scheduled | LimitResumeState::Unknown => None,
         }
     }
+
+    pub fn normalized_revision(&self) -> Option<&str> {
+        self.revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn deserialize_opt_limit_resume<'de, D>(deserializer: D) -> Result<Option<LimitResume>, D::Error>
@@ -936,6 +974,164 @@ where
         return Ok(None);
     };
     Ok(serde_json::from_value::<LimitResume>(value).ok())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitNotificationState {
+    Scheduled,
+    Notified,
+    NotScheduled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitNotification {
+    pub state: LimitNotificationState,
+    #[serde(default)]
+    pub failed_turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+impl LimitNotification {
+    pub fn matches_turn(&self, turn_id: Option<&str>) -> bool {
+        let failed = self.failed_turn_id.trim();
+        !failed.is_empty() && turn_id.is_some_and(|id| id.trim() == failed)
+    }
+
+    pub fn scheduled_notify_at(&self) -> Option<&str> {
+        if self.state != LimitNotificationState::Scheduled || self.failed_turn_id.trim().is_empty()
+        {
+            return None;
+        }
+        let raw = self.notify_at.as_deref()?.trim();
+        if raw.is_empty() || chrono::DateTime::parse_from_rfc3339(raw).is_err() {
+            return None;
+        }
+        Some(raw)
+    }
+
+    pub fn confirmed_notified_at(&self) -> Option<&str> {
+        if self.state != LimitNotificationState::Notified || self.failed_turn_id.trim().is_empty() {
+            return None;
+        }
+        let raw = self.notified_at.as_deref()?.trim();
+        if raw.is_empty() || chrono::DateTime::parse_from_rfc3339(raw).is_err() {
+            return None;
+        }
+        Some(raw)
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled_notify_at().is_some()
+    }
+
+    pub fn is_notified(&self) -> bool {
+        self.confirmed_notified_at().is_some()
+    }
+
+    pub fn reason_code(&self) -> Option<&str> {
+        match self.state {
+            LimitNotificationState::NotScheduled => self
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            LimitNotificationState::Scheduled
+            | LimitNotificationState::Notified
+            | LimitNotificationState::Unknown => None,
+        }
+    }
+
+    pub fn normalized_revision(&self) -> Option<&str> {
+        self.revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+fn deserialize_opt_limit_notification<'de, D>(
+    deserializer: D,
+) -> Result<Option<LimitNotification>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value::<LimitNotification>(value).ok())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitResumeMutationResponse {
+    pub ok: bool,
+    pub session_id: String,
+    pub failed_turn_id: String,
+    #[serde(default, deserialize_with = "deserialize_opt_limit_resume")]
+    pub limit_resume: Option<LimitResume>,
+    #[serde(default, deserialize_with = "deserialize_opt_limit_notification")]
+    pub limit_notification: Option<LimitNotification>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitResumeMutationErrorKind {
+    AlreadyStarted,
+    AlreadyNotified,
+    NotPending,
+    OwnerRequired,
+    Forbidden,
+    Unsupported,
+    SettingsUnreadable,
+    DisconnectedOrFailed,
+}
+
+impl LimitResumeMutationErrorKind {
+    pub fn from_desk_error(err: &crate::error::DeskError) -> Self {
+        match err {
+            crate::error::DeskError::HttpStatus { status, message } => {
+                let code = serde_json::from_str::<Value>(message)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("code")
+                            .and_then(Value::as_str)
+                            .or_else(|| v.pointer("/error/code").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                match (*status, code.as_str()) {
+                    (409, "limit_resume_already_started") => Self::AlreadyStarted,
+                    (409, "limit_resume_already_notified") => Self::AlreadyNotified,
+                    (409, "limit_resume_not_pending") => Self::NotPending,
+                    (409, _) if message.contains("limit_resume_already_started") => {
+                        Self::AlreadyStarted
+                    }
+                    (409, _) if message.contains("limit_resume_already_notified") => {
+                        Self::AlreadyNotified
+                    }
+                    (409, _) if message.contains("limit_resume_not_pending") => Self::NotPending,
+                    (403, "owner_required") => Self::OwnerRequired,
+                    (403, _) => Self::Forbidden,
+                    (503, "settings_unreadable") => Self::SettingsUnreadable,
+                    (503, _) if message.contains("capability_unavailable") => Self::Unsupported,
+                    (404 | 405 | 501, _) => Self::Unsupported,
+                    _ => Self::DisconnectedOrFailed,
+                }
+            }
+            _ => Self::DisconnectedOrFailed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -989,6 +1185,12 @@ pub struct Session {
         skip_serializing_if = "Option::is_none"
     )]
     pub limit_resume: Option<LimitResume>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_limit_notification",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit_notification: Option<LimitNotification>,
     pub status: SessionStatus,
     #[serde(default)]
     pub cwd: String,

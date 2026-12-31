@@ -212,6 +212,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         autonomy: Some("auto".to_string()),
         effective_autonomy: None,
         limit_resume: None,
+        limit_notification: None,
         status: SessionStatus::Running,
         cwd: "/tmp/agentflow".to_string(),
         worktree_path: None,
@@ -2599,6 +2600,179 @@ fn session_limit_resume_and_turn_error_resets_at_round_trip_and_domain_updates()
         AppliedEvent::Applied
     );
     assert_eq!(desk_snap.sessions[0].limit_resume, None);
+}
+
+#[test]
+fn limit_notification_and_split_capabilities_fail_closed_and_preserve_domain_updates() {
+    use desk_protocol::{
+        CAPABILITIES_SCHEMA, Capabilities, CapabilityState, CapabilityUnavailableReason, DeskError,
+        LimitNotificationState, LimitResumeMode, LimitResumeMutationErrorKind,
+        SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID, SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID,
+        SettingsDocument, is_limit_resume_split_available,
+        is_sessions_limit_reset_notify_available, is_sessions_limit_resume_policy_available,
+    };
+
+    assert!(!is_limit_resume_split_available(None));
+    let mut caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        ..Default::default()
+    };
+    caps.items.insert(
+        SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID.to_string(),
+        CapabilityState::Available,
+    );
+    assert!(is_sessions_limit_resume_policy_available(Some(&caps)));
+    assert!(!is_sessions_limit_reset_notify_available(Some(&caps)));
+    assert!(!is_limit_resume_split_available(Some(&caps)));
+
+    caps.items.insert(
+        SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+        CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        },
+    );
+    assert!(!is_limit_resume_split_available(Some(&caps)));
+
+    caps.items.insert(
+        SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+        CapabilityState::Available,
+    );
+    assert!(is_limit_resume_split_available(Some(&caps)));
+
+    let legacy_settings = SettingsDocument::from_snapshot_value(&json!({
+        "sessions": { "autoRetry": true }
+    }));
+    assert_eq!(legacy_settings.sessions.limit_resume_mode, None);
+
+    let invalid_settings = SettingsDocument::from_snapshot_value(&json!({
+        "sessions": { "autoRetry": false, "limitResumeMode": "unexpected_mode" }
+    }));
+    assert_eq!(invalid_settings.sessions.limit_resume_mode, None);
+
+    let split_settings = SettingsDocument::from_snapshot_value(&json!({
+        "sessions": { "autoRetry": false, "limitResumeMode": "notify" }
+    }));
+    assert!(!split_settings.sessions.auto_retry);
+    assert_eq!(
+        split_settings.sessions.limit_resume_mode,
+        Some(LimitResumeMode::Notify)
+    );
+
+    let mut desk_snap = sample_snapshot(1);
+    let created = RawEventEnvelope {
+        seq: 2,
+        session_id: Some("sess-ln-ev".to_string()),
+        event_type: "session.created".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-ln-ev",
+                "provider": "claude",
+                "status": "failed",
+                "limitResume": {
+                    "state": "not_scheduled",
+                    "failedTurnId": "t-ln",
+                    "resumeAt": null,
+                    "reason": "notify_only"
+                },
+                "limitNotification": {
+                    "state": "scheduled",
+                    "failedTurnId": "t-ln",
+                    "notifyAt": "2099-01-01T00:01:00Z",
+                    "notifiedAt": null,
+                    "reason": null,
+                    "revision": "rev-1"
+                }
+            }
+        }),
+        ts: "2026-12-31T09:00:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &created),
+        AppliedEvent::Applied
+    );
+    let ln = desk_snap.sessions[0]
+        .limit_notification
+        .as_ref()
+        .expect("scheduled limitNotification");
+    assert_eq!(ln.state, LimitNotificationState::Scheduled);
+    assert!(ln.is_scheduled());
+    assert_eq!(ln.normalized_revision(), Some("rev-1"));
+
+    let omitted_update = RawEventEnvelope {
+        seq: 3,
+        session_id: Some("sess-ln-ev".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-ln-ev",
+                "provider": "claude",
+                "status": "failed",
+                "title": "renamed"
+            }
+        }),
+        ts: "2026-12-31T09:01:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &omitted_update),
+        AppliedEvent::Applied
+    );
+    assert!(
+        desk_snap.sessions[0]
+            .limit_notification
+            .as_ref()
+            .expect("preserved when both limit fields omitted")
+            .is_scheduled()
+    );
+
+    let cleared_views_update = RawEventEnvelope {
+        seq: 4,
+        session_id: Some("sess-ln-ev".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-ln-ev",
+                "provider": "claude",
+                "status": "idle",
+                "limitResume": null
+            }
+        }),
+        ts: "2026-12-31T09:02:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut desk_snap, &cleared_views_update),
+        AppliedEvent::Applied
+    );
+    assert_eq!(desk_snap.sessions[0].limit_resume, None);
+    assert_eq!(desk_snap.sessions[0].limit_notification, None);
+
+    assert_eq!(
+        LimitResumeMutationErrorKind::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"code":"limit_resume_already_started"}"#.to_string(),
+        }),
+        LimitResumeMutationErrorKind::AlreadyStarted
+    );
+    assert_eq!(
+        LimitResumeMutationErrorKind::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"code":"limit_resume_already_notified"}"#.to_string(),
+        }),
+        LimitResumeMutationErrorKind::AlreadyNotified
+    );
+    assert_eq!(
+        LimitResumeMutationErrorKind::from_desk_error(&DeskError::HttpStatus {
+            status: 409,
+            message: r#"{"code":"limit_resume_not_pending"}"#.to_string(),
+        }),
+        LimitResumeMutationErrorKind::NotPending
+    );
+    assert_eq!(
+        LimitResumeMutationErrorKind::from_desk_error(&DeskError::HttpStatus {
+            status: 503,
+            message: r#"{"code":"capability_unavailable"}"#.to_string(),
+        }),
+        LimitResumeMutationErrorKind::Unsupported
+    );
 }
 
 #[test]
