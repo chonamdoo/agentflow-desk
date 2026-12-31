@@ -2108,6 +2108,9 @@ async fn dispatch_session_turn_action_locked_inner(
             let did_interrupt_queued = !is_duplicate
                 && interrupts_queued
                 && val.get("status").and_then(Value::as_str) != Some("queued");
+            if is_control && did_interrupt_queued {
+                crate::held_queue::clear_provenance_for_turn_ids(db, &sid_c, &cancelled_turn_ids)?;
+            }
             Ok(Ok((
                 val,
                 None,
