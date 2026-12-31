@@ -5603,7 +5603,9 @@ async fn prepare_session_turn_context_with_options(
                 .unwrap_or_else(|| data_dir.to_path_buf())
         })
     });
-    let allows_staged_skills_index = !options.auto_skills_class_b_off
+    let allows_staged_skills_index = official.skill_transport()
+        != crate::providers::SkillTransport::Host
+        && !options.auto_skills_class_b_off
         && explicit_slash_skill.is_none()
         && options.skill_mcp_permission.is_none_or(|perm| {
             perm.profile() != ToolProfile::NoTools

@@ -3657,6 +3657,112 @@ async fn real_server_delivers_choice_card_guide_unless_class_b_is_off() {
     }
 }
 
+#[tokio::test]
+async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
+    use af_desk_server::agent_instructions::SkillDeliveryChannel;
+    use af_desk_server::providers::SkillTransport;
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+    let env = TempEnv::new("worker-channel");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"1.0.0\"\n",
+    );
+    env.write_workspace(
+        ".agent-flow/skills/team-guide/SKILL.md",
+        "---\nname: team-guide\ndescription: Project guide\n---\nTEAM_GUIDE_4792\n",
+    );
+    let db = env.open_empty_db();
+    let (project, _) = db
+        .create_project(&json!({"name":"Project","path":env.workspace}))
+        .unwrap();
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    for provider in SupportedProvider::ALL {
+        let host = provider.skill_transport() == SkillTransport::Host;
+        for (purpose, pins, permission) in [
+            ("Session", vec![], supervised),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design", "team-guide"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                no_tools,
+            ),
+        ] {
+            let (session, _) = db.create_session(&json!({
+                "projectId":project.id,"provider":provider.id(),"role":"worker","purpose":purpose,"cwd":env.workspace,
+                "startMeta":{"autoSkills": pins.is_empty(),"pinnedSkills":pins,"maxAutoSkills":pins.len().max(1)}
+            }),af_desk_db::UsageInitiatorKind::Unknown).unwrap();
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                "Implement module interfaces",
+                SkillMcpSessionOptions {
+                    permission,
+                    af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+            let text = format!(
+                "{} {}",
+                turn.effective_prompt,
+                turn.instructions.as_deref().unwrap_or_default()
+            );
+            let mixed = pins.contains(&"team-guide");
+            assert_eq!(text.matches("TEAM_GUIDE_4792").count(), usize::from(mixed));
+            let product = turn
+                .loaded_receipt
+                .iter()
+                .find(|r| r.slug == "codebase-design")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{provider:?} {purpose} {pins:?} {:?}",
+                        turn.skill_delivery_channels
+                    )
+                });
+            let release =
+                af_skill_bundle::registry::find_reviewed_release(&product.slug, &product.version)
+                    .unwrap()
+                    .unwrap();
+            if host || permission.profile() == ToolProfile::NoTools {
+                assert!(turn.skill_mcp.is_none() && turn.staged_skills_dir.is_none());
+                assert!(!text.contains("<<<skill-mcp "));
+                assert!(
+                    turn.skill_delivery_channels
+                        .iter()
+                        .all(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody)
+                );
+                assert!(text.contains(&release.parsed.instructions_md));
+            } else if !mixed {
+                assert!(turn.skill_mcp.is_some());
+                assert!(text.contains("<<<skill-mcp codebase-design "));
+                assert!(!text.contains(&release.parsed.instructions_md));
+            } else {
+                assert_all_arrow_skill_paths_exist(&text);
+            }
+        }
+    }
+}
+
 fn assert_all_arrow_skill_paths_exist(text: &str) {
     for line in text.lines() {
         if let Some((_, rhs)) = line.rsplit_once(" -> ") {
