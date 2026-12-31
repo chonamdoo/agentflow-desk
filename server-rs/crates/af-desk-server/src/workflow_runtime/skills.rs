@@ -89,6 +89,18 @@ fn read_skill_md_no_follow(skill_dir: &Path) -> Result<String, DbError> {
     })
 }
 
+fn extract_skill_body(raw_bytes: &[u8], raw_text: &str) -> String {
+    if let Ok(parsed) = af_skill_bundle::skill_md::parse_desk_skill_md(raw_bytes) {
+        return parsed.instructions_md;
+    }
+    if let Some(after) = raw_text.strip_prefix("---\n")
+        && let Some(end) = after.find("\n---\n")
+    {
+        return after[end + "\n---\n".len()..].trim().to_string();
+    }
+    raw_text.trim().to_string()
+}
+
 pub fn resolve_and_verify_workflow_skills(
     db: &DeskDb,
     bots_root: &Path,
@@ -163,6 +175,22 @@ pub fn resolve_and_verify_workflow_skills(
             });
         }
         let instructions_md = read_skill_md_no_follow(&skill_dir)?;
+        let version = entry
+            .get("version")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if crate::skill_mcp::is_revoked_reviewed_pin(
+            &skill_id,
+            version.as_deref(),
+            &expected_tree_sha,
+            instructions_md.as_bytes(),
+            &extract_skill_body(instructions_md.as_bytes(), &instructions_md),
+        ) {
+            return Err(DbError::Forbidden {
+                code: "workflow_skill_revoked",
+                message: format!("Skill '{skill_id}' is revoked and cannot be used in a workflow"),
+            });
+        }
         let instructions_bytes = instructions_md.len();
         total_bytes = total_bytes.saturating_add(instructions_bytes);
         if total_bytes > MAX_TOTAL_WORKFLOW_SKILLS_BYTES {
@@ -180,10 +208,6 @@ pub fn resolve_and_verify_workflow_skills(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&skill_id)
             .to_string();
-        let version = entry
-            .get("version")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let allowed_tools = entry
             .get("allowedTools")
             .and_then(Value::as_array)

@@ -2736,7 +2736,7 @@ async fn run_room_cli_pass(
         .improvement_phase
         .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
         .unwrap_or_else(crate::providers::improvement_scope::GardenerSkillFilter::block_all);
-    let skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
+    let mut skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
         Arc::clone(&params.runtime.db),
         params.runtime.data_dir.clone(),
         params.bot_id,
@@ -2765,7 +2765,7 @@ async fn run_room_cli_pass(
         None
     };
     let effective_instructions = skill_context.instructions(params.instructions);
-    let prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
+    let mut prefix_sha256 = compute_static_prefix_sha256(effective_instructions.as_deref());
     let mut transport = match params.provider.try_launch_in(
         Some(&params.runtime.data_dir),
         &TurnRequest {
@@ -2846,15 +2846,22 @@ async fn run_room_cli_pass(
         Ok(true) => {
             drop(external_mcp_session.take());
             drop(staged_ro_attachments.take());
+            let rebuilt_prompt = if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
+                skill_context.prompt.as_str()
+            } else {
+                skill_context.events.clear();
+                user_prompt.as_str()
+            };
+            prefix_sha256 = compute_static_prefix_sha256(params.instructions.as_deref());
             match params.provider.try_launch_in(
                 Some(&params.runtime.data_dir),
                 &TurnRequest {
-                    prompt: &skill_context.prompt,
+                    prompt: rebuilt_prompt,
                     resume_token: None,
                     model: params.model,
                     effort: params.effort,
                     service_tier: None,
-                    instructions: &effective_instructions,
+                    instructions: params.instructions,
                     handoff_context: params.transcript_context,
                     permission: effective_permission,
                     isolation: IsolationScope::Bot,

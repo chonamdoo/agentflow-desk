@@ -47,6 +47,7 @@ async fn reads_verified_body_only_after_discovery_and_selection() {
             client
                 .read_skill(&pin(), &[], native)
                 .await
+                .ok()
                 .map(|s| s.body)
                 .as_deref(),
             expected
@@ -78,6 +79,7 @@ async fn tool_fallback_requires_discovery_and_verified_body() {
             client
                 .read_skill(&pin(), &[], native)
                 .await
+                .ok()
                 .map(|s| s.body)
                 .as_deref(),
             expected
@@ -502,7 +504,7 @@ async fn native_sep2640_loads_and_verifies_companion_references() {
         json!({"result":{"resultType":"complete","contents":[{"uri":ref_uri,"text":"FAKE"}]}}),
     ]);
     assert!(bad_client.discover().await.unwrap());
-    assert!(bad_client.read_skill(&pin, &refs, true).await.is_none());
+    assert!(bad_client.read_skill(&pin, &refs, true).await.is_err());
 }
 
 #[cfg(unix)]
@@ -881,7 +883,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         missing_meta_with_raw_text,
     ]);
     assert_eq!(bad_client.discover().await, Some(false));
-    assert!(bad_client.read_skill(&pin, &refs, false).await.is_none());
+    assert!(bad_client.read_skill(&pin, &refs, false).await.is_err());
 
     let desk_skills_missing_structured_content = json!({
         "result": {
@@ -904,7 +906,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         dist_no_sc_client
             .read_skill(&pin, &[], false)
             .await
-            .is_none()
+            .is_err()
     );
 
     let bad_sha_execution = json!({
@@ -925,7 +927,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         bad_exec_client.server_kind,
         Some(SkillGetServerKind::Execution)
     );
-    assert!(bad_exec_client.read_skill(&pin, &[], false).await.is_none());
+    assert!(bad_exec_client.read_skill(&pin, &[], false).await.is_err());
 
     let mut undiscovered_client = replay(vec![json!({
         "result": {
@@ -938,7 +940,7 @@ async fn read_skill_decodes_distribution_payload_and_fails_closed_without_fallba
         undiscovered_client
             .read_skill(&pin, &[], false)
             .await
-            .is_none()
+            .is_err()
     );
 }
 

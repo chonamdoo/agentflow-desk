@@ -3871,7 +3871,7 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     .await
 }
 
-fn is_revoked_reviewed_pin(
+pub fn is_revoked_reviewed_pin(
     skill_id: &str,
     version: Option<&str>,
     tree_sha256: &str,
@@ -3953,7 +3953,7 @@ async fn prepare_pins(
             }
             let Ok(resolved) = conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name)
             else {
-                return Ok(Vec::new());
+                continue;
             };
             if is_revoked_reviewed_pin(
                 &resolved.skill_id,
@@ -4011,17 +4011,19 @@ async fn prepare_pins(
                         Some(binding.version.clone()),
                     )
                 } else {
+                    let description =
+                        af_skill_bundle::skill_md::parse_desk_skill_md(&resolved.raw_skill_md)
+                            .ok()
+                            .map(|parsed| sanitize_mcp_description(&parsed.description))
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or_else(|| format!("Pinned bot skill {}", resolved.name));
                     let raw = format!(
-                        "---\nname: {}\ndescription: \"Pinned bot skill {}\"\n---\n\n{}\n",
-                        resolved.name, resolved.name, resolved.instructions_md
+                        "---\nname: {}\ndescription: {}\n---\n\n{}\n",
+                        resolved.name,
+                        Value::String(description.clone()),
+                        resolved.instructions_md
                     );
-                    (
-                        raw.into_bytes(),
-                        format!("Pinned bot skill {}", resolved.name),
-                        Vec::new(),
-                        false,
-                        None,
-                    )
+                    (raw.into_bytes(), description, Vec::new(), false, None)
                 };
             out.push(MaterializedSkillInput {
                 reviewed,
