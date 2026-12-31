@@ -13,6 +13,10 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
+import com.agentflow.mobile.core.model.SchedulePreviewException
+import com.agentflow.mobile.core.model.SchedulePreviewFailureKind
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewResult
 import com.agentflow.mobile.core.model.WorkflowRunStatus
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.model.runSuspendCatching
@@ -24,7 +28,9 @@ import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewRequestDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import java.io.IOException
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -364,6 +370,189 @@ class BotOperationsRepositoryImpl @Inject constructor(
         DeskMappers.mapParsedSchedule(body)
     }
 
+    override suspend fun previewSchedule(
+        request: SchedulePreviewRequest,
+    ): Result<SchedulePreviewResult> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw SchedulePreviewException(
+            SchedulePreviewFailureKind.OFFLINE,
+            "오프라인 상태라 다음 3회 미리보기를 확인할 수 없습니다. 연결 후 다시 시도해 주세요.",
+        )
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw SchedulePreviewException(
+                SchedulePreviewFailureKind.FORBIDDEN,
+                "보기만 권한에서는 다음 3회 미리보기를 조회할 수 없습니다.",
+            )
+        }
+        val cleanTimezone = request.timezone.trim()
+        if (request.timezoneRule != "local") {
+            throw SchedulePreviewException(
+                SchedulePreviewFailureKind.INVALID,
+                "지역 시간대 규칙에서만 다음 3회 미리보기를 조회합니다.",
+            )
+        }
+        if (cleanTimezone.isEmpty() || !isValidPreviewIanaTimezone(cleanTimezone)) {
+            throw SchedulePreviewException(
+                SchedulePreviewFailureKind.INVALID,
+                "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.",
+            )
+        }
+        val dto = buildSchedulePreviewRequestDto(request, cleanTimezone)
+        val response = try {
+            api.previewSchedule(dto)
+        } catch (err: IOException) {
+            throw SchedulePreviewException(
+                SchedulePreviewFailureKind.OFFLINE,
+                "오프라인 상태라 다음 3회 미리보기를 확인할 수 없습니다. 연결 후 다시 시도해 주세요.",
+            )
+        }
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) {
+            val code = response.code()
+            val err = parseApiError(response.errorBody()?.string())
+            when {
+                code == 404 || code == 405 || code == 501 -> throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.UNSUPPORTED,
+                    "현재 연결된 서버는 다음 3회 미리보기를 지원하지 않습니다. 서버를 업데이트한 뒤 확인해 주세요.",
+                )
+                code == 403 || err?.code in setOf("mobile_scope_denied", "mobile_readonly", "mobile_forbidden") ->
+                    throw SchedulePreviewException(
+                        SchedulePreviewFailureKind.FORBIDDEN,
+                        "보기만 권한에서는 다음 3회 미리보기를 조회할 수 없습니다.",
+                    )
+                err?.code == "invalid_timezone" || err?.code == "invalid_timezone_rule" ->
+                    throw SchedulePreviewException(
+                        SchedulePreviewFailureKind.INVALID,
+                        err.message ?: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.",
+                    )
+                else -> throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.ERROR,
+                    mapMutationError(code, err?.code, err?.message, "다음 3회 미리보기를 불러오지 못했습니다"),
+                )
+            }
+        }
+        val body = response.body() ?: throw SchedulePreviewException(
+            SchedulePreviewFailureKind.INVALID,
+            "서버 미리보기 응답이 비어 있습니다. 잠시 후 다시 시도해 주세요.",
+        )
+        val runs = body.nextRunsMs
+        val strictlyAscending = runs.size <= 3 && runs.all { it > 0L } &&
+            runs.zipWithNext().all { (prev, next) -> next > prev }
+        if (body.timezoneRule != "local" || body.timezone != cleanTimezone || !strictlyAscending) {
+            throw SchedulePreviewException(
+                SchedulePreviewFailureKind.INVALID,
+                "서버 미리보기 응답을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.",
+            )
+        }
+        SchedulePreviewResult(
+            timezoneRule = body.timezoneRule,
+            timezone = body.timezone,
+            nextRunsMs = runs.toImmutableList(),
+        )
+    }
+
+    private fun buildSchedulePreviewRequestDto(
+        request: SchedulePreviewRequest,
+        cleanTimezone: String,
+    ): SchedulePreviewRequestDto = when (val mode = request.scheduleMode.trim()) {
+        "daily", "weekdays" -> SchedulePreviewRequestDto(
+            timezoneRule = "local",
+            timezone = cleanTimezone,
+            scheduleMode = mode,
+            timeOfDay = request.timeOfDay?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "실행 시각을 확인해 주세요.",
+                ),
+        )
+        "weekly" -> {
+            val normalizedDays = request.daysOfWeek
+                ?.mapNotNull { raw ->
+                    val n = raw.trim().toIntOrNull()
+                    if (n != null && n in 0..7) (if (n == 7) 0 else n).toString() else raw.trim().takeIf { it.isNotEmpty() }
+                }
+                ?.distinct()
+                ?.takeIf { it.isNotEmpty() }
+                ?: throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "실행 요일을 하나 이상 선택해 주세요.",
+                )
+            SchedulePreviewRequestDto(
+                timezoneRule = "local",
+                timezone = cleanTimezone,
+                scheduleMode = mode,
+                timeOfDay = request.timeOfDay?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw SchedulePreviewException(
+                        SchedulePreviewFailureKind.INVALID,
+                        "실행 시각을 확인해 주세요.",
+                    ),
+                daysOfWeek = normalizedDays,
+            )
+        }
+        "monthly" -> SchedulePreviewRequestDto(
+            timezoneRule = "local",
+            timezone = cleanTimezone,
+            scheduleMode = mode,
+            timeOfDay = request.timeOfDay?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "실행 시각을 확인해 주세요.",
+                ),
+            dayOfMonth = request.dayOfMonth?.takeIf { it in 1..31 }
+                ?: throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요.",
+                ),
+        )
+        "interval" -> {
+            val mins = request.intervalMinutes?.takeIf { it in 1..1440 }
+            val hours = request.intervalHours?.takeIf { it in 1..24 }
+            if ((mins == null) == (hours == null)) {
+                throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "반복 간격(분 1~1440 또는 시간 1~24)을 확인해 주세요.",
+                )
+            }
+            SchedulePreviewRequestDto(
+                timezoneRule = "local",
+                timezone = cleanTimezone,
+                scheduleMode = mode,
+                intervalMinutes = mins,
+                intervalHours = hours,
+            )
+        }
+        "custom" -> SchedulePreviewRequestDto(
+            timezoneRule = "local",
+            timezone = cleanTimezone,
+            scheduleMode = mode,
+            cron = request.cron?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw SchedulePreviewException(
+                    SchedulePreviewFailureKind.INVALID,
+                    "표현식을 확인해 주세요.",
+                ),
+        )
+        else -> throw SchedulePreviewException(
+            SchedulePreviewFailureKind.INVALID,
+            "지원하지 않는 반복 방식입니다.",
+        )
+    }
+
+    private fun isValidPreviewIanaTimezone(raw: String): Boolean {
+        if (raw == "UTC" || raw == "Etc/UTC") return true
+        val lower = raw.lowercase(java.util.Locale.ROOT)
+        if (lower in PREVIEW_FORBIDDEN_LEGACY_ALIASES) return false
+        if (
+            raw.startsWith("+") ||
+            raw.startsWith("-") ||
+            lower.startsWith("utc") ||
+            lower.startsWith("gmt") ||
+            lower.startsWith("etc/gmt")
+        ) {
+            return false
+        }
+        return raw in java.time.ZoneId.getAvailableZoneIds() &&
+            runCatching { java.time.ZoneId.of(raw) }.isSuccess
+    }
+
     override suspend fun createRoutine(
         botId: String,
         spec: RoutineWriteSpec,
@@ -378,8 +567,11 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 timeOfDay = spec.timeOfDay?.takeIf { it.isNotBlank() },
                 daysOfWeek = spec.daysOfWeek?.takeIf { it.isNotEmpty() },
                 dayOfMonth = spec.dayOfMonth,
+                intervalMinutes = spec.intervalMinutes,
+                intervalHours = spec.intervalHours,
                 cron = spec.cron?.takeIf { it.isNotBlank() },
-                timezone = spec.timezone.ifBlank { "Asia/Seoul" },
+                timezone = spec.timezone.ifBlank { "UTC" },
+                timezoneRule = spec.timezoneRule?.takeIf { it == "local" || it == "legacy" } ?: "local",
                 deepDrill = spec.deepDrill,
                 paused = spec.paused,
             ),
@@ -399,8 +591,12 @@ class BotOperationsRepositoryImpl @Inject constructor(
             promptMd = spec.promptMd.trim(),
             scheduleMode = spec.scheduleMode,
             timeOfDay = spec.timeOfDay,
+            dayOfMonth = spec.dayOfMonth,
+            intervalMinutes = spec.intervalMinutes,
+            intervalHours = spec.intervalHours,
             cron = spec.cron,
             timezone = spec.timezone,
+            timezoneRule = spec.timezoneRule?.takeIf { it == "local" || it == "legacy" } ?: "local",
             deepDrill = spec.deepDrill,
             paused = spec.paused,
             state = if (spec.paused) "paused" else "enabled",
@@ -418,14 +614,17 @@ class BotOperationsRepositoryImpl @Inject constructor(
             routineId = routineId,
             request = PatchBotRoutineRequestDto(
                 paused = if (spec.includePaused) spec.paused else null,
-                title = spec.title.trim(),
-                promptMd = spec.promptMd.trim(),
+                title = if (spec.includeMetadata) spec.title.trim() else null,
+                promptMd = if (spec.includeMetadata) spec.promptMd.trim() else null,
                 scheduleMode = if (spec.includeSchedule) spec.scheduleMode else null,
                 timeOfDay = if (spec.includeSchedule) spec.timeOfDay?.takeIf { it.isNotBlank() } else null,
                 daysOfWeek = if (spec.includeSchedule) spec.daysOfWeek?.takeIf { it.isNotEmpty() } else null,
                 dayOfMonth = if (spec.includeSchedule) spec.dayOfMonth else null,
+                intervalMinutes = if (spec.includeSchedule) spec.intervalMinutes else null,
+                intervalHours = if (spec.includeSchedule) spec.intervalHours else null,
                 cron = if (spec.includeSchedule) spec.cron?.takeIf { it.isNotBlank() } else null,
                 timezone = if (spec.includeTimezone) spec.timezone.trim().takeIf { it.isNotEmpty() } else null,
+                timezoneRule = if (spec.includeTimezoneRule) spec.timezoneRule?.takeIf { it == "local" || it == "legacy" } else null,
                 deepDrill = if (spec.includeDeepDrill) spec.deepDrill else null,
             ),
         )
@@ -440,12 +639,16 @@ class BotOperationsRepositoryImpl @Inject constructor(
         body.routine?.let { DeskMappers.mapBotRoutine(it, botId) } ?: BotRoutineSummary(
             routineId = body.routineId.ifBlank { routineId },
             botId = body.botId.ifBlank { botId },
-            title = spec.title.trim(),
-            promptMd = spec.promptMd.trim(),
+            title = if (spec.includeMetadata) spec.title.trim() else body.routineId.ifBlank { routineId },
+            promptMd = if (spec.includeMetadata) spec.promptMd.trim() else null,
             scheduleMode = if (spec.includeSchedule) spec.scheduleMode else null,
             timeOfDay = if (spec.includeSchedule) spec.timeOfDay else null,
+            dayOfMonth = if (spec.includeSchedule) spec.dayOfMonth else null,
+            intervalMinutes = if (spec.includeSchedule) spec.intervalMinutes else null,
+            intervalHours = if (spec.includeSchedule) spec.intervalHours else null,
             cron = if (spec.includeSchedule) spec.cron else null,
             timezone = if (spec.includeTimezone) spec.timezone.trim().takeIf { it.isNotEmpty() } else null,
+            timezoneRule = if (spec.includeTimezoneRule) spec.timezoneRule?.takeIf { it == "local" || it == "legacy" } else null,
             deepDrill = if (spec.includeDeepDrill) spec.deepDrill else false,
             paused = body.paused,
             state = body.state.ifBlank { if (body.paused) "paused" else "enabled" },
@@ -519,5 +722,17 @@ class BotOperationsRepositoryImpl @Inject constructor(
             "재개 대기 중에는 다시 켤 수 없습니다 ($code)"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "$fallback (HTTP $httpCode · $code)" else "$fallback (HTTP $httpCode)"
+    }
+
+    private companion object {
+        val PREVIEW_FORBIDDEN_LEGACY_ALIASES = setOf(
+            "kst",
+            "jst",
+            "pst",
+            "mst",
+            "cst",
+            "est",
+            "cet",
+        )
     }
 }

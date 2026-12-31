@@ -67,6 +67,8 @@ private val SERVER_ERROR_REASONS_KO = mapOf(
     "invalid_request" to INVALID_INPUT_KO,
     "invalid_input" to INVALID_INPUT_KO,
     "invalid_json" to INVALID_INPUT_KO,
+    "invalid_timezone" to "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.",
+    "invalid_timezone_rule" to "시간대 계산 규칙이 올바르지 않습니다. 다시 선택해 주세요.",
     "bad_request" to INVALID_INPUT_KO,
     "payload_too_large" to "보낸 내용이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",
     "attachment_too_large" to "첨부 파일이 너무 큽니다. 크기를 줄여 다시 보내 주세요.",

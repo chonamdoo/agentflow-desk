@@ -5,6 +5,10 @@ import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
+import com.agentflow.mobile.core.model.SchedulePreviewException
+import com.agentflow.mobile.core.model.SchedulePreviewFailureKind
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewResult
 import com.agentflow.mobile.domain.mvi.BotLiveReducer
 import com.agentflow.mobile.domain.mvi.BotLiveUiIntent
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
@@ -119,6 +123,8 @@ class SchedulesViewModelAndReducerTest {
         assertEquals("매일 밤 10시 딥드릴로 수정된 점검", submittedSpec?.title)
         assertEquals(false, submittedSpec?.deepDrill)
         assertEquals(true, submittedSpec?.paused)
+        assertEquals("local", submittedSpec?.timezoneRule)
+        assertEquals(true, submittedSpec?.includeTimezoneRule)
     }
 
     @Test
@@ -199,6 +205,7 @@ class SchedulesViewModelAndReducerTest {
         )
         advanceUntilIdle()
         assertEquals(true, createdSpec?.paused)
+        assertEquals("local", createdSpec?.timezoneRule)
         assertFalse(doneCalled)
         assertEquals("권한 없음", vm.state.value.editorErrorMessage)
         assertEquals(1, vm.state.value.editorErrorSeq)
@@ -384,5 +391,67 @@ class SchedulesViewModelAndReducerTest {
         advanceUntilIdle()
         assertEquals(3, calls)
         assertEquals(listOf("rt-rt"), vm.state.value.routines.map { it.routineId })
+    }
+
+    @Test
+    fun previewDedupesSameInputDiscardsStaleResponsesAndClearsOnHostChange() = runTest {
+        val previewGate1 = CompletableDeferred<Result<SchedulePreviewResult>>()
+        val previewGate2 = CompletableDeferred<Result<SchedulePreviewResult>>()
+        var previewCalls = 0
+        val repo = object : TestBotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = error("unused")
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = error("unused")
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) = error("unused")
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) = error("unused")
+            override suspend fun loadTemplates() = error("unused")
+            override suspend fun loadConnectors() = error("unused")
+            override suspend fun previewSchedule(request: SchedulePreviewRequest): Result<SchedulePreviewResult> {
+                previewCalls += 1
+                return when (previewCalls) {
+                    1 -> previewGate1.await()
+                    2 -> previewGate2.await()
+                    else -> Result.failure(
+                        SchedulePreviewException(SchedulePreviewFailureKind.UNSUPPORTED, "미지원"),
+                    )
+                }
+            }
+        }
+        val vm = SchedulesViewModel(repo)
+        vm.bindHost("host-a|https://a.example")
+        val reqSeoul = SchedulePreviewRequest(timezone = "Asia/Seoul", scheduleMode = "daily", timeOfDay = "09:00")
+        val reqKolkata = SchedulePreviewRequest(timezone = "Asia/Kolkata", scheduleMode = "daily", timeOfDay = "09:00")
+
+        vm.requestPreview(reqSeoul, debounceMs = 0L)
+        vm.requestPreview(reqSeoul, debounceMs = 0L)
+        runCurrent()
+        assertEquals(1, previewCalls)
+
+        vm.requestPreview(reqKolkata, debounceMs = 0L)
+        runCurrent()
+        assertEquals(2, previewCalls)
+        assertTrue(vm.state.value.previewState.isLoading)
+        assertTrue(vm.state.value.previewState.nextRunsMs.isEmpty())
+
+        previewGate1.complete(
+            Result.success(SchedulePreviewResult("local", "Asia/Seoul", persistentListOf(100L))),
+        )
+        runCurrent()
+        assertTrue(vm.state.value.previewState.isLoading)
+        assertTrue(vm.state.value.previewState.nextRunsMs.isEmpty())
+
+        previewGate2.complete(
+            Result.success(SchedulePreviewResult("local", "Asia/Kolkata", persistentListOf(200L))),
+        )
+        advanceUntilIdle()
+        assertEquals(listOf(200L), vm.state.value.previewState.nextRunsMs)
+
+        vm.requestPreview(reqSeoul, debounceMs = 0L)
+        advanceUntilIdle()
+        assertTrue(vm.state.value.previewState.isUnsupported)
+        assertTrue(vm.state.value.previewState.nextRunsMs.isEmpty())
+
+        vm.bindHost("host-b|https://b.example")
+        assertNull(vm.state.value.previewState.errorMessage)
+        assertTrue(vm.state.value.previewState.nextRunsMs.isEmpty())
     }
 }

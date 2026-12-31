@@ -76,6 +76,8 @@ import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.DeleteBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
 import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewRequestDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
@@ -241,6 +243,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun deleteBot(botId: String): Response<DeleteBotResponseDto> = unused()
     override suspend fun getScheduleCalendar(tzOffsetMinutes: Int, upcomingLimit: Int): Response<ScheduleCalendarResponseDto> = unused()
     override suspend fun parseSchedule(request: ParseScheduleRequestDto): Response<ParseScheduleResponseDto> = unused()
+    override suspend fun previewSchedule(request: SchedulePreviewRequestDto): Response<SchedulePreviewResponseDto> = unused()
     override suspend fun createBotRoutine(botId: String, request: CreateBotRoutineRequestDto): Response<CreateBotRoutineResponseDto> = unused()
     override suspend fun patchBotRoutine(botId: String, routineId: String, request: PatchBotRoutineRequestDto): Response<PatchBotRoutineResponseDto> = unused()
     override suspend fun deleteBotRoutine(botId: String, routineId: String): Response<DeleteBotRoutineResponseDto> = unused()

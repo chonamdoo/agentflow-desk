@@ -1802,7 +1802,10 @@ data class BotRoutineMetaDto(
     @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val timezone: String? = null,
+    val timezoneRule: String? = null,
     val deepDrill: Boolean? = null,
     val executionMode: String? = null,
 )
@@ -1827,7 +1830,10 @@ data class BotRoutineDto(
     @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val timezone: String? = null,
+    val timezoneRule: String? = null,
     val scheduleMode: String? = null,
     val scheduleSummary: String? = null,
     val deepDrill: Boolean? = null,
@@ -1865,10 +1871,13 @@ data class CreateBotRoutineRequestDto(
     val timeOfDay: String? = null,
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val cron: String? = null,
     val timezone: String = "Asia/Seoul",
+    val timezoneRule: String = "local",
     val deepDrill: Boolean = false,
-    val paused: Boolean = false,
+    val paused: Boolean = true,
 )
 
 @Serializable
@@ -1887,8 +1896,11 @@ data class PatchBotRoutineRequestDto(
     val timeOfDay: String? = null,
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val cron: String? = null,
     val timezone: String? = null,
+    val timezoneRule: String? = null,
     val deepDrill: Boolean? = null,
 )
 
@@ -1951,10 +1963,32 @@ data class ParseScheduleResponseDto(
     @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val cron: String? = null,
     val timezone: String? = null,
     val deepDrill: Boolean = false,
     val scheduleSummary: String = "",
+)
+
+@Serializable
+data class SchedulePreviewRequestDto(
+    val timezoneRule: String = "local",
+    val timezone: String,
+    val scheduleMode: String,
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<String>? = null,
+    val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
+    val cron: String? = null,
+)
+
+@Serializable
+data class SchedulePreviewResponseDto(
+    val timezoneRule: String = "",
+    val timezone: String = "",
+    val nextRunsMs: List<Long> = emptyList(),
 )
 
 @Serializable

@@ -280,10 +280,13 @@ data class BotRoutineSummary(
     val cron: String? = null,
     val timeOfDay: String? = null,
     val timezone: String? = null,
+    val timezoneRule: String? = null,
     val scheduleMode: String? = null,
     val scheduleSummary: String? = null,
     val daysOfWeek: ImmutableList<Int> = persistentListOf(),
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val deepDrill: Boolean = false,
     val nextRunAtEpochMs: Long? = null,
     val lastTickAtEpochMs: Long? = null,
@@ -305,6 +308,12 @@ data class BotRoutineSummary(
             state.equals("needs_you", ignoreCase = true) || !needsYouCardId.isNullOrBlank() -> StatusTone.NEEDS
             else -> StatusTone.DONE
         }
+
+    val isLocalTimezoneRule: Boolean
+        get() = timezoneRule.equals("local", ignoreCase = true)
+
+    val resolvedTimezoneRule: String
+        get() = if (isLocalTimezoneRule) "local" else "legacy"
 }
 
 @Immutable
@@ -333,11 +342,70 @@ data class ParsedScheduleDraft(
     val timeOfDay: String? = null,
     val daysOfWeek: ImmutableList<Int> = persistentListOf(),
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val cron: String? = null,
     val timezone: String? = null,
     val deepDrill: Boolean = false,
     val scheduleSummary: String = "",
 )
+
+@Immutable
+data class SchedulePreviewRequest(
+    val timezoneRule: String = "local",
+    val timezone: String,
+    val scheduleMode: String,
+    val timeOfDay: String? = null,
+    val daysOfWeek: List<String>? = null,
+    val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
+    val cron: String? = null,
+) {
+    fun cacheKey(): String = listOf(
+        timezoneRule,
+        timezone,
+        scheduleMode,
+        timeOfDay.orEmpty(),
+        daysOfWeek?.joinToString(",").orEmpty(),
+        dayOfMonth?.toString().orEmpty(),
+        intervalMinutes?.toString().orEmpty(),
+        intervalHours?.toString().orEmpty(),
+        cron.orEmpty(),
+    ).joinToString("|")
+}
+
+@Immutable
+data class SchedulePreviewResult(
+    val timezoneRule: String,
+    val timezone: String,
+    val nextRunsMs: ImmutableList<Long> = persistentListOf(),
+)
+
+@Immutable
+data class SchedulePreviewState(
+    val isLoading: Boolean = false,
+    val requestKey: String? = null,
+    val timezone: String? = null,
+    val nextRunsMs: ImmutableList<Long> = persistentListOf(),
+    val errorMessage: String? = null,
+    val isUnsupported: Boolean = false,
+    val isOffline: Boolean = false,
+    val isForbidden: Boolean = false,
+)
+
+enum class SchedulePreviewFailureKind {
+    OFFLINE,
+    UNSUPPORTED,
+    FORBIDDEN,
+    INVALID,
+    ERROR,
+}
+
+class SchedulePreviewException(
+    val kind: SchedulePreviewFailureKind,
+    message: String,
+) : IllegalStateException(message)
 
 @Immutable
 data class RoutineWriteSpec(
@@ -347,14 +415,19 @@ data class RoutineWriteSpec(
     val timeOfDay: String? = "09:00",
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
+    val intervalMinutes: Int? = null,
+    val intervalHours: Int? = null,
     val cron: String? = null,
     val timezone: String = "Asia/Seoul",
+    val timezoneRule: String? = null,
     val deepDrill: Boolean = false,
     val paused: Boolean = false,
     val includePaused: Boolean = true,
     val includeSchedule: Boolean = true,
     val includeTimezone: Boolean = true,
+    val includeTimezoneRule: Boolean = false,
     val includeDeepDrill: Boolean = true,
+    val includeMetadata: Boolean = true,
 )
 
 @Serializable
