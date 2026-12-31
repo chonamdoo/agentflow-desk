@@ -24,7 +24,7 @@ use crate::providers::{
 mod bot_skill_host;
 pub mod wire_contract;
 use crate::http_primitives::run_db;
-pub use bot_skill_host::{BotSkillContext, requested_task_skill};
+pub use bot_skill_host::{BotSkillContext, TaskSkillRequest, requested_task_skill};
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 

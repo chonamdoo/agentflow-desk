@@ -4417,6 +4417,13 @@ async fn current_turn_routes_work_across_project_tasks() {
         "디버그 빌드 설정을 수정해줘",
         "장애인 접근성 화면을 수정해줘",
         "Add a debug build variant",
+        "debug 빌드 설정을 수정해줘",
+        "장애인지원 화면을 수정해줘",
+        "debug 모드를 추가해줘",
+        "장애인 이용 현황을 분석해줘",
+        "Fix the error message typo",
+        "오류 메시지 문구만 수정해줘",
+        "디버깅 가이드의 제목만 바꿔줘",
     ] {
         assert_ne!(
             policy(&session, prompt).query_hint.as_deref(),
@@ -4429,6 +4436,12 @@ async fn current_turn_routes_work_across_project_tasks() {
         "Debug this and fix it",
         "서버 장애인지 원인을 분석해줘",
         "서버 장애인 것 같아. 원인 분석해줘",
+        "debug 빌드에서 발생한 오류 원인을 분석해줘",
+        "장애인지원 화면에서 로그인 오류를 재현해줘",
+        "로그인 버그를 고쳐줘",
+        "Please debug the checkout flow",
+        "Debug login flow",
+        "Fix a crash when opening settings",
     ] {
         assert_eq!(
             policy(&session, prompt).query_hint.as_deref(),
@@ -4436,6 +4449,13 @@ async fn current_turn_routes_work_across_project_tasks() {
             "{prompt}"
         );
     }
+    let mut with_title = session.clone();
+    with_title.purpose = "debug 빌드 설정".to_owned();
+    assert!(
+        policy(&with_title, "debug 빌드 설정을 수정해줘")
+            .query_hint
+            .is_none()
+    );
     let mut worker = session.clone();
     worker.purpose = af_desk_db::WORK_SESSION_PURPOSE.to_string();
     let brief =

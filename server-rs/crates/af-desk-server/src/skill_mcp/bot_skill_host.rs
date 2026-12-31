@@ -693,11 +693,136 @@ fn named_request(text: &str, name: &str) -> bool {
     })
 }
 
-pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TaskSkillRequest {
+    Unspecified,
+    Other,
+    Skill(&'static str),
+}
+
+impl TaskSkillRequest {
+    fn select(text: &str, name: &'static str) -> Self {
+        if declines_named_skill(text, name) {
+            Self::Other
+        } else {
+            Self::Skill(name)
+        }
+    }
+}
+
+fn fault_noun(word: &str) -> bool {
+    matches!(
+        word,
+        "bug" | "bugs" | "error" | "errors" | "failure" | "regression" | "crash"
+    ) || ["버그", "오류", "에러", "크래시", "충돌", "장애"]
+        .iter()
+        .any(|noun| {
+            word.strip_prefix(noun).is_some_and(|ending| {
+                matches!(
+                    ending,
+                    "" | "가"
+                        | "이"
+                        | "를"
+                        | "을"
+                        | "의"
+                        | "는"
+                        | "은"
+                        | "도"
+                        | "인지"
+                        | "로"
+                        | "으로"
+                        | "와"
+                        | "과"
+                        | "에서"
+                        | "에"
+                        | "이다"
+                        | "입니다"
+                )
+            })
+        })
+}
+
+fn requests_diagnosis(text: &str) -> TaskSkillRequest {
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let fault = words.iter().any(|w| fault_noun(w))
+        || words.windows(2).any(|pair| {
+            pair[0].strip_suffix('인').is_some_and(fault_noun)
+                && (pair[1].starts_with('것') || pair[1].starts_with("듯"))
+        });
+    let investigation = words.iter().any(|w| {
+        matches!(*w, "reproduce" | "diagnose" | "investigate")
+            || w.starts_with("재현")
+            || w.starts_with("원인")
+            || w.starts_with("분석")
+    }) || text.contains("root cause");
+    let repair = words.windows(2).any(|pair| {
+        fault_noun(pair[0])
+            && ["수정", "해결", "고쳐", "고치"]
+                .iter()
+                .any(|verb| pair[1].starts_with(verb))
+    }) || words.iter().enumerate().any(|(i, w)| {
+        if *w != "fix" {
+            return false;
+        }
+        let object = &words[i + 1..];
+        object.iter().take(5).enumerate().any(|(index, target)| {
+            fault_noun(target)
+                && matches!(
+                    object.get(index + 1).copied(),
+                    None | Some(
+                        "when"
+                            | "on"
+                            | "in"
+                            | "from"
+                            | "after"
+                            | "before"
+                            | "with"
+                            | "and"
+                            | "that"
+                            | "while"
+                            | "for"
+                            | "at"
+                    )
+                )
+        })
+    });
+    let command = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let direct = matches!(
+        command,
+        [
+            "debug" | "diagnose",
+            "the" | "this" | "that" | "my" | "our" | "it" | "a" | "an",
+            ..
+        ] | [
+            "debug" | "diagnose",
+            ..,
+            "flow" | "issue" | "problem" | "login" | "checkout" | "startup" | "failure"
+        ]
+    ) || words
+        .iter()
+        .any(|w| w.starts_with("디버깅해") || w.starts_with("디버깅하"))
+        || words.windows(2).any(|pair| {
+            matches!(pair[0], "디버깅" | "디버깅을")
+                && (pair[1].starts_with("해") || pair[1].starts_with("부탁"))
+        });
+    if direct || repair || (fault && (investigation || command.first() == Some(&"debug"))) {
+        TaskSkillRequest::select(text, "diagnosing-bugs")
+    } else if fault || words.contains(&"debug") || text.contains("디버") || text.contains("장애")
+    {
+        TaskSkillRequest::Other
+    } else {
+        TaskSkillRequest::Unspecified
+    }
+}
+
+pub fn requested_task_skill(prompt: &str, development: bool) -> TaskSkillRequest {
     let text = selection_query(prompt);
     let writing = ["write-for-work", "edit-manuscript"];
     if opted_out(&text, &writing) {
-        return None;
+        return TaskSkillRequest::Other;
     }
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     if !development
@@ -714,61 +839,9 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static 
             .into_iter()
             .find(|name| inferred_request(&text, name))
     {
-        return (!declines_named_skill(&text, name)).then_some(name);
+        return TaskSkillRequest::select(&text, name);
     }
-    let word = |s: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == s);
-    let fault = has(&["오류", "에러", "크래시", "충돌"])
-        || text
-            .match_indices("버그")
-            .any(|(i, _)| !text[..i].ends_with('디'))
-        || text.match_indices("장애").any(|(i, term)| {
-            let tail = &text[i + term.len()..];
-            !tail.starts_with('인') || tail.starts_with("인지") || tail.starts_with("인 것")
-        })
-        || ["bug", "crash", "error", "failure", "regression"]
-            .iter()
-            .any(|w| word(w));
-    let investigate = has(&[
-        "재현",
-        "원인",
-        "분석",
-        "고쳐",
-        "수정",
-        "해결",
-        "root cause",
-        "reproduce",
-    ]) || word("fix")
-        || word("diagnose")
-        || word("debug");
-    let debug_request = text.match_indices("debug").any(|(i, term)| {
-        let before = &text[..i];
-        let after = &text[i + term.len()..];
-        if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
-            return false;
-        }
-        let next = after
-            .split(|c: char| !c.is_alphanumeric())
-            .find(|word| !word.is_empty());
-        !matches!(
-            next,
-            Some(
-                "build"
-                    | "builds"
-                    | "variant"
-                    | "mode"
-                    | "config"
-                    | "configuration"
-                    | "flag"
-                    | "logging"
-                    | "logs"
-                    | "symbols"
-                    | "output"
-            )
-        )
-    });
-    ((fault && investigate || debug_request || text.contains("디버깅"))
-        && !declines_named_skill(&text, "diagnosing-bugs"))
-    .then_some("diagnosing-bugs")
+    requests_diagnosis(&text)
 }
 
 fn inferred_request(text: &str, name: &str) -> bool {

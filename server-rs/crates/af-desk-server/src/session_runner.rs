@@ -4783,7 +4783,8 @@ pub fn infer_session_auto_skills_policy(
     let pure_db_schema_design = has_db_intent && !prompt_code && !purpose_code;
     let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
     let prompt_review = turn_prompt.is_some_and(text_indicates_code_review);
-    let task_skill = turn_prompt
+    use crate::skill_mcp::TaskSkillRequest;
+    let request = turn_prompt
         .filter(|prompt| {
             enabled
                 && !is_everyday_session
@@ -4794,9 +4795,10 @@ pub fn infer_session_auto_skills_policy(
                 && !prompt_requests_behavior_qa
                 && !requests_choice_card(prompt)
         })
-        .and_then(|prompt| crate::skill_mcp::requested_task_skill(prompt, prompt_code));
+        .map(|prompt| crate::skill_mcp::requested_task_skill(prompt, prompt_code))
+        .unwrap_or(TaskSkillRequest::Unspecified);
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
-        if let Some(skill) = task_skill {
+        if let TaskSkillRequest::Skill(skill) = request {
             return if skill == "diagnosing-bugs" {
                 AutoSkillTaskKind::Coding
             } else {
@@ -4822,13 +4824,17 @@ pub fn infer_session_auto_skills_policy(
         .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
         .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
 
-    let query_hint = if let Some(skill) = task_skill {
+    let query_hint = if let TaskSkillRequest::Skill(skill) = request {
         Some(skill.to_owned())
     } else {
         let p = session.purpose.trim();
-        let changed_task =
-            (prompt_code || prompt_review || prompt_db || prompt_requests_behavior_qa)
-                && crate::skill_mcp::requested_task_skill(p, purpose_code).is_some();
+        let changed_task = (request == TaskSkillRequest::Other
+            || prompt_code
+            || prompt_review
+            || prompt_db
+            || prompt_requests_behavior_qa)
+            && crate::skill_mcp::requested_task_skill(p, purpose_code)
+                != TaskSkillRequest::Unspecified;
         let purpose_part = if work_task
             || changed_task
             || p.is_empty()
