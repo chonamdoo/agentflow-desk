@@ -2322,7 +2322,8 @@ async fn mobile_push_quiet_hours_delivery_and_clear() {
 #[tokio::test]
 async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_restart_dedup() {
     let h = TestHarness::start("limit-reset-push").await;
-    let captured = capture_pushes(&h).await;
+    let (config, captured) = start_fake_push(h.root(), Arc::default()).await;
+    h.srv.set_mobile_push_config_override(Some(config.clone()));
     let db = h.srv.state().db.clone().expect("db");
     let proj_a_dir = h.root().join("proj-a");
     let proj_b_dir = h.root().join("proj-b");
@@ -2339,47 +2340,44 @@ async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_re
         .0
         .id;
 
-    let pair_scoped = |device: &'static str, project_id: String| {
-        let port = h.port();
-        async move {
-            let (st, issued) = send_http(
-                port,
-                "POST",
-                "/api/network/mobile-pair",
-                Some(TEST_TOKEN),
-                Some(&json!({
-                    "allowLoopback": true,
-                    "scope": "mobile:standard",
-                    "projectIds": [project_id]
-                })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "mobile-pair: {issued}");
-            let (st, exchanged) = send_http(
-                port,
-                "POST",
-                "/api/auth/pair/exchange",
-                None,
-                Some(&json!({
-                    "code": issued["code"],
-                    "env": issued["environmentId"],
-                    "deviceId": device,
-                    "deviceName": device,
-                    "platform": "ios"
-                })),
-            )
-            .await;
-            assert_eq!(st, StatusCode::OK, "pair exchange: {exchanged}");
-            exchanged["sessionToken"]
-                .as_str()
-                .expect("sessionToken")
-                .to_string()
-        }
+    let pair_scoped = |port: u16, device: &'static str, project_id: String| async move {
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "allowLoopback": true,
+                "scope": "mobile:standard",
+                "projectIds": [project_id]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "mobile-pair: {issued}");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            Some(&json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device,
+                "deviceName": device,
+                "platform": "ios"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
     };
 
-    let tok_a = pair_scoped("phone-alpha", proj_a.clone()).await;
-    let tok_b = pair_scoped("phone-beta", proj_b.clone()).await;
-    let tok_q = pair_scoped("phone-quiet", proj_a.clone()).await;
+    let tok_a = pair_scoped(h.port(), "phone-alpha", proj_a.clone()).await;
+    let tok_b = pair_scoped(h.port(), "phone-beta", proj_b.clone()).await;
+    let tok_q = pair_scoped(h.port(), "phone-quiet", proj_a.clone()).await;
 
     let now_utc = chrono::Utc::now();
     let quiet_in = json!({
@@ -2409,6 +2407,26 @@ async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_re
         assert_eq!(st, StatusCode::OK, "{token}: {reg}");
     }
 
+    drop(db);
+    let first_id = assert_project_limit_reset(&h, &captured, &proj_a, &tok_q, None).await;
+    let next = h.restart().await;
+    next.srv.set_mobile_push_config_override(Some(config));
+    next.srv.notify_limit_resume_loop();
+    let inbox_reader = pair_scoped(next.port(), "phone-reader", proj_a.clone()).await;
+    let next_id =
+        assert_project_limit_reset(&next, &captured, &proj_a, &inbox_reader, Some(&first_id)).await;
+    assert_ne!(next_id, first_id);
+    next.stop().await;
+}
+
+async fn assert_project_limit_reset(
+    h: &TestHarness,
+    captured: &Pushes,
+    proj_a: &str,
+    inbox_token: &str,
+    previous: Option<&str>,
+) -> String {
+    let db = h.srv.state().db.clone().expect("db");
     let (session, _) = db
         .create_session(
             &json!({
@@ -2506,6 +2524,17 @@ async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_re
         .filter(|(_, payload)| is_limit_reset(payload))
         .collect();
     assert_eq!(limit_pushes.len(), 2, "{pushes:?}");
+    let expected_id = format!("limit-reset:{}:{turn_id}", session.id);
+    for (_, push) in &limit_pushes {
+        assert_eq!(
+            push["deliveryId"]
+                .as_str()
+                .and_then(|id| id.split_once(':'))
+                .map(|(_, id)| id),
+            Some(expected_id.as_str()),
+            "replayed an old notification: {push}"
+        );
+    }
     let alpha_push = limit_pushes
         .iter()
         .find(|(path, _)| path == "/3/device/tok-limit-alpha")
@@ -2520,18 +2549,20 @@ async fn limit_reset_notification_push_respects_project_scope_quiet_hours_and_re
         "quiet-hours push must be silent: {quiet_push:?}"
     );
 
-    let (st_inbox, inbox) =
-        send_http(h.port(), "GET", "/api/inbox", Some(tok_q.as_str()), None).await;
+    let (st_inbox, inbox) = send_http(h.port(), "GET", "/api/inbox", Some(inbox_token), None).await;
     assert_eq!(st_inbox, StatusCode::OK, "{inbox}");
-    let expected_id = format!("limit-reset:{}:{turn_id}", session.id);
-    assert!(
-        inbox
-            .as_array()
-            .expect("inbox items")
-            .iter()
-            .any(|it| it["id"] == expected_id && it["body"].is_null()),
-        "inbox must contain limit-reset item without body: {inbox}"
-    );
-
-    h.stop().await;
+    let items = inbox.as_array().expect("inbox items");
+    for id in previous
+        .into_iter()
+        .chain(std::iter::once(expected_id.as_str()))
+    {
+        let matching: Vec<_> = items.iter().filter(|it| it["id"] == id).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one reset item for {id}: {inbox}"
+        );
+        assert!(matching[0]["body"].is_null());
+    }
+    expected_id
 }

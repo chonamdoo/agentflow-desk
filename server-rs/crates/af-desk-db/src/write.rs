@@ -23,6 +23,76 @@ use crate::write_bots::{
     ensure_open_channel_bindings_for_account_change_on_conn,
 };
 
+pub use af_desk_db_base::write::LegacyServerRollbackPlan;
+
+fn open_existing_db_without_migrations(
+    db_path: &Path,
+    read_only: bool,
+) -> Result<Connection, DbError> {
+    if !db_path.is_file() {
+        return Err(DbError::NotFound {
+            code: "db_not_found",
+            message: format!("Database \"{}\" does not exist", db_path.display()),
+        });
+    }
+    let flags = if read_only {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if !read_only {
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+    }
+    if !af_desk_db_core::has_table(&conn, "desk_flags")?
+        || !af_desk_db_core::has_table(&conn, "events")?
+    {
+        return Err(DbError::Conflict {
+            code: "rollback_db_incompatible",
+            message: "Database does not contain required desk_flags and events tables".into(),
+        });
+    }
+    Ok(conn)
+}
+
+pub fn inspect_legacy_server_rollback_offline(
+    db_path: &Path,
+    data_dir: &Path,
+) -> Result<LegacyServerRollbackPlan, DbError> {
+    let conn = open_existing_db_without_migrations(db_path, true)?;
+    af_desk_db_base::write::inspect_legacy_server_rollback_on_conn(&conn, data_dir)
+}
+
+pub fn execute_legacy_server_rollback_offline(
+    db_path: &Path,
+    data_dir: &Path,
+    plan: Option<&LegacyServerRollbackPlan>,
+) -> Result<crate::settings::LegacyServerRollbackReport, DbError> {
+    let conn = open_existing_db_without_migrations(db_path, false)?;
+    match plan {
+        Some(plan) => af_desk_db_base::write::execute_legacy_server_rollback_with_plan_on_conn(
+            &conn,
+            data_dir,
+            plan,
+            af_desk_db_base::write::close_unconsented_exec_resumes_for_offline_rollback_on_tx,
+        ),
+        None => af_desk_db_base::write::execute_legacy_server_rollback_on_conn(
+            &conn,
+            data_dir,
+            af_desk_db_base::write::close_unconsented_exec_resumes_for_offline_rollback_on_tx,
+        ),
+    }
+}
+
+pub fn verify_legacy_server_rollback_offline(
+    db_path: &Path,
+    data_dir: &Path,
+) -> Result<crate::settings::LegacyServerRollbackRecord, DbError> {
+    let conn = open_existing_db_without_migrations(db_path, true)?;
+    af_desk_db_base::write::verify_legacy_server_rollback_on_conn(&conn, data_dir)
+}
+
 pub enum GlobalFactoryCommand {
     Stop,
     Resume { expected_revision: u64 },
@@ -1078,7 +1148,9 @@ impl DeskDb {
                                 effect.close_pending_notifications,
                             )?;
                         }
-                        persist_settings_on_conn(tx, data_dir, &current)?;
+                        return persist_settled_settings_on_conn_with_reply_style(
+                            tx, data_dir, &current, false,
+                        );
                     }
                     let policy =
                         af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(
@@ -1144,6 +1216,12 @@ impl DeskDb {
         })
     }
 
+    pub fn read_limit_resume_install_origin(
+        &self,
+    ) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
+        self.with_conn(af_desk_db_base::write::read_limit_resume_install_origin_on_conn)
+    }
+
     pub fn resolve_effective_sessions_limit_policy(
         &self,
         data_dir: &Path,
@@ -1195,7 +1273,36 @@ impl DeskDb {
             af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
                 conn,
                 data_dir,
-                crate::limit_resume::close_pending_exec_resumes_only_on_tx,
+                |tx, close_notifications| {
+                    Ok(crate::limit_resume::close_pending_limit_reservations_on_tx(
+                        tx,
+                        close_notifications,
+                    )?
+                    .closed_resumes)
+                },
+            )
+        })
+    }
+
+    pub fn provider_settings_for_limit_resume_check(
+        &self,
+        data_dir: &Path,
+    ) -> Result<Value, DbError> {
+        self.with_conn(|conn| {
+            let persisted = try_read_persisted_settings_json(data_dir)?;
+            let settings = if crate::settings::read_provider_allowlist(&persisted).is_some() {
+                persisted
+            } else {
+                let disabled = disabled_providers_from_settings(&persisted);
+                initial_provider_policy_on_conn(conn, data_dir, persisted, &disabled).settings
+            };
+            let policy = af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(
+                conn, data_dir,
+            );
+            Ok(
+                crate::settings::project_settings_for_read_with_limit_resume_policy(
+                    &settings, policy,
+                ),
             )
         })
     }
@@ -1205,10 +1312,26 @@ impl DeskDb {
         data_dir: &Path,
         announce_event: bool,
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-        let current = self.try_read_settings_json_for_limit_resume(data_dir, false)?;
-        if crate::settings::read_provider_allowlist(&current).is_some() {
+        let fast_path = self.with_conn(|conn| {
+            let persisted = try_read_persisted_settings_json(data_dir)?;
+            if crate::settings::read_provider_allowlist(&persisted).is_some()
+                && all_transit_providers_seeded_on_conn(conn)?
+            {
+                let policy =
+                    af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(
+                        conn, data_dir,
+                    );
+                return Ok(Some(
+                    crate::settings::project_settings_for_read_with_limit_resume_policy(
+                        &persisted, policy,
+                    ),
+                ));
+            }
+            Ok(None)
+        })?;
+        if let Some(settings) = fast_path {
             return Ok(crate::settings::ProviderPolicySeed {
-                settings: current,
+                settings,
                 truncated: Vec::new(),
             });
         }
@@ -1239,41 +1362,14 @@ impl DeskDb {
         &self,
         data_dir: &Path,
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-        let current = try_read_settings_json(data_dir)?;
-        if crate::settings::read_provider_allowlist(&current).is_some() {
-            return Ok(crate::settings::ProviderPolicySeed {
-                settings: current,
-                truncated: Vec::new(),
-            });
-        }
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
-                    tx,
-                    data_dir,
-                    SeedAnnounce::Event,
-                )?;
-                seed.settings = project_settings_for_read(&seed.settings);
-                Ok(seed)
-            })
-        })
+        self.seed_initial_provider_policy_for_server(data_dir, true)
     }
 
     pub fn seed_initial_provider_policy_before_clients(
         &self,
         data_dir: &Path,
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
-                    tx,
-                    data_dir,
-                    SeedAnnounce::Silent,
-                )?;
-                seed.settings = project_settings_for_read(&seed.settings);
-                Ok(seed)
-            })
-        })
+        self.seed_initial_provider_policy_for_server(data_dir, false)
     }
 
     pub fn append_account_to_provider_allowlist(
@@ -1292,7 +1388,7 @@ impl DeskDb {
         let acc_dm = default_model.and_then(normalize_account_default_model_for_allowlist);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                let mut seed = ensure_initial_provider_policy_seeded_for_server_on_conn(
                     tx,
                     data_dir,
                     SeedAnnounce::Event,
@@ -1333,7 +1429,7 @@ impl DeskDb {
                 let (changed, truncated) =
                     append_allowlist_groups(base, vec![(norm_prov.to_string(), additions)]);
                 if changed {
-                    persist_settings_on_conn(tx, data_dir, base)?;
+                    persist_guarded_settings_on_conn(tx, data_dir, base, false)?;
                 }
                 seed.truncated.extend(truncated);
                 Ok(seed.truncated)
@@ -1372,9 +1468,18 @@ impl DeskDb {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| std::io::Error::other("Factory stop revision exhausted"))?;
+            if !settings.is_object() {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Persisted settings.json must be an object".into(),
+                });
+            }
+            if !settings.get("factory").is_some_and(Value::is_object) {
+                settings["factory"] = json!({});
+            }
             settings["factory"]["killSwitch"] = state.kill_switch.into();
             settings["factory"]["killSwitchRevision"] = state.revision.into();
-            persist_settings_on_conn(tx, data_dir, &settings)?;
+            persist_guarded_settings_on_conn(tx, data_dir, &mut settings, false)?;
             Ok(state)
         })
     }
@@ -1389,17 +1494,19 @@ impl DeskDb {
         let canonical = crate::settings::normalize_provider_id(provider_id).to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut disabled = crate::settings::read_disabled_providers(data_dir);
+                let current = try_read_persisted_settings_json(data_dir)?;
+                let mut disabled = disabled_providers_from_settings(&current);
                 if enabled {
                     disabled.retain(|x| x != &canonical);
                 } else if !disabled.contains(&canonical) {
                     disabled.push(canonical.clone());
                 }
-                let updated = apply_settings_patch_on_conn(
+                let updated = apply_settings_patch_on_conn_with_limit_resume(
                     tx,
                     data_dir,
                     &json!({ "providers": { "disabled": disabled } }),
                     is_owner,
+                    false,
                 )?;
                 let _ = append_providers_updated_on_conn(
                     tx,
@@ -6481,6 +6588,42 @@ enum SeedAnnounce {
     Silent,
 }
 
+fn initial_provider_policy_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    mut base: Value,
+    disabled: &[String],
+) -> crate::settings::ProviderPolicySeed {
+    let (models_by_provider, accounts_by_provider) =
+        collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
+    let mut groups = Vec::new();
+    for p in crate::settings::TRANSIT_PROVIDER_IDS {
+        if crate::settings::is_provider_disabled(p, disabled) {
+            continue;
+        }
+        if let (Some(ms), Some(accs)) = (models_by_provider.get(*p), accounts_by_provider.get(*p)) {
+            groups.push(provider_allowlist_group(p, ms, accs));
+        }
+    }
+    let (allowlist, truncated) = crate::settings::fair_share_provider_allowlist(
+        groups,
+        crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES,
+    );
+    if !base.get("providers").is_some_and(Value::is_object) {
+        base["providers"] = json!({});
+    }
+    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut)
+        && let Ok(val) = serde_json::to_value(&allowlist)
+    {
+        providers.insert("allowlist".to_string(), val);
+    }
+    crate::settings::normalize_provider_policy_in_place(&mut base);
+    crate::settings::ProviderPolicySeed {
+        settings: base,
+        truncated,
+    }
+}
+
 fn ensure_initial_provider_policy_seeded_for_server_on_conn(
     tx: &Connection,
     data_dir: &Path,
@@ -6489,6 +6632,7 @@ fn ensure_initial_provider_policy_seeded_for_server_on_conn(
     let mut base = try_read_persisted_settings_json(data_dir)?;
     let disabled = disabled_providers_from_settings(&base);
     if crate::settings::read_provider_allowlist(&base).is_some() {
+        ensure_limit_resume_settings_write_allowed_on_conn(tx)?;
         let (changed, truncated) =
             enroll_new_providers_on_conn(tx, data_dir, &mut base, &disabled)?;
         if changed {
@@ -6504,85 +6648,15 @@ fn ensure_initial_provider_policy_seeded_for_server_on_conn(
             truncated,
         });
     }
-    let (models_by_provider, accounts_by_provider) =
-        collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
-    let mut groups = Vec::new();
-    for p in crate::settings::TRANSIT_PROVIDER_IDS {
-        if crate::settings::is_provider_disabled(p, &disabled) {
-            continue;
-        }
-        if let (Some(ms), Some(accs)) = (models_by_provider.get(*p), accounts_by_provider.get(*p)) {
-            groups.push(provider_allowlist_group(p, ms, accs));
-        }
-    }
-    let (allowlist, truncated) = crate::settings::fair_share_provider_allowlist(
-        groups,
-        crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES,
-    );
-    if !base.get("providers").is_some_and(Value::is_object) {
-        base["providers"] = json!({});
-    }
-    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut)
-        && let Ok(val) = serde_json::to_value(&allowlist)
-    {
-        providers.insert("allowlist".to_string(), val);
-    }
-    crate::settings::normalize_provider_policy_in_place(&mut base);
+    let crate::settings::ProviderPolicySeed {
+        settings: mut base,
+        truncated,
+    } = initial_provider_policy_on_conn(tx, data_dir, base, &disabled);
     af_desk_db_base::write::ensure_limit_resume_policy_for_initial_seed_on_tx(
         tx,
         &mut base,
         now_millis(),
     )?;
-    write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
-    persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
-    Ok(crate::settings::ProviderPolicySeed {
-        settings: base,
-        truncated,
-    })
-}
-
-fn ensure_initial_provider_policy_seeded_on_conn(
-    tx: &Connection,
-    data_dir: &Path,
-    announce: SeedAnnounce,
-) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-    let mut base = try_read_persisted_settings_json(data_dir)?;
-    let disabled = disabled_providers_from_settings(&base);
-    if crate::settings::read_provider_allowlist(&base).is_some() {
-        let (changed, truncated) =
-            enroll_new_providers_on_conn(tx, data_dir, &mut base, &disabled)?;
-        if changed {
-            persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
-        }
-        return Ok(crate::settings::ProviderPolicySeed {
-            settings: base,
-            truncated,
-        });
-    }
-    let (models_by_provider, accounts_by_provider) =
-        collect_seed_models_and_accounts_on_conn(tx, data_dir, &base);
-    let mut groups = Vec::new();
-    for p in crate::settings::TRANSIT_PROVIDER_IDS {
-        if crate::settings::is_provider_disabled(p, &disabled) {
-            continue;
-        }
-        if let (Some(ms), Some(accs)) = (models_by_provider.get(*p), accounts_by_provider.get(*p)) {
-            groups.push(provider_allowlist_group(p, ms, accs));
-        }
-    }
-    let (allowlist, truncated) = crate::settings::fair_share_provider_allowlist(
-        groups,
-        crate::settings::PROVIDER_ALLOWLIST_MAX_ENTRIES,
-    );
-    if !base.get("providers").is_some_and(Value::is_object) {
-        base["providers"] = json!({});
-    }
-    if let Some(providers) = base.get_mut("providers").and_then(Value::as_object_mut)
-        && let Ok(val) = serde_json::to_value(&allowlist)
-    {
-        providers.insert("allowlist".to_string(), val);
-    }
-    crate::settings::normalize_provider_policy_in_place(&mut base);
     write_allowlist_seed_record_on_conn(tx, crate::settings::TRANSIT_PROVIDER_IDS)?;
     persist_seeded_settings_on_conn(tx, data_dir, &base, announce)?;
     Ok(crate::settings::ProviderPolicySeed {
@@ -6598,7 +6672,10 @@ fn persist_seeded_settings_on_conn(
     announce: SeedAnnounce,
 ) -> Result<(), DbError> {
     match announce {
-        SeedAnnounce::Event => persist_settings_on_conn(tx, data_dir, settings),
+        SeedAnnounce::Event => {
+            persist_settled_settings_on_conn_with_reply_style(tx, data_dir, settings, false)?;
+            Ok(())
+        }
         SeedAnnounce::Silent => {
             write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
         }
@@ -6622,6 +6699,13 @@ fn read_allowlist_seed_record_on_conn(conn: &Connection) -> Result<BTreeSet<Stri
             .map(ToString::to_string)
             .collect()),
     }
+}
+
+fn all_transit_providers_seeded_on_conn(conn: &Connection) -> Result<bool, DbError> {
+    let seeded = read_allowlist_seed_record_on_conn(conn)?;
+    Ok(crate::settings::TRANSIT_PROVIDER_IDS
+        .iter()
+        .all(|id| seeded.contains(*id)))
 }
 
 fn write_allowlist_seed_record_on_conn<S: AsRef<str>>(
@@ -6736,8 +6820,11 @@ fn append_account_default_model_on_conn(
     if !crate::settings::TRANSIT_PROVIDER_IDS.contains(&provider) {
         return Ok(());
     }
-    let mut seed =
-        ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)?;
+    let mut seed = ensure_initial_provider_policy_seeded_for_server_on_conn(
+        tx,
+        data_dir,
+        SeedAnnounce::Event,
+    )?;
     if !crate::settings::is_provider_disabled(
         provider,
         &disabled_providers_from_settings(&seed.settings),
@@ -6750,7 +6837,7 @@ fn append_account_default_model_on_conn(
         let (changed, truncated) = append_allowlist_groups(&mut seed.settings, vec![group]);
         log_allowlist_truncation("owner_account_default_model", &truncated);
         if changed {
-            persist_settings_on_conn(tx, data_dir, &seed.settings)?;
+            persist_guarded_settings_on_conn(tx, data_dir, &mut seed.settings, false)?;
         }
     }
     log_allowlist_truncation("initial_seed", &seed.truncated);
@@ -6854,21 +6941,6 @@ fn provider_allowlist_group(
         })
         .collect();
     (provider.to_string(), entries)
-}
-
-fn apply_settings_patch_on_conn(
-    tx: &rusqlite::Connection,
-    data_dir: &Path,
-    patch: &Value,
-    auto_allowlist_for_owner: bool,
-) -> Result<Value, DbError> {
-    apply_settings_patch_on_conn_with_reply_style(
-        tx,
-        data_dir,
-        patch,
-        auto_allowlist_for_owner,
-        false,
-    )
 }
 
 fn apply_settings_patch_on_conn_with_limit_resume(
@@ -6987,16 +7059,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
             effect.close_pending_notifications,
         )?;
     }
-    persist_settings_on_conn_with_reply_style(tx, data_dir, &base, reply_style_enabled)?;
-    let policy =
-        af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(tx, data_dir);
-    Ok(
-        crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
-            &base,
-            reply_style_enabled,
-            policy,
-        ),
-    )
+    persist_settled_settings_on_conn_with_reply_style(tx, data_dir, &base, reply_style_enabled)
 }
 
 fn apply_settings_patch_on_conn_with_reply_style(
@@ -7112,11 +7175,13 @@ pub use af_desk_db_base::write::{
     FILESYSTEM_MCP_ACTION_CLASSES, FILESYSTEM_MCP_EXPECTED_TOOLS,
     MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES, MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
     POLICY_ACTOR_TRACKING_SINCE_KEY, append_personal_reply_style_event_on_conn,
-    effective_mcp_install_risk_tier, ensure_policy_actor_tracking_since_on_conn,
-    is_mutating_filesystem_mcp_catalog_entry, is_mutating_filesystem_mcp_install,
-    is_mutating_filesystem_mcp_package_name, is_mutating_filesystem_mcp_spec, merge_settings_value,
+    effective_mcp_install_risk_tier, ensure_limit_resume_settings_write_allowed_on_conn,
+    ensure_policy_actor_tracking_since_on_conn, is_mutating_filesystem_mcp_catalog_entry,
+    is_mutating_filesystem_mcp_install, is_mutating_filesystem_mcp_package_name,
+    is_mutating_filesystem_mcp_spec, merge_settings_value,
     migrate_legacy_filesystem_mcp_risk_tier_on_conn, normalize_mcp_catalog_entry_effective_surface,
-    persist_settings_on_conn, persist_settings_on_conn_with_reply_style,
+    persist_guarded_settings_on_conn, persist_settings_on_conn,
+    persist_settings_on_conn_with_reply_style, persist_settled_settings_on_conn_with_reply_style,
     prefix_exclusive_upper_bound, prune_orphaned_home_bound_turns_on_conn,
     prune_orphaned_queued_turn_provenance_on_conn, set_policy_flag_on_tx, union_string_array,
     write_atomic_json_file, write_settings_file_best_effort,
@@ -8423,6 +8488,201 @@ mod automation_actor_tests {
         ));
         assert_eq!(exhaust_hooks, MAX_CREATE_PROJECT_ATTEMPTS);
         assert!(db.get_project("p-target").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_rollback_reconcile_preserves_auto_retry_on_unrelated_legacy_settings_write() {
+        for (label, mode) in [
+            ("notify", crate::settings::LimitResumeMode::Notify),
+            ("manual", crate::settings::LimitResumeMode::Manual),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "af-legacy-rollback-unrelated-{label}-{}",
+                new_uuid()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            fs::write(
+                dir.join("settings.json"),
+                json!({
+                    "version": 1,
+                    "theme": "dark",
+                    "sessions": {
+                        "autoRetry": true,
+                        "limitResumeMode": mode.as_str()
+                    }
+                })
+                .to_string(),
+            )
+            .expect("seed settings");
+            let db_path = dir.join("agentflow.db");
+            let mig_dir = crate::test_support::migrations_dir();
+            let db = DeskDb::open(&db_path, Some(&mig_dir)).expect("open db");
+            db.ensure_limit_resume_install_origin(
+                crate::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )
+            .expect("seed origin");
+
+            let rollback = db
+                .execute_legacy_server_rollback(&dir)
+                .expect("execute legacy rollback");
+            assert!(!rollback.record.combined_legacy_auto_retry);
+            assert!(rollback.record.pre_rollback_auto_retry);
+            assert_eq!(rollback.record.pre_rollback_limit_resume_mode, mode);
+
+            let legacy_unrelated = json!({
+                "version": 1,
+                "theme": "light",
+                "sessions": {
+                    "autoRetry": false
+                }
+            });
+            db.with_conn(|conn| {
+                af_desk_db_base::write::persist_settings_on_conn(conn, &dir, &legacy_unrelated)
+            })
+            .expect("simulate unrelated legacy setting write");
+
+            let reconciled = db
+                .reconcile_after_legacy_rollback(&dir)
+                .expect("reconcile after legacy rollback");
+            assert!(matches!(
+                reconciled,
+                crate::settings::LegacyRollbackReconcileReport::Reconciled {
+                    outcome: crate::settings::LegacyRollbackReconcileOutcome::AppliedVerifiedLegacyChanges,
+                    auto_retry: true,
+                    limit_resume_mode,
+                    ..
+                } if limit_resume_mode == mode
+            ));
+            let disk: Value = serde_json::from_slice(
+                &fs::read(dir.join("settings.json")).expect("read reconciled settings"),
+            )
+            .expect("parse reconciled settings");
+            assert_eq!(disk["theme"], json!("light"));
+            assert_eq!(disk["sessions"]["autoRetry"], json!(true));
+            assert_eq!(disk["sessions"]["limitResumeMode"], json!(mode.as_str()));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn offline_legacy_rollback_plan_applies_to_restored_legacy_schema_without_altering_schema() {
+        let dir = std::env::temp_dir().join(format!("af-offline-rollback-plan-{}", new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let live_db_path = dir.join("live.db");
+        let restored_db_path = dir.join("agentflow.db");
+        let mig_dir = crate::test_support::migrations_dir();
+
+        let live = DeskDb::open(&live_db_path, Some(&mig_dir)).expect("open live db");
+        live.ensure_limit_resume_install_origin(
+            crate::settings::LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("seed new install origin");
+        fs::write(
+            dir.join("settings.json"),
+            json!({
+                "version": 1,
+                "sessions": {
+                    "autoRetry": true,
+                    "limitResumeMode": "notify"
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed settings");
+        live.close().expect("close live db");
+        drop(live);
+
+        let plan = inspect_legacy_server_rollback_offline(&live_db_path, &dir)
+            .expect("inspect live rollback plan");
+        assert_eq!(
+            plan.origin,
+            crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_NEW
+        );
+        assert!(plan.pre_rollback_auto_retry);
+        assert_eq!(
+            plan.pre_rollback_limit_resume_mode,
+            crate::settings::LimitResumeMode::Notify
+        );
+        assert!(!plan.combined_legacy_auto_retry);
+
+        let restored = Connection::open(&restored_db_path).expect("create legacy restored db");
+        restored
+            .execute_batch(
+                "CREATE TABLE desk_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT NOT NULL, payload TEXT NOT NULL, ts TEXT NOT NULL);
+                 CREATE TABLE session_limit_resumes (
+                     session_id TEXT PRIMARY KEY NOT NULL,
+                     failed_turn_id TEXT NOT NULL,
+                     resume_at TEXT,
+                     reason TEXT,
+                     estop_epoch INTEGER NOT NULL,
+                     provider TEXT NOT NULL,
+                     model TEXT,
+                     account_id TEXT,
+                     resolved_account_id TEXT,
+                     auth_generation INTEGER,
+                     provenance TEXT NOT NULL,
+                     turn_wake TEXT,
+                     CHECK ((resume_at IS NULL) <> (reason IS NULL))
+                 );
+                 INSERT INTO session_limit_resumes (
+                     session_id, failed_turn_id, resume_at, reason, estop_epoch,
+                     provider, model, account_id, resolved_account_id, auth_generation, provenance, turn_wake
+                 ) VALUES (
+                     'sess-1', 'turn-1', '2027-01-01T00:00:00Z', NULL, 0,
+                     'claude', 'sonnet', NULL, NULL, NULL, '{}', NULL
+                 );",
+            )
+            .expect("seed legacy schema");
+        let schema_before: Vec<String> = restored
+            .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .expect("prepare schema")
+            .query_map([], |row| row.get(0))
+            .expect("query schema")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect schema");
+        drop(restored);
+
+        let report = execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
+            .expect("apply rollback plan to restored legacy db");
+        assert_eq!(report.closed_unconsented_exec_resumes, 1);
+        assert!(!report.record.combined_legacy_auto_retry);
+        assert_eq!(
+            report.record.origin,
+            crate::settings::LIMIT_RESUME_INSTALL_ORIGIN_NEW
+        );
+
+        let verified = verify_legacy_server_rollback_offline(&restored_db_path, &dir)
+            .expect("verify restored legacy rollback");
+        assert_eq!(verified, report.record);
+
+        let replay = execute_legacy_server_rollback_offline(&restored_db_path, &dir, Some(&plan))
+            .expect("idempotent re-apply must succeed");
+        assert_eq!(replay.record, report.record);
+        assert_eq!(replay.closed_unconsented_exec_resumes, 0);
+
+        let check = Connection::open(&restored_db_path).expect("reopen restored db");
+        let schema_after: Vec<String> = check
+            .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .expect("prepare schema after")
+            .query_map([], |row| row.get(0))
+            .expect("query schema after")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect schema after");
+        assert_eq!(schema_before, schema_after);
+        let (resume_at, reason): (Option<String>, Option<String>) = check
+            .query_row(
+                "SELECT resume_at, reason FROM session_limit_resumes WHERE session_id = 'sess-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read closed legacy resume row");
+        assert_eq!(resume_at, None);
+        assert_eq!(reason.as_deref(), Some("setting_off"));
+        drop(check);
 
         let _ = fs::remove_dir_all(&dir);
     }

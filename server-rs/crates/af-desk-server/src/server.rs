@@ -545,20 +545,15 @@ impl ServerState {
                     }
                 }
                 let migrations_dir = config.migrations_dir.clone();
-                let install_origin_probe = match db_path.try_exists() {
-                    Ok(db_existed) => af_desk_db::settings::probe_limit_resume_install_origin(
-                        db_existed,
-                        false,
-                        Some(dir.as_path()),
-                    ),
-                    Err(_) => af_desk_db::settings::LimitResumeInstallOrigin::Unknown,
+                let mut opened = if config.legacy_upstream.is_none() {
+                    DeskDb::open(&db_path, migrations_dir.as_deref())?
+                } else {
+                    DeskDb::open_without_install_origin_init(&db_path, migrations_dir.as_deref())?
                 };
-                let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
-                if config.legacy_upstream.is_none() {
-                    let _ = opened.ensure_limit_resume_install_origin(install_origin_probe);
-                    if let Err(err) = opened.reconcile_after_legacy_rollback(dir) {
-                        eprintln!("Limit resume rollback reconciliation warning: {err}");
-                    }
+                if config.legacy_upstream.is_none()
+                    && let Err(err) = opened.reconcile_after_legacy_rollback(dir)
+                {
+                    eprintln!("Limit resume rollback reconciliation warning: {err}");
                 }
                 opened.set_protected_login_dirs(
                     crate::policy_shadow::collect_protected_login_dirs_with_home,
@@ -7477,6 +7472,270 @@ mod tests {
         ws1.close().await;
         ws2.close().await;
         server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn copy_server_migrations_filtered(
+        dest: &Path,
+        include: impl Fn(&str) -> bool,
+        override_sql: impl Fn(&str, String) -> String,
+    ) {
+        let src = af_desk_db::test_support::migrations_dir();
+        for entry in fs::read_dir(&src).expect("read migrations dir") {
+            let entry = entry.expect("migration entry");
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "meta" || !include(name) {
+                continue;
+            }
+            let sql_path = path.join("migration.sql");
+            if !sql_path.is_file() {
+                continue;
+            }
+            let target_dir = dest.join(name);
+            fs::create_dir_all(&target_dir).expect("create target migration dir");
+            let sql = fs::read_to_string(&sql_path).expect("read migration sql");
+            fs::write(target_dir.join("migration.sql"), override_sql(name, sql))
+                .expect("write target migration sql");
+        }
+    }
+
+    fn boot_origin_test_config(
+        data_dir: PathBuf,
+        lock_home: PathBuf,
+        migrations_dir: PathBuf,
+        legacy_upstream: Option<String>,
+    ) -> Config {
+        Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "origin-boot-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "origin-boot-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            migrations_dir: Some(migrations_dir),
+            web_dir: None,
+            host_mode: HostMode::BootHold,
+            headless_host: false,
+            enable_ssh_attach: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn server_boot_interrupted_fresh_db_and_lost_marker_restart_never_escalate_origin() {
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-origin-boot-guard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        let failing_mig = root.join("failing-migrations");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        copy_server_migrations_filtered(
+            &failing_mig,
+            |_| true,
+            |name, mut sql| {
+                if name == "20261231090000_session_limit_notifications" {
+                    sql.push_str(
+                        "\n--> statement-breakpoint\n\
+                         INSERT INTO desk_flags (key, value, updated_at) VALUES (NULL, NULL, NULL);",
+                    );
+                }
+                sql
+            },
+        );
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44124);
+
+        let failed_boot = ServerState::from_config_for_addr(
+            boot_origin_test_config(data_dir.clone(), lock_home.clone(), failing_mig, None),
+            addr,
+            None,
+        )
+        .await;
+        assert!(failed_boot.is_err());
+        assert!(!data_dir.join("agentflow.db").exists());
+        assert!(!data_dir.join("settings.json").exists());
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let state = ServerState::from_config_for_addr(
+            boot_origin_test_config(
+                data_dir.clone(),
+                lock_home.clone(),
+                migrations.clone(),
+                None,
+            ),
+            addr,
+            None,
+        )
+        .await
+        .expect("fresh boot after interrupted creation");
+        let db = state.db.as_ref().expect("db opened");
+        assert_eq!(
+            db.read_limit_resume_install_origin().expect("read origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedNewInstall
+        );
+        let policy = db.resolve_effective_sessions_limit_policy(&data_dir);
+        assert!(!policy.allows_auto_resume());
+        assert_eq!(
+            policy.limit_resume_mode(),
+            Some(af_desk_db::settings::LimitResumeMode::Notify)
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM desk_flags WHERE key = ?1",
+                [af_desk_db::settings::LIMIT_RESUME_INSTALL_ORIGIN_KEY],
+            )?;
+            Ok(())
+        })
+        .expect("simulate lost origin marker");
+        let _ = fs::remove_file(data_dir.join("settings.json"));
+        let _ = state.shutdown_tx.send(true);
+        state.release_lock();
+        drop(state);
+
+        let restarted = ServerState::from_config_for_addr(
+            boot_origin_test_config(
+                data_dir.clone(),
+                lock_home.clone(),
+                migrations.clone(),
+                None,
+            ),
+            addr,
+            None,
+        )
+        .await
+        .expect("restart with lost marker");
+        let restarted_db = restarted.db.as_ref().expect("restarted db");
+        assert_eq!(
+            restarted_db
+                .read_limit_resume_install_origin()
+                .expect("lost origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+        );
+        let lost_policy = restarted_db.resolve_effective_sessions_limit_policy(&data_dir);
+        assert_eq!(
+            lost_policy,
+            af_desk_db::settings::EffectiveSessionsLimitPolicy::Withheld(
+                af_desk_db::settings::LimitResumePolicyBlockReason::InstallOriginUnknown
+            )
+        );
+        assert!(!lost_policy.allows_auto_resume());
+        assert!(!data_dir.join("settings.json").exists());
+        let _ = restarted.shutdown_tx.send(true);
+        restarted.release_lock();
+        drop(restarted);
+
+        let empty_data = root.join("empty-db-data");
+        let empty_lock = root.join("empty-db-lock");
+        fs::create_dir_all(&empty_data).expect("mkdir empty data");
+        fs::create_dir_all(&empty_lock).expect("mkdir empty lock");
+        fs::File::create(empty_data.join("agentflow.db")).expect("create 0-byte db");
+        let empty_boot = ServerState::from_config_for_addr(
+            boot_origin_test_config(empty_data.clone(), empty_lock, migrations, None),
+            addr,
+            None,
+        )
+        .await
+        .expect("boot with preexisting empty db");
+        let empty_db = empty_boot.db.as_ref().expect("empty db");
+        assert_eq!(
+            empty_db
+                .read_limit_resume_install_origin()
+                .expect("empty db origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+        );
+        let empty_policy = empty_db.resolve_effective_sessions_limit_policy(&empty_data);
+        assert!(!empty_policy.allows_auto_resume());
+        assert!(!empty_data.join("settings.json").exists());
+        let _ = empty_boot.shutdown_tx.send(true);
+        empty_boot.release_lock();
+        drop(empty_boot);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn server_boot_preserves_pre_migration_existing_db_and_legacy_upstream_origin() {
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-origin-boot-preserve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let pre_data = root.join("pre-data");
+        let pre_lock = root.join("pre-lock");
+        let pre_mig = root.join("pre-migrations");
+        fs::create_dir_all(&pre_data).expect("mkdir pre data");
+        fs::create_dir_all(&pre_lock).expect("mkdir pre lock");
+        copy_server_migrations_filtered(
+            &pre_mig,
+            |name| name < "20261231090000_session_limit_notifications",
+            |_, sql| sql,
+        );
+        let pre_db = DeskDb::open(&pre_data.join("agentflow.db"), Some(&pre_mig))
+            .expect("seed pre-migration db");
+        pre_db.close().expect("close pre db");
+        drop(pre_db);
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44125);
+        let upgraded = ServerState::from_config_for_addr(
+            boot_origin_test_config(pre_data.clone(), pre_lock, migrations.clone(), None),
+            addr,
+            None,
+        )
+        .await
+        .expect("boot upgrading pre-migration db");
+        let upgraded_db = upgraded.db.as_ref().expect("upgraded db");
+        assert_eq!(
+            upgraded_db
+                .read_limit_resume_install_origin()
+                .expect("upgraded origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        let upgraded_policy = upgraded_db.resolve_effective_sessions_limit_policy(&pre_data);
+        assert!(upgraded_policy.allows_auto_resume());
+        let _ = upgraded.shutdown_tx.send(true);
+        upgraded.release_lock();
+        drop(upgraded);
+
+        let legacy_data = root.join("legacy-data");
+        let legacy_lock = root.join("legacy-lock");
+        fs::create_dir_all(&legacy_data).expect("mkdir legacy data");
+        fs::create_dir_all(&legacy_lock).expect("mkdir legacy lock");
+        let legacy_boot = ServerState::from_config_for_addr(
+            boot_origin_test_config(
+                legacy_data.clone(),
+                legacy_lock,
+                migrations,
+                Some("http://127.0.0.1:1".to_string()),
+            ),
+            addr,
+            None,
+        )
+        .await
+        .expect("boot legacy upstream");
+        let legacy_db = legacy_boot.db.as_ref().expect("legacy db");
+        assert_eq!(
+            legacy_db
+                .read_limit_resume_install_origin()
+                .expect("legacy origin"),
+            af_desk_db::settings::LimitResumeInstallOrigin::Unknown
+        );
+        let _ = legacy_boot.shutdown_tx.send(true);
+        legacy_boot.release_lock();
+        drop(legacy_boot);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

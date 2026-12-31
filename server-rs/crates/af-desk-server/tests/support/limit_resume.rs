@@ -1253,6 +1253,33 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
 }
 
 #[tokio::test]
+async fn leaving_automatic_resume_clears_preexisting_notifications_across_reenable() {
+    let desk = Desk::start_default("limit-disable-notify").await;
+    desk.limit_until(Some(in_one_hour()));
+    for mode in ["notify", "manual", "legacy"] {
+        desk.set_limit_resume_mode("notify").await;
+        let (sid, detail) = desk.limited_chat(SupportedProvider::ALL[0].id()).await;
+        assert_eq!(
+            detail["session"]["limitNotification"]["state"], "scheduled",
+            "{mode}"
+        );
+        desk.set_limit_resume_mode("auto_resume").await;
+        if mode == "legacy" {
+            desk.set_auto_retry(false).await;
+        } else {
+            desk.set_limit_resume_mode(mode).await;
+        }
+        desk.set_limit_resume_mode("notify").await;
+        assert_eq!(
+            desk.detail(&sid).await["session"]["limitNotification"]["reason"],
+            "setting_off",
+            "{mode}"
+        );
+    }
+    desk.stop().await;
+}
+
+#[tokio::test]
 async fn new_install_notify_mode_cancel_change_and_late_conflicts_work_end_to_end() {
     let id = SupportedProvider::ALL[0].id();
     let desk = Desk::start_default("limit-notify-e2e").await;

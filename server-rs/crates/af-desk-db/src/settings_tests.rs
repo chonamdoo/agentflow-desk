@@ -1266,7 +1266,11 @@ fn limit_resume_mode_owner_guard_and_schema_validation_on_patch() {
 #[test]
 fn limit_resume_install_origin_persists_once_and_unknown_fails_closed() {
     let dir = temp_dir("limit-resume-origin");
-    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db = DeskDb::open_without_install_origin_init(
+        &dir.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
 
     db.with_conn(|conn| {
         assert_eq!(
@@ -1397,10 +1401,11 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
             )
         );
 
-        let reconcile =
-            af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(conn, &dir, |_tx| {
-                Ok(99)
-            })?;
+        let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
+            conn,
+            &dir,
+            |_tx, _| Ok(99),
+        )?;
         assert!(matches!(
             reconcile,
             LegacyRollbackReconcileReport::Reconciled {
@@ -1425,8 +1430,11 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
     let _ = fs::remove_dir_all(&dir);
 
     let dir_toggle = temp_dir("limit-resume-rollback-toggle");
-    let db_toggle =
-        DeskDb::open(&dir_toggle.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db_toggle = DeskDb::open_without_install_origin_init(
+        &dir_toggle.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
     fs::write(
         dir_toggle.join("settings.json"),
         json!({
@@ -1461,7 +1469,7 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
             let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
                 conn,
                 &dir_toggle,
-                |_tx| Ok(3),
+                |_tx, _| Ok(3),
             )?;
             assert!(matches!(
                 reconcile,
@@ -1479,8 +1487,11 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
     let _ = fs::remove_dir_all(&dir_toggle);
 
     let dir_tamper = temp_dir("limit-resume-rollback-tamper");
-    let db_tamper =
-        DeskDb::open(&dir_tamper.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db_tamper = DeskDb::open_without_install_origin_init(
+        &dir_tamper.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
     fs::write(
         dir_tamper.join("settings.json"),
         json!({
@@ -1519,7 +1530,7 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
             let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
                 conn,
                 &dir_tamper,
-                |_tx| Ok(1),
+                |_tx, _| Ok(1),
             )?;
             assert!(matches!(
                 reconcile,
@@ -1537,8 +1548,11 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
     let _ = fs::remove_dir_all(&dir_tamper);
 
     let dir_corrupt = temp_dir("limit-resume-rollback-corrupt");
-    let db_corrupt =
-        DeskDb::open(&dir_corrupt.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db_corrupt = DeskDb::open_without_install_origin_init(
+        &dir_corrupt.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
     let bad_raw = r#"{"version":1,"sessions":{"autoRetry":"bad"}}"#;
     fs::write(dir_corrupt.join("settings.json"), bad_raw).expect("write corrupt");
 
@@ -1589,7 +1603,7 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
             let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
                 conn,
                 &dir_notify_on,
-                |_tx| Ok(2),
+                |_tx, _| Ok(2),
             )?;
             assert!(matches!(
                 reconcile,
@@ -1607,8 +1621,11 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
     let _ = fs::remove_dir_all(&dir_notify_on);
 
     let dir_pruned = temp_dir("limit-resume-rollback-pruned");
-    let db_pruned =
-        DeskDb::open(&dir_pruned.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db_pruned = DeskDb::open_without_install_origin_init(
+        &dir_pruned.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db");
     fs::write(
         dir_pruned.join("settings.json"),
         json!({
@@ -1636,7 +1653,7 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
             let reconcile = af_desk_db_base::write::reconcile_after_legacy_rollback_on_conn(
                 conn,
                 &dir_pruned,
-                |_tx| Ok(4),
+                |_tx, _| Ok(4),
             )?;
             assert!(matches!(
                 reconcile,
@@ -1652,4 +1669,294 @@ fn legacy_server_rollback_and_reupgrade_preserve_unchanged_and_block_unconsented
         })
         .expect("pruned event history fails closed to manual");
     let _ = fs::remove_dir_all(&dir_pruned);
+}
+
+#[test]
+fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
+    fn assert_unknown<T>(res: Result<T, DbError>, settings: &std::path::Path, label: &str) {
+        assert!(
+            matches!(
+                res,
+                Err(DbError::Conflict {
+                    code: "install_origin_unknown",
+                    ..
+                })
+            ),
+            "{label} must fail closed on unknown origin"
+        );
+        assert!(
+            !settings.exists(),
+            "{label} must not create settings.json when origin is unknown"
+        );
+    }
+
+    fn assert_rollback_blocked<T>(
+        res: Result<T, DbError>,
+        settings: &std::path::Path,
+        snapshot: &[u8],
+        label: &str,
+    ) {
+        assert!(
+            matches!(
+                res,
+                Err(DbError::Conflict {
+                    code: "rollback_reconciliation_required",
+                    ..
+                })
+            ),
+            "{label} must fail closed while rollback reconciliation is pending"
+        );
+        assert_eq!(
+            fs::read(settings).expect("read rollback settings"),
+            snapshot,
+            "{label} must not overwrite settings.json during pending rollback"
+        );
+    }
+
+    let setup_patch = json!({
+        "setupCompleted": true,
+        "setup": { "completed": true, "completedAt": "2026-12-31T00:00:00Z" }
+    });
+    let reply_style_off_patch = json!({
+        "personalAssist": { "replyStyleEnabled": false }
+    });
+
+    let dir_unknown = temp_dir("writers-unknown-origin");
+    let db_unknown = DeskDb::open_without_install_origin_init(
+        &dir_unknown.join("agentflow.db"),
+        Some(&migrations_dir()),
+    )
+    .expect("open db without origin");
+    let unknown_settings = dir_unknown.join("settings.json");
+
+    assert_unknown(
+        db_unknown.seed_initial_provider_policy_for_server(&dir_unknown, true),
+        &unknown_settings,
+        "seed_initial_provider_policy_for_server",
+    );
+    assert_unknown(
+        db_unknown.append_account_to_provider_allowlist(
+            &dir_unknown,
+            "codex",
+            "acc-unknown",
+            Some("gpt-5"),
+        ),
+        &unknown_settings,
+        "append_account_to_provider_allowlist",
+    );
+    assert_unknown(
+        db_unknown
+            .apply_global_factory_command(&dir_unknown, crate::write::GlobalFactoryCommand::Stop),
+        &unknown_settings,
+        "apply_global_factory_command",
+    );
+    assert_unknown(
+        db_unknown.toggle_provider_disabled_for_actor(&dir_unknown, "codex", false, true),
+        &unknown_settings,
+        "toggle_provider_disabled_for_actor",
+    );
+    assert_unknown(
+        db_unknown.patch_settings_json_for_server_with_reply_style(
+            &dir_unknown,
+            &setup_patch,
+            SettingsWriter::Other,
+            false,
+        ),
+        &unknown_settings,
+        "setup_complete_server_patch",
+    );
+    assert_unknown(
+        db_unknown.patch_settings_json_for_server_with_reply_style(
+            &dir_unknown,
+            &reply_style_off_patch,
+            SettingsWriter::LocalOwner,
+            false,
+        ),
+        &unknown_settings,
+        "reply_style_disable_server_patch",
+    );
+    let _ = fs::remove_dir_all(&dir_unknown);
+
+    let dir_rollback = temp_dir("writers-pending-rollback");
+    let db_rollback =
+        DeskDb::open(&dir_rollback.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db_rollback
+        .execute_legacy_server_rollback(&dir_rollback)
+        .expect("prepare legacy rollback");
+    let rollback_settings = dir_rollback.join("settings.json");
+    let rollback_snapshot = fs::read(&rollback_settings).expect("snapshot rollback settings");
+
+    assert_rollback_blocked(
+        db_rollback.seed_initial_provider_policy_for_server(&dir_rollback, true),
+        &rollback_settings,
+        &rollback_snapshot,
+        "seed_initial_provider_policy_for_server",
+    );
+    assert_rollback_blocked(
+        db_rollback.append_account_to_provider_allowlist(
+            &dir_rollback,
+            "codex",
+            "acc-rb",
+            Some("gpt-5"),
+        ),
+        &rollback_settings,
+        &rollback_snapshot,
+        "append_account_to_provider_allowlist",
+    );
+    assert_rollback_blocked(
+        db_rollback
+            .apply_global_factory_command(&dir_rollback, crate::write::GlobalFactoryCommand::Stop),
+        &rollback_settings,
+        &rollback_snapshot,
+        "apply_global_factory_command",
+    );
+    assert_rollback_blocked(
+        db_rollback.toggle_provider_disabled_for_actor(&dir_rollback, "codex", false, true),
+        &rollback_settings,
+        &rollback_snapshot,
+        "toggle_provider_disabled_for_actor",
+    );
+    assert_rollback_blocked(
+        db_rollback.patch_settings_json_for_server_with_reply_style(
+            &dir_rollback,
+            &setup_patch,
+            SettingsWriter::Other,
+            false,
+        ),
+        &rollback_settings,
+        &rollback_snapshot,
+        "setup_complete_server_patch",
+    );
+    assert_rollback_blocked(
+        db_rollback.patch_settings_json_for_server_with_reply_style(
+            &dir_rollback,
+            &reply_style_off_patch,
+            SettingsWriter::LocalOwner,
+            false,
+        ),
+        &rollback_settings,
+        &rollback_snapshot,
+        "reply_style_disable_server_patch",
+    );
+    let _ = fs::remove_dir_all(&dir_rollback);
+
+    let new_install_writers: [(&str, fn(&DeskDb, &std::path::Path) -> Result<(), DbError>); 6] = [
+        ("seed", |db, dir| {
+            db.seed_initial_provider_policy_for_server(dir, true)
+                .map(|_| ())
+        }),
+        ("allowlist", |db, dir| {
+            db.append_account_to_provider_allowlist(dir, "codex", "acc-new", Some("gpt-5"))
+                .map(|_| ())
+        }),
+        ("factory", |db, dir| {
+            db.apply_global_factory_command(dir, crate::write::GlobalFactoryCommand::Stop)
+                .map(|_| ())
+        }),
+        ("toggle", |db, dir| {
+            db.toggle_provider_disabled_for_actor(dir, "codex", false, true)
+                .map(|_| ())
+        }),
+        ("setup-complete", |db, dir| {
+            db.patch_settings_json_for_server_with_reply_style(
+                dir,
+                &json!({
+                    "setupCompleted": true,
+                    "setup": { "completed": true, "completedAt": "2026-12-31T00:00:00Z" }
+                }),
+                SettingsWriter::Other,
+                false,
+            )
+            .map(|_| ())
+        }),
+        ("reply-style-off", |db, dir| {
+            db.patch_settings_json_for_server_with_reply_style(
+                dir,
+                &json!({ "personalAssist": { "replyStyleEnabled": false } }),
+                SettingsWriter::LocalOwner,
+                false,
+            )
+            .map(|_| ())
+        }),
+    ];
+    for (label, writer_fn) in new_install_writers {
+        let dir_new = temp_dir(&format!("writers-new-{label}"));
+        let db_new = DeskDb::open(&dir_new.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open new install db");
+        writer_fn(&db_new, &dir_new).expect("first write on verified new install");
+        let persisted = try_read_persisted_settings_json(&dir_new).expect("read persisted");
+        assert_eq!(
+            persisted["sessions"]["limitResumeMode"],
+            json!("notify"),
+            "{label} must pin notify on verified new install first write"
+        );
+        assert_eq!(
+            db_new.resolve_effective_sessions_limit_policy(&dir_new),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::Notify,
+                explicit_limit_resume_mode: true,
+            }
+        );
+        let _ = fs::remove_dir_all(&dir_new);
+    }
+
+    let dir_existing = temp_dir("writers-existing-preserve");
+    fs::write(
+        dir_existing.join("settings.json"),
+        json!({
+            "version": 1,
+            "sessions": { "autoRetry": false }
+        })
+        .to_string(),
+    )
+    .expect("seed existing settings");
+    let db_existing = DeskDb::open(&dir_existing.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open existing install db");
+    db_existing
+        .seed_initial_provider_policy_for_server(&dir_existing, true)
+        .expect("seed on existing install");
+    db_existing
+        .append_account_to_provider_allowlist(&dir_existing, "codex", "acc-ex", Some("gpt-5"))
+        .expect("append allowlist on existing install");
+    db_existing
+        .apply_global_factory_command(&dir_existing, crate::write::GlobalFactoryCommand::Stop)
+        .expect("factory stop on existing install");
+    db_existing
+        .toggle_provider_disabled_for_actor(&dir_existing, "codex", false, true)
+        .expect("toggle provider on existing install");
+    db_existing
+        .patch_settings_json_for_server_with_reply_style(
+            &dir_existing,
+            &setup_patch,
+            SettingsWriter::Other,
+            false,
+        )
+        .expect("setup complete on existing install");
+    db_existing
+        .patch_settings_json_for_server_with_reply_style(
+            &dir_existing,
+            &reply_style_off_patch,
+            SettingsWriter::LocalOwner,
+            false,
+        )
+        .expect("reply style disable on existing install");
+
+    let persisted_existing =
+        try_read_persisted_settings_json(&dir_existing).expect("read existing persisted");
+    assert_eq!(persisted_existing["sessions"]["autoRetry"], json!(false));
+    assert!(
+        persisted_existing["sessions"]
+            .get("limitResumeMode")
+            .is_none()
+    );
+    assert_eq!(
+        db_existing.resolve_effective_sessions_limit_policy(&dir_existing),
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry: false,
+            limit_resume_mode: LimitResumeMode::Manual,
+            explicit_limit_resume_mode: false,
+        }
+    );
+    let _ = fs::remove_dir_all(&dir_existing);
 }

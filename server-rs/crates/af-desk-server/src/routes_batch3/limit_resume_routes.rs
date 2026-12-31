@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use af_desk_db::limit_resume::{
-    CancelLimitReservationOutcome, ChangeLimitReservationInput, LimitReservationTargetMode,
-    LimitSessionViews,
+    CancelLimitReservationOutcome, ChangeLimitReservationInput, LimitNotificationCheck,
+    LimitReservationTargetMode, LimitResumeCheck, LimitResumeMode, LimitSessionViews,
+    PendingLimitChange,
 };
 use af_desk_db::settings::{EffectiveSessionsLimitPolicy, LimitResumePolicyBlockReason};
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, SessionRecord};
 use af_protocol::host_mode::HostMode;
 use af_protocol::policy::PolicyDenyReason;
 use bytes::Bytes;
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::IngressMode;
+use crate::capability::pm_work_tasks_enabled_for_data_dir;
 use crate::encrypted_remote_ingress::REMOTE_SCOPE_DESKTOP_ATTACH;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::read_api::registry::Registry;
@@ -27,6 +29,7 @@ use crate::http_primitives::{
 use crate::limit_resume::{LimitResumePolicyCheckError, authorize_session_for_limit_resume_on_db};
 use crate::mobile_project_scope::session_in_scope;
 use crate::policy_shadow::{TurnProvenance, stop_deny_db_error};
+use crate::provider_headroom::session_has_headroom_selection_confirmed;
 use crate::recall_scope::RecallProjectScope;
 use crate::routes_batch3::{Batch3Context, recall_scope_for_request};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -145,6 +148,47 @@ fn mutation_payload(session_id: &str, failed_turn_id: &str, views: LimitSessionV
     payload
 }
 
+fn authorize_auto_resume_change_on_db(
+    db: &DeskDb,
+    session: &SessionRecord,
+    pending: &PendingLimitChange,
+    input: &ChangeLimitResumeInput,
+) -> Result<(), LimitResumeMutationError> {
+    if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
+        return Err(LimitResumeMutationError::NotPending);
+    }
+    if db
+        .pm_work_task_for_session(&input.session_id)
+        .map_err(map_db_mutation_error)?
+        .is_some()
+        && !pm_work_tasks_enabled_for_data_dir(Some(&input.data_dir))
+    {
+        return Err(LimitResumeMutationError::NotPending);
+    }
+    let provenance =
+        TurnProvenance::decode(&pending.provenance).unwrap_or_else(TurnProvenance::narrowest);
+    match authorize_session_for_limit_resume_on_db(
+        db,
+        &input.data_dir,
+        input.host_mode,
+        &input.session_id,
+        Some(pending.estop_epoch),
+        provenance,
+    ) {
+        Ok(_) => Ok(()),
+        Err(LimitResumePolicyCheckError::SettingsUnreadable) => {
+            Err(LimitResumeMutationError::SettingsUnreadable)
+        }
+        Err(LimitResumePolicyCheckError::HeadroomConfirmed) => {
+            Err(LimitResumeMutationError::NotPending)
+        }
+        Err(LimitResumePolicyCheckError::PolicyDenied(reason)) => {
+            Err(LimitResumeMutationError::PolicyDenied(reason))
+        }
+        Err(LimitResumePolicyCheckError::Db(err)) => Err(map_db_mutation_error(err)),
+    }
+}
+
 impl LimitResumeReservationBackend for DeskDbLimitResumeBackend {
     fn cancel_reservation(
         &self,
@@ -168,6 +212,9 @@ impl LimitResumeReservationBackend for DeskDbLimitResumeBackend {
         db: &DeskDb,
         input: ChangeLimitResumeInput,
     ) -> Result<LimitResumeMutationOutcome, LimitResumeMutationError> {
+        if input.mode == LimitResumeChangeMode::AutoResume && !input.is_owner {
+            return Err(LimitResumeMutationError::OwnerRequired);
+        }
         if let Some(settled) = db
             .limit_reservation_settled_conflict(&input.session_id, &input.failed_turn_id)
             .map_err(map_db_mutation_error)?
@@ -186,33 +233,83 @@ impl LimitResumeReservationBackend for DeskDbLimitResumeBackend {
                 }
             });
         }
+        let session = db
+            .get_session(&input.session_id)
+            .map_err(map_db_mutation_error)?;
+        let (is_estop, _, current_estop_epoch) =
+            db.get_estop_state().map_err(map_db_mutation_error)?;
         if input.mode == LimitResumeChangeMode::AutoResume {
-            if !input.is_owner {
-                return Err(LimitResumeMutationError::OwnerRequired);
+            if input.host_mode != HostMode::Normal {
+                return Err(LimitResumeMutationError::PolicyDenied(
+                    PolicyDenyReason::HostBootHold,
+                ));
             }
-            let provenance = TurnProvenance::for_actor(&input.actor);
-            match authorize_session_for_limit_resume_on_db(
-                db,
-                &input.data_dir,
-                input.host_mode,
-                &input.session_id,
-                None,
-                provenance,
-            ) {
-                Ok(_) => {}
-                Err(LimitResumePolicyCheckError::SettingsUnreadable) => {
-                    return Err(LimitResumeMutationError::SettingsUnreadable);
-                }
-                Err(LimitResumePolicyCheckError::HeadroomConfirmed) => {
+            if is_estop {
+                return Err(LimitResumeMutationError::PolicyDenied(
+                    PolicyDenyReason::EstopActive,
+                ));
+            }
+        }
+        if input.expected_revision.trim().is_empty() {
+            return Err(LimitResumeMutationError::NotPending);
+        }
+        let Some(pending) = db
+            .pending_limit_change(&input.session_id, &input.failed_turn_id)
+            .map_err(map_db_mutation_error)?
+        else {
+            return Err(LimitResumeMutationError::NotPending);
+        };
+        if pending.revision != input.expected_revision {
+            return Err(LimitResumeMutationError::NotPending);
+        }
+        if input.mode == LimitResumeChangeMode::AutoResume
+            && !session.is_af_bound()
+            && current_estop_epoch != pending.estop_epoch
+        {
+            return Err(LimitResumeMutationError::PolicyDenied(
+                PolicyDenyReason::EstopActive,
+            ));
+        }
+        match pending.source {
+            LimitReservationTargetMode::AutoResume => {
+                if !matches!(
+                    db.check_limit_resume(
+                        &input.session_id,
+                        &input.failed_turn_id,
+                        input.now,
+                        next_turn_account,
+                    )
+                    .map_err(map_db_mutation_error)?,
+                    LimitResumeCheck::Ready(_)
+                ) {
                     return Err(LimitResumeMutationError::NotPending);
                 }
-                Err(LimitResumePolicyCheckError::PolicyDenied(reason)) => {
-                    return Err(LimitResumeMutationError::PolicyDenied(reason));
-                }
-                Err(LimitResumePolicyCheckError::Db(err)) => {
-                    return Err(map_db_mutation_error(err));
+            }
+            LimitReservationTargetMode::Notify => {
+                if !matches!(
+                    db.check_limit_notification_for_mode(
+                        &input.session_id,
+                        &input.failed_turn_id,
+                        input.now,
+                        LimitResumeMode::Notify,
+                        next_turn_account,
+                    )
+                    .map_err(map_db_mutation_error)?,
+                    LimitNotificationCheck::Ready(_)
+                ) {
+                    return Err(LimitResumeMutationError::NotPending);
                 }
             }
+        }
+        if input.mode == LimitResumeChangeMode::AutoResume {
+            if pending.attempts_exhausted {
+                return Err(LimitResumeMutationError::Db(DbError::Conflict {
+                    code: "attempts_exhausted",
+                    message: "Consecutive usage-limit failures exceeded the auto-resume limit"
+                        .to_string(),
+                }));
+            }
+            authorize_auto_resume_change_on_db(db, &session, &pending, &input)?;
         }
         let _ = db
             .change_limit_reservation(ChangeLimitReservationInput {
@@ -648,8 +745,9 @@ mod tests {
         LimitResumeTarget, USAGE_LIMIT_CODE,
     };
     use af_desk_db::settings::LimitResumeInstallOrigin;
+    use af_desk_db::write::AutomationRunSpec;
     use af_desk_db::write_sessions::{FailSessionTurnWithLimitPlanParams, TurnOrigin};
-    use af_protocol::policy::PolicyDenyReason;
+    use af_protocol::policy::{ElevationGrant, PolicyDenyReason};
     use chrono::{TimeDelta, Utc};
     use http::{Method, StatusCode};
     use http_body_util::BodyExt;
@@ -745,6 +843,17 @@ mod tests {
         }
 
         fn seed_pending_notification(&self, sid: &str) -> (String, String) {
+            self.seed_pending_notification_with_provenance(
+                sid,
+                crate::policy_shadow::TurnProvenance::for_actor(OWNER).encode(),
+            )
+        }
+
+        fn seed_pending_notification_with_provenance(
+            &self,
+            sid: &str,
+            provenance: String,
+        ) -> (String, String) {
             let turn = self
                 .db
                 .append_session_turn_message(
@@ -778,8 +887,7 @@ mod tests {
                         action: LimitFailureAction::Notify(LimitNotificationRequest {
                             notify_at: Ok(notify_at),
                             target: LimitResumeTarget::new(&session, account),
-                            provenance: crate::policy_shadow::TurnProvenance::for_actor(OWNER)
-                                .encode(),
+                            provenance,
                             turn_wake: None,
                         }),
                     },
@@ -792,6 +900,19 @@ mod tests {
                 .expect("revision")
                 .to_string();
             (turn_id, rev)
+        }
+
+        fn allowlist_seed_flag_exists(&self) -> bool {
+            self.db
+                .with_conn(|conn| {
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = 'provider_allowlist_seeded')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    Ok(exists)
+                })
+                .expect("check seed flag")
         }
 
         fn pair_mobile(&self, scope: &str, project_ids: Vec<String>) -> String {
@@ -1328,5 +1449,267 @@ mod tests {
             let parsed: Value = serde_json::from_slice(&raw).expect("json");
             assert_eq!(parsed["error"]["code"], expected_code);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_resume_change_rejects_non_owner_stale_expired_and_estop_before_side_effects() {
+        let bench = Bench::new();
+        let std_tok = bench.pair_mobile("mobile:standard", vec![bench.project_a.clone()]);
+        let change_path = format!("/api/sessions/{}/limit-resume/change", bench.session_a);
+        let (turn_id, rev) = bench.seed_pending_notification(&bench.session_a);
+        let settings_path = bench.dir.join("settings.json");
+
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        let (status, body) = bench
+            .call_json(
+                "mobile:standard",
+                Some(&std_tok),
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "owner_required");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": "stale-rev"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "limit_resume_not_pending");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        let expired_at = (Utc::now() - TimeDelta::hours(25)).to_rfc3339();
+        bench
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_limit_notifications SET notify_at = ?2 \
+                     WHERE session_id = ?1 AND failed_turn_id = ?3",
+                    af_desk_db::rusqlite::params![&bench.session_a, &expired_at, &turn_id],
+                )?;
+                Ok(())
+            })
+            .expect("expire notification");
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "limit_resume_not_pending");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        let fresh_at = (Utc::now() + TimeDelta::minutes(10)).to_rfc3339();
+        bench
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_limit_notifications SET notify_at = ?2, estop_epoch = -1 \
+                     WHERE session_id = ?1 AND failed_turn_id = ?3",
+                    af_desk_db::rusqlite::params![&bench.session_a, &fresh_at, &turn_id],
+                )?;
+                Ok(())
+            })
+            .expect("stale estop epoch");
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "estop_active");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        let (_, _, current_epoch) = bench.db.get_estop_state().expect("estop state");
+        bench
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_limit_notifications SET estop_epoch = ?2 \
+                     WHERE session_id = ?1 AND failed_turn_id = ?3",
+                    af_desk_db::rusqlite::params![&bench.session_a, current_epoch, &turn_id],
+                )?;
+                Ok(())
+            })
+            .expect("restore estop epoch");
+        bench.db.set_estop(true).expect("enable estop");
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], "estop_active");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+    }
+
+    #[tokio::test]
+    async fn auto_resume_change_uses_original_turn_provenance_for_policy_and_project_pause() {
+        let bench = Bench::new();
+        let change_path = format!("/api/sessions/{}/limit-resume/change", bench.session_a);
+        let auto = bench
+            .db
+            .create_automation(&json!({ "name": "Nightly", "enabled": true }))
+            .expect("automation");
+        bench
+            .db
+            .create_automation_run_with_details(AutomationRunSpec {
+                automation_id: &auto.id,
+                project_id: Some(&bench.project_a),
+                triggered_by: "cron",
+                status: "running",
+                session_id: Some(&bench.session_a),
+                skip_reason: None,
+                work_key_override: None,
+            })
+            .expect("automation run");
+        let orig_provenance =
+            crate::policy_shadow::TurnProvenance::unattended(ElevationGrant::Absent).encode();
+        let (turn_id, rev) = bench
+            .seed_pending_notification_with_provenance(&bench.session_a, orig_provenance.clone());
+        bench
+            .db
+            .set_project_automation_settings(&bench.project_a, false)
+            .expect("pause project automation");
+
+        let settings_path = bench.dir.join("settings.json");
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "project_paused");
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
+
+        bench
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_limit_notifications SET provenance = '' \
+                     WHERE session_id = ?1 AND failed_turn_id = ?2",
+                    af_desk_db::rusqlite::params![&bench.session_a, &turn_id],
+                )?;
+                Ok(())
+            })
+            .expect("corrupt provenance");
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "project_paused");
+        assert!(!settings_path.exists());
+
+        bench
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE session_limit_notifications SET provenance = ?2 \
+                     WHERE session_id = ?1 AND failed_turn_id = ?3",
+                    af_desk_db::rusqlite::params![&bench.session_a, &orig_provenance, &turn_id],
+                )?;
+                Ok(())
+            })
+            .expect("restore provenance");
+        bench
+            .db
+            .set_project_automation_settings(&bench.project_a, true)
+            .expect("resume project automation");
+
+        let (status, body) = bench
+            .call_json(
+                OWNER,
+                None,
+                Method::POST,
+                &change_path,
+                &json!({
+                    "failedTurnId": turn_id,
+                    "mode": "auto_resume",
+                    "expectedRevision": rev
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["limitResume"]["state"], "scheduled");
+        let stored_provenance: String = bench
+            .db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT provenance FROM session_limit_resumes \
+                     WHERE session_id = ?1 AND failed_turn_id = ?2",
+                    af_desk_db::rusqlite::params![&bench.session_a, &turn_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("stored provenance");
+        assert_eq!(stored_provenance, orig_provenance);
+        assert!(!settings_path.exists());
+        assert!(!bench.allowlist_seed_flag_exists());
     }
 }

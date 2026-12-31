@@ -182,6 +182,14 @@ pub struct ChangeLimitReservationInput<'a> {
     pub account_of: AccountOf,
 }
 
+pub struct PendingLimitChange {
+    pub source: LimitReservationTargetMode,
+    pub revision: String,
+    pub estop_epoch: i64,
+    pub provenance: String,
+    pub attempts_exhausted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangedLimitReservation {
     AutoResume(LimitResumeReservation),
@@ -1577,6 +1585,45 @@ impl DeskDb {
                 }
                 Err(not_pending_conflict())
             })
+        })
+    }
+
+    pub fn pending_limit_change(
+        &self,
+        session_id: &str,
+        failed_turn_id: &str,
+    ) -> Result<Option<PendingLimitChange>, DbError> {
+        self.with_conn(|conn| {
+            let Some(streak) = limit_streak_on_conn(conn, session_id)?
+                .filter(|streak| streak.last_turn_id == failed_turn_id)
+            else {
+                return Ok(None);
+            };
+            let (source, revision, estop_epoch, provenance) = match (
+                reservation_on_conn(conn, session_id, failed_turn_id)?,
+                notification_on_conn(conn, session_id, failed_turn_id)?,
+            ) {
+                (Some(row), None) => (
+                    LimitReservationTargetMode::AutoResume,
+                    row.revision,
+                    row.estop_epoch,
+                    row.provenance,
+                ),
+                (None, Some(row)) => (
+                    LimitReservationTargetMode::Notify,
+                    row.revision,
+                    row.estop_epoch,
+                    row.provenance,
+                ),
+                _ => return Ok(None),
+            };
+            Ok(Some(PendingLimitChange {
+                source,
+                revision,
+                estop_epoch,
+                provenance,
+                attempts_exhausted: streak.failures > MAX_CONSECUTIVE_LIMIT_FAILURES,
+            }))
         })
     }
 

@@ -104,6 +104,63 @@ pub fn persist_settings_on_conn_with_reply_style(
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
+pub fn ensure_limit_resume_settings_write_allowed_on_conn(
+    conn: &Connection,
+) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
+    ensure_no_pending_rollback_reconciliation_on_conn(conn)?;
+    let origin = read_limit_resume_install_origin_on_conn(conn)?;
+    if origin == crate::settings::LimitResumeInstallOrigin::Unknown {
+        return Err(DbError::Conflict {
+            code: "install_origin_unknown",
+            message: "Cannot modify settings while installation origin is unverified".into(),
+        });
+    }
+    Ok(origin)
+}
+
+pub fn persist_settled_settings_on_conn_with_reply_style(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+    reply_style_enabled: bool,
+) -> Result<Value, DbError> {
+    #[derive(serde::Serialize)]
+    struct SettingsUpdated<'a> {
+        settings: &'a Value,
+    }
+    let policy = resolve_effective_sessions_limit_policy_with_persisted_on_conn(
+        tx,
+        Some(settings),
+        data_dir,
+    );
+    let projected =
+        crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
+            settings,
+            reply_style_enabled,
+            policy,
+        );
+    append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
+    write_atomic_json_file(&data_dir.join("settings.json"), settings, true)?;
+    Ok(projected)
+}
+
+pub fn persist_guarded_settings_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &mut Value,
+    reply_style_enabled: bool,
+) -> Result<Value, DbError> {
+    ensure_limit_resume_policy_for_initial_seed_on_tx(tx, settings, now_millis())?;
+    persist_settled_settings_on_conn_with_reply_style(tx, data_dir, settings, reply_style_enabled)
+}
+
 pub fn merge_settings_value(base: &mut Value, patch: &Value) {
     let mut path = Vec::new();
     merge_settings_value_at_path(base, patch, &mut path);
@@ -577,7 +634,14 @@ pub fn ensure_limit_resume_install_origin_on_tx(
             now_ms
         ],
     )?;
-    Ok(probe)
+    let verified = read_limit_resume_install_origin_on_conn(tx)?;
+    if verified != probe {
+        return Err(DbError::Conflict {
+            code: "install_origin_verification_failed",
+            message: "Recorded installation origin could not be verified".into(),
+        });
+    }
+    Ok(verified)
 }
 
 pub fn ensure_limit_resume_install_origin_on_conn(
@@ -825,25 +889,64 @@ fn build_legacy_rollback_settings(
     Ok(legacy)
 }
 
-pub fn execute_legacy_server_rollback_on_conn<F>(
-    conn: &Connection,
-    data_dir: &Path,
-    close_unconsented_exec_resumes: F,
-) -> Result<crate::settings::LegacyServerRollbackReport, DbError>
-where
-    F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
-{
-    if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
-        && existing.active
-    {
-        let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
-        return Ok(crate::settings::LegacyServerRollbackReport {
-            record: verified,
-            closed_unconsented_exec_resumes: 0,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyServerRollbackPlan {
+    pub origin: String,
+    pub pre_rollback_auto_retry: bool,
+    pub pre_rollback_limit_resume_mode: crate::settings::LimitResumeMode,
+    pub pre_rollback_limit_resume_mode_explicit: bool,
+    pub combined_legacy_auto_retry: bool,
+    pub expected_legacy_settings_sha256: String,
+}
+
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_legacy_rollback_plan(
+    plan: &LegacyServerRollbackPlan,
+) -> Result<crate::settings::LimitResumeInstallOrigin, DbError> {
+    let origin = crate::settings::LimitResumeInstallOrigin::from_flag_value(&plan.origin);
+    if origin == crate::settings::LimitResumeInstallOrigin::Unknown {
+        return Err(DbError::InvalidInput {
+            code: "invalid_rollback_plan",
+            message: "Legacy server rollback plan has an invalid installation origin".into(),
         });
     }
+    let expected_combined = plan.pre_rollback_auto_retry
+        && plan.pre_rollback_limit_resume_mode == crate::settings::LimitResumeMode::AutoResume;
+    if plan.combined_legacy_auto_retry != expected_combined
+        || !is_lower_hex_64(&plan.expected_legacy_settings_sha256)
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_rollback_plan",
+            message: "Legacy server rollback plan fields are inconsistent".into(),
+        });
+    }
+    Ok(origin)
+}
 
-    let origin = read_limit_resume_install_origin_on_conn(conn)?;
+fn rollback_record_matches_plan(
+    record: &crate::settings::LegacyServerRollbackRecord,
+    plan: &LegacyServerRollbackPlan,
+) -> bool {
+    record.origin == plan.origin
+        && record.pre_rollback_auto_retry == plan.pre_rollback_auto_retry
+        && record.pre_rollback_limit_resume_mode == plan.pre_rollback_limit_resume_mode
+        && record.pre_rollback_limit_resume_mode_explicit
+            == plan.pre_rollback_limit_resume_mode_explicit
+        && record.combined_legacy_auto_retry == plan.combined_legacy_auto_retry
+        && record.expected_legacy_settings_sha256 == plan.expected_legacy_settings_sha256
+}
+
+fn compute_legacy_rollback_conversion(
+    data_dir: &Path,
+    origin: crate::settings::LimitResumeInstallOrigin,
+) -> Result<(LegacyServerRollbackPlan, Value, Vec<u8>), DbError> {
     let Some(origin_str) = origin.as_flag_value() else {
         return Err(DbError::Conflict {
             code: "rollback_origin_unknown",
@@ -881,12 +984,57 @@ where
     crate::settings::validate_merged_settings(&legacy_settings)?;
     let legacy_bytes = serde_json::to_vec_pretty(&legacy_settings)?;
     let expected_legacy_settings_sha256 = af_desk_db_core::sha256_lower_hex(&legacy_bytes);
+
+    Ok((
+        LegacyServerRollbackPlan {
+            origin: origin_str.to_string(),
+            pre_rollback_auto_retry: pre_auto_retry,
+            pre_rollback_limit_resume_mode: pre_mode,
+            pre_rollback_limit_resume_mode_explicit: pre_explicit,
+            combined_legacy_auto_retry,
+            expected_legacy_settings_sha256,
+        },
+        legacy_settings,
+        legacy_bytes,
+    ))
+}
+
+struct PreparedLegacyRollback<'a> {
+    origin: crate::settings::LimitResumeInstallOrigin,
+    plan: &'a LegacyServerRollbackPlan,
+    legacy_settings: &'a Value,
+    legacy_bytes_to_write: Option<&'a [u8]>,
+    allow_seed_origin: bool,
+}
+
+fn commit_and_verify_legacy_server_rollback_on_conn<F>(
+    conn: &Connection,
+    data_dir: &Path,
+    prepared: PreparedLegacyRollback<'_>,
+    close_unconsented_exec_resumes: F,
+) -> Result<crate::settings::LegacyServerRollbackReport, DbError>
+where
+    F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
+{
+    let global_auto_resume = prepared.plan.pre_rollback_limit_resume_mode
+        == crate::settings::LimitResumeMode::AutoResume;
     let now_ms = now_millis();
     let recorded_at = af_desk_db_core::now_iso();
 
     let (record, closed) = with_write_tx(conn, |tx| {
         let tx_origin = read_limit_resume_install_origin_on_conn(tx)?;
-        if tx_origin != origin {
+        if tx_origin == crate::settings::LimitResumeInstallOrigin::Unknown {
+            if prepared.allow_seed_origin {
+                ensure_limit_resume_install_origin_on_tx(tx, prepared.origin, now_ms)?;
+            } else {
+                return Err(DbError::Conflict {
+                    code: "rollback_origin_changed",
+                    message:
+                        "Installation origin changed during legacy server rollback preparation"
+                            .into(),
+                });
+            }
+        } else if tx_origin != prepared.origin {
             return Err(DbError::Conflict {
                 code: "rollback_origin_changed",
                 message: "Installation origin changed during legacy server rollback preparation"
@@ -899,7 +1047,7 @@ where
         struct SettingsUpdated<'a> {
             settings: &'a Value,
         }
-        let projected = crate::settings::project_settings_for_read(&legacy_settings);
+        let projected = crate::settings::project_settings_for_read(prepared.legacy_settings);
         let baseline_events_max_seq = append_serialized_event_on_conn(
             tx,
             None,
@@ -911,14 +1059,16 @@ where
         let record = crate::settings::LegacyServerRollbackRecord {
             schema: crate::settings::LIMIT_RESUME_ROLLBACK_RECORD_SCHEMA,
             active: true,
-            origin: origin_str.to_string(),
-            pre_rollback_auto_retry: pre_auto_retry,
-            pre_rollback_limit_resume_mode: pre_mode,
-            pre_rollback_limit_resume_mode_explicit: pre_explicit,
-            combined_legacy_auto_retry,
+            origin: prepared.plan.origin.clone(),
+            pre_rollback_auto_retry: prepared.plan.pre_rollback_auto_retry,
+            pre_rollback_limit_resume_mode: prepared.plan.pre_rollback_limit_resume_mode,
+            pre_rollback_limit_resume_mode_explicit: prepared
+                .plan
+                .pre_rollback_limit_resume_mode_explicit,
+            combined_legacy_auto_retry: prepared.plan.combined_legacy_auto_retry,
             settings_generation,
             baseline_events_max_seq,
-            expected_legacy_settings_sha256: expected_legacy_settings_sha256.clone(),
+            expected_legacy_settings_sha256: prepared.plan.expected_legacy_settings_sha256.clone(),
             recorded_at: recorded_at.clone(),
         };
         let encoded = serde_json::to_string(&record)?;
@@ -928,7 +1078,9 @@ where
             &encoded,
             now_ms,
         )?;
-        write_atomic_bytes_file(&data_dir.join("settings.json"), &legacy_bytes, true)?;
+        if let Some(bytes) = prepared.legacy_bytes_to_write {
+            write_atomic_bytes_file(&data_dir.join("settings.json"), bytes, true)?;
+        }
         Ok((record, closed))
     })?;
 
@@ -943,6 +1095,169 @@ where
         record: verified,
         closed_unconsented_exec_resumes: closed,
     })
+}
+
+pub fn close_unconsented_exec_resumes_for_offline_rollback_on_tx(
+    tx: &Connection,
+    global_auto_resume: bool,
+) -> Result<usize, DbError> {
+    if global_auto_resume || !af_desk_db_core::has_table(tx, "session_limit_resumes")? {
+        return Ok(0);
+    }
+    let cols = af_desk_db_core::table_columns(tx, "session_limit_resumes")?;
+    let closed = if cols.contains("revision") && cols.contains("single_exec_grant") {
+        tx.execute(
+            "UPDATE session_limit_resumes
+             SET resume_at = NULL, reason = 'setting_off',
+                 revision = lower(hex(randomblob(16))), single_exec_grant = 0
+             WHERE resume_at IS NOT NULL",
+            [],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE session_limit_resumes
+             SET resume_at = NULL, reason = 'setting_off'
+             WHERE resume_at IS NOT NULL",
+            [],
+        )?
+    };
+    Ok(closed)
+}
+
+pub fn inspect_legacy_server_rollback_on_conn(
+    conn: &Connection,
+    data_dir: &Path,
+) -> Result<LegacyServerRollbackPlan, DbError> {
+    if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
+        && existing.active
+    {
+        let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
+        return Ok(LegacyServerRollbackPlan {
+            origin: verified.origin,
+            pre_rollback_auto_retry: verified.pre_rollback_auto_retry,
+            pre_rollback_limit_resume_mode: verified.pre_rollback_limit_resume_mode,
+            pre_rollback_limit_resume_mode_explicit: verified
+                .pre_rollback_limit_resume_mode_explicit,
+            combined_legacy_auto_retry: verified.combined_legacy_auto_retry,
+            expected_legacy_settings_sha256: verified.expected_legacy_settings_sha256,
+        });
+    }
+    let origin = read_limit_resume_install_origin_on_conn(conn)?;
+    let (plan, _, _) = compute_legacy_rollback_conversion(data_dir, origin)?;
+    Ok(plan)
+}
+
+pub fn execute_legacy_server_rollback_with_plan_on_conn<F>(
+    conn: &Connection,
+    data_dir: &Path,
+    plan: &LegacyServerRollbackPlan,
+    close_unconsented_exec_resumes: F,
+) -> Result<crate::settings::LegacyServerRollbackReport, DbError>
+where
+    F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
+{
+    let origin = validate_legacy_rollback_plan(plan)?;
+    if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
+        && existing.active
+    {
+        let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
+        if !rollback_record_matches_plan(&verified, plan) {
+            return Err(DbError::Conflict {
+                code: "rollback_verification_failed",
+                message: "Existing legacy server rollback record does not match rollback plan"
+                    .into(),
+            });
+        }
+        return Ok(crate::settings::LegacyServerRollbackReport {
+            record: verified,
+            closed_unconsented_exec_resumes: 0,
+        });
+    }
+
+    let raw_bytes = read_raw_settings_file_optional(data_dir)?;
+    let (legacy_settings, legacy_bytes_to_write) = if let Some(bytes) = raw_bytes.as_deref()
+        && af_desk_db_core::sha256_lower_hex(bytes) == plan.expected_legacy_settings_sha256
+    {
+        let parsed: Value = serde_json::from_slice(bytes)?;
+        if !parsed.is_object()
+            || crate::settings::read_settings_schema_version(&parsed).is_err()
+            || parsed
+                .get("schemaVersion")
+                .is_some_and(|v| v.as_u64() != Some(crate::settings::SETTINGS_SCHEMA_VERSION))
+            || parsed
+                .pointer("/sessions/autoRetry")
+                .and_then(Value::as_bool)
+                != Some(plan.combined_legacy_auto_retry)
+            || parsed.pointer("/sessions/limitResumeMode").is_some()
+        {
+            return Err(DbError::Conflict {
+                code: "rollback_verification_failed",
+                message: "Converted legacy settings.json does not match rollback plan".into(),
+            });
+        }
+        crate::settings::validate_merged_settings(&parsed)?;
+        (parsed, None)
+    } else {
+        let (computed_plan, legacy_settings, legacy_bytes) =
+            compute_legacy_rollback_conversion(data_dir, origin)?;
+        if computed_plan != *plan {
+            return Err(DbError::Conflict {
+                code: "rollback_verification_failed",
+                message:
+                    "Persisted settings.json changed after legacy server rollback plan was captured"
+                        .into(),
+            });
+        }
+        (legacy_settings, Some(legacy_bytes))
+    };
+
+    commit_and_verify_legacy_server_rollback_on_conn(
+        conn,
+        data_dir,
+        PreparedLegacyRollback {
+            origin,
+            plan,
+            legacy_settings: &legacy_settings,
+            legacy_bytes_to_write: legacy_bytes_to_write.as_deref(),
+            allow_seed_origin: true,
+        },
+        close_unconsented_exec_resumes,
+    )
+}
+
+pub fn execute_legacy_server_rollback_on_conn<F>(
+    conn: &Connection,
+    data_dir: &Path,
+    close_unconsented_exec_resumes: F,
+) -> Result<crate::settings::LegacyServerRollbackReport, DbError>
+where
+    F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
+{
+    if let Some(existing) = read_legacy_server_rollback_record_on_conn(conn)?
+        && existing.active
+    {
+        let verified = verify_legacy_server_rollback_on_conn(conn, data_dir)?;
+        return Ok(crate::settings::LegacyServerRollbackReport {
+            record: verified,
+            closed_unconsented_exec_resumes: 0,
+        });
+    }
+
+    let origin = read_limit_resume_install_origin_on_conn(conn)?;
+    let (plan, legacy_settings, legacy_bytes) =
+        compute_legacy_rollback_conversion(data_dir, origin)?;
+    commit_and_verify_legacy_server_rollback_on_conn(
+        conn,
+        data_dir,
+        PreparedLegacyRollback {
+            origin,
+            plan: &plan,
+            legacy_settings: &legacy_settings,
+            legacy_bytes_to_write: Some(&legacy_bytes),
+            allow_seed_origin: false,
+        },
+        close_unconsented_exec_resumes,
+    )
 }
 
 pub fn verify_legacy_server_rollback_on_conn(
@@ -1021,6 +1336,27 @@ pub fn verify_legacy_server_rollback_on_conn(
             "Converted legacy settings.json must not retain limitResumeMode",
         ));
     }
+    let expected_combined = record.pre_rollback_auto_retry
+        && record.pre_rollback_limit_resume_mode == crate::settings::LimitResumeMode::AutoResume;
+    if record.combined_legacy_auto_retry != expected_combined {
+        return Err(fail(
+            "Legacy server rollback record retry fields are inconsistent",
+        ));
+    }
+    if record.pre_rollback_limit_resume_mode != crate::settings::LimitResumeMode::AutoResume
+        && af_desk_db_core::has_table(conn, "session_limit_resumes")?
+    {
+        let remaining_pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if remaining_pending > 0 {
+            return Err(fail(
+                "Pending unconsented limit resume rows remain after rollback preparation",
+            ));
+        }
+    }
     Ok(record)
 }
 
@@ -1078,10 +1414,10 @@ fn apply_reconciled_sessions_fields(
 pub fn reconcile_after_legacy_rollback_on_conn<F>(
     conn: &Connection,
     data_dir: &Path,
-    close_pending_exec_resumes: F,
+    close_pending_reservations: F,
 ) -> Result<crate::settings::LegacyRollbackReconcileReport, DbError>
 where
-    F: FnOnce(&Connection) -> Result<usize, DbError>,
+    F: FnOnce(&Connection, bool) -> Result<usize, DbError>,
 {
     let record_result = read_legacy_server_rollback_record_on_conn(conn);
     let record_opt = match record_result {
@@ -1151,6 +1487,7 @@ where
             let mut event_count = 0usize;
             let mut saw_auto_retry_false = false;
             let mut saw_true_to_false = false;
+            let mut saw_auto_retry_change = false;
             let mut prev_seen = record.combined_legacy_auto_retry;
             let mut last_event_auto_retry: Option<bool> = None;
 
@@ -1168,6 +1505,9 @@ where
                     event_count += 1;
                     match parse_settings_updated_event_auto_retry(&payload) {
                         Some(ev_auto_retry) => {
+                            if ev_auto_retry != record.combined_legacy_auto_retry {
+                                saw_auto_retry_change = true;
+                            }
                             if !ev_auto_retry {
                                 saw_auto_retry_false = true;
                                 if prev_seen {
@@ -1201,6 +1541,11 @@ where
                 && last_event_auto_retry == Some(disk_auto_retry)
                 && !disk_has_leftover_mode
             {
+                let effective_legacy_auto_retry = if saw_auto_retry_change {
+                    disk_auto_retry
+                } else {
+                    record.pre_rollback_auto_retry
+                };
                 match record.pre_rollback_limit_resume_mode {
                     crate::settings::LimitResumeMode::AutoResume => {
                         if record.combined_legacy_auto_retry
@@ -1233,7 +1578,7 @@ where
                         } else {
                             (
                                 crate::settings::LegacyRollbackReconcileOutcome::AppliedVerifiedLegacyChanges,
-                                disk_auto_retry,
+                                effective_legacy_auto_retry,
                                 crate::settings::LimitResumeMode::Notify,
                                 true,
                             )
@@ -1241,7 +1586,7 @@ where
                     }
                     crate::settings::LimitResumeMode::Manual => (
                         crate::settings::LegacyRollbackReconcileOutcome::AppliedVerifiedLegacyChanges,
-                        disk_auto_retry,
+                        effective_legacy_auto_retry,
                         crate::settings::LimitResumeMode::Manual,
                         true,
                     ),
@@ -1261,7 +1606,7 @@ where
     let now_ms = now_millis();
     let (closed_pending_exec_resumes, settings_generation) = with_write_tx(conn, |tx| {
         let closed = if should_close_pending_exec {
-            close_pending_exec_resumes(tx)?
+            close_pending_reservations(tx, next_mode == crate::settings::LimitResumeMode::Manual)?
         } else {
             0
         };

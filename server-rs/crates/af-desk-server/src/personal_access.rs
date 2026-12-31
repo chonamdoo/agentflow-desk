@@ -274,7 +274,8 @@ pub fn change_owner_settings(
                     b2.personal.release.mark_cleanup_due();
                 }
             }
-            let result = db.patch_settings_json_for_actor(data_dir, patch, writer);
+            let result =
+                db.patch_settings_json_for_server_with_reply_style(data_dir, patch, writer, false);
             match &result {
                 Ok(_) => b2.personal.release.clear_cleanup_due(),
                 Err(error) => {

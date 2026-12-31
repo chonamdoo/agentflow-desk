@@ -2053,20 +2053,13 @@ pub fn settle_sessions_limit_resume_on_patch(
                     LimitResumeMode::Notify | LimitResumeMode::Manual
                 ) | (LimitResumeMode::Notify, LimitResumeMode::Manual)
             );
-            let close_notify = matches!(
-                (prev_mode, explicit_mode),
-                (
-                    LimitResumeMode::AutoResume | LimitResumeMode::Notify,
-                    LimitResumeMode::Manual
-                )
-            );
             (
                 next_auto,
                 explicit_mode,
                 Some(explicit_mode),
                 false,
                 close_exec,
-                close_notify,
+                close_exec,
             )
         }
         (Some(true), None) => {
@@ -2078,7 +2071,14 @@ pub fn settle_sessions_limit_resume_on_patch(
                 LimitResumeMode::AutoResume => LimitResumeMode::Manual,
                 other => other,
             };
-            (false, next_mode, Some(next_mode), true, true, false)
+            (
+                false,
+                next_mode,
+                Some(next_mode),
+                true,
+                true,
+                prev_mode == LimitResumeMode::AutoResume,
+            )
         }
         (None, None) => {
             let pin = (origin == LimitResumeInstallOrigin::VerifiedNewInstall && !prev_explicit)
@@ -4644,7 +4644,8 @@ mod tests {
         assert_eq!(legacy_off_effect.next_mode, LimitResumeMode::Manual);
         assert!(legacy_off_effect.close_pending_exec_resumes);
         assert!(legacy_off_effect.revoke_single_exec_grants);
-        assert!(!legacy_off_effect.close_pending_notifications);
+        assert!(legacy_off_effect.close_pending_notifications);
+        assert!(legacy_off_effect.revoke_single_notify_grants);
         assert_eq!(
             legacy_off_auto["sessions"]["limitResumeMode"],
             json!("manual")

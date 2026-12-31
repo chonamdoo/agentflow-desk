@@ -14137,9 +14137,18 @@ pub fn spawn_session_turn_with_provenance(
             None
         };
         drop(_write_lease);
+        let limit_policy_guard = if outcome
+            .as_ref()
+            .is_err_and(|err| err.code == USAGE_LIMIT_CODE)
+        {
+            Some(state.env.limit_resume_policy_lock.lock().await)
+        } else {
+            None
+        };
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+            drop(limit_policy_guard);
             reseed_guard.revert_now().await;
             persist_interrupted_files(&db, &realtime, &turn, files).await;
             let (resume_tok, usage) = match &outcome {
@@ -14810,6 +14819,7 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 }
+                drop(limit_policy_guard);
                 if has_limit_resume {
                     state.limit_resume_notify.notify_one();
                 }

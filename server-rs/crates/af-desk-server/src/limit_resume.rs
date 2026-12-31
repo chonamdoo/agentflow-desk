@@ -507,8 +507,7 @@ pub fn authorize_session_for_limit_resume_on_db(
         return Err(LimitResumePolicyCheckError::HeadroomConfirmed);
     }
     let settings = db
-        .seed_initial_provider_policy_for_server(data_dir, true)
-        .map(|seed| seed.settings)
+        .provider_settings_for_limit_resume_check(data_dir)
         .map_err(|_| LimitResumePolicyCheckError::SettingsUnreadable)?;
     let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
     let autonomy = crate::policy_shadow::build_session_autonomy_input(
