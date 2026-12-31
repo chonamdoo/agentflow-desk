@@ -52,6 +52,25 @@ fn is_lower_hex_64(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn validate_skill_md_bytes(bytes: Vec<u8>) -> Result<String, DbError> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(DbError::Conflict {
+            code: "workflow_skill_tampered",
+            message: "Installed SKILL.md is empty or contains NUL bytes".to_string(),
+        });
+    }
+    if bytes.len() > MAX_SKILL_BYTES_PER_SKILL {
+        return Err(DbError::InvalidInput {
+            code: "workflow_skill_too_large",
+            message: format!("Installed SKILL.md exceeds {MAX_SKILL_BYTES_PER_SKILL} byte limit"),
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| DbError::Conflict {
+        code: "workflow_skill_tampered",
+        message: "Installed SKILL.md must be valid UTF-8".to_string(),
+    })
+}
+
 fn read_skill_md_no_follow(skill_dir: &Path) -> Result<String, DbError> {
     let skill_md_path = skill_dir.join("SKILL.md");
     let meta = fs::symlink_metadata(&skill_md_path).map_err(|_| DbError::Conflict {
@@ -71,22 +90,24 @@ fn read_skill_md_no_follow(skill_dir: &Path) -> Result<String, DbError> {
         code: "workflow_skill_missing",
         message: "Failed to read installed SKILL.md".to_string(),
     })?;
-    if bytes.is_empty() || bytes.contains(&0) {
-        return Err(DbError::Conflict {
-            code: "workflow_skill_tampered",
-            message: "Installed SKILL.md is empty or contains NUL bytes".to_string(),
-        });
+    validate_skill_md_bytes(bytes)
+}
+
+fn extract_skill_body(raw_bytes: &[u8], raw_text: &str) -> String {
+    if let Ok(parsed) = af_skill_bundle::skill_md::parse_desk_skill_md(raw_bytes) {
+        return parsed.instructions_md;
     }
-    if bytes.len() > MAX_SKILL_BYTES_PER_SKILL {
-        return Err(DbError::InvalidInput {
-            code: "workflow_skill_too_large",
-            message: format!("Installed SKILL.md exceeds {MAX_SKILL_BYTES_PER_SKILL} byte limit"),
-        });
+    let normalized = raw_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if let Some(after) = normalized.strip_prefix("---\n")
+        && let Some(end) = after.find("\n---\n")
+    {
+        return after[end + "\n---\n".len()..].trim().to_string();
     }
-    String::from_utf8(bytes).map_err(|_| DbError::Conflict {
-        code: "workflow_skill_tampered",
-        message: "Installed SKILL.md must be valid UTF-8".to_string(),
-    })
+    normalized.trim().to_string()
 }
 
 pub fn resolve_and_verify_workflow_skills(
@@ -153,16 +174,70 @@ pub fn resolve_and_verify_workflow_skills(
                 message: format!("Installed skill '{skill_id}' directory is not a regular dir"),
             });
         }
-        let (actual_tree_sha, _) = compute_skill_tree_sha256(&skill_dir)?;
-        if actual_tree_sha != expected_tree_sha {
-            return Err(DbError::Conflict {
-                code: "workflow_skill_tampered",
-                message: format!(
-                    "Installed skill '{skill_id}' tree_sha256 mismatch (expected {expected_tree_sha}, got {actual_tree_sha})"
-                ),
+        let is_reviewed_pin =
+            af_skill_bundle::registry::reviewed_releases().is_ok_and(|releases| {
+                releases
+                    .iter()
+                    .any(|rel| rel.id == skill_id && rel.release.tree.sha256 == expected_tree_sha)
+            });
+        let instructions_md = if is_reviewed_pin {
+            let disk_tree =
+                af_skill_bundle::fs_no_follow::read_desk_skill_dir_tree_no_follow(&skill_dir)
+                    .map_err(|err| DbError::Forbidden {
+                        code: "workflow_skill_tampered",
+                        message: err.to_string(),
+                    })?;
+            let tree_entries: Vec<(String, u64, String)> = disk_tree
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.len() as u64, sha256_lower_hex(bytes)))
+                .collect();
+            let actual_desk_tree = af_skill_bundle::tree::compute_desk_tree_v1(&tree_entries);
+            if actual_desk_tree != expected_tree_sha {
+                return Err(DbError::Conflict {
+                    code: "workflow_skill_tampered",
+                    message: format!(
+                        "Installed skill '{skill_id}' tree_sha256 mismatch (expected {expected_tree_sha}, got {actual_desk_tree})"
+                    ),
+                });
+            }
+            let Some((_, skill_md_bytes)) = disk_tree
+                .into_iter()
+                .find(|(path, _)| path == af_skill_bundle::store::SKILL_MD)
+            else {
+                return Err(DbError::Conflict {
+                    code: "workflow_skill_missing",
+                    message: format!("Installed SKILL.md not found for skill '{skill_id}'"),
+                });
+            };
+            validate_skill_md_bytes(skill_md_bytes)?
+        } else {
+            let (actual_tree_sha, _) = compute_skill_tree_sha256(&skill_dir)?;
+            if actual_tree_sha != expected_tree_sha {
+                return Err(DbError::Conflict {
+                    code: "workflow_skill_tampered",
+                    message: format!(
+                        "Installed skill '{skill_id}' tree_sha256 mismatch (expected {expected_tree_sha}, got {actual_tree_sha})"
+                    ),
+                });
+            }
+            read_skill_md_no_follow(&skill_dir)?
+        };
+        let version = entry
+            .get("version")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if crate::skill_mcp::is_revoked_reviewed_pin(
+            &skill_id,
+            version.as_deref(),
+            &expected_tree_sha,
+            instructions_md.as_bytes(),
+            &extract_skill_body(instructions_md.as_bytes(), &instructions_md),
+        ) {
+            return Err(DbError::Forbidden {
+                code: "workflow_skill_revoked",
+                message: format!("Skill '{skill_id}' is revoked and cannot be used in a workflow"),
             });
         }
-        let instructions_md = read_skill_md_no_follow(&skill_dir)?;
         let instructions_bytes = instructions_md.len();
         total_bytes = total_bytes.saturating_add(instructions_bytes);
         if total_bytes > MAX_TOTAL_WORKFLOW_SKILLS_BYTES {
@@ -180,10 +255,6 @@ pub fn resolve_and_verify_workflow_skills(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&skill_id)
             .to_string();
-        let version = entry
-            .get("version")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let allowed_tools = entry
             .get("allowedTools")
             .and_then(Value::as_array)

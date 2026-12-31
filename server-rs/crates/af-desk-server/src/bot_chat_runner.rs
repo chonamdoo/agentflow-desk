@@ -3969,7 +3969,7 @@ impl BotCliTurn {
             .as_ref()
             .map(crate::providers::improvement_scope::ImprovementPhasePlan::skill_filter)
             .unwrap_or_else(crate::providers::improvement_scope::GardenerSkillFilter::block_all);
-        let skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
+        let mut skill_context = crate::skill_mcp::BotSkillContext::prepare_with_gardener_filter(
             Arc::clone(&self.db),
             cancel_ctx.runtime.data_dir.clone(),
             &self.bot_id,
@@ -4167,6 +4167,7 @@ impl BotCliTurn {
         ) {
             Ok(false) => {}
             Ok(true) => {
+                skill_context.detach_native();
                 drop(_external_mcp_session.take());
                 drop(staged_ro_attachments.take());
                 let mut fallback_extra_dirs = Vec::new();
@@ -4187,16 +4188,21 @@ impl BotCliTurn {
                         snapshot_evidence(&evidence_sink),
                     )));
                 };
-                let effective_instructions = skill_context.instructions(pass.instructions);
+                let rebuilt_prompt = if effective_permission.allows_skill_mcp(IsolationScope::Bot) {
+                    skill_context.prompt.as_str()
+                } else {
+                    skill_context.events.clear();
+                    effective_prompt.as_str()
+                };
                 let launched = provider.try_launch_in(
                     Some(&cancel_ctx.runtime.data_dir),
                     &TurnRequest {
-                        prompt: &skill_context.prompt,
+                        prompt: rebuilt_prompt,
                         resume_token: pass.resume_token,
                         model: effective_model,
                         effort: self.effort.as_deref(),
                         service_tier: self.service_tier.as_deref(),
-                        instructions: &effective_instructions,
+                        instructions: pass.instructions,
                         handoff_context: effective_context,
                         permission: effective_permission,
                         isolation: IsolationScope::Bot,
