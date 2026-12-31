@@ -1289,13 +1289,23 @@ impl Batch2State {
         codes.len()
     }
 
-    pub fn latest_active_pair_code(&self) -> Option<ActivePairCodeSummary> {
+    pub fn latest_active_pair_code_for_host(
+        &self,
+        expected_host: &str,
+    ) -> Option<ActivePairCodeSummary> {
         let now = Instant::now();
         let mut codes = self.pair_codes.lock().ok()?;
         codes.retain(|_, g| g.expires_at > now);
         codes
             .values()
-            .max_by(|a, b| a.expires_at.cmp(&b.expires_at).then_with(|| a.pair_id.cmp(&b.pair_id)))
+            .filter(|g| {
+                !is_loopback_bound_host(&g.bound_host) && hosts_match(&g.bound_host, expected_host)
+            })
+            .max_by(|a, b| {
+                a.expires_at
+                    .cmp(&b.expires_at)
+                    .then_with(|| a.pair_id.cmp(&b.pair_id))
+            })
             .map(|g| ActivePairCodeSummary {
                 pair_id: g.pair_id.clone(),
                 scope: g.scope.clone(),

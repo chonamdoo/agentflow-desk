@@ -2111,7 +2111,7 @@ describe("Settings About versions, device pairing inspection, and open-source no
     const dismissBtn = await screen.findByTestId("about-dismiss-request-pair-1");
     fireEvent.click(dismissBtn);
     expect(screen.queryByTestId("about-pairing-open-unverified")).toBeNull();
-    expect(screen.getByTestId("about-pairing-empty")).toBeTruthy();
+    expect(screen.getByTestId("about-pairing-dismissed-open")).toBeTruthy();
 
     act(() => {
       useConnectionStore.setState({ disconnected: true, socket: "closed" });

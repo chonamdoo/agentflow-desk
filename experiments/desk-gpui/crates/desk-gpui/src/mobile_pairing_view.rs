@@ -32,6 +32,7 @@ use crate::ui_components::{
 const QR_QUIET_MODULES: usize = 4;
 const ISSUANCE_QR_SIZE_PX: f32 = dim::legacy::D168;
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const PENDING_REFRESH_EVERY_TICKS: u32 = 5;
 const ISSUED_PAIR_SCOPE: MobileScope = MobileScope::MobileStandard;
 const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 Nara로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
 const ISSUANCE_EXPIRED_NOTICE: &str =
@@ -1515,6 +1516,19 @@ pub fn sync_pending_requests_from_tailscale(
     }]
 }
 
+fn has_dismissed_open_pairing(
+    tailscale: Option<&TailscaleStatus>,
+    dismissed_ids: &BTreeSet<String>,
+) -> bool {
+    tailscale.is_some_and(|status| {
+        status.state == TailscaleServeState::PairingOpen
+            && status.active_pairing.as_ref().is_some_and(|active| {
+                let id = active.pair_id.trim();
+                !id.is_empty() && dismissed_ids.contains(id)
+            })
+    })
+}
+
 fn has_open_pairing_without_detail(tailscale: Option<&TailscaleStatus>) -> bool {
     tailscale.is_some_and(|status| {
         status.state == TailscaleServeState::PairingOpen && status.active_pairing.is_none()
@@ -1551,6 +1565,7 @@ pub struct MobilePairingView {
     dismissed_pending_request_ids: BTreeSet<String>,
     requested_issuance: Option<IssuanceSource>,
     expiry_tick_task: Option<Task<()>>,
+    modal_open: bool,
     pub now_override_secs: Option<i64>,
     pub loading: bool,
     pub pair_busy: bool,
@@ -1616,6 +1631,7 @@ impl MobilePairingView {
             dismissed_pending_request_ids: BTreeSet::new(),
             requested_issuance: None,
             expiry_tick_task: None,
+            modal_open: false,
             now_override_secs: None,
             loading: false,
             pair_busy: false,
@@ -1659,15 +1675,42 @@ impl MobilePairingView {
         self.mobile_pair_request_gen
     }
 
+    pub fn set_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.modal_open = open;
+        self.sync_expiry_ticker(cx);
+        cx.notify();
+    }
+
     fn clear_active_issuance(&mut self) {
         self.active_issuance = None;
-        self.expiry_tick_task = None;
+        if !(self.modal_open && self.has_open_pairing_state()) {
+            self.expiry_tick_task = None;
+        }
     }
 
     fn set_active_issuance(&mut self, issuance: PairingIssuance, cx: &mut Context<Self>) {
-        let needs_ticker = matches!(issuance, PairingIssuance::Scannable(_));
         self.active_issuance = Some(issuance);
-        self.expiry_tick_task = needs_ticker.then(|| Self::spawn_expiry_ticker(cx));
+        self.sync_expiry_ticker(cx);
+    }
+
+    fn has_open_pairing_state(&self) -> bool {
+        !self.pending_requests.is_empty()
+            || self.tailscale.as_ref().is_some_and(|status| {
+                status.state == TailscaleServeState::PairingOpen || status.active_pairing.is_some()
+            })
+    }
+
+    fn sync_expiry_ticker(&mut self, cx: &mut Context<Self>) {
+        let now = self.current_unix_secs();
+        let should_tick = self.has_live_scannable_issuance(now)
+            || (self.modal_open && self.has_open_pairing_state());
+        if should_tick {
+            if self.expiry_tick_task.is_none() {
+                self.expiry_tick_task = Some(Self::spawn_expiry_ticker(cx));
+            }
+        } else {
+            self.expiry_tick_task = None;
+        }
     }
 
     fn current_unix_secs(&self) -> i64 {
@@ -1676,12 +1719,25 @@ impl MobilePairingView {
 
     fn spawn_expiry_ticker(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut tick: u32 = 0;
             loop {
                 cx.background_executor().timer(EXPIRY_TICK_INTERVAL).await;
+                tick = tick.wrapping_add(1);
                 let still_live = this
                     .update(cx, |view, cx| {
+                        let now = view.current_unix_secs();
+                        let live_issuance = view.has_live_scannable_issuance(now);
+                        let poll_open =
+                            view.modal_open && (live_issuance || view.has_open_pairing_state());
+                        if poll_open && tick.is_multiple_of(PENDING_REFRESH_EVERY_TICKS) {
+                            (view.callbacks.on_refresh)();
+                        }
                         cx.notify();
-                        view.has_live_scannable_issuance(view.current_unix_secs())
+                        let keep_running = live_issuance || poll_open;
+                        if !keep_running {
+                            view.expiry_tick_task = None;
+                        }
+                        keep_running
                     })
                     .unwrap_or(false);
                 if !still_live {
@@ -1789,6 +1845,7 @@ impl MobilePairingView {
         cx: &mut Context<Self>,
     ) {
         self.pending_requests = requests;
+        self.sync_expiry_ticker(cx);
         cx.notify();
     }
 
@@ -1807,11 +1864,21 @@ impl MobilePairingView {
             } else {
                 format_remote_device_name(&removed.device_label, self.display_lang)
             };
+            let tail = if self.pending_requests.is_empty()
+                && has_dismissed_open_pairing(
+                    self.tailscale.as_ref(),
+                    &self.dismissed_pending_request_ids,
+                ) {
+                "화면에서 닫았지만 서버에 열린 코드가 남아 있습니다.".to_string()
+            } else {
+                format!("남은 요청은 {}건입니다.", self.pending_requests.len())
+            };
             self.status_banner = Some(format!(
-                "{name} 표시를 화면에서 닫았습니다. 서버 취소는 지원되지 않으며 로컬 표시만 닫히고 기기 승인은 아닙니다. 남은 요청은 {}건입니다.",
-                self.pending_requests.len()
+                "{name} 표시를 화면에서 닫았습니다. 서버 취소는 지원되지 않으며 로컬 표시만 닫히고 기기 승인은 아닙니다. {tail}"
             ));
             self.error_message = None;
+            (self.callbacks.on_refresh)();
+            self.sync_expiry_ticker(cx);
             cx.notify();
             true
         } else {
@@ -1898,6 +1965,7 @@ impl MobilePairingView {
         self.loading = false;
         self.devices_busy = false;
         self.error_message = None;
+        self.sync_expiry_ticker(cx);
         cx.notify();
     }
 
@@ -1988,10 +2056,15 @@ impl MobilePairingView {
                 } else {
                     Some("Tailscale 모바일 페어링이 꺼졌습니다.".to_string())
                 };
+                self.pending_requests = sync_pending_requests_from_tailscale(
+                    Some(&status),
+                    &self.dismissed_pending_request_ids,
+                );
                 self.tailscale = Some(status);
                 self.tailscale_error = None;
                 self.error_message = None;
                 self.status_banner = banner;
+                self.sync_expiry_ticker(cx);
             }
             Err(err) => {
                 self.tailscale_busy = false;
@@ -2035,6 +2108,7 @@ impl MobilePairingView {
                     self.tailscale_error = None;
                     self.status_banner = Some(ISSUANCE_READY_BANNER.to_string());
                     self.set_active_issuance(issuance, cx);
+                    (self.callbacks.on_refresh)();
                 }
                 Err(err) => {
                     self.clear_active_issuance();
@@ -2061,12 +2135,17 @@ impl MobilePairingView {
         self.devices_busy = false;
         match res {
             Ok(update) => {
+                self.pending_requests = sync_pending_requests_from_tailscale(
+                    update.tailscale.as_ref(),
+                    &self.dismissed_pending_request_ids,
+                );
                 self.network = update.network;
                 self.tailscale = update.tailscale;
                 self.tailscale_error = update.tailscale_error;
                 self.vpn_probe = update.vpn_probe;
                 self.error_message = None;
                 self.status_banner = Some(update.message);
+                self.sync_expiry_ticker(cx);
             }
             Err(err) => {
                 self.error_message = Some(err);
@@ -3585,6 +3664,45 @@ impl MobilePairingView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         if self.pending_requests.is_empty() {
+            if has_dismissed_open_pairing(
+                self.tailscale.as_ref(),
+                &self.dismissed_pending_request_ids,
+            ) {
+                return Some(
+                    render_raised_card_column(palette).child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                render_wrap_row_between_clamped()
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T13_5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child("화면에서 닫음 · 서버에 열린 코드 있음"),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        "!",
+                                        "열린 코드 유지",
+                                        StatusTone::Needs,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(
+                                        "표시하던 페어링 코드를 화면에서 닫았지만 서버에는 열린 코드가 아직 남아 있을 수 있습니다. 닫기는 취소나 승인이 아닙니다.",
+                                    ),
+                            ),
+                    ),
+                );
+            }
             if has_open_pairing_without_detail(self.tailscale.as_ref()) {
                 return Some(
                     render_raised_card_column(palette).child(

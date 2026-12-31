@@ -3776,8 +3776,7 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
         );
     };
     let paired_count = ctx.state.mobile_session_count();
-    let has_active_pairing = ctx.state.active_pair_code_count() > 0;
-    let mut status = manager.status(paired_count, has_active_pairing).await;
+    let mut status = manager.status(paired_count, false).await;
     if status
         .last_error
         .as_ref()
@@ -3785,14 +3784,22 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
     {
         ctx.state.revoke_non_loopback_pair_codes();
     }
-    if !is_remote_network_caller(ctx) && status.state == "pairing_open" {
-        status.active_pairing = ctx.state.latest_active_pair_code().map(|active| {
-            crate::tailscale_serve::TailscaleActivePairing {
+    if status.enabled
+        && matches!(
+            status.state,
+            "serve_ready" | "paired_active" | "pairing_open"
+        )
+        && let Some(expected_host) = status.host.as_deref()
+        && let Some(active) = ctx.state.latest_active_pair_code_for_host(expected_host)
+    {
+        status.state = "pairing_open";
+        if !is_remote_network_caller(ctx) {
+            status.active_pairing = Some(crate::tailscale_serve::TailscaleActivePairing {
                 pair_id: active.pair_id,
                 scope: active.scope,
                 expires_at: active.expires_at,
-            }
-        });
+            });
+        }
     }
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
 }

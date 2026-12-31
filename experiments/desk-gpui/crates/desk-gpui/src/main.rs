@@ -15481,6 +15481,7 @@ impl DeskApp {
                 self.show_mobile_pairing_modal = true;
                 self.pending_mobile_pairing_focus = true;
                 self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.set_modal_open(true, cx);
                     view.set_loading(true, cx);
                 });
                 self.backend.refresh_network_status();
@@ -15489,6 +15490,7 @@ impl DeskApp {
             BackendMsg::CloseMobilePairing => {
                 self.show_mobile_pairing_modal = false;
                 self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.set_modal_open(false, cx);
                     view.cancel_tailscale_opt_in(cx);
                 });
                 if self.settings_open {

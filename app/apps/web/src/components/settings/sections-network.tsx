@@ -472,7 +472,10 @@ function TailscaleMobileSection({
       Promise.all([recheckStatus(), client.kind === "http" ? recheckVpn() : undefined]),
   });
 
-  const applyTailscale = (next: TailscaleStatus) => queryClient.setQueryData(TAILSCALE_KEY, next);
+  const applyTailscale = (next: TailscaleStatus) => {
+    queryClient.setQueryData(TAILSCALE_KEY, next);
+    void queryClient.invalidateQueries({ queryKey: ["about", "tailscale"] });
+  };
 
   const toggleTailscale = useMutation({
     mutationFn: (enabled: boolean) =>
@@ -492,6 +495,7 @@ function TailscaleMobileSection({
     onSuccess: (res, grant) => {
       setPairing({ ...res, projectIds: grant.projectIds });
       void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+      void queryClient.invalidateQueries({ queryKey: ["about", "tailscale"] });
       toast.success(t(res.nodeId ? "settings.qaNodes.commandToast" : "settings.network.tsQrToast"));
     },
     onError: (e, grant) =>
@@ -826,12 +830,14 @@ export function NetworkSettings() {
   const invalidateDeviceQueries = () => {
     void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
     void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+    void queryClient.invalidateQueries({ queryKey: ["about", "tailscale"] });
     void queryClient.invalidateQueries({ queryKey: QA_NODES_KEY });
   };
   const qaNodes = useConnectedQaNodes(status);
   const apply = (next: NetworkStatus) => {
     queryClient.setQueryData(NETWORK_KEY, next);
     void queryClient.invalidateQueries({ queryKey: TAILSCALE_KEY });
+    void queryClient.invalidateQueries({ queryKey: ["about", "tailscale"] });
   };
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => client.network.setEnabled(enabled),
