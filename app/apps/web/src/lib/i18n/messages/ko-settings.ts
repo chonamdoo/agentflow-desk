@@ -523,24 +523,65 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.sidebarNotice": "새 버전 {version}",
   "settings.notifications.title": "웹 알림 채널",
   "settings.notifications.desc":
-    "채널 선택은 서버에 저장돼요. 시스템 권한과 테스트는 이 브라우저 기준이에요.",
+    "채널 선택은 서버에 저장돼요. 시스템 권한과 테스트는 이 브라우저 기준이며, 웹 설정은 Mac 시스템 알림을 제어하지 않아요.",
   "settings.notifications.toasts": "앱 안 알림",
   "settings.notifications.toastsHelp":
     "아래 항목에 맞는 새 확인함 소식을 웹 화면 안에서 알려요. 동시에 여러 개가 오면 하나로 묶어요.",
+  "settings.notifications.loading": "알림 설정을 불러오는 중이에요.",
+  "settings.notifications.waitingConnection": "서버에 연결되면 알림 설정을 확인할 수 있어요.",
   "settings.notifications.notifyAbout": "알림 받을 항목",
   "settings.notifications.notifyAboutHelp":
     "웹과 모바일에 함께 쓰이는 분류예요. 승인·질문은 분류를 꺼도 확인 대기로 남아요. 실제 알림 전달은 전달 권한과 기기 채널에 따라 달라져요.",
+  "settings.notifications.alwaysPendingTitle": "대기 유지 안내",
+  "settings.notifications.alwaysPendingHelp":
+    "모든 채널이나 분류를 꺼도 승인·질문 대기는 확인함에 남아요(각 대기 1건 · 승인 전 실행 0건).",
+  "settings.notifications.summaryLabel": "요약 선택",
+  "settings.notifications.summaryHelp":
+    "아래 세부 분류 값에서 자동으로 계산해요. 별도 요약 키는 저장하지 않아요.",
+  "settings.notifications.summaryAll": "전체",
+  "settings.notifications.summaryNeedsYou": "확인 필요",
+  "settings.notifications.summaryCustom": "직접 선택",
+  "settings.notifications.summaryCustomHint": "아래 세부 분류를 바꾸면 직접 선택으로 전환돼요.",
+  "settings.notifications.summaryAlreadySame": "이미 같은 분류 구성이에요.",
+  "settings.notifications.summarySavedAll": "지원하는 모든 분류를 켰어요.",
+  "settings.notifications.summarySavedNeedsYou5":
+    "조치가 필요한 항목만 켰어요. 일반 성공 알림은 0건이에요.",
+  "settings.notifications.summarySavedNeedsYou4":
+    "조치가 필요한 항목만 켰어요. 구형 서버에서는 일반 대화 완료도 확인 필요에 포함돼요.",
+  "settings.notifications.summarySavedChanged":
+    "저장했지만 다른 화면의 변경이 있어 현재 요약은 '{preset}' 상태예요.",
+  "settings.notifications.saveMismatch":
+    "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
+  "settings.notifications.saveFailedRevert": "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
+  "settings.notifications.retry": "다시 시도",
+  "settings.notifications.summaryRefTitle": "분류 요약 구성표",
+  "settings.notifications.summaryRefAll5":
+    "확인 필요 켬 · 실패 켬 · 일반 대화 완료 켬 · 팩토리 활동 켬 · 자동화 켬",
+  "settings.notifications.summaryRefAll4": "확인 필요 켬 · 실패 켬 · 팩토리 활동 켬 · 자동화 켬",
+  "settings.notifications.summaryRefNeedsYou5":
+    "확인 필요 켬 · 실패 켬 · 일반 대화 완료 끔 · 팩토리 활동 끔 · 자동화 끔 (일반 성공 알림 0건 · 승인·질문 대기 각 1건 · 실패 1건)",
+  "settings.notifications.summaryRefNeedsYou4":
+    "확인 필요 켬 · 실패 켬 · 팩토리 활동 끔 · 자동화 끔 (구형 서버는 일반 대화 완료도 확인 필요에 포함돼요)",
+  "settings.notifications.summaryRefCustom":
+    "위 두 조합과 하나라도 다르면 즉시 바뀌고 다시 열어도 같아요. 현행 신규 설치 기본값(일반 완료 끔 · 자동화 켬)도 직접 선택으로 표시돼요.",
+  "settings.notifications.summaryRefAutomationTitle": "자동화 분류와 예외",
+  "settings.notifications.summaryRefAutomationHelp":
+    "자동화 실행 세션 완료는 일반 완료가 아니라 자동화로 분류해요. 중지·보관·작업 연결 세션·담당자·총괄 시작 세션·추가 작업 진행 중은 완료 알림을 보내지 않아요.",
   "settings.notifications.catNeedsYou": "확인 필요",
   "settings.notifications.catNeedsYouHelp":
     "병합해야 하는 PR, 확인이 필요한 결정, 충돌, 예산 보류 항목이에요.",
   "settings.notifications.catFailure": "실패",
   "settings.notifications.catFailureHelp":
     "내 대화의 실행 실패, 회귀, 정리하지 못한 작업 폴더예요.",
+  "settings.notifications.catTurnCompleted": "일반 대화 완료",
+  "settings.notifications.catTurnCompletedHelp":
+    "일반 대화가 끝났을 때 알려요. 신규 설치는 기본 꺼짐이며 기존·불명 설치는 확인 필요 값을 보존해요.",
   "settings.notifications.catFactory": "팩토리 활동",
   "settings.notifications.catFactoryHelp":
     "자체 결정, 리뷰·병합한 PR, 팩토리 실행 실패, 일일 요약이에요.",
   "settings.notifications.catAutomation": "자동화",
-  "settings.notifications.catAutomationHelp": "자동화 실행 결과와 분류 결정이에요.",
+  "settings.notifications.catAutomationHelp":
+    "자동화 실행 결과와 분류 결정이에요. 자동화 실행 세션 완료는 일반 대화 완료가 아니라 여기로 분류돼요.",
   "settings.notifications.sound": "알림음",
   "settings.notifications.soundHelp": "승인 요청이나 질문이 오면 짧은 알림음을 울려요.",
   "settings.notifications.test": "테스트",

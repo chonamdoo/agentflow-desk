@@ -438,6 +438,7 @@ const SettingsObject = z.object({
           failure: z.boolean().default(true),
           factory: z.boolean().default(false),
           automation: z.boolean().default(true),
+          turn_completed: z.boolean().optional(),
         })
         .prefault({}),
     })

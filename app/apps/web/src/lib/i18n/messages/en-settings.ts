@@ -533,24 +533,68 @@ export const enSettings = {
   "settings.updates.sidebarNotice": "New version {version}",
   "settings.notifications.title": "Web notification channels",
   "settings.notifications.desc":
-    "Channel choices are saved on this server. System permission and tests apply only to this browser.",
+    "Channel choices are saved on this server. System permission and tests apply only to this browser. Web settings do not control Mac system notifications.",
   "settings.notifications.toasts": "In-app notifications",
   "settings.notifications.toastsHelp":
     "Shows in-app notifications for new inbox items in the categories below. Several at once are grouped into one.",
+  "settings.notifications.loading": "Loading notification settings…",
+  "settings.notifications.waitingConnection":
+    "Reconnect to the server to view notification settings.",
   "settings.notifications.notifyAbout": "Notify me about",
   "settings.notifications.notifyAboutHelp":
     "Shared by web and mobile. Approvals and questions stay pending even if you turn off a category. Delivery depends on notification permissions and device channels.",
+  "settings.notifications.alwaysPendingTitle": "Approvals stay pending",
+  "settings.notifications.alwaysPendingHelp":
+    "Even with all channels or categories off, approvals and questions stay in the inbox (1 pending each, 0 executions before approval).",
+  "settings.notifications.summaryLabel": "Summary",
+  "settings.notifications.summaryHelp":
+    "Calculated automatically from the category toggles below. No separate summary key is saved.",
+  "settings.notifications.summaryAll": "All",
+  "settings.notifications.summaryNeedsYou": "Needs you",
+  "settings.notifications.summaryCustom": "Custom",
+  "settings.notifications.summaryCustomHint": "Change any category below to switch to Custom.",
+  "settings.notifications.summaryAlreadySame": "Already using this category setup.",
+  "settings.notifications.summarySavedAll": "Turned on all supported categories.",
+  "settings.notifications.summarySavedNeedsYou5":
+    "Turned on only items needing action. Regular completion alerts are 0.",
+  "settings.notifications.summarySavedNeedsYou4":
+    "Turned on only items needing action. On older servers, regular completions are included in Needs you.",
+  "settings.notifications.summarySavedChanged":
+    "Saved, though another screen's change leaves the summary at '{preset}'.",
+  "settings.notifications.saveMismatch":
+    "The server did not apply the requested category change; showing the current confirmed values.",
+  "settings.notifications.saveFailedRevert":
+    "Couldn't save, so only the items you just changed were reverted.",
+  "settings.notifications.retry": "Retry",
+  "settings.notifications.summaryRefTitle": "Category summary table",
+  "settings.notifications.summaryRefAll5":
+    "Needs you on · Failures on · Regular chat completions on · Factory activity on · Automations on",
+  "settings.notifications.summaryRefAll4":
+    "Needs you on · Failures on · Factory activity on · Automations on",
+  "settings.notifications.summaryRefNeedsYou5":
+    "Needs you on · Failures on · Regular chat completions off · Factory activity off · Automations off (0 regular completion alerts · 1 pending each for approval/question · 1 failure alert)",
+  "settings.notifications.summaryRefNeedsYou4":
+    "Needs you on · Failures on · Factory activity off · Automations off (older servers include regular completions in Needs you)",
+  "settings.notifications.summaryRefCustom":
+    "Switches to Custom immediately whenever any toggle differs from the two presets above, and stays the same after reopening. Current new-install defaults (regular completions off · automations on) also appear as Custom.",
+  "settings.notifications.summaryRefAutomationTitle": "Automation classification and exceptions",
+  "settings.notifications.summaryRefAutomationHelp":
+    "Automation run completions are classified under Automations, not regular chat completions. Stopped, archived, work-linked, PM/orchestrator-started sessions, and runs with follow-up work still active do not send completion alerts.",
   "settings.notifications.catNeedsYou": "Needs you",
   "settings.notifications.catNeedsYouHelp":
     "PRs to merge, decisions that need review, conflicts, and items held at budget.",
   "settings.notifications.catFailure": "Failures",
   "settings.notifications.catFailureHelp":
     "Failed runs in your conversations, regressions, and worktrees that could not be cleaned up.",
+  "settings.notifications.catTurnCompleted": "Regular chat completions",
+  "settings.notifications.catTurnCompletedHelp":
+    "Notifies when a regular chat finishes. Off by default on new installs; existing or unknown installs keep their Needs you value.",
   "settings.notifications.catFactory": "Factory activity",
   "settings.notifications.catFactoryHelp":
     "Autonomous decisions, PRs reviewed or merged, factory run failures, and daily digests.",
   "settings.notifications.catAutomation": "Automations",
-  "settings.notifications.catAutomationHelp": "Automation run results and triage decisions.",
+  "settings.notifications.catAutomationHelp":
+    "Automation run results and triage decisions. Automation run completions are classified here instead of regular chat completions.",
   "settings.notifications.sound": "Notification sound",
   "settings.notifications.soundHelp": "Plays a short chime when an approval or question arrives.",
   "settings.notifications.test": "Test",
