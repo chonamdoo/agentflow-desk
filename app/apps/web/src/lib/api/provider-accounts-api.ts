@@ -100,7 +100,130 @@ export interface ProviderAccountsApi {
 
 export const ACCOUNT_ALIAS_MAX_LEN = 14;
 const ACCOUNT_ALIAS_PATTERN = /^[\p{L}\p{N} _.-]{1,14}$/u;
+const ACCOUNT_NAME_PATTERN = /^[\p{L}\p{N} _.-]+$/u;
+const ACCOUNT_NAME_HAS_TEXT_PATTERN = /[\p{L}\p{N}]/u;
+const PRIVATE_ACCOUNT_VALUE =
+  /^(?:(?:sk-|gh[pousr]_|xox[baprs]-|ya29\.)[a-z0-9._-]{12,}|aiza[a-z0-9_-]{16,}|(?:basic|bearer)\s+[a-z0-9._+/=-]{12,})/i;
 const RESERVED_ACCOUNT_NUMBER_PATTERN = /^계정 [0-9]+$/;
+const RESERVED_ACCOUNT_NAME_PATTERN = /^(계정|account) *[0-9]+$/i;
+
+export function normalizeAccountName(raw: string): string {
+  return String(raw ?? "")
+    .normalize("NFC")
+    .trim()
+    .replace(/ +/g, " ");
+}
+
+export function accountBadgeMark(raw: string): string {
+  const name = normalizeAccountName(raw);
+  return name.match(/^[a-z]{2}/i)?.[0].toUpperCase() ?? Array.from(name)[0] ?? "";
+}
+
+export function publicAccountName(entry: ProviderAccountWithStatus): string {
+  const name =
+    [entry.account.displayAlias ?? "", entry.account.label]
+      .map(normalizeAccountName)
+      .find(
+        (value) => value && !PRIVATE_ACCOUNT_VALUE.test(value) && ACCOUNT_ALIAS_PATTERN.test(value),
+      ) ?? "";
+  return ACCOUNT_ALIAS_PATTERN.test(name) &&
+    ACCOUNT_NAME_HAS_TEXT_PATTERN.test(name) &&
+    !RESERVED_ACCOUNT_NAME_PATTERN.test(name)
+    ? name
+    : "";
+}
+
+export function accountPickerName(
+  entry: ProviderAccountWithStatus,
+  accounts: readonly ProviderAccountWithStatus[],
+): string {
+  return publicAccountName(entry) || defaultAccountNumberLabel(entry, accounts);
+}
+
+export function computeAccountBadges(
+  accounts: readonly ProviderAccountWithStatus[],
+): ReadonlyMap<string, string> {
+  const result = new Map<string, string>();
+  if (accounts.length < 2) return result;
+  const groups = new Map<string, string[]>();
+  const marks = new Map<string, string>();
+  for (const entry of accounts) {
+    const key = accountBadgeMark(publicAccountName(entry));
+    marks.set(entry.account.id, key);
+    const ids = groups.get(key);
+    if (ids) ids.push(entry.account.id);
+    else groups.set(key, [entry.account.id]);
+  }
+  for (const ids of groups.values()) ids.sort();
+  for (const entry of accounts) {
+    const key = marks.get(entry.account.id) ?? "";
+    const ids = groups.get(key) ?? [];
+    const index = ids.indexOf(entry.account.id);
+    const badge = key ? (ids.length === 1 ? key : `${key}${index + 1}`) : `#${index + 1}`;
+    result.set(entry.account.id, badge);
+  }
+  return result;
+}
+
+export type RequiredAccountNameResult =
+  | { readonly ok: true; readonly name: string }
+  | {
+      readonly ok: false;
+      readonly reason: "empty" | "blank" | "invalid" | "reserved" | "duplicate";
+      readonly message: string;
+    };
+
+export function validateRequiredAccountName(
+  rawInput: string,
+  sameProviderItems: readonly ProviderAccountWithStatus[],
+): RequiredAccountNameResult {
+  const name = normalizeAccountName(rawInput);
+  if (!name) {
+    return {
+      ok: false,
+      reason: rawInput ? "blank" : "empty",
+      message: "계정 이름을 입력해 주세요.",
+    };
+  }
+  if (
+    Array.from(name).length > ACCOUNT_ALIAS_MAX_LEN ||
+    !ACCOUNT_NAME_HAS_TEXT_PATTERN.test(name) ||
+    !ACCOUNT_NAME_PATTERN.test(name) ||
+    PRIVATE_ACCOUNT_VALUE.test(name)
+  ) {
+    return {
+      ok: false,
+      reason: "invalid",
+      message: "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력해 주세요.",
+    };
+  }
+  if (RESERVED_ACCOUNT_NAME_PATTERN.test(name)) {
+    return {
+      ok: false,
+      reason: "reserved",
+      message: "자동으로 붙는 번호 대신 직접 정한 이름을 입력해 주세요.",
+    };
+  }
+  const lower = name.toLowerCase();
+  const hasConflict = sameProviderItems.some((other) => {
+    const display = normalizeAccountName(
+      effectiveAccountDisplayName(other, sameProviderItems),
+    ).toLowerCase();
+    const label = normalizeAccountName(other.account.label).toLowerCase();
+    const alias = normalizeAccountName(other.account.displayAlias ?? "").toLowerCase();
+    return (
+      display === lower || (label !== "" && label === lower) || (alias !== "" && alias === lower)
+    );
+  });
+  if (hasConflict) {
+    return {
+      ok: false,
+      reason: "duplicate",
+      message: "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
+    };
+  }
+  return { ok: true, name };
+}
 
 function defaultAccountNumber(
   item: ProviderAccountWithStatus,
@@ -132,9 +255,9 @@ export function effectiveAccountDisplayName(
   sameProviderItems: readonly ProviderAccountWithStatus[] = [item],
 ): string {
   const alias = item.account.displayAlias?.trim();
-  if (alias) return alias;
+  if (alias && !PRIVATE_ACCOUNT_VALUE.test(alias) && !/[@/\\~]/.test(alias)) return alias;
   const label = item.account.label.trim();
-  if (label) return label;
+  if (label && !PRIVATE_ACCOUNT_VALUE.test(label) && !/[@/\\~]/.test(label)) return label;
   return defaultAccountNumberLabel(item, sameProviderItems);
 }
 
@@ -159,7 +282,7 @@ export function validateAccountAlias(
   if (normalized.length === 0 || normalized === baseLabel) {
     return { ok: true, alias: null, resolvedDisplay: baseLabel };
   }
-  if (!ACCOUNT_ALIAS_PATTERN.test(normalized) || normalized.length > ACCOUNT_ALIAS_MAX_LEN) {
+  if (!ACCOUNT_ALIAS_PATTERN.test(normalized) || PRIVATE_ACCOUNT_VALUE.test(normalized)) {
     return {
       ok: false,
       reason: "invalid_format",

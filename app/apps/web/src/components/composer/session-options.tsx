@@ -182,6 +182,7 @@ export function SessionOptions({
       )}
       <ModelPicker
         providers={providers}
+        trackAccountSelection
         align={roleChat ? "end" : "start"}
         lockedProvider={session.provider}
         handoff={

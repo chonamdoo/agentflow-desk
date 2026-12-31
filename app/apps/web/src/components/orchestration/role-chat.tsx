@@ -751,6 +751,7 @@ export function StartComposer({
               providers={enabledProviders}
               requireReadOnly
               accounts={role === "pm" && projectId ? undefined : []}
+              trackAccountSelection={role === "pm" && Boolean(projectId)}
               align="end"
               disabled={modelLocked}
               placeholder={lang === "ko" ? "기본 모델" : "Auto"}

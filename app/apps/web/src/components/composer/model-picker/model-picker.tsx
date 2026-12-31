@@ -12,14 +12,16 @@ import {
   useRef,
   useState,
 } from "react";
+import { ProviderMark } from "@/components/common/bits";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
-import { isBillingInactive } from "@/lib/account-rotation";
+import { isAccountConnected, isBillingInactive } from "@/lib/account-rotation";
 import { useOptionalClient } from "@/lib/api";
 import {
+  accountPickerName,
   accountQuotaSummary,
-  effectiveAccountDisplayName,
+  computeAccountBadges,
   normalizeAccountFailoverProvider,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
@@ -33,6 +35,7 @@ import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
 import { isHidden, visibleRows } from "./hidden";
 import {
+  type AccountBadgeState,
   adjacentTab,
   chooseModel,
   clampServiceTier,
@@ -40,6 +43,7 @@ import {
   effortLevels,
   favoriteRows,
   type HandoffState,
+  localizeModelLabel,
   type ModelChoice,
   type ModelRow,
   modelName,
@@ -58,8 +62,8 @@ import {
 } from "./logic";
 import { ModelList, SetupNotice } from "./model-list";
 import { PickerOptions, type PickerPermissions } from "./option-rows";
-import { ProviderRail } from "./provider-rail";
-import { PickerTrigger } from "./trigger";
+import { ProviderRail, type RailAccountDisplay } from "./provider-rail";
+import { AccountCornerBadge, PickerTrigger } from "./trigger";
 import { useCustomModels, useFavoriteModels, useHiddenModels } from "./use-model-settings";
 import { useRefreshModels } from "./use-refresh-models";
 
@@ -67,6 +71,8 @@ export interface ModelPickerProps {
   providers: ProviderInfo[];
   accounts?: readonly ProviderAccountWithStatus[];
   sessionAccount?: { disabled: boolean; select: (id: string) => void };
+  trackAccountSelection?: boolean;
+  defaultAccountId?: string | null;
   /** The current choice; `null` shows `placeholder` (e.g. "Auto"). */
   value: ModelChoice | null;
   onChange: (next: ModelChoice) => void;
@@ -422,6 +428,8 @@ function ConnectedModelPicker({
   providers: listed,
   accounts,
   sessionAccount,
+  trackAccountSelection = false,
+  defaultAccountId = null,
   value,
   onChange,
   lockedProvider,
@@ -448,7 +456,7 @@ function ConnectedModelPicker({
   bodyContent,
   hideFooterOptions = false,
 }: ModelPickerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const compact = useWindowWidth() < COMPACT_WIDTH;
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
@@ -465,6 +473,12 @@ function ConnectedModelPicker({
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const [pendingAccount, setPendingAccount] = useState<{
+    provider: string;
+    accountId: string | null;
+    choice?: ModelChoice;
+  } | null>(null);
+  const [pendingNotice, setPendingNotice] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -517,7 +531,6 @@ function ConnectedModelPicker({
     (offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort)) ||
     (showServiceTier &&
       openTabs.some((t) => t.provider.models.some((m) => speedTiers(m).length > 0)));
-  const showColumn = columnOffered && !(shown && blockedChoice(shown.provider));
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
   const refreshIds =
@@ -574,23 +587,41 @@ function ConnectedModelPicker({
   const firstKey = (list: ModelRow[]) =>
     list.find((r) => r.key === selectedKey)?.key ?? list[0]?.key ?? "";
 
+  const clearPendingAccount = () => {
+    setPendingAccount(null);
+    setPendingNotice(null);
+  };
+
   const showTab = (id: string, focusSearch = true) => {
     const next = tabs.find((t) => t.id === id);
     setTabId(id);
     setQuery("");
     setShowHidden(false);
+    const nextProvider = lockedProvider ?? (next?.kind === "provider" ? next.id : shown?.provider);
+    if (
+      pendingAccount &&
+      (!nextProvider ||
+        normalizeAccountFailoverProvider(pendingAccount.provider) !==
+          normalizeAccountFailoverProvider(nextProvider))
+    ) {
+      clearPendingAccount();
+    }
     setHighlight(firstKey(rowsFor("", next)));
     if (focusSearch) requestAnimationFrame(() => inputRef.current?.focus());
   };
 
-  const closePicker = () => {
-    setOptimistic(null);
+  const dismissPicker = (keepOptimistic = false) => {
+    clearPendingAccount();
+    if (!keepOptimistic) setOptimistic(null);
     if (controlledOpen === undefined) setInternalOpen(false);
     onOpenChange?.(false);
   };
 
+  const closePicker = () => dismissPicker(false);
+
   const openPicker = (next: boolean) => {
     if (next) {
+      clearPendingAccount();
       // Starred models come first, except when the provider is fixed for this session.
       const start =
         (!lockedProvider &&
@@ -602,6 +633,7 @@ function ConnectedModelPicker({
         openTabs[0];
       showTab(start?.id ?? "", false);
     } else {
+      clearPendingAccount();
       setOptimistic(null);
     }
     if (controlledOpen === undefined) setInternalOpen(next);
@@ -621,6 +653,46 @@ function ConnectedModelPicker({
   };
 
   const pick = (row: ModelRow) => {
+    if (sessionPendingLocked) {
+      setPendingNotice("계정 변경을 먼저 적용하거나 취소해 주세요.");
+      return;
+    }
+    if (pendingAccountForTarget && !sessionAccount) {
+      if (normalizeAccountFailoverProvider(row.provider.id) !== normTargetProvider) {
+        setPendingNotice("적용할 계정과 다른 프로바이더예요. 먼저 적용하거나 취소해 주세요.");
+        return;
+      }
+      if (pendingAccountUnavailable) {
+        setPendingNotice(null);
+        return;
+      }
+      if (blockedChoice(row.provider.id)) return;
+      const base = pendingDraftChoice ??
+        shown ?? { provider: row.provider.id, model: null, effort: null };
+      const next: ModelChoice = {
+        ...chooseModel(base, row.provider, row.model, normalizeAccountFailoverProvider),
+        accountId: pendingAccountForTarget.accountId,
+      };
+      if (
+        row.key === draftSelectedKey &&
+        normalizeAccountFailoverProvider(base.provider) ===
+          normalizeAccountFailoverProvider(row.provider.id)
+      ) {
+        next.model = base.model;
+      }
+      setPendingNotice(null);
+      setPendingAccount({
+        ...pendingAccountForTarget,
+        provider: row.provider.id,
+        choice: next,
+      });
+      const nextHasEffort = offerEffort && effortLevels(row.provider, row.model).length > 0;
+      const nextHasSpeed = showServiceTier && speedTiers(row.model).length > 0;
+      if (nextHasEffort || nextHasSpeed) {
+        requestAnimationFrame(() => focusEffort(contentRef.current));
+      }
+      return;
+    }
     const current = shown ?? { provider: row.provider.id, model: null, effort: null };
     const next = chooseModel(current, row.provider, row.model, normalizeAccountFailoverProvider);
     // Picking the checked row keeps "the default" as the default rather than pinning it.
@@ -635,19 +707,45 @@ function ConnectedModelPicker({
     }
   };
 
-  const pickEffort = (level: ReasoningEffort) => {
-    if (shown) commit({ ...shown, effort: level });
+  const pickOption = (change: Pick<ModelChoice, "effort"> | Pick<ModelChoice, "serviceTier">) => {
+    if (sessionPendingLocked) {
+      setPendingNotice("계정 변경을 먼저 적용하거나 취소해 주세요.");
+      return;
+    }
+    if (pendingAccountForTarget && !sessionAccount) {
+      if (pendingAccountUnavailable) {
+        setPendingNotice(null);
+        return;
+      }
+      const base = pendingDraftChoice ?? shown;
+      if (!base) return;
+      if (normalizeAccountFailoverProvider(base.provider) !== normTargetProvider) {
+        setPendingNotice(
+          "적용할 계정과 다른 프로바이더예요. 먼저 모델을 고르거나 적용·취소해 주세요.",
+        );
+        return;
+      }
+      setPendingNotice(null);
+      setPendingAccount({
+        ...pendingAccountForTarget,
+        choice: {
+          ...base,
+          accountId: pendingAccountForTarget.accountId,
+          ...change,
+        },
+      });
+      return;
+    }
+    if (shown) commit({ ...shown, ...change });
     if (!compact) closePicker();
   };
 
-  const pickServiceTier = (nextTier: string | null) => {
-    if (shown) commit({ ...shown, serviceTier: nextTier });
-    if (!compact) closePicker();
-  };
+  const pickEffort = (level: ReasoningEffort) => pickOption({ effort: level });
+  const pickServiceTier = (nextTier: string | null) => pickOption({ serviceTier: nextTier });
 
   const toEffort = () => {
     const row = rows.find((r) => r.key === highlight);
-    if (row && row.key !== selectedKey) pick(row);
+    if (row && row.key !== draftSelectedKey) pick(row);
     else focusEffort(contentRef.current);
   };
 
@@ -690,24 +788,306 @@ function ConnectedModelPicker({
     (entry) =>
       entry.account.enabled && entry.account.archivedAt === null && !isBillingInactive(entry),
   );
+  const targetProviderBadges = computeAccountBadges(providerAccounts);
   const accountMatchesActiveProvider =
     shown !== null &&
     normTargetProvider !== "" &&
     normalizeAccountFailoverProvider(shown.provider) === normTargetProvider;
-  const triggerAccountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const accountStatusSuffix = (entry: ProviderAccountWithStatus) => {
+    if (entry.account.archivedAt !== null) return " (보관됨)";
+    if (!entry.account.enabled) return " (꺼짐)";
+    if (isBillingInactive(entry)) return " (결제 중단)";
+    const vs = entry.status.verificationState;
+    const authState = entry.status.authState;
+    const failureClass = entry.status.failureClass;
+    if (vs === "needs_login" || authState === "needs_login") return " (다시 로그인)";
+    if (vs === "unsupported" || entry.status.isolationStatus === "unsupported") {
+      return " (지원 안 함)";
+    }
+    if (failureClass === "cli_auth_expired") return " (로그인 만료)";
+    if (failureClass === "account_org_mismatch") return " (조직 불일치)";
+    if (failureClass === "workspace_permission_denied") return " (권한 없음)";
+    if (authState === "missing_key" || authState === "not_connected") return " (연결 필요)";
+    if (authState === "error") return " (연결 오류)";
+    if (entry.status.loginExpiresAt && Date.parse(entry.status.loginExpiresAt) <= Date.now()) {
+      return " (로그인 만료)";
+    }
+    const summary = accountQuotaSummary(entry);
+    if (vs === "unverified") return " (미확인)";
+    if (summary.isStaleOrExpired) return " (오래됨)";
+    if (summary.isLimited && summary.remainingPercent !== 0) {
+      return summary.isRestricted ? " (사용 제한)" : " (한도 도달)";
+    }
+    return summary.remainingPercent !== null ? ` (${summary.remainingPercent}%)` : "";
+  };
+  const isActiveConnectedAccount = (entry: ProviderAccountWithStatus) =>
+    entry.account.enabled &&
+    entry.account.archivedAt === null &&
+    !isBillingInactive(entry) &&
+    isAccountConnected(entry);
+  const triggerAccountId = shown?.accountId;
+  const effectiveTriggerAccountId = triggerAccountId ?? defaultAccountId ?? undefined;
   const normShownProvider = shown?.provider ? normalizeAccountFailoverProvider(shown.provider) : "";
   const triggerSameProviderAccounts = (effectiveAccounts ?? []).filter(
     (entry) =>
       normShownProvider !== "" &&
       normalizeAccountFailoverProvider(entry.account.providerKind) === normShownProvider,
   );
-  const triggerAccount = effectiveAccounts?.find((entry) => entry.account.id === triggerAccountId);
-  const accountId = sessionAccount
-    ? value?.accountId
-    : accountMatchesActiveProvider
-      ? shown.accountId
+  const triggerActiveAccounts = triggerSameProviderAccounts.filter(
+    (entry) =>
+      entry.account.enabled && entry.account.archivedAt === null && !isBillingInactive(entry),
+  );
+  const foundTriggerAccount =
+    effectiveTriggerAccountId && normShownProvider !== ""
+      ? triggerSameProviderAccounts.find((entry) => entry.account.id === effectiveTriggerAccountId)
+      : undefined;
+  const triggerAccountConnected = foundTriggerAccount
+    ? isActiveConnectedAccount(foundTriggerAccount)
+    : false;
+  const isDefaultAccountId = Boolean(effectiveTriggerAccountId?.trim().startsWith("default:"));
+  const triggerAccountMissing = Boolean(
+    effectiveTriggerAccountId &&
+      !foundTriggerAccount &&
+      !(isDefaultAccountId && triggerActiveAccounts.length === 0),
+  );
+  const triggerAccountNeedsAttention = Boolean(
+    accountLabelOverride === undefined && foundTriggerAccount && !triggerAccountConnected,
+  );
+  const triggerAccountAmbiguous = Boolean(
+    trackAccountSelection && !effectiveTriggerAccountId && triggerActiveAccounts.length > 1,
+  );
+  const triggerAccountUnknown =
+    accountLabelOverride === undefined && (triggerAccountMissing || triggerAccountAmbiguous);
+  const triggerMulti = triggerActiveAccounts.length > 1;
+  const triggerBadges = computeAccountBadges(triggerActiveAccounts);
+  const triggerAccountBadge: AccountBadgeState | null =
+    accountLabelOverride !== undefined
+      ? null
+      : triggerAccountUnknown
+        ? { text: "?", kind: "unknown" }
+        : foundTriggerAccount && triggerMulti
+          ? {
+              text: triggerBadges.get(foundTriggerAccount.account.id) || "?",
+              kind: triggerAccountConnected ? "multi" : "unknown",
+            }
+          : null;
+  const triggerAccountLabel: string | null =
+    accountLabelOverride !== undefined
+      ? accountLabelOverride
+      : triggerAccountUnknown
+        ? "계정 미확인"
+        : foundTriggerAccount
+          ? triggerAccountConnected
+            ? accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)
+            : `${accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)}${accountStatusSuffix(foundTriggerAccount)}`
+          : null;
+  const accountId = accountMatchesActiveProvider ? shown.accountId : null;
+  const selectedAccount =
+    accountId && normTargetProvider !== ""
+      ? sameProviderAccounts.find((entry) => entry.account.id === accountId)
+      : undefined;
+  const hasConnectedSelectedAccount = Boolean(
+    accountId &&
+      providerAccounts.some((entry) => entry.account.id === accountId && isAccountConnected(entry)),
+  );
+  const hasListedSelectedAccount = Boolean(
+    accountId && providerAccounts.some((entry) => entry.account.id === accountId),
+  );
+  const activeAccountIdForTarget =
+    value && normalizeAccountFailoverProvider(value.provider) === normTargetProvider
+      ? (value.accountId ?? defaultAccountId ?? null)
       : null;
-  const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === accountId);
+  const pendingAccountForTarget =
+    pendingAccount &&
+    normTargetProvider !== "" &&
+    normalizeAccountFailoverProvider(pendingAccount.provider) === normTargetProvider
+      ? pendingAccount
+      : null;
+  const pendingAccountEntry = pendingAccountForTarget
+    ? providerAccounts.find((entry) => entry.account.id === pendingAccountForTarget.accountId)
+    : undefined;
+  const pendingAccountAnyEntry = pendingAccountForTarget
+    ? sameProviderAccounts.find((entry) => entry.account.id === pendingAccountForTarget.accountId)
+    : undefined;
+  const pendingAccountConnected = Boolean(
+    (!sessionAccount && pendingAccountForTarget?.accountId === null) ||
+      (pendingAccountEntry && isAccountConnected(pendingAccountEntry)),
+  );
+  const pendingAccountUnavailable = Boolean(pendingAccountForTarget && !pendingAccountConnected);
+  const pendingDraftChoice =
+    !sessionAccount && pendingAccountForTarget?.choice ? pendingAccountForTarget.choice : null;
+  const draftShown = pendingDraftChoice ?? shown;
+  const draftProvider = pendingDraftChoice
+    ? providers.find((p) => p.id === pendingDraftChoice.provider)
+    : provider;
+  const draftResolved = pendingDraftChoice
+    ? resolveModel(draftProvider, pendingDraftChoice.model)
+    : resolved;
+  const draftModel = pendingDraftChoice ? draftResolved.model : model;
+  const { levels: draftLevels, defaultEffort: draftDefaultEffort } = pendingDraftChoice
+    ? resolvedEfforts(draftProvider, draftResolved)
+    : { levels, defaultEffort };
+  const draftEffort = pendingDraftChoice
+    ? effectiveEffort(draftLevels, pendingDraftChoice.effort, draftDefaultEffort)
+    : effort;
+  const draftTiers = pendingDraftChoice ? (showServiceTier ? speedTiers(draftModel) : []) : tiers;
+  const draftServiceTier = pendingDraftChoice
+    ? clampServiceTier(draftTiers, pendingDraftChoice.serviceTier)
+    : serviceTier;
+  const draftSelectedKey =
+    draftProvider && draftModel ? rowKey(draftProvider.id, draftModel.id) : null;
+  const draftShowColumn = columnOffered && !(draftShown && blockedChoice(draftShown.provider));
+  const sameChoiceValue = (a: ModelChoice | null, b: ModelChoice | null) =>
+    a !== null &&
+    b !== null &&
+    normalizeAccountFailoverProvider(a.provider) === normalizeAccountFailoverProvider(b.provider) &&
+    a.model === b.model &&
+    (a.effort ?? null) === (b.effort ?? null) &&
+    (a.serviceTier ?? null) === (b.serviceTier ?? null);
+  const isPendingAccountDirty = Boolean(
+    pendingAccountForTarget &&
+      !(
+        value &&
+        normalizeAccountFailoverProvider(value.provider) === normTargetProvider &&
+        pendingAccountForTarget.accountId === activeAccountIdForTarget
+      ),
+  );
+  const isPendingDraftDirty = Boolean(
+    isPendingAccountDirty || (pendingDraftChoice && !sameChoiceValue(value, pendingDraftChoice)),
+  );
+  const isPendingProviderMatched = Boolean(
+    pendingAccountForTarget &&
+      (!pendingDraftChoice ||
+        normalizeAccountFailoverProvider(pendingDraftChoice.provider) === normTargetProvider),
+  );
+  const sessionPendingLocked = Boolean(sessionAccount && isPendingAccountDirty);
+  const canApplyPendingAccount = Boolean(
+    pendingAccountForTarget &&
+      pendingAccountConnected &&
+      isPendingProviderMatched &&
+      !sessionAccount?.disabled &&
+      !blockedChoice(pendingAccountForTarget.provider) &&
+      (!pendingDraftChoice || !blockedChoice(pendingDraftChoice.provider)) &&
+      isPendingDraftDirty,
+  );
+  const pendingStatusIsAlert = Boolean(pendingNotice || pendingAccountUnavailable);
+  const pendingStatusText = (() => {
+    if (!pendingAccountForTarget) return "";
+    if (pendingAccountUnavailable) {
+      if (pendingAccountAnyEntry) {
+        if (
+          !pendingAccountAnyEntry.account.enabled ||
+          pendingAccountAnyEntry.account.archivedAt !== null ||
+          isBillingInactive(pendingAccountAnyEntry)
+        ) {
+          return "선택한 계정은 사용할 수 없어요. 다른 계정을 골라 주세요.";
+        }
+        return `${accountPickerName(pendingAccountAnyEntry, sameProviderAccounts)}${accountStatusSuffix(pendingAccountAnyEntry)} · 사용할 수 없는 계정이에요. 다른 계정을 골라 주세요.`;
+      }
+      return "선택한 계정을 찾을 수 없어요. 다른 계정을 골라 주세요.";
+    }
+    if (sessionAccount?.disabled) {
+      return "지금은 계정을 바꿀 수 없어요. 현재 작업이 끝난 뒤 다시 시도해 주세요.";
+    }
+    if (pendingNotice) return pendingNotice;
+    if (isPendingDraftDirty && pendingAccountConnected) {
+      const providerName =
+        providers.find((p) => p.id === targetProvider)?.displayName ?? targetProvider;
+      const acctName = pendingAccountEntry
+        ? accountPickerName(pendingAccountEntry, sameProviderAccounts)
+        : "프로젝트 기본 계정";
+      if (sessionAccount) {
+        return `적용할 계정 · ${providerName} · ${acctName} (모델·추론·속도 변경 전 적용 또는 취소)`;
+      }
+      const draftModelName = pendingDraftChoice ? modelName(draftResolved) : null;
+      const localizedDraftModel = draftModelName
+        ? localizeModelLabel(draftModelName, lang, t)
+        : null;
+      const summary = [providerName, localizedDraftModel, acctName].filter(Boolean).join(" · ");
+      return pendingDraftChoice ? `적용할 선택 · ${summary}` : `적용할 계정 · ${summary}`;
+    }
+    return "현재 사용 중인 계정이에요.";
+  })();
+  const railAccountDisplays: Record<string, RailAccountDisplay> = {};
+  for (const item of tabs) {
+    if (item.kind !== "provider") continue;
+    const normId = normalizeAccountFailoverProvider(item.id);
+    if (normId === normShownProvider && (triggerAccountBadge || triggerAccountLabel)) {
+      railAccountDisplays[item.id] = {
+        badge: triggerAccountBadge,
+        label: triggerAccountLabel,
+      };
+    } else if (effectiveAccounts) {
+      const count = effectiveAccounts.filter(
+        (entry) =>
+          normalizeAccountFailoverProvider(entry.account.providerKind) === normId &&
+          entry.account.enabled &&
+          entry.account.archivedAt === null &&
+          !isBillingInactive(entry),
+      ).length;
+      if (count > 1) {
+        railAccountDisplays[item.id] = {
+          badge: null,
+          label: `${count}개 계정`,
+        };
+      }
+    }
+  }
+  const showAccountSummary =
+    accountLabelOverride === undefined &&
+    provider !== undefined &&
+    ((trackAccountSelection && triggerMulti) ||
+      triggerAccountUnknown ||
+      triggerAccountNeedsAttention);
+  const resolvedModelText = modelName(resolved);
+  const localizedSummaryModel = resolvedModelText
+    ? localizeModelLabel(resolvedModelText, lang, t)
+    : null;
+  const selectAccount = (nextAccountId: string | null) => {
+    if (sessionAccount) {
+      if (nextAccountId) sessionAccount.select(nextAccountId);
+      return;
+    }
+    if (accountMatchesActiveProvider) {
+      commit({ ...shown, accountId: nextAccountId });
+    } else if (shown && blockedChoice(shown.provider)) {
+      return;
+    } else if (targetProvider) {
+      commit({
+        provider: targetProvider,
+        accountId: nextAccountId,
+        model: null,
+        effort: null,
+      });
+    }
+  };
+  const stageAccount = (nextAccountId: string | null) => {
+    if (!targetProvider || sessionAccount?.disabled) return;
+    if (sessionAccount && (!nextAccountId || nextAccountId === activeAccountIdForTarget)) {
+      clearPendingAccount();
+      return;
+    }
+    setPendingNotice(null);
+    setPendingAccount({
+      provider: targetProvider,
+      accountId: nextAccountId,
+      ...(pendingDraftChoice
+        ? { choice: { ...pendingDraftChoice, accountId: nextAccountId } }
+        : {}),
+    });
+  };
+  const applyPendingAccount = () => {
+    if (!canApplyPendingAccount || !pendingAccountForTarget) return;
+    const nextId = pendingAccountForTarget.accountId;
+    const nextChoice = pendingDraftChoice ? { ...pendingDraftChoice, accountId: nextId } : null;
+    clearPendingAccount();
+    if (nextChoice && !sessionAccount) {
+      commit(nextChoice);
+    } else {
+      selectAccount(nextId);
+    }
+    dismissPicker(false);
+  };
   const triggerReady =
     !provider ||
     providerConnectionNotice(
@@ -726,15 +1106,8 @@ function ConnectedModelPicker({
         : {})}
       permission={permissions ? (permissions.effective ?? permissions.value) : undefined}
       providerId={shown?.provider ?? null}
-      accountLabel={
-        accountLabelOverride !== undefined
-          ? accountLabelOverride
-          : triggerAccount
-            ? effectiveAccountDisplayName(triggerAccount, triggerSameProviderAccounts)
-            : triggerAccountId
-              ? "계정 확인 필요"
-              : null
-      }
+      accountLabel={triggerAccountLabel}
+      accountBadge={triggerAccountBadge}
       provider={provider}
       resolved={resolved}
       modelId={shown?.model ?? null}
@@ -758,6 +1131,53 @@ function ConnectedModelPicker({
 
   const pickerBody = (
     <>
+      {showAccountSummary && provider && (
+        <div
+          data-testid="model-picker-current-account"
+          className="flex min-w-0 items-center gap-[var(--s2u)] border-b border-[var(--line)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg2)]"
+        >
+          <strong className="shrink-0 font-medium text-[var(--fg3)]">사용 중</strong>
+          <span className="relative flex shrink-0">
+            <ProviderMark provider={provider.id} className="size-4" />
+            {triggerAccountBadge && <AccountCornerBadge badge={triggerAccountBadge} surface="s1" />}
+          </span>
+          <span
+            className={cn(
+              "min-w-0 flex-1 [overflow-wrap:anywhere]",
+              (triggerAccountUnknown || triggerAccountNeedsAttention) && "text-[var(--amb)]",
+            )}
+          >
+            {[provider.displayName, localizedSummaryModel, triggerAccountLabel]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+        </div>
+      )}
+      {showAccountSummary && triggerAccountUnknown && (
+        <div
+          role="status"
+          data-testid="model-picker-account-unknown"
+          className="border-b border-[var(--line)] bg-[var(--ambs)]/50 px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-[var(--amb)]"
+        >
+          계정을 확인할 수 없어요. 사용할 계정을 골라 주세요.
+        </div>
+      )}
+      {showAccountSummary &&
+        !triggerAccountUnknown &&
+        triggerAccountNeedsAttention &&
+        foundTriggerAccount && (
+          <div
+            role="status"
+            data-testid="model-picker-account-status"
+            className="border-b border-[var(--line)] bg-[var(--ambs)]/50 px-[var(--s3u)] py-[var(--s1_5u)] text-xs text-[var(--amb)]"
+          >
+            {!foundTriggerAccount.account.enabled ||
+            foundTriggerAccount.account.archivedAt !== null ||
+            isBillingInactive(foundTriggerAccount)
+              ? "이 계정은 사용할 수 없어요. 다른 계정을 골라 주세요."
+              : `${accountPickerName(foundTriggerAccount, triggerSameProviderAccounts)}${accountStatusSuffix(foundTriggerAccount)}`}
+          </div>
+        )}
       {roleBlocked.length > 0 && (
         <ul
           data-testid="model-picker-blocked"
@@ -814,9 +1234,16 @@ function ConnectedModelPicker({
                       : undefined
                   }
                   refresh={refresh}
+                  accountDisplays={railAccountDisplays}
                 />
               )}
-              <div className="flex min-h-0 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
+              <div
+                aria-disabled={sessionPendingLocked || undefined}
+                className={cn(
+                  "flex min-h-0 min-w-0 flex-col max-sm:w-auto max-sm:flex-1",
+                  sessionPendingLocked && "opacity-60",
+                )}
+              >
                 <ModelList
                   inputRef={inputRef}
                   query={query}
@@ -825,7 +1252,7 @@ function ConnectedModelPicker({
                     setHighlight(rowsFor(q, tab)[0]?.key ?? "");
                   }}
                   rows={rows}
-                  selectedKey={selectedKey}
+                  selectedKey={draftSelectedKey}
                   highlight={highlight}
                   onHighlight={setHighlight}
                   notice={notice}
@@ -865,94 +1292,171 @@ function ConnectedModelPicker({
                       ?.querySelector<HTMLElement>('[data-picker-tab][aria-pressed="true"]')
                       ?.focus()
                   }
-                  onFocusEffort={showColumn ? toEffort : undefined}
+                  onFocusEffort={draftShowColumn ? toEffort : undefined}
                 />
               </div>
             </div>
-            {showColumn && !compact && (
-              <EffortColumn
-                modelLabel={modelName(resolved) ?? ""}
-                missing={Boolean(resolved.missing)}
-                levels={offerEffort ? levels : []}
-                value={offerEffort ? effort : null}
-                defaultEffort={defaultEffort}
-                onPick={pickEffort}
-                onBack={() => inputRef.current?.focus()}
-                serviceTiers={tiers}
-                serviceTier={serviceTier}
-                onPickServiceTier={pickServiceTier}
-              />
+            {draftShowColumn && !compact && (
+              <div
+                aria-disabled={sessionPendingLocked || undefined}
+                className={cn(
+                  "flex min-h-0 w-[168px] shrink-0",
+                  sessionPendingLocked && "opacity-60",
+                )}
+              >
+                <EffortColumn
+                  modelLabel={modelName(draftResolved) ?? ""}
+                  missing={Boolean(draftResolved.missing)}
+                  levels={offerEffort ? draftLevels : []}
+                  value={offerEffort ? draftEffort : null}
+                  defaultEffort={draftDefaultEffort}
+                  onPick={pickEffort}
+                  onBack={() => inputRef.current?.focus()}
+                  serviceTiers={draftTiers}
+                  serviceTier={draftServiceTier}
+                  onPickServiceTier={pickServiceTier}
+                />
+              </div>
             )}
           </div>
         ))}
       {!hideFooterOptions &&
         (providerAccounts.length > 1 ||
+          Boolean(accountId && !hasConnectedSelectedAccount) ||
+          Boolean(pendingAccountForTarget) ||
           (sessionAccount && (accountId || providerAccounts.length > 0))) && (
-          <div className="space-y-[var(--s1u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs">
+          <div className="space-y-[var(--s1_5u)] border-t border-[var(--line)] px-[var(--s3u)] py-[var(--s2u)] text-xs">
             <div className="flex items-center gap-[var(--s2u)]">
               <span className="shrink-0 text-muted-foreground">계정</span>
               <select
                 aria-label="프로바이더 계정 선택"
-                value={accountId ?? ""}
+                value={
+                  (pendingAccountForTarget ? pendingAccountForTarget.accountId : accountId) ?? ""
+                }
                 disabled={sessionAccount?.disabled}
                 onChange={(e) => {
-                  const nextAccountId = e.target.value || null;
-                  if (sessionAccount) {
-                    if (nextAccountId) sessionAccount.select(nextAccountId);
-                    return;
-                  }
-                  if (accountMatchesActiveProvider) {
-                    commit({ ...shown, accountId: nextAccountId });
-                  } else if (shown && blockedChoice(shown.provider)) {
-                    return;
-                  } else if (targetProvider) {
-                    commit({
-                      provider: targetProvider,
-                      accountId: nextAccountId,
-                      model: null,
-                      effort: null,
-                    });
-                  }
+                  const nextId = e.target.value || null;
+                  if (pendingAccountForTarget) stageAccount(nextId);
+                  else selectAccount(nextId);
                 }}
                 className="h-7 min-w-0 flex-1 rounded bg-[var(--s2)] px-[var(--s2u)] text-xs text-foreground"
               >
                 {(!sessionAccount || !accountId) && <option value="">프로젝트 기본 계정</option>}
-                {accountId && !providerAccounts.some((entry) => entry.account.id === accountId) && (
+                {accountId && !hasListedSelectedAccount && (
                   <option disabled value={accountId}>
                     {selectedAccount
-                      ? effectiveAccountDisplayName(selectedAccount, sameProviderAccounts)
-                      : "계정 확인 필요"}
+                      ? `${accountPickerName(selectedAccount, sameProviderAccounts)}${accountStatusSuffix(selectedAccount)}`
+                      : "계정 미확인"}
                   </option>
                 )}
                 {providerAccounts.map((entry) => {
-                  const displayName = effectiveAccountDisplayName(entry, sameProviderAccounts);
-                  const summary = accountQuotaSummary(entry);
-                  const vs = entry.status.verificationState;
-                  const statusSuffix =
-                    vs === "needs_login" || entry.status.authState === "needs_login"
-                      ? " (다시 로그인)"
-                      : vs === "unsupported" || entry.status.isolationStatus === "unsupported"
-                        ? " (지원 안 함)"
-                        : vs === "unverified"
-                          ? " (미확인)"
-                          : summary.isStaleOrExpired
-                            ? " (오래됨)"
-                            : summary.isLimited && summary.remainingPercent !== 0
-                              ? summary.isRestricted
-                                ? " (사용 제한)"
-                                : " (한도 도달)"
-                              : summary.remainingPercent !== null
-                                ? ` (${summary.remainingPercent}%)`
-                                : "";
+                  const displayName = accountPickerName(entry, sameProviderAccounts);
                   return (
-                    <option key={entry.account.id} value={entry.account.id}>
+                    <option
+                      key={entry.account.id}
+                      value={entry.account.id}
+                      disabled={!isAccountConnected(entry)}
+                    >
                       {displayName}
-                      {statusSuffix}
+                      {accountStatusSuffix(entry)}
                     </option>
                   );
                 })}
               </select>
             </div>
+            {trackAccountSelection && targetProvider && (
+              <>
+                {providerAccounts.length > 1 && (
+                  <fieldset
+                    aria-label="계정 목록"
+                    className="flex max-h-28 flex-col gap-[var(--s1u)] overflow-y-auto"
+                  >
+                    {providerAccounts.map((entry) => {
+                      const displayName = accountPickerName(entry, sameProviderAccounts);
+                      const badgeText = targetProviderBadges.get(entry.account.id) || "?";
+                      const statusText = accountStatusSuffix(entry).trim();
+                      const connected = isAccountConnected(entry);
+                      const isSelected = pendingAccountForTarget
+                        ? pendingAccountForTarget.accountId === entry.account.id
+                        : (accountId ??
+                            (accountMatchesActiveProvider ? defaultAccountId : null)) ===
+                          entry.account.id;
+                      const isCurrentActive =
+                        activeAccountIdForTarget === entry.account.id && connected;
+                      return (
+                        <button
+                          key={entry.account.id}
+                          type="button"
+                          disabled={Boolean(sessionAccount?.disabled) || !connected}
+                          aria-pressed={isSelected}
+                          data-testid={`model-picker-account-${entry.account.id}`}
+                          onClick={() => {
+                            if (connected) stageAccount(entry.account.id);
+                          }}
+                          className={cn(
+                            "nara-focus-inset flex min-w-0 items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1_5u)] text-left text-xs text-[var(--fg2)] transition-colors outline-none hover:bg-[var(--hov)] disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)]",
+                            isSelected && "bg-[var(--sel)] font-medium text-[var(--fg)]",
+                          )}
+                        >
+                          <span className="relative flex shrink-0">
+                            <ProviderMark
+                              provider={entry.account.providerKind}
+                              className="size-4"
+                            />
+                            <AccountCornerBadge
+                              badge={{ text: badgeText, kind: connected ? "multi" : "unknown" }}
+                              surface="s1"
+                            />
+                          </span>
+                          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                            {displayName}
+                          </span>
+                          {statusText && (
+                            <span className="shrink-0 text-[var(--fg3)]">{statusText}</span>
+                          )}
+                          {isCurrentActive && (
+                            <span className="shrink-0 rounded-[var(--r-xs)] bg-[var(--s3)] px-[var(--s1_5u)] py-[var(--box-stroke)] text-[length:var(--t-2xs)] font-medium text-[var(--fg)]">
+                              사용 중
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </fieldset>
+                )}
+                {pendingAccountForTarget && (
+                  <div className="flex flex-wrap items-center gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s1_5u)]">
+                    <span
+                      role={pendingStatusIsAlert ? "alert" : "status"}
+                      data-testid="model-picker-pending-account"
+                      className={cn(
+                        "min-w-0 flex-1 [overflow-wrap:anywhere]",
+                        pendingStatusIsAlert ? "text-[var(--amb)]" : "text-[var(--fg2)]",
+                      )}
+                    >
+                      {pendingStatusText}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="model-picker-account-cancel"
+                      onClick={closePicker}
+                      className="nara-focus-inset shrink-0 rounded-[var(--r-md)] border border-[var(--line-2)] px-[var(--s2_5u)] py-[var(--s1u)] text-xs font-medium text-[var(--fg2)] outline-none hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="model-picker-account-apply"
+                      disabled={!canApplyPendingAccount}
+                      onClick={applyPendingAccount}
+                      className="nara-focus-inset shrink-0 rounded-[var(--r-md)] bg-[var(--action)] px-[var(--s2_5u)] py-[var(--s1u)] text-xs font-medium text-[var(--action-ink)] outline-none disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      적용
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
             {sessionAccount && (
               <p className="text-xs text-muted-foreground">
                 {multiAccountLoginAvailable
@@ -966,13 +1470,18 @@ function ConnectedModelPicker({
         <PickerOptions
           compact={compact}
           effort={
-            compact && showColumn
-              ? { levels, value: effort, defaultEffort, onPick: pickEffort }
+            compact && draftShowColumn
+              ? {
+                  levels: draftLevels,
+                  value: draftEffort,
+                  defaultEffort: draftDefaultEffort,
+                  onPick: pickEffort,
+                }
               : undefined
           }
           speed={
-            compact && tiers.length > 0
-              ? { tiers, value: serviceTier, onPick: pickServiceTier }
+            compact && draftTiers.length > 0
+              ? { tiers: draftTiers, value: draftServiceTier, onPick: pickServiceTier }
               : undefined
           }
           permissions={permissions}
