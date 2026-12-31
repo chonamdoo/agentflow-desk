@@ -5375,7 +5375,7 @@ impl TurnSkillObservationTracker {
             &self.current.pin_diagnostics,
             &self.current.delivery_channels,
             &self.current.loaded_receipt,
-            prompt_dispatched && !cancelled,
+            prompt_dispatched,
             inline_bodies_sent,
         );
         let attempt_seq = self.next_seq;
@@ -9130,11 +9130,6 @@ async fn refresh_session_skill_mcp_for_retry(
     base_unquoted_effective_prompt: &mut String,
     instructions: &mut TurnInstructions,
 ) -> bool {
-    let prev_inline_bodies_sent = skill_obs_tracker
-        .current
-        .meta
-        .as_ref()
-        .is_some_and(|m| m.inline_bodies_sent);
     let old_rule = session_skill_mcp
         .as_ref()
         .map(|active| active.compact_index_section.clone());
@@ -9182,10 +9177,18 @@ async fn refresh_session_skill_mcp_for_retry(
         .is_some_and(|text| text.contains(&old_rule));
     if instructions_replaced {
         *instructions = refreshed.instructions.clone();
-    }
-    skill_obs_tracker.replace_current(&refreshed, args.next_attempt_reason);
-    if !instructions_replaced && let Some(meta) = skill_obs_tracker.current.meta.as_mut() {
-        meta.inline_bodies_sent = prev_inline_bodies_sent;
+        skill_obs_tracker.replace_current(&refreshed, args.next_attempt_reason);
+    } else {
+        let current = &mut skill_obs_tracker.current;
+        let mut meta = refreshed.skill_observation_meta.clone();
+        if let Some(next) = meta.as_mut() {
+            next.inline_bodies_sent = current.meta.as_ref().is_some_and(|m| m.inline_bodies_sent);
+            next.prompt_truncated = current.meta.as_ref().is_some_and(|m| m.prompt_truncated);
+        }
+        current.meta = meta;
+        current.attempt_reason = args.next_attempt_reason;
+        current.captured_catalog = None;
+        current.recorded = false;
     }
     *session_skill_mcp = refreshed.skill_mcp;
     true
@@ -12899,7 +12902,7 @@ pub fn spawn_session_turn_with_provenance(
                     status: if should_drain { "failed" } else { "cancelled" },
                     error_code: should_drain.then(|| err.code()),
                     model_requested: model_requested.as_deref(),
-                    model_executed: model_executed.as_deref(),
+                    model_executed: None,
                     model_observed: None,
                     downgraded: false,
                     limit_scope: None,
@@ -12965,7 +12968,7 @@ pub fn spawn_session_turn_with_provenance(
                 status: "cancelled",
                 error_code: None,
                 model_requested: model_requested.as_deref(),
-                model_executed: model_executed.as_deref(),
+                model_executed: None,
                 model_observed: None,
                 downgraded: false,
                 limit_scope: None,
