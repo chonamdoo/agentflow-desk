@@ -8393,21 +8393,56 @@ impl ThreadPane {
                 connection,
                 session_id,
                 failed_turn_id,
+                observed_active_turn_id,
                 ..
             }
             | LimitResumeActionState::Changing {
                 connection,
                 session_id,
                 failed_turn_id,
+                observed_active_turn_id,
                 ..
             } => {
+                let other_turn_limit_view =
+                    self.session_limit_resume.as_ref().is_some_and(|r| {
+                        r.matches_turn(current_tid)
+                            && r.failed_turn_id.trim() != failed_turn_id.as_str()
+                    }) || self.session_limit_notification.as_ref().is_some_and(|n| {
+                        n.matches_turn(current_tid)
+                            && n.failed_turn_id.trim() != failed_turn_id.as_str()
+                    });
+                let no_limit_views = self.session_limit_resume.is_none()
+                    && self.session_limit_notification.is_none();
+                let different_from_failed_turn = current_tid != Some(failed_turn_id.as_str());
+                let normalized_current_tid =
+                    current_tid.map(str::trim).filter(|tid| !tid.is_empty());
+                let different_from_observed_turn = observed_active_turn_id
+                    .as_deref()
+                    .is_some_and(|obs| normalized_current_tid.is_some_and(|tid| tid != obs));
                 if *connection != current_conn
                     || current_sid != Some(session_id.as_str())
-                    || current_tid != Some(failed_turn_id.as_str())
-                    || (self.session_limit_resume.is_none()
-                        && self.session_limit_notification.is_none())
+                    || other_turn_limit_view
+                    || different_from_observed_turn
+                    || (!turn_active && (different_from_failed_turn || no_limit_views))
                 {
                     self.limit_resume_action_state = LimitResumeActionState::Idle;
+                } else if turn_active
+                    && observed_active_turn_id.is_none()
+                    && let Some(tid) = normalized_current_tid
+                    && tid != failed_turn_id.as_str()
+                {
+                    let observed_tid = tid.to_string();
+                    match &mut self.limit_resume_action_state {
+                        LimitResumeActionState::Cancelling {
+                            observed_active_turn_id,
+                            ..
+                        }
+                        | LimitResumeActionState::Changing {
+                            observed_active_turn_id,
+                            ..
+                        } => *observed_active_turn_id = Some(observed_tid),
+                        _ => {}
+                    }
                 }
             }
             LimitResumeActionState::Failed {
@@ -8507,6 +8542,7 @@ impl ThreadPane {
             session_id: session_id.clone(),
             failed_turn_id: failed_turn_id.clone(),
             request_seq,
+            observed_active_turn_id: None,
         };
         cx.notify();
         cb(connection, session_id, failed_turn_id, request_seq);
@@ -8579,6 +8615,7 @@ impl ThreadPane {
             failed_turn_id: failed_turn_id.clone(),
             target_mode,
             request_seq,
+            observed_active_turn_id: None,
         };
         cx.notify();
         cb(
@@ -19327,6 +19364,7 @@ pub(crate) enum LimitResumeActionState {
         session_id: String,
         failed_turn_id: String,
         request_seq: u64,
+        observed_active_turn_id: Option<String>,
     },
     Changing {
         connection: u64,
@@ -19334,6 +19372,7 @@ pub(crate) enum LimitResumeActionState {
         failed_turn_id: String,
         target_mode: desk_protocol::LimitResumeChangeMode,
         request_seq: u64,
+        observed_active_turn_id: Option<String>,
     },
     Failed {
         connection: u64,
@@ -19466,20 +19505,22 @@ fn apply_limit_resume_mutation_outcome(
     {
         return false;
     }
-    let matches_in_flight = match (&*action_state, action) {
+    let observed_active_turn_id = match (&*action_state, action) {
         (
             LimitResumeActionState::Cancelling {
                 connection,
                 session_id,
                 failed_turn_id,
                 request_seq,
+                observed_active_turn_id,
             },
             LimitResumeActionKind::Cancel,
-        ) => {
-            *connection == target.response_connection
-                && session_id == target.response_session_id
-                && failed_turn_id == target.response_failed_turn_id
-                && *request_seq == target.response_request_seq
+        ) if *connection == target.response_connection
+            && session_id == target.response_session_id
+            && failed_turn_id == target.response_failed_turn_id
+            && *request_seq == target.response_request_seq =>
+        {
+            observed_active_turn_id.clone()
         }
         (
             LimitResumeActionState::Changing {
@@ -19488,25 +19529,25 @@ fn apply_limit_resume_mutation_outcome(
                 failed_turn_id,
                 target_mode: pending_mode,
                 request_seq,
+                observed_active_turn_id,
             },
             LimitResumeActionKind::Change(target_mode),
-        ) => {
-            *connection == target.response_connection
-                && session_id == target.response_session_id
-                && failed_turn_id == target.response_failed_turn_id
-                && *pending_mode == target_mode
-                && *request_seq == target.response_request_seq
+        ) if *connection == target.response_connection
+            && session_id == target.response_session_id
+            && failed_turn_id == target.response_failed_turn_id
+            && *pending_mode == target_mode
+            && *request_seq == target.response_request_seq =>
+        {
+            observed_active_turn_id.clone()
         }
-        _ => false,
+        _ => return false,
     };
-    if !matches_in_flight {
-        return false;
-    }
     let turn_matches = target.current_turn_id == Some(target.response_failed_turn_id);
     match result {
         Ok(receipt) => {
             if !turn_matches {
-                return false;
+                *action_state = LimitResumeActionState::Idle;
+                return true;
             }
             let matched_target = match action {
                 LimitResumeActionKind::Cancel => {
@@ -19564,14 +19605,21 @@ fn apply_limit_resume_mutation_outcome(
                     n.matches_turn(target.current_turn_id)
                         && n.failed_turn_id.trim() != target.response_failed_turn_id
                 });
-            if has_other_turn_limit_view {
-                return false;
-            }
-            let resumed_turn_id = target
+            let normalized_current_tid = target
                 .current_turn_id
                 .map(str::trim)
-                .filter(|tid| !tid.is_empty() && *tid != target.response_failed_turn_id)
-                .map(str::to_string);
+                .filter(|tid| !tid.is_empty());
+            let different_from_observed_turn = observed_active_turn_id
+                .as_deref()
+                .is_some_and(|obs| normalized_current_tid.is_some_and(|tid| tid != obs));
+            if has_other_turn_limit_view || different_from_observed_turn {
+                *action_state = LimitResumeActionState::Idle;
+                return true;
+            }
+            let resumed_turn_id = normalized_current_tid
+                .filter(|tid| *tid != target.response_failed_turn_id)
+                .map(str::to_string)
+                .or(observed_active_turn_id);
             *action_state = LimitResumeActionState::RunningConflict {
                 connection: target.response_connection,
                 session_id: target.response_session_id.to_string(),
@@ -19582,7 +19630,8 @@ fn apply_limit_resume_mutation_outcome(
         }
         Err(kind) => {
             if !turn_matches {
-                return false;
+                *action_state = LimitResumeActionState::Idle;
+                return true;
             }
             *action_state = LimitResumeActionState::Failed {
                 connection: target.response_connection,
@@ -29647,6 +29696,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-1".to_string(),
             request_seq: 1,
+            observed_active_turn_id: None,
         };
         let cancelled_receipt = LimitResumeMutationResponse {
             ok: true,
@@ -29735,6 +29785,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-1".to_string(),
             request_seq: 2,
+            observed_active_turn_id: None,
         };
         assert!(apply_limit_resume_cancel_outcome(
             LimitResumeCancelTarget {
@@ -29777,6 +29828,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-1".to_string(),
             request_seq: 3,
+            observed_active_turn_id: None,
         };
         let still_scheduled_cancel_receipt = LimitResumeMutationResponse {
             ok: true,
@@ -29814,6 +29866,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-1".to_string(),
             request_seq: 4,
+            observed_active_turn_id: None,
         };
         assert!(apply_limit_resume_cancel_outcome(
             LimitResumeCancelTarget {
@@ -30018,6 +30071,7 @@ mod tests {
             failed_turn_id: "turn-3".to_string(),
             target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
             request_seq: 1,
+            observed_active_turn_id: None,
         };
         assert!(apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
@@ -30073,6 +30127,7 @@ mod tests {
             failed_turn_id: "turn-3".to_string(),
             target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
             request_seq: 2,
+            observed_active_turn_id: None,
         };
         assert!(apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
@@ -30120,6 +30175,7 @@ mod tests {
             failed_turn_id: "turn-3".to_string(),
             target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
             request_seq: 3,
+            observed_active_turn_id: None,
         };
         assert!(!apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
