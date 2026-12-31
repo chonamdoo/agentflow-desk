@@ -1,12 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use af_core::ledger::sha256_hex;
 use af_core::record::Payload;
 use af_decl::schema::is_name;
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{AtFlags, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, open, openat, statat};
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket, sockopt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -15,6 +20,14 @@ use crate::{VERSION, lifecycle, principal, runsel};
 
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const HOST_RPC_MAX_BYTES: usize = 8192;
+const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const HOST_LIST_LIMIT: usize = 20;
+const HOST_KEY_LEN: usize = 32;
+const HOST_META_MAX_BYTES: usize = 128;
+const PROBE_HOST_KEY: &str = "00000000000000000000000000000000";
+const PROBE_SNAPSHOT_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 pub(crate) const SKILL_TOTAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const SKILL_MAX_FILES: usize = 512;
 const URI_MAX_BYTES: usize = 2048;
@@ -49,11 +62,19 @@ struct PinManifest {
     schema: u64,
     #[serde(default, deserialize_with = "explicit_budget")]
     read_budget_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "explicit_string")]
+    host_key: Option<String>,
+    #[serde(default, deserialize_with = "explicit_string")]
+    snapshot_sha256: Option<String>,
     skills: Vec<PinManifestSkill>,
 }
 
 fn explicit_budget<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
     u64::deserialize(value).map(Some)
+}
+
+fn explicit_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -70,6 +91,10 @@ struct PinManifestSkill {
     bytes: Option<u64>,
     #[serde(default)]
     frontmatter: Option<Map<String, Value>>,
+    #[serde(default, deserialize_with = "explicit_string")]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "explicit_string")]
+    version: Option<String>,
     #[serde(default)]
     files: Vec<PinManifestFile>,
 }
@@ -102,6 +127,8 @@ struct PinnedEntry {
 struct PinnedSkill {
     name: String,
     description: String,
+    source: Option<String>,
+    version: Option<String>,
     mandatory: bool,
     sha256: String,
     bytes: u64,
@@ -109,10 +136,79 @@ struct PinnedSkill {
     files: BTreeMap<String, PinnedEntry>,
 }
 
+struct HostV3 {
+    host_key: String,
+    snapshot_sha256: String,
+    probe: bool,
+}
+
+impl HostV3 {
+    fn notify_list(
+        &self,
+        grant: &str,
+        cursor: Option<&str>,
+        allow_probe: bool,
+    ) -> Result<(), RpcErr> {
+        if self.probe {
+            return if allow_probe {
+                Ok(())
+            } else {
+                Err(host_rpc_denied())
+            };
+        }
+        let payload = json!({
+            "grant": grant,
+            "op": "list",
+            "cursor": cursor,
+            "limit": HOST_LIST_LIMIT,
+        });
+        self.send_rpc(&payload)
+    }
+
+    fn notify_file_op(
+        &self,
+        grant: &str,
+        op: &str,
+        skill_name: &str,
+        rel: &str,
+    ) -> Result<(), RpcErr> {
+        if self.probe {
+            return Err(host_rpc_denied());
+        }
+        let payload = json!({
+            "grant": grant,
+            "op": op,
+            "name": skill_name,
+            "rel": rel,
+        });
+        self.send_rpc(&payload)
+    }
+
+    fn send_rpc(&self, payload: &Value) -> Result<(), RpcErr> {
+        let mut line = serde_json::to_vec(payload).map_err(|_| host_rpc_unavailable())?;
+        line.push(b'\n');
+        if line.len() > HOST_RPC_MAX_BYTES {
+            return Err(host_rpc_unavailable());
+        }
+        let (dir, sock) = host_socket_paths(&self.host_key)?;
+        let before = verify_host_socket(&dir)?;
+        let deadline = Instant::now() + HOST_RPC_TIMEOUT;
+        let mut stream = connect_host_deadline(&sock, deadline)?;
+        let after = verify_host_socket(&dir)?;
+        if after != before {
+            return Err(host_rpc_unavailable());
+        }
+        verify_host_peer(&stream, after.owner)?;
+        write_all_deadline(&mut stream, &line, deadline)?;
+        read_verdict_deadline(&mut stream, deadline)
+    }
+}
+
 struct HostGrant {
     path: PathBuf,
     digest: String,
     read_budget_bytes: u64,
+    host: Option<HostV3>,
 }
 
 impl HostGrant {
@@ -247,10 +343,223 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(Opts { source })
 }
 
-pub(crate) fn is_hex_sha256(s: &str) -> bool {
-    s.len() == 64
+fn host_rpc_unavailable() -> RpcErr {
+    RpcErr::resource_error("host skill catalog unavailable")
+}
+
+fn host_rpc_denied() -> RpcErr {
+    RpcErr::resource_error("host skill request denied")
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_host_key(s: &str) -> bool {
+    is_lower_hex(s, HOST_KEY_LEN)
+}
+
+pub(crate) fn is_hex_sha256(s: &str) -> bool {
+    is_lower_hex(s, 64)
+}
+
+fn validate_host_meta(val: Option<String>, field: &str) -> Result<String, (String, u8)> {
+    let raw = val.ok_or_else(|| err2(format!("session skill {field} is required")))?;
+    if raw.is_empty()
+        || raw.len() > HOST_META_MAX_BYTES
+        || raw.trim() != raw
+        || raw.chars().any(char::is_control)
+    {
+        return Err(err2(format!("invalid session skill {field}")));
+    }
+    Ok(raw)
+}
+
+fn host_socket_paths(host_key: &str) -> Result<(PathBuf, PathBuf), RpcErr> {
+    if !is_host_key(host_key) || host_key == PROBE_HOST_KEY {
+        return Err(host_rpc_unavailable());
+    }
+    let base = std::fs::canonicalize("/tmp").map_err(|_| host_rpc_unavailable())?;
+    let dir = base.join(format!("afskill-{host_key}"));
+    let sock = dir.join("rpc");
+    Ok((dir, sock))
+}
+
+fn open_dir_nofollow(abs_path: &Path) -> io::Result<OwnedFd> {
+    let mut comps = Vec::new();
+    for comp in abs_path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(p) => comps.push(p),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsafe directory path",
+                ));
+            }
+        }
+    }
+    let mut dir = open("/", DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
+    for part in comps {
+        dir = openat(&dir, part, DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
+    }
+    Ok(dir)
+}
+
+#[derive(PartialEq, Eq)]
+struct HostSocketIdentity {
+    owner: u32,
+    dir: (i128, i128),
+    sock: (i128, i128),
+}
+
+fn verify_host_socket(dir: &Path) -> Result<HostSocketIdentity, RpcErr> {
+    let dir_fd = open_dir_nofollow(dir).map_err(|_| host_rpc_unavailable())?;
+    let euid = rustix::process::geteuid().as_raw();
+    let dir_st = fstat(&dir_fd).map_err(|_| host_rpc_unavailable())?;
+    if dir_st.st_uid != euid || (dir_st.st_mode & 0o7777) != 0o700 {
+        return Err(host_rpc_unavailable());
+    }
+    let sock_st =
+        statat(&dir_fd, "rpc", AtFlags::SYMLINK_NOFOLLOW).map_err(|_| host_rpc_unavailable())?;
+    if sock_st.st_uid != euid
+        || (sock_st.st_mode & 0o170000) != 0o140000
+        || (sock_st.st_mode & 0o7777) != 0o600
+    {
+        return Err(host_rpc_unavailable());
+    }
+    Ok(HostSocketIdentity {
+        owner: euid,
+        dir: (i128::from(dir_st.st_dev), i128::from(dir_st.st_ino)),
+        sock: (i128::from(sock_st.st_dev), i128::from(sock_st.st_ino)),
+    })
+}
+
+fn verify_host_peer(stream: &UnixStream, expected_uid: u32) -> Result<(), RpcErr> {
+    #[cfg(target_os = "linux")]
+    {
+        let cred = sockopt::socket_peercred(stream).map_err(|_| host_rpc_unavailable())?;
+        if cred.uid.as_raw() != expected_uid {
+            return Err(host_rpc_unavailable());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (stream, expected_uid);
+    Ok(())
+}
+
+fn remaining_timeout(deadline: Instant) -> Result<Duration, RpcErr> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(host_rpc_unavailable())
+    } else {
+        Ok(left)
+    }
+}
+
+fn poll_fd_deadline(
+    stream: &UnixStream,
+    events: PollFlags,
+    deadline: Instant,
+) -> Result<(), RpcErr> {
+    loop {
+        let rem = remaining_timeout(deadline)?;
+        let ts = Timespec::try_from(rem).map_err(|_| host_rpc_unavailable())?;
+        let mut fds = [PollFd::new(stream, events)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => return Err(host_rpc_unavailable()),
+            Ok(_) => {
+                if fds[0].revents().contains(PollFlags::NVAL) {
+                    return Err(host_rpc_unavailable());
+                }
+                return Ok(());
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => return Err(host_rpc_unavailable()),
+        }
+    }
+}
+
+fn connect_host_deadline(sock: &Path, deadline: Instant) -> Result<UnixStream, RpcErr> {
+    let addr = SocketAddrUnix::new(sock).map_err(|_| host_rpc_unavailable())?;
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)
+        .map_err(|_| host_rpc_unavailable())?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC).map_err(|_| host_rpc_unavailable())?;
+    let flags = fcntl_getfl(&fd).map_err(|_| host_rpc_unavailable())?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK).map_err(|_| host_rpc_unavailable())?;
+    #[cfg(target_os = "macos")]
+    sockopt::set_socket_nosigpipe(&fd, true).map_err(|_| host_rpc_unavailable())?;
+    let stream = UnixStream::from(fd);
+    loop {
+        remaining_timeout(deadline)?;
+        match connect(&stream, &addr) {
+            Ok(()) | Err(Errno::ISCONN) => return Ok(stream),
+            Err(Errno::INTR) => continue,
+            Err(Errno::INPROGRESS | Errno::ALREADY) => {
+                poll_fd_deadline(&stream, PollFlags::OUT, deadline)?;
+                return match sockopt::socket_error(&stream) {
+                    Ok(Ok(())) => Ok(stream),
+                    _ => Err(host_rpc_unavailable()),
+                };
+            }
+            Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => {
+                let wait = remaining_timeout(deadline)?.min(Duration::from_millis(10));
+                std::thread::sleep(wait);
+            }
+            Err(_) => return Err(host_rpc_unavailable()),
+        }
+    }
+}
+
+fn write_all_deadline(
+    stream: &mut UnixStream,
+    mut data: &[u8],
+    deadline: Instant,
+) -> Result<(), RpcErr> {
+    while !data.is_empty() {
+        remaining_timeout(deadline)?;
+        match stream.write(data) {
+            Ok(0) => return Err(host_rpc_unavailable()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_deadline(stream, PollFlags::OUT, deadline)?;
+            }
+            Err(_) => return Err(host_rpc_unavailable()),
+        }
+    }
+    Ok(())
+}
+
+fn read_verdict_deadline(stream: &mut UnixStream, deadline: Instant) -> Result<(), RpcErr> {
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    loop {
+        remaining_timeout(deadline)?;
+        match stream.read(&mut buf[len..]) {
+            Ok(0) => return Err(host_rpc_unavailable()),
+            Ok(n) => {
+                len += n;
+                if let Some(pos) = buf[..len].iter().position(|&b| b == b'\n') {
+                    return match &buf[..=pos] {
+                        b"ok\n" if pos + 1 == len => Ok(()),
+                        b"no\n" if pos + 1 == len => Err(host_rpc_denied()),
+                        _ => Err(host_rpc_unavailable()),
+                    };
+                }
+                if len == buf.len() {
+                    return Err(host_rpc_unavailable());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_deadline(stream, PollFlags::IN, deadline)?;
+            }
+            Err(_) => return Err(host_rpc_unavailable()),
+        }
+    }
 }
 
 pub(crate) fn validate_rel_path(rel: &str) -> Result<(), String> {
@@ -584,6 +893,8 @@ fn build_run_skill(
     Ok(PinnedSkill {
         name: name.to_owned(),
         description,
+        source: None,
+        version: None,
         mandatory: pin.required_read || pin.locked,
         sha256: pin.sha256.clone(),
         bytes: pin.bytes,
@@ -696,14 +1007,48 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
         ))
     })?;
     let host_grant = match (manifest.schema, manifest.read_budget_bytes) {
-        (1, None) => None,
-        (2, Some(read_budget_bytes)) => Some(HostGrant {
-            path: manifest_abs,
-            digest: sha256_hex(&bytes),
-            read_budget_bytes,
-        }),
+        (1, None) if manifest.host_key.is_none() && manifest.snapshot_sha256.is_none() => None,
+        (2, Some(read_budget_bytes))
+            if manifest.host_key.is_none() && manifest.snapshot_sha256.is_none() =>
+        {
+            Some(HostGrant {
+                path: manifest_abs,
+                digest: sha256_hex(&bytes),
+                read_budget_bytes,
+                host: None,
+            })
+        }
+        (3, Some(read_budget_bytes)) => {
+            let host_key = manifest
+                .host_key
+                .ok_or_else(|| err2("session host_key is required"))?;
+            let snapshot_sha256 = manifest
+                .snapshot_sha256
+                .ok_or_else(|| err2("session snapshot_sha256 is required"))?;
+            if !is_host_key(&host_key) || !is_hex_sha256(&snapshot_sha256) {
+                return Err(err2("invalid session host_key or snapshot_sha256"));
+            }
+            let probe = manifest.skills.is_empty()
+                && read_budget_bytes == 0
+                && host_key == PROBE_HOST_KEY
+                && snapshot_sha256 == PROBE_SNAPSHOT_SHA256;
+            if !probe && host_key == PROBE_HOST_KEY {
+                return Err(err2("session host_key cannot be all zeroes"));
+            }
+            Some(HostGrant {
+                path: manifest_abs,
+                digest: sha256_hex(&bytes),
+                read_budget_bytes,
+                host: Some(HostV3 {
+                    host_key,
+                    snapshot_sha256,
+                    probe,
+                }),
+            })
+        }
         _ => return Err(err2("invalid pin manifest schema or read budget")),
     };
+    let is_v3 = host_grant.as_ref().is_some_and(|g| g.host.is_some());
     let mut skills = BTreeMap::new();
     for skill in manifest.skills {
         if !is_name(&skill.name) || skills.contains_key(&skill.name) {
@@ -715,6 +1060,16 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
         if !is_hex_sha256(&skill.sha256) {
             return Err(err2(format!("invalid sha256 for skill {:?}", skill.name)));
         }
+        let (source, version) = if is_v3 {
+            (
+                Some(validate_host_meta(skill.source, "source")?),
+                Some(validate_host_meta(skill.version, "version")?),
+            )
+        } else if skill.source.is_some() || skill.version.is_some() {
+            return Err(err2("skill source and version require schema 3"));
+        } else {
+            (None, None)
+        };
         let main_path = resolve_safe_abs_path(&skill.path, false).map_err(err2)?;
         let (skill_bytes, frontmatter, desc) = if host_grant.is_some() {
             if skill.frontmatter.is_some() {
@@ -793,6 +1148,8 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
             PinnedSkill {
                 name: skill.name,
                 description: desc,
+                source,
+                version,
                 mandatory: skill.mandatory,
                 sha256: skill.sha256,
                 bytes: skill_bytes,
@@ -809,6 +1166,12 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
 }
 
 impl Catalog {
+    fn host_v3(&self) -> Option<(&HostGrant, &HostV3)> {
+        self.host_grant
+            .as_ref()
+            .and_then(|grant| grant.host.as_ref().map(|host| (grant, host)))
+    }
+
     fn check_grant(&self, session: &mut SessionState) -> Result<(), RpcErr> {
         if session.revoked {
             return Err(RpcErr::resource_error("host skill grant expired"));
@@ -845,6 +1208,9 @@ impl Catalog {
             {
                 return Err(RpcErr::resource_error("skill read budget exhausted"));
             }
+            if let Some(host) = &grant.host {
+                host.notify_file_op(&grant.digest, "read", skill_name, rel)?;
+            }
         }
         let bytes = match &entry.source {
             EntrySource::RunBundle { subdir, filename } => {
@@ -870,7 +1236,11 @@ impl Catalog {
             return Err(sha_err(skill_name, rel));
         }
         let text = String::from_utf8(bytes).map_err(|_| sha_err(skill_name, rel))?;
-        if self.host_grant.is_some() {
+        if let Some(grant) = &self.host_grant {
+            if let Some(host) = &grant.host {
+                self.check_grant(session)?;
+                host.notify_file_op(&grant.digest, "delivered", skill_name, rel)?;
+            }
             session.delivered_bytes += entry.bytes;
             session.delivered.insert(skill_name.to_owned());
         }
@@ -956,7 +1326,8 @@ fn skill_index_entry(skill: &PinnedSkill) -> Value {
 fn shape_sep_result(mut obj: Value, is_sep_2026: bool) -> Value {
     if is_sep_2026 && let Some(map) = obj.as_object_mut() {
         map.insert("resultType".to_owned(), json!("complete"));
-        map.insert("ttlMs".to_owned(), json!(TTL_MS));
+        map.entry("ttlMs".to_owned())
+            .or_insert_with(|| json!(TTL_MS));
         map.insert("cacheScope".to_owned(), json!("private"));
     }
     obj
@@ -1077,22 +1448,49 @@ fn handle_tools_list(catalog: &Catalog) -> Value {
 }
 
 fn call_skills_list(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
-    let offset = if args.is_null() {
-        0
-    } else {
+    if !args.is_null() {
         let obj = args
             .as_object()
             .ok_or_else(|| RpcErr::invalid_params("arguments must be an object"))?;
         reject_unknown_keys(obj, &["cursor"])?;
-        parse_cursor(args, catalog.skills.len())?
+    }
+    let payload = if let Some((grant, v3)) = catalog.host_v3() {
+        let (offset, wire_cursor) =
+            parse_v3_cursor(args, &v3.snapshot_sha256, catalog.skills.len())?;
+        v3.notify_list(&grant.digest, wire_cursor.as_deref(), false)?;
+        let (take, next) = page_slice(catalog.skills.len(), offset);
+        let list: Vec<Value> = catalog
+            .skills
+            .values()
+            .skip(offset)
+            .take(take)
+            .map(|s| {
+                let mut item = skill_index_entry(s);
+                if let Some(map) = item.as_object_mut() {
+                    map.insert("source".to_owned(), json!(s.source));
+                    map.insert("version".to_owned(), json!(s.version));
+                }
+                item
+            })
+            .collect();
+        let mut obj = json!({
+            "skills": list,
+            "snapshot_sha256": v3.snapshot_sha256,
+        });
+        if let Some(next_offset) = next {
+            obj["nextCursor"] = json!(format!("{next_offset}:{}", v3.snapshot_sha256));
+        }
+        obj
+    } else {
+        let offset = parse_cursor(args, catalog.skills.len())?;
+        let list: Vec<Value> = catalog
+            .skills
+            .values()
+            .skip(offset)
+            .map(skill_index_entry)
+            .collect();
+        json!({ "skills": list })
     };
-    let list: Vec<Value> = catalog
-        .skills
-        .values()
-        .skip(offset)
-        .map(skill_index_entry)
-        .collect();
-    let payload = json!({ "skills": list });
     let text = serde_json::to_string(&payload)
         .map_err(|e| RpcErr::resource_error(format!("serialize error: {e}")))?;
     Ok(json!({
@@ -1160,20 +1558,28 @@ fn call_skills_get(
         }
     }
 
-    let (_, entry, text) = catalog.read_verified_text(session, &skill_name, &rel_path)?;
+    let (skill, entry, text) = catalog.read_verified_text(session, &skill_name, &rel_path)?;
     let byte_len = text.len();
     let uri = skill_uri(&skill_name, &rel_path);
+    let mut structured = json!({
+        "name": skill_name,
+        "file": rel_path,
+        "uri": uri,
+        "sha256": entry.sha256,
+        "digest": format!("sha256:{}", entry.sha256),
+        "bytes": byte_len,
+        "text": text
+    });
+    if let Some((_, v3)) = catalog.host_v3()
+        && let Some(map) = structured.as_object_mut()
+    {
+        map.insert("source".to_owned(), json!(skill.source));
+        map.insert("version".to_owned(), json!(skill.version));
+        map.insert("snapshot_sha256".to_owned(), json!(v3.snapshot_sha256));
+    }
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
-        "structuredContent": {
-            "name": skill_name,
-            "file": rel_path,
-            "uri": uri,
-            "sha256": entry.sha256,
-            "digest": format!("sha256:{}", entry.sha256),
-            "bytes": byte_len,
-            "text": text
-        },
+        "structuredContent": structured,
         "isError": false
     }))
 }
@@ -1212,6 +1618,52 @@ fn parse_cursor(params: &Value, len: usize) -> Result<usize, RpcErr> {
         .ok_or_else(|| RpcErr::invalid_params(format!("invalid cursor: {s}")))
 }
 
+fn parse_v3_cursor(
+    params: &Value,
+    expected_snapshot: &str,
+    len: usize,
+) -> Result<(usize, Option<String>), RpcErr> {
+    let Some(cursor_val) = params.get("cursor") else {
+        return Ok((0, None));
+    };
+    if cursor_val.is_null() {
+        return Ok((0, None));
+    }
+    let s = cursor_val
+        .as_str()
+        .ok_or_else(|| RpcErr::invalid_params("cursor must be a string"))?;
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return Err(RpcErr::invalid_params("invalid cursor"));
+    }
+    let Some((offset_str, snap)) = s.split_once(':') else {
+        return Err(RpcErr::invalid_params("invalid cursor"));
+    };
+    if offset_str.is_empty()
+        || !offset_str.bytes().all(|b| b.is_ascii_digit())
+        || (offset_str.len() > 1 && offset_str.starts_with('0'))
+        || snap != expected_snapshot
+    {
+        return Err(RpcErr::invalid_params("invalid cursor"));
+    }
+    let offset = offset_str
+        .parse::<usize>()
+        .map_err(|_| RpcErr::invalid_params("invalid cursor"))?;
+    if offset > 0 && offset >= len {
+        return Err(RpcErr::invalid_params("invalid cursor"));
+    }
+    Ok((offset, Some(format!("{offset}:{expected_snapshot}"))))
+}
+
+fn page_slice(len: usize, offset: usize) -> (usize, Option<usize>) {
+    let take = len.saturating_sub(offset).min(HOST_LIST_LIMIT);
+    let next = if offset + take < len {
+        Some(offset + take)
+    } else {
+        None
+    };
+    (take, next)
+}
+
 fn handle_skills_list(
     catalog: &Catalog,
     params: &Value,
@@ -1219,6 +1671,40 @@ fn handle_skills_list(
 ) -> Result<Value, RpcErr> {
     if !params.is_null() && !params.is_object() {
         return Err(RpcErr::invalid_params("params must be an object"));
+    }
+    if let Some((grant, v3)) = catalog.host_v3() {
+        let (offset, wire_cursor) =
+            parse_v3_cursor(params, &v3.snapshot_sha256, catalog.skills.len())?;
+        v3.notify_list(&grant.digest, wire_cursor.as_deref(), true)?;
+        let (take, next) = page_slice(catalog.skills.len(), offset);
+        let skills: Vec<Value> = catalog
+            .skills
+            .values()
+            .skip(offset)
+            .take(take)
+            .map(|s| {
+                json!({
+                    "uri": skill_uri(&s.name, "SKILL.md"),
+                    "name": s.name,
+                    "source": s.source,
+                    "version": s.version,
+                    "sha256": s.sha256,
+                    "bytes": s.bytes,
+                    "frontmatter": s.frontmatter,
+                    "mandatory": s.mandatory,
+                    "resources": resource_summaries(s)
+                })
+            })
+            .collect();
+        let mut result = json!({
+            "skills": skills,
+            "ttlMs": 0,
+            "snapshot_sha256": v3.snapshot_sha256,
+        });
+        if let Some(next_offset) = next {
+            result["nextCursor"] = json!(format!("{next_offset}:{}", v3.snapshot_sha256));
+        }
+        return Ok(shape_sep_result(result, is_sep_2026));
     }
     let offset = parse_cursor(params, catalog.skills.len())?;
     let skills: Vec<Value> = catalog
@@ -1270,6 +1756,16 @@ fn handle_skills_get(
         ));
     }
     let (skill, frontmatter) = if catalog.host_grant.is_some() {
+        if let Some((grant, v3)) = catalog.host_v3() {
+            let cursor = catalog
+                .skills
+                .keys()
+                .position(|k| k == &name)
+                .map(|idx| (idx / HOST_LIST_LIMIT) * HOST_LIST_LIMIT)
+                .filter(|&offset| offset > 0)
+                .map(|offset| format!("{offset}:{}", v3.snapshot_sha256));
+            v3.notify_list(&grant.digest, cursor.as_deref(), false)?;
+        }
         let skill = catalog
             .skills
             .get(&name)
@@ -1281,36 +1777,78 @@ fn handle_skills_get(
             .map_err(RpcErr::resource_error)?;
         (skill, frontmatter)
     };
-    Ok(shape_sep_result(
-        json!({
-            "skill": {
-                "uri": skill_uri(&skill.name, "SKILL.md"),
-                "frontmatter": frontmatter,
-                "resources": resource_summaries(skill)
-            }
-        }),
-        is_sep_2026,
-    ))
+    let mut skill_obj = json!({
+        "uri": skill_uri(&skill.name, "SKILL.md"),
+        "frontmatter": frontmatter,
+        "resources": resource_summaries(skill)
+    });
+    let mut result = json!({});
+    if let Some((_, v3)) = catalog.host_v3() {
+        if let Some(map) = skill_obj.as_object_mut() {
+            map.insert("name".to_owned(), json!(skill.name));
+            map.insert("source".to_owned(), json!(skill.source));
+            map.insert("version".to_owned(), json!(skill.version));
+            map.insert("sha256".to_owned(), json!(skill.sha256));
+            map.insert("bytes".to_owned(), json!(skill.bytes));
+        }
+        result["ttlMs"] = json!(0);
+        result["snapshot_sha256"] = json!(v3.snapshot_sha256);
+    }
+    result["skill"] = skill_obj;
+    Ok(shape_sep_result(result, is_sep_2026))
 }
 
-fn handle_resources_list(catalog: &Catalog, is_sep_2026: bool) -> Value {
+fn push_skill_resources(resources: &mut Vec<Value>, skill: &PinnedSkill) {
+    for entry in skill.files.values() {
+        let mut item = json!({
+            "uri": skill_uri(&skill.name, &entry.rel),
+            "name": format!("{}/{}", skill.name, entry.rel),
+            "mimeType": mime_for_rel(&entry.rel),
+            "digest": format!("sha256:{}", entry.sha256),
+            "size": entry.bytes,
+        });
+        if entry.rel == "SKILL.md" && !skill.description.is_empty() {
+            item["description"] = json!(skill.description);
+        }
+        resources.push(item);
+    }
+}
+
+fn handle_resources_list(
+    catalog: &Catalog,
+    params: &Value,
+    is_sep_2026: bool,
+) -> Result<Value, RpcErr> {
+    if let Some((grant, v3)) = catalog.host_v3() {
+        if !params.is_null() && !params.is_object() {
+            return Err(RpcErr::invalid_params("params must be an object"));
+        }
+        let (offset, wire_cursor) =
+            parse_v3_cursor(params, &v3.snapshot_sha256, catalog.skills.len())?;
+        v3.notify_list(&grant.digest, wire_cursor.as_deref(), false)?;
+        let (take, next) = page_slice(catalog.skills.len(), offset);
+        let mut resources = Vec::new();
+        for skill in catalog.skills.values().skip(offset).take(take) {
+            push_skill_resources(&mut resources, skill);
+        }
+        let mut result = json!({
+            "resources": resources,
+            "ttlMs": 0,
+            "snapshot_sha256": v3.snapshot_sha256,
+        });
+        if let Some(next_offset) = next {
+            result["nextCursor"] = json!(format!("{next_offset}:{}", v3.snapshot_sha256));
+        }
+        return Ok(shape_sep_result(result, is_sep_2026));
+    }
     let mut resources = Vec::new();
     for skill in catalog.skills.values() {
-        for entry in skill.files.values() {
-            let mut item = json!({
-                "uri": skill_uri(&skill.name, &entry.rel),
-                "name": format!("{}/{}", skill.name, entry.rel),
-                "mimeType": mime_for_rel(&entry.rel),
-                "digest": format!("sha256:{}", entry.sha256),
-                "size": entry.bytes,
-            });
-            if entry.rel == "SKILL.md" && !skill.description.is_empty() {
-                item["description"] = json!(skill.description);
-            }
-            resources.push(item);
-        }
+        push_skill_resources(&mut resources, skill);
     }
-    shape_sep_result(json!({ "resources": resources }), is_sep_2026)
+    Ok(shape_sep_result(
+        json!({ "resources": resources }),
+        is_sep_2026,
+    ))
 }
 
 fn handle_resources_read(
@@ -1396,7 +1934,7 @@ fn handle_line(catalog: &Catalog, session: &mut SessionState, raw_line: &str) ->
             "tools/call" => handle_tools_call(session, catalog, params),
             "skills/list" => handle_skills_list(catalog, params, is_sep_2026),
             "skills/get" => handle_skills_get(session, catalog, params, is_sep_2026),
-            "resources/list" => Ok(handle_resources_list(catalog, is_sep_2026)),
+            "resources/list" => handle_resources_list(catalog, params, is_sep_2026),
             "resources/read" => handle_resources_read(session, catalog, params, is_sep_2026),
             other => Err(RpcErr::method_not_found(other)),
         })

@@ -1,9 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::symlink;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use af_core::ledger::sha256_hex;
 use serde_json::{Value, json};
@@ -1432,4 +1437,869 @@ fn r3_is_name_hyphen_variants_and_strict_rejections_e2e() {
         assert_eq!(bad_out.status.code(), Some(2), "{bad:?}: {bad_out:?}");
         assert!(bad_out.stdout.is_empty(), "{bad:?}");
     }
+}
+
+struct HostState {
+    grant: String,
+    snap: String,
+    count: usize,
+    files: BTreeMap<(String, String), (PathBuf, Vec<u8>)>,
+    delivered: BTreeSet<String>,
+    pending: Option<(String, String, String)>,
+    reject_delivered: Option<(String, String)>,
+    revoked: bool,
+    events: Vec<Value>,
+    bad: Vec<String>,
+}
+
+struct MockHost {
+    key: String,
+    dir: PathBuf,
+    state: Arc<Mutex<HostState>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+struct RmFile(PathBuf);
+impl Drop for RmFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct McpSession(
+    Option<Child>,
+    Option<ChildStdin>,
+    io::Lines<BufReader<ChildStdout>>,
+    Option<ChildStderr>,
+);
+impl McpSession {
+    fn spawn(ws: &TempWorkspace, pin: &Path) -> Self {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_af"))
+            .args(["skill", "mcp", "--pin-manifest"])
+            .arg(pin)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &ws.home)
+            .env("AGENT_FLOW_STATE_ROOT", &ws.state)
+            .current_dir(&ws.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stdin, lines, stderr) = (
+            c.stdin.take(),
+            BufReader::new(c.stdout.take().unwrap()).lines(),
+            c.stderr.take(),
+        );
+        Self(Some(c), stdin, lines, stderr)
+    }
+    fn try_call(&mut self, method: &str, params: Value) -> Option<Value> {
+        let stdin = self.1.as_mut()?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        )
+        .ok()?;
+        stdin.flush().ok()?;
+        serde_json::from_str(&self.2.next()?.ok()?).ok()
+    }
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        self.try_call(method, params)
+            .unwrap_or_else(|| panic!("mcp closed on {method}"))
+    }
+    fn finish(mut self) -> (std::process::ExitStatus, String) {
+        drop(self.1.take());
+        let status = self.0.take().unwrap().wait().unwrap();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.3.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        (status, stderr)
+    }
+}
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        drop(self.1.take());
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn fresh_host_dir(mode: Option<u32>) -> (String, PathBuf) {
+    let tmp = fs::canonicalize("/tmp").unwrap();
+    loop {
+        let i = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let key =
+            sha256_hex(format!("af-v3-{}-{i}", std::process::id()).as_bytes())[..32].to_owned();
+        let dir = tmp.join(format!("afskill-{key}"));
+        if key.bytes().all(|b| b == b'0') {
+            continue;
+        }
+        let Some(m) = mode else {
+            if fs::symlink_metadata(&dir).is_err() {
+                return (key, dir);
+            }
+            continue;
+        };
+        let mut b = fs::DirBuilder::new();
+        b.mode(m);
+        match b.create(&dir) {
+            Ok(()) => {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+                return (key, dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn v3_skill(name: &str, source: &str, version: &str, path: &Path, body: &[u8]) -> Value {
+    json!({"name": name, "description": name, "source": source, "version": version, "path": path, "sha256": sha256_hex(body), "bytes": body.len()})
+}
+
+fn v3_manifest(key: &str, snap: &str, budget: usize, skills: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"schema": 3, "host_key": key, "snapshot_sha256": snap, "read_budget_bytes": budget, "skills": skills})).unwrap()
+}
+
+fn handle_host_req(line: &str, state: &Mutex<HostState>) -> bool {
+    let Ok(req) = serde_json::from_str::<Value>(line) else {
+        state.lock().unwrap().bad.push(format!("json:{line}"));
+        return false;
+    };
+    let mut st = state.lock().unwrap();
+    let Some(obj) = req.as_object() else {
+        st.bad.push(format!("obj:{line}"));
+        return false;
+    };
+    if st.revoked {
+        return false;
+    }
+    if obj.get("grant").and_then(Value::as_str) != Some(st.grant.as_str()) {
+        st.bad.push(format!("grant:{line}"));
+        return false;
+    }
+    let grant = st.grant.clone();
+    let op = obj.get("op").and_then(Value::as_str).map(str::to_owned);
+    let (mut ok, mut record) = (false, false);
+    match op.as_deref() {
+        Some("list") => {
+            let valid = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "grant" | "op" | "cursor" | "limit"))
+                && obj.get("limit").and_then(Value::as_u64) == Some(20);
+            if !valid {
+                st.bad.push(format!("list:{line}"));
+            }
+            let cursor_ok = match obj.get("cursor") {
+                Some(Value::Null) => true,
+                Some(Value::String(c)) => c.split_once(':').is_some_and(|(o, s)| {
+                    s == st.snap
+                        && !o.is_empty()
+                        && o.bytes().all(|b| b.is_ascii_digit())
+                        && (o.len() == 1 || !o.starts_with('0'))
+                        && o.parse::<usize>().is_ok_and(|n| n <= st.count)
+                }),
+                _ => false,
+            };
+            ok = valid && cursor_ok;
+            record = ok;
+        }
+        Some("read") | Some("delivered") => {
+            let valid = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "grant" | "op" | "name" | "rel"));
+            let (Some(name), Some(rel)) = (
+                obj.get("name").and_then(Value::as_str).map(str::to_owned),
+                obj.get("rel").and_then(Value::as_str).map(str::to_owned),
+            ) else {
+                st.bad.push(format!("params:{line}"));
+                return false;
+            };
+            if !valid {
+                st.bad.push(format!("keys:{line}"));
+                return false;
+            }
+            let key = (name, rel);
+            if op.as_deref() == Some("read") {
+                let Some((target, bytes)) = st.files.remove(&key) else {
+                    st.bad.push(format!("file:{line}"));
+                    return false;
+                };
+                if (key.1 != "SKILL.md" && !st.delivered.contains(&key.0)) || target.exists() {
+                    st.bad.push(format!("order:{line}"));
+                    return false;
+                }
+                if let Some(p) = target.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(&target, &bytes).unwrap();
+                st.pending = Some((grant, key.0, key.1));
+                (ok, record) = (true, true);
+            } else {
+                if st.pending.take() != Some((grant, key.0.clone(), key.1.clone())) {
+                    st.bad.push(format!("pair:{line}"));
+                    return false;
+                }
+                ok = st.reject_delivered.as_ref() != Some(&key);
+                if ok && key.1 == "SKILL.md" {
+                    st.delivered.insert(key.0);
+                }
+                record = true;
+            }
+        }
+        _ => st.bad.push(format!("op:{line}")),
+    }
+    if record {
+        st.events.push(req);
+    }
+    ok
+}
+
+impl MockHost {
+    fn start(
+        key: String,
+        dir: PathBuf,
+        snap: String,
+        count: usize,
+        files: BTreeMap<(String, String), (PathBuf, Vec<u8>)>,
+        sock_mode: u32,
+    ) -> Self {
+        let sock = dir.join("rpc");
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(sock_mode)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = Arc::new(Mutex::new(HostState {
+            grant: String::new(),
+            snap,
+            count,
+            files,
+            delivered: BTreeSet::new(),
+            pending: None,
+            reject_delivered: None,
+            revoked: false,
+            events: Vec::new(),
+            bad: Vec::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st_bg, stop_bg) = (Arc::clone(&state), Arc::clone(&stop));
+        let worker = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                        let mut line = String::new();
+                        let n = BufReader::new(&mut stream)
+                            .take(8193)
+                            .read_line(&mut line)
+                            .unwrap_or(0);
+                        if n > 0 && n <= 8192 && line.ends_with('\n') {
+                            let reply = if handle_host_req(line.trim_end_matches('\n'), &st_bg) {
+                                b"ok\n"
+                            } else {
+                                b"no\n"
+                            };
+                            let _ = stream.write_all(reply).and_then(|()| stream.flush());
+                        }
+                    }
+                    Err(_) if stop_bg.load(Ordering::Acquire) => break,
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            key,
+            dir,
+            state,
+            stop,
+            worker: Some(worker),
+        }
+    }
+    fn events(&self) -> Vec<Value> {
+        self.state.lock().unwrap().events.clone()
+    }
+    fn bad(&self) -> Vec<String> {
+        self.state.lock().unwrap().bad.clone()
+    }
+}
+impl Drop for MockHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        let _ = fs::remove_file(self.dir.join("rpc"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+fn event_pos(events: &[Value], op: &str, name: &str, rel: &str) -> usize {
+    events
+        .iter()
+        .position(|e| e["op"] == op && e["name"] == name && e["rel"] == rel)
+        .unwrap_or_else(|| panic!("missing {op} {name}/{rel} in {events:?}"))
+}
+
+fn pin_single(
+    ws: &TempWorkspace,
+    name: &str,
+    (dir_mode, sock_mode): (u32, u32),
+    snap: &str,
+    skill: &str,
+    path: &Path,
+    body: &[u8],
+) -> (MockHost, PathBuf) {
+    let (key, dir) = fresh_host_dir(Some(dir_mode));
+    let files = BTreeMap::from([(
+        (skill.to_owned(), "SKILL.md".to_owned()),
+        (path.to_path_buf(), body.to_vec()),
+    )]);
+    let host = MockHost::start(key.clone(), dir, snap.to_owned(), 1, files, sock_mode);
+    let manifest = v3_manifest(
+        &key,
+        snap,
+        body.len(),
+        json!([v3_skill(skill, "catalog", "1.0.0", path, body)]),
+    );
+    host.state.lock().unwrap().grant = sha256_hex(&manifest);
+    let pin = ws.root.join(name);
+    fs::write(&pin, &manifest).unwrap();
+    (host, pin)
+}
+
+fn assert_blocked(ws: &TempWorkspace, pin: &Path, body_path: &Path, marker: &str) {
+    let mut mcp = McpSession::spawn(ws, pin);
+    let (mut saw_err, mut leaked) = (false, false);
+    for (m, p) in [
+        (
+            "skills/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+        ),
+        ("skills/get", json!({"name": "blocked-skill"})),
+        (
+            "tools/call",
+            json!({"name": "skills_get", "arguments": {"name": "blocked-skill"}}),
+        ),
+    ] {
+        let Some(resp) = mcp.try_call(m, p) else {
+            break;
+        };
+        assert!(
+            resp["error"].is_object() && resp.get("result").is_none(),
+            "{resp:?}"
+        );
+        leaked |= resp.to_string().contains(marker);
+        saw_err = true;
+    }
+    let (status, stderr) = mcp.finish();
+    assert!(
+        (saw_err || !status.success()) && !leaked && !stderr.contains(marker),
+        "{stderr}"
+    );
+    assert!(!body_path.exists());
+}
+
+#[test]
+fn schema3_stdio_pagination_lazy_host_read_delivery_and_revoke() {
+    let ws = TempWorkspace::new("af-schema3-e2e");
+    let (key, dir) = fresh_host_dir(Some(0o700));
+    let (snap, other_snap) = (
+        sha256_hex(b"schema3-snapshot-21"),
+        sha256_hex(b"schema3-snapshot-other"),
+    );
+    let (ref_body, ref_path) = (
+        b"Private lazy reference",
+        ws.root.join("skills/skill-00/example.md"),
+    );
+    let (mut files, mut skills) = (BTreeMap::new(), Vec::new());
+    let (mut body_00, mut path_00, mut path_01, mut budget) = (
+        String::new(),
+        PathBuf::new(),
+        PathBuf::new(),
+        ref_body.len(),
+    );
+    for idx in 0..21usize {
+        let name = format!("skill-{idx:02}");
+        let (src, ver) = if idx == 1 {
+            ("local", "2.1.0")
+        } else {
+            ("catalog", "1.0.0")
+        };
+        let body = format!("---\nname: {name}\ndescription: Skill {idx:02}\n---\nBody {name}");
+        let path = ws.root.join("skills").join(&name).join("SKILL.md");
+        files.insert(
+            (name.clone(), "SKILL.md".to_owned()),
+            (path.clone(), body.as_bytes().to_vec()),
+        );
+        let mut entry = v3_skill(&name, src, ver, &path, body.as_bytes());
+        entry["description"] = json!(format!("Skill {idx:02}"));
+        if idx == 0 {
+            budget += body.len();
+            body_00 = body;
+            path_00 = path;
+            files.insert(
+                (name, "example.md".to_owned()),
+                (ref_path.clone(), ref_body.to_vec()),
+            );
+            entry["files"] = json!([{"rel": "example.md", "path": ref_path, "sha256": sha256_hex(ref_body), "bytes": ref_body.len()}]);
+        } else if idx == 1 {
+            budget += body.len();
+            path_01 = path;
+        }
+        skills.push(entry);
+    }
+    skills.swap(0, 20);
+    let manifest = v3_manifest(&key, &snap, budget, Value::Array(skills));
+    let (grant, pin) = (sha256_hex(&manifest), ws.root.join("catalog-v3.json"));
+    fs::write(&pin, &manifest).unwrap();
+    let host = MockHost::start(key, dir, snap.clone(), 21, files, 0o600);
+    host.state.lock().unwrap().grant = grant.clone();
+    assert!(!path_00.exists() && !ref_path.exists() && !path_01.exists());
+
+    let mut mcp = McpSession::spawn(&ws, &pin);
+    assert_eq!(
+        mcp.call("initialize", json!({"protocolVersion": "2026-07-28"}))["result"]["protocolVersion"],
+        "2026-07-28"
+    );
+    let next_cursor = format!("20:{snap}");
+    let p1 = mcp.call("skills/list", json!({}));
+    assert_eq!(
+        (
+            p1["result"]["ttlMs"].as_u64(),
+            p1["result"]["snapshot_sha256"].as_str(),
+            p1["result"]["nextCursor"].as_str()
+        ),
+        (Some(0), Some(snap.as_str()), Some(next_cursor.as_str()))
+    );
+    assert!(!p1.to_string().contains(ws.root.to_str().unwrap()));
+    let items = p1["result"]["skills"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    assert_eq!(
+        (
+            items[0]["uri"].as_str(),
+            items[0]["frontmatter"]["name"].as_str(),
+            items[0]["sha256"].as_str(),
+            items[0]["bytes"].as_u64()
+        ),
+        (
+            Some("skill://run/skill-00/SKILL.md"),
+            Some("skill-00"),
+            Some(sha256_hex(body_00.as_bytes()).as_str()),
+            Some(body_00.len() as u64)
+        )
+    );
+    assert_eq!(
+        (
+            items[1]["source"].as_str(),
+            items[1]["version"].as_str(),
+            items[19]["frontmatter"]["name"].as_str()
+        ),
+        (Some("local"), Some("2.1.0"), Some("skill-19"))
+    );
+    assert!(!path_00.exists() && !ref_path.exists());
+    assert!(host.events().iter().any(|e| e["op"] == "list"
+        && e["grant"] == grant
+        && e["cursor"].is_null()
+        && e["limit"] == 20));
+    let p2 = mcp.call("skills/list", json!({"cursor": next_cursor}));
+    assert_eq!(p2["result"]["skills"][0]["frontmatter"]["name"], "skill-20");
+    assert!(p2["result"].get("nextCursor").is_none_or(Value::is_null));
+    assert!(
+        host.events()
+            .iter()
+            .any(|e| e["op"] == "list" && e["cursor"] == next_cursor && e["limit"] == 20)
+    );
+
+    let sc1 = mcp.call(
+        "tools/call",
+        json!({"name": "skills_list", "arguments": {}}),
+    )["result"]["structuredContent"]
+        .clone();
+    assert_eq!(
+        (
+            sc1["snapshot_sha256"].as_str(),
+            sc1["nextCursor"].as_str(),
+            sc1["skills"].as_array().unwrap().len(),
+            sc1["skills"][1]["source"].as_str(),
+            sc1["skills"][1]["version"].as_str()
+        ),
+        (
+            Some(snap.as_str()),
+            Some(next_cursor.as_str()),
+            20,
+            Some("local"),
+            Some("2.1.0")
+        )
+    );
+    let sc2 = mcp.call(
+        "tools/call",
+        json!({"name": "skills_list", "arguments": {"cursor": next_cursor}}),
+    )["result"]["structuredContent"]
+        .clone();
+    assert_eq!(sc2["skills"][0]["name"], "skill-20");
+    assert!(sc2.get("nextCursor").is_none_or(Value::is_null));
+    for bad in [
+        format!(" 20:{snap}"),
+        "   ".to_owned(),
+        format!("20:{other_snap}"),
+        "1".to_owned(),
+    ] {
+        let r = mcp.call("skills/list", json!({"cursor": bad}));
+        assert!(
+            r["error"].is_object() && r.get("result").is_none(),
+            "{bad:?}: {r:?}"
+        );
+    }
+    assert!(
+        mcp.call(
+            "tools/call",
+            json!({"name": "skills_list", "arguments": {"cursor": format!("20:{other_snap}")}})
+        )["error"]
+            .is_object()
+    );
+
+    assert!(
+        mcp.call(
+            "resources/read",
+            json!({"uri": "skill://run/skill-00/example.md"})
+        )["error"]
+            .is_object()
+            && !ref_path.exists()
+    );
+    let meta_00 = mcp.call(
+        "skills/get",
+        json!({
+            "name": "skill-00",
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2025-11-25"}
+        }),
+    );
+    assert_eq!(
+        (
+            meta_00["result"]["skill"]["frontmatter"]["description"].as_str(),
+            meta_00["result"]["skill"]["source"].as_str(),
+            meta_00["result"]["skill"]["version"].as_str(),
+            meta_00["result"]["snapshot_sha256"].as_str(),
+            meta_00["result"]["ttlMs"].as_u64()
+        ),
+        (
+            Some("Skill 00"),
+            Some("catalog"),
+            Some("1.0.0"),
+            Some(snap.as_str()),
+            Some(0)
+        )
+    );
+    assert!(
+        meta_00["result"].get("resultType").is_none()
+            && meta_00["result"].get("cacheScope").is_none()
+    );
+    assert!(!path_00.exists());
+    let got_00 = mcp.call(
+        "tools/call",
+        json!({"name": "skills_get", "arguments": {"name": "skill-00"}}),
+    );
+    assert_eq!(
+        (
+            got_00["result"]["content"][0]["text"].as_str(),
+            got_00["result"]["structuredContent"]["source"].as_str(),
+            got_00["result"]["structuredContent"]["version"].as_str(),
+            got_00["result"]["structuredContent"]["snapshot_sha256"].as_str()
+        ),
+        (
+            Some(body_00.as_str()),
+            Some("catalog"),
+            Some("1.0.0"),
+            Some(snap.as_str())
+        )
+    );
+    assert!(path_00.exists() && !ref_path.exists());
+    assert_eq!(
+        mcp.call(
+            "resources/read",
+            json!({"uri": "skill://run/skill-00/example.md"})
+        )["result"]["contents"][0]["text"],
+        std::str::from_utf8(ref_body).unwrap()
+    );
+    assert!(ref_path.exists() && !path_01.exists());
+    let ev = host.events();
+    let (rb, db, rr, dr) = (
+        event_pos(&ev, "read", "skill-00", "SKILL.md"),
+        event_pos(&ev, "delivered", "skill-00", "SKILL.md"),
+        event_pos(&ev, "read", "skill-00", "example.md"),
+        event_pos(&ev, "delivered", "skill-00", "example.md"),
+    );
+    assert!(rb < db && db < rr && rr < dr);
+
+    let res_start = ev.len();
+    let r1 = mcp.call("resources/list", json!({}));
+    assert_eq!(
+        (
+            r1["result"]["ttlMs"].as_u64(),
+            r1["result"]["snapshot_sha256"].as_str(),
+            r1["result"]["nextCursor"].as_str(),
+            r1["result"]["resources"].as_array().unwrap().len()
+        ),
+        (Some(0), Some(snap.as_str()), Some(next_cursor.as_str()), 21)
+    );
+    assert!(
+        host.events()[res_start..]
+            .iter()
+            .any(|e| e["op"] == "list" && e["grant"] == grant && e["cursor"].is_null())
+    );
+    let r2 = mcp.call("resources/list", json!({"cursor": next_cursor}));
+    assert_eq!(r2["result"]["resources"].as_array().unwrap().len(), 1);
+    assert!(r2["result"].get("nextCursor").is_none_or(Value::is_null));
+
+    host.state.lock().unwrap().revoked = true;
+    for (m, p) in [
+        ("skills/list", json!({})),
+        ("skills/get", json!({"name": "skill-01"})),
+        ("resources/list", json!({})),
+        (
+            "tools/call",
+            json!({"name": "skills_get", "arguments": {"name": "skill-01"}}),
+        ),
+        (
+            "resources/read",
+            json!({"uri": "skill://run/skill-01/SKILL.md"}),
+        ),
+    ] {
+        let resp = mcp.call(m, p);
+        let raw = resp.to_string();
+        assert!(
+            resp["error"].is_object()
+                && resp.get("result").is_none()
+                && !raw.contains("skill-01")
+                && !raw.contains("Skill 01")
+                && !raw.contains("local")
+                && !raw.contains("2.1.0")
+                && !raw.contains(&snap),
+            "{m}: {resp:?}"
+        );
+    }
+    fs::remove_file(&pin).unwrap();
+    assert!(mcp.call("initialize", json!({}))["error"].is_object() && !path_01.exists());
+    assert!(
+        host.events()
+            .iter()
+            .all(|e| !(e["op"] == "read" && e["name"] == "skill-01"))
+            && host.bad().is_empty()
+    );
+    assert!(mcp.finish().0.success());
+}
+
+#[test]
+fn schema3_rejects_invalid_meta_delivery_denial_and_arbitrary_sockets() {
+    let ws = TempWorkspace::new("af-schema3-neg");
+    let (zero_key, zero_snap, probe_pin) =
+        ("0".repeat(32), "0".repeat(64), ws.root.join("probe.json"));
+    fs::write(&probe_pin, v3_manifest(&zero_key, &zero_snap, 0, json!([]))).unwrap();
+    let mut probe_mcp = McpSession::spawn(&ws, &probe_pin);
+    let probe = probe_mcp.call(
+        "skills/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+    );
+    assert_eq!(
+        (
+            probe["result"]["skills"].clone(),
+            probe["result"]["ttlMs"].as_u64(),
+            probe["result"]["snapshot_sha256"].as_str()
+        ),
+        (json!([]), Some(0), Some(zero_snap.as_str()))
+    );
+    for (m, p) in [
+        (
+            "tools/call",
+            json!({"name": "skills_list", "arguments": {}}),
+        ),
+        ("resources/list", json!({})),
+        ("skills/get", json!({"name": "skill-01"})),
+    ] {
+        let resp = probe_mcp.call(m, p);
+        assert!(
+            resp["error"].is_object() && resp.get("result").is_none(),
+            "{m}: {resp:?}"
+        );
+    }
+    assert!(probe_mcp.finish().0.success());
+
+    let (valid_key, valid_snap, sample_path, sample_body) = (
+        "1".repeat(32),
+        sha256_hex(b"valid-snap"),
+        ws.root.join("sample/SKILL.md"),
+        b"---\nname: alpha\ndescription: Alpha\n---\nSample",
+    );
+    let base = || v3_skill("alpha", "catalog", "1.0.0", &sample_path, sample_body);
+    let mut bad: Vec<Vec<u8>> = [
+        zero_key,
+        "../evil".to_owned(),
+        "A".repeat(32),
+        "a".repeat(31),
+    ]
+    .into_iter()
+    .map(|k| v3_manifest(&k, &valid_snap, sample_body.len(), json!([base()])))
+    .collect();
+    for (field, val) in [
+        ("source", None),
+        ("source", Some("")),
+        ("version", None),
+        ("version", Some("")),
+    ] {
+        let mut s = base();
+        match val {
+            Some(v) => {
+                s[field] = json!(v);
+            }
+            None => {
+                s.as_object_mut().unwrap().remove(field);
+            }
+        }
+        bad.push(v3_manifest(
+            &valid_key,
+            &valid_snap,
+            sample_body.len(),
+            json!([s]),
+        ));
+    }
+    let mut dup = base();
+    dup["source"] = json!("other");
+    bad.push(v3_manifest(
+        &valid_key,
+        &valid_snap,
+        sample_body.len(),
+        json!([base(), dup]),
+    ));
+    for addr in ["socket", "socket_path", "rpc"] {
+        let mut m: Value = serde_json::from_slice(&v3_manifest(
+            &valid_key,
+            &valid_snap,
+            sample_body.len(),
+            json!([base()]),
+        ))
+        .unwrap();
+        m[addr] = json!("/tmp/evil.sock");
+        bad.push(serde_json::to_vec(&m).unwrap());
+    }
+    for (idx, raw) in bad.iter().enumerate() {
+        let p = ws.root.join(format!("bad-v3-{idx}.json"));
+        fs::write(&p, raw).unwrap();
+        let out = ws.run_af(
+            &ws.root,
+            &["skill", "mcp", "--pin-manifest", p.to_str().unwrap()],
+            Some(""),
+            &[],
+        );
+        assert!(
+            out.status.code() == Some(2) && out.stdout.is_empty(),
+            "{idx}: {out:?}"
+        );
+    }
+    let flag_out = ws.run_af(
+        &ws.root,
+        &[
+            "skill",
+            "mcp",
+            "--socket",
+            "/tmp/evil.sock",
+            "--pin-manifest",
+            probe_pin.to_str().unwrap(),
+        ],
+        Some(""),
+        &[],
+    );
+    assert!(
+        flag_out.status.code() == Some(2) && flag_out.stdout.is_empty(),
+        "{flag_out:?}"
+    );
+
+    let (blocked_marker, blocked_path) =
+        ("BLOCKED_SOCKET_NO_LEAK", ws.root.join("blocked/SKILL.md"));
+    let blocked_body =
+        format!("---\nname: blocked-skill\ndescription: Blocked\n---\n{blocked_marker}");
+    let (real_host, _) = pin_single(
+        &ws,
+        "real-v3.json",
+        (0o700, 0o600),
+        &valid_snap,
+        "blocked-skill",
+        &blocked_path,
+        blocked_body.as_bytes(),
+    );
+    let (link_key, link_dir) = fresh_host_dir(None);
+    symlink(&real_host.dir, &link_dir).unwrap();
+    let _rm_link = RmFile(link_dir);
+    let link_manifest = v3_manifest(
+        &link_key,
+        &valid_snap,
+        blocked_body.len(),
+        json!([v3_skill(
+            "blocked-skill",
+            "catalog",
+            "1.0.0",
+            &blocked_path,
+            blocked_body.as_bytes()
+        )]),
+    );
+    real_host.state.lock().unwrap().grant = sha256_hex(&link_manifest);
+    let link_pin = ws.root.join("link-v3.json");
+    fs::write(&link_pin, &link_manifest).unwrap();
+    assert_blocked(&ws, &link_pin, &blocked_path, blocked_marker);
+    assert!(real_host.events().is_empty());
+    for (dm, sm) in [(0o755, 0o600), (0o700, 0o644)] {
+        let (h, p) = pin_single(
+            &ws,
+            &format!("perm-{dm:o}-{sm:o}.json"),
+            (dm, sm),
+            &valid_snap,
+            "blocked-skill",
+            &blocked_path,
+            blocked_body.as_bytes(),
+        );
+        assert_blocked(&ws, &p, &blocked_path, blocked_marker);
+        assert!(h.events().is_empty());
+    }
+
+    let (denied_marker, denied_path) = ("DELIVERY_DENIED_NO_LEAK", ws.root.join("denied/SKILL.md"));
+    let denied_body = format!("---\nname: denied-skill\ndescription: Denied\n---\n{denied_marker}");
+    let (denied_host, denied_pin) = pin_single(
+        &ws,
+        "denied-v3.json",
+        (0o700, 0o600),
+        &valid_snap,
+        "denied-skill",
+        &denied_path,
+        denied_body.as_bytes(),
+    );
+    denied_host.state.lock().unwrap().reject_delivered =
+        Some(("denied-skill".to_owned(), "SKILL.md".to_owned()));
+    let mut denied_mcp = McpSession::spawn(&ws, &denied_pin);
+    let resp = denied_mcp.call(
+        "tools/call",
+        json!({"name": "skills_get", "arguments": {"name": "denied-skill"}}),
+    );
+    assert!(
+        resp["error"].is_object()
+            && resp.get("result").is_none()
+            && !resp.to_string().contains(denied_marker)
+            && !resp.to_string().contains(&denied_host.key),
+        "{resp:?}"
+    );
+    let ev = denied_host.events();
+    assert!(
+        event_pos(&ev, "read", "denied-skill", "SKILL.md")
+            < event_pos(&ev, "delivered", "denied-skill", "SKILL.md")
+            && denied_host.bad().is_empty()
+    );
+    let (_, stderr) = denied_mcp.finish();
+    assert!(
+        !stderr.contains(denied_marker) && !stderr.contains(&denied_host.key),
+        "{stderr}"
+    );
 }
