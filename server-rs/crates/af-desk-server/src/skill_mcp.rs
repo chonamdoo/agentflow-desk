@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -182,6 +182,7 @@ struct ProductSkillReadState {
     delivered_bodies: BTreeSet<String>,
     delivered_bytes: u64,
     next_pending_id: u64,
+    in_flight_lists: usize,
     pending_reads: BTreeMap<(String, String), PendingReadReceipt>,
     exposed_project_approvals: Vec<ProjectSkillExposureSnapshot>,
     events: VecDeque<ProductSkillCatalogEvent>,
@@ -572,6 +573,9 @@ pub fn summarize_product_catalog_events(
         }
         if event.unobservable {
             any_event_unobservable = true;
+            if let Some(reason) = event.reason {
+                global_reasons.insert(reason);
+            }
         }
         if event.outcome == ProductSkillCatalogOutcome::Denied {
             any_denied = true;
@@ -1076,6 +1080,7 @@ struct ProductSkillCatalogState {
     allow_bot_pins: bool,
     exposure_target: OnceLock<ProjectSkillExposureTarget>,
     shutdown: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     observation_consumed: AtomicBool,
     socket_paths: Option<HostSocketPaths>,
     read_state: Mutex<ProductSkillReadState>,
@@ -2433,31 +2438,6 @@ impl ProductSkillCatalogState {
         }
     }
 
-    fn record_denied_unobservable(
-        &self,
-        op: ProductSkillCatalogOpKind,
-        skill_id: Option<String>,
-        file_kind: Option<ProductSkillCatalogFileKind>,
-        reason: &'static str,
-    ) {
-        if let Ok(mut state) = self.read_state.lock() {
-            state.push_event(ProductSkillCatalogEvent {
-                op,
-                outcome: ProductSkillCatalogOutcome::Denied,
-                skill_id,
-                file_kind,
-                source: None,
-                version: None,
-                bytes: None,
-                sha256: None,
-                approval_version: None,
-                truncated: false,
-                unobservable: true,
-                reason: Some(reason),
-            });
-        }
-    }
-
     fn events_snapshot(&self) -> Vec<ProductSkillCatalogEvent> {
         self.read_state
             .lock()
@@ -2545,13 +2525,18 @@ impl ProductSkillCatalogState {
     }
 
     #[cfg(unix)]
+    pub(super) fn matches_host_grant(&self, grant: &str) -> bool {
+        catalog_host::grant_matches(grant, &self.manifest_sha256)
+    }
+
+    #[cfg(unix)]
     pub(super) fn list_page_via_host(
         &self,
         grant: &str,
         page_size: usize,
         cursor: Option<&str>,
     ) -> Result<(), ProductSkillCatalogError> {
-        if !catalog_host::grant_matches(grant, &self.manifest_sha256) {
+        if !self.matches_host_grant(grant) {
             self.record_denied(
                 ProductSkillCatalogOpKind::List,
                 None,
@@ -2561,7 +2546,33 @@ impl ProductSkillCatalogState {
             return Err(ProductSkillCatalogError::Revoked);
         }
         match self.list_page(&self.scope_key, page_size, cursor) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                let Ok(mut state) = self.read_state.lock() else {
+                    return Err(ProductSkillCatalogError::Revoked);
+                };
+                if self.is_shutdown()
+                    || state.revoked
+                    || (self.has_project_entries() && state.project_revoked)
+                {
+                    state.push_event(ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::List,
+                        outcome: ProductSkillCatalogOutcome::Denied,
+                        skill_id: None,
+                        file_kind: None,
+                        source: None,
+                        version: None,
+                        bytes: None,
+                        sha256: None,
+                        approval_version: None,
+                        truncated: false,
+                        unobservable: false,
+                        reason: Some("revoked"),
+                    });
+                    return Err(ProductSkillCatalogError::Revoked);
+                }
+                state.in_flight_lists = state.in_flight_lists.saturating_add(1);
+                Ok(())
+            }
             Err(err) => {
                 self.record_denied(
                     ProductSkillCatalogOpKind::List,
@@ -2575,14 +2586,26 @@ impl ProductSkillCatalogState {
     }
 
     #[cfg(unix)]
-    pub(super) fn record_list_allowed(&self) {
+    pub(super) fn finish_list_response(
+        &self,
+        outcome: ProductSkillCatalogOutcome,
+        unobservable: bool,
+        reason: Option<&'static str>,
+    ) {
         if let Ok(mut state) = self.read_state.lock() {
-            if self.is_shutdown() || state.revoked {
-                return;
-            }
+            state.in_flight_lists = state.in_flight_lists.saturating_sub(1);
+            let revoked_race = self.is_shutdown()
+                || state.revoked
+                || (self.has_project_entries() && state.project_revoked);
+            let (final_outcome, final_unobservable, final_reason) =
+                if outcome == ProductSkillCatalogOutcome::Allowed && revoked_race {
+                    (ProductSkillCatalogOutcome::Denied, true, Some("revoked"))
+                } else {
+                    (outcome, unobservable, reason)
+                };
             state.push_event(ProductSkillCatalogEvent {
                 op: ProductSkillCatalogOpKind::List,
-                outcome: ProductSkillCatalogOutcome::Allowed,
+                outcome: final_outcome,
                 skill_id: None,
                 file_kind: None,
                 source: None,
@@ -2591,8 +2614,8 @@ impl ProductSkillCatalogState {
                 sha256: None,
                 approval_version: None,
                 truncated: false,
-                unobservable: false,
-                reason: None,
+                unobservable: final_unobservable,
+                reason: final_reason,
             });
         }
     }
@@ -3645,7 +3668,9 @@ impl ProductSkillCatalogState {
         self.shutdown.store(true, Ordering::Release);
         if let Ok(mut state) = self.read_state.lock() {
             let was_revoked = state.revoked;
-            let had_pending = !state.pending_reads.is_empty();
+            let had_pending = !state.pending_reads.is_empty()
+                || state.in_flight_lists > 0
+                || self.active_conns.load(Ordering::Acquire) > 0;
             state.revoked = true;
             state.pending_reads.clear();
             if !was_revoked {
@@ -3747,8 +3772,28 @@ impl ActiveSkillMcpSession {
             Ok(state) => {
                 let events = state.events.iter().cloned().collect::<Vec<_>>();
                 let events_truncated = state.events_truncated;
+                let has_in_flight =
+                    state.in_flight_lists > 0 || catalog.active_conns.load(Ordering::Acquire) > 0;
                 drop(state);
-                summarize_product_catalog_events(&events, events_truncated, catalog.entries.len())
+                let mut obs = summarize_product_catalog_events(
+                    &events,
+                    events_truncated,
+                    catalog.entries.len(),
+                );
+                if has_in_flight {
+                    obs.unobservable = true;
+                    if obs.revoked {
+                        obs.revoked_with_pending_reads = true;
+                        if !obs.reasons.contains(&"revoked_with_pending_reads") {
+                            obs.reasons.push("revoked_with_pending_reads");
+                            obs.reasons.sort_unstable();
+                        }
+                    }
+                    if obs.status != ProductSkillDeliveryStatus::Failed {
+                        obs.status = ProductSkillDeliveryStatus::Unobservable;
+                    }
+                }
+                obs
             }
             Err(_) => summarize_product_catalog_events(&[], true, catalog.entries.len()),
         };
@@ -4250,6 +4295,7 @@ fn prepare_product_catalog_skill_mcp_for_transport(
             allow_bot_pins,
             exposure_target: OnceLock::new(),
             shutdown: Arc::clone(&shutdown),
+            active_conns: Arc::new(AtomicUsize::new(0)),
             observation_consumed: AtomicBool::new(false),
             socket_paths: Some(socket_paths.clone()),
             read_state: Mutex::new(ProductSkillReadState::default()),
