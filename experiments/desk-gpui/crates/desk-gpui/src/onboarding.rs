@@ -12,13 +12,15 @@ use crate::setup_view::{
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
 use crate::{
-    CenterMode, CloseWindow, DeskApp, QuitApp, ToggleTheme, begin_setup_completion, open_setup_view,
+    CenterMode, CloseWindow, DeskApp, QuitApp, SettingsPage, ToggleTheme, begin_setup_completion,
+    open_setup_view,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupReturn {
     mode: CenterMode,
     settings: bool,
+    settings_page: Option<SettingsPage>,
 }
 
 impl DeskApp {
@@ -58,6 +60,7 @@ impl DeskApp {
             self.setup_return = reopened.then_some(SetupReturn {
                 mode: self.center_mode,
                 settings: self.settings_open,
+                settings_page: self.settings_open.then_some(self.settings_page),
             });
         }
         self.dismiss_settings_for_navigation(cx);
@@ -75,8 +78,14 @@ impl DeskApp {
         let back = self.setup_return.take();
         self.center_mode = back.map_or(CenterMode::Home, |back| back.mode);
         self.sync_sidebar_selection(cx);
-        if back.is_some_and(|back| back.settings) {
-            self.navigate_to_settings(Some(SettingsTab::Models), cx);
+        if let Some(back) = back.filter(|back| back.settings) {
+            self.open_settings_overlay(
+                Some(
+                    back.settings_page
+                        .unwrap_or(SettingsPage::Native(SettingsTab::Models)),
+                ),
+                cx,
+            );
         } else {
             self.schedule_workspace_focus();
         }

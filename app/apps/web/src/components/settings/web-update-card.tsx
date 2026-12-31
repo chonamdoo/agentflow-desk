@@ -11,11 +11,15 @@ import {
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { clearDismissedUpdate, updatesKey, useUpdates } from "@/lib/updates";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import { clearDismissedUpdate, updatesHostKey, updatesKey, useUpdates } from "@/lib/updates";
 import { cn } from "@/lib/utils";
 import {
   createUpdateCheckCoordinator,
@@ -56,7 +60,7 @@ export function WebUpdateCard({
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
   const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
   const clearDeferral = useUpdateNoticeStore((s) => s.clearDeferral);
-  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const isSameHost = activeHostKey === hostKey;
   const effectiveDeferred = isSameHost
     ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)
     : null;
@@ -114,7 +118,10 @@ export function WebUpdateCard({
     if (!hostOnline || viewOnly || isDisabled || isQueryFetching) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
-    const requestHostKey = hostKey;
+    const guard = captureConnectionResponseGuard();
+    const requestHostKey = guard.hostInstanceId ?? "local";
+    const requestPeriod = useConnectionStore.getState().connectionPeriod;
+    const requestOrigin = serverOrigin;
     setIsChecking(true);
     clearFailure();
     focusStatusBody();
@@ -122,28 +129,44 @@ export function WebUpdateCard({
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
-      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod ||
+        serverOrigin !== requestOrigin
+      ) {
         setIsChecking(false);
         return;
       }
-      queryClient.setQueryData(updatesKey, next);
+      queryClient.setQueryData(updatesHostKey(requestHostKey), next);
       if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
-        recordSuccess({
-          latest: next.latest,
-          checkedAt: next.checkedAt,
-          serverVersion: next.current,
-        });
+        recordSuccess(
+          {
+            latest: next.latest,
+            checkedAt: next.checkedAt,
+            serverVersion: next.current,
+          },
+          requestHostKey,
+        );
       }
       setIsChecking(false);
     } catch (error) {
       if (!coordinatorRef.current.finish(token)) return;
-      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod ||
+        serverOrigin !== requestOrigin
+      ) {
         setIsChecking(false);
         return;
       }
       recordFailure(
         error instanceof Error ? error.message : String(error),
         status?.checkedAt ?? null,
+        requestHostKey,
       );
       setIsChecking(false);
     }

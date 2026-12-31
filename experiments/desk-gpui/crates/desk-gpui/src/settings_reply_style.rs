@@ -337,6 +337,7 @@ impl SettingsPane {
     }
 
     pub fn personal_connection_lost(&mut self, cx: &mut Context<Self>) {
+        self.mark_server_connection_lost();
         self.discard_personal_for_capability_change();
         cx.notify();
     }

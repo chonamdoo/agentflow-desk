@@ -379,7 +379,7 @@ pub(crate) struct ProjectOverview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsPage {
+pub(crate) enum SettingsPage {
     Native(SettingsTab),
     ReviewOutcomes,
     Flow,
@@ -447,6 +447,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutTitle.text(lang)
+            }
         }
     }
 
@@ -480,6 +483,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutDetail.text(lang)
+            }
         }
     }
 
@@ -511,6 +517,7 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::Media) => IconName::Alert,
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => IconName::Download,
             SettingsPage::Native(SettingsTab::Shortcuts) => IconName::Terminal,
+            SettingsPage::Native(SettingsTab::About) => IconName::File,
             SettingsPage::ReviewOutcomes => IconName::Check,
             SettingsPage::Flow => IconName::Play,
             SettingsPage::Usage => IconName::Calendar,
@@ -597,6 +604,11 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
         group: "기타",
         title: "서버와 업데이트",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
+    },
+    SettingsLink {
+        group: "기타",
+        title: "정보",
+        page: SettingsPage::Native(SettingsTab::About),
     },
 ];
 
@@ -11728,6 +11740,13 @@ impl DeskApp {
         {
             self.backend.refresh_network_status();
         }
+        if page == SettingsPage::Native(SettingsTab::About)
+            && self.surface_state.connection.connected
+            && self.setup_state.status.is_none()
+        {
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+            self.backend.fetch_setup_status(gen_id, false);
+        }
         cx.notify();
     }
 
@@ -11969,6 +11988,7 @@ impl DeskApp {
         let b_cr_load = backend.clone();
         let b_cr_save = backend.clone();
         let b_cr_floor = backend.clone();
+        let b_about_tx = backend.ui_tx.clone();
         let b_cr_accounts = backend.ui_tx.clone();
         let b_eval_policy = backend.clone();
         let b_eval_session = backend.clone();
@@ -12125,6 +12145,37 @@ impl DeskApp {
             pane.set_on_request_app_update_check(Arc::new(move |refresh, seq| {
                 b_updates_seq.refresh_updates_with_seq(refresh, seq);
             }));
+            pane.set_about_callbacks(
+                crate::settings_pane::settings_about::AboutNavigationCallbacks {
+                    on_open_updates: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsUpdates);
+                        })
+                    },
+                    on_open_mobile_pairing: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenMobilePairing);
+                        })
+                    },
+                    on_open_setup: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenSetupView);
+                        })
+                    },
+                    on_open_privacy: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsGeneral);
+                        })
+                    },
+                    on_open_safety: Arc::new(move || {
+                        let _ = b_about_tx.try_send(BackendMsg::NavigateSettingsIncidents);
+                    }),
+                },
+            );
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane.set_realtime_slot(backend.shared_realtime_slot());
             pane
@@ -14931,6 +14982,42 @@ impl DeskApp {
                     Some(crate::settings_pane::SettingsTab::UpdatesNetwork),
                     cx,
                 );
+            }
+            BackendMsg::NavigateSettingsIncidents => {
+                self.dismiss_settings_for_navigation(cx);
+                self.center_mode = CenterMode::FactoryIncidents;
+                self.sync_swarm_submit_guard();
+                self.sync_sidebar_selection(cx);
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|id| self.workflow_records.has_project(id));
+                let mode = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_mode(id))
+                    .map(str::to_owned);
+                let limits = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_factory_limits(id))
+                    .cloned();
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, mode.as_deref(), cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
+                    }
+                    pane.set_tab(
+                        crate::factory_incidents_pane::FactoryIncidentsTab::Incidents,
+                        cx,
+                    );
+                });
+                self.settings_return_focus =
+                    Some(self.factory_incidents_pane.read(cx).focus_handle.clone());
+                self.pending_settings_return_focus = true;
+                cx.notify();
             }
             BackendMsg::SyncSidebarUpdateNotice(version) => {
                 self.task_pane.update(cx, |pane, cx| {
@@ -21555,7 +21642,11 @@ impl DeskApp {
                             })
                             .map(|check| check.id.clone())
                             .collect();
+                        let status_for_settings = status.clone();
                         self.setup_state.status = Some(status);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status(Some(status_for_settings), cx);
+                        });
                         self.sync_setup_model_preview();
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
@@ -21570,8 +21661,12 @@ impl DeskApp {
                         }
                     }
                     Err(err) => {
+                        let err_for_settings = err.clone();
                         self.setup_state.auto_entry_evaluated = true;
                         self.setup_state.status_error = Some(err);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status_error(err_for_settings, cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -30620,6 +30715,11 @@ impl DeskApp {
                     } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if !show_index
+                        && this
+                            .settings_pane
+                            .update(cx, |pane, cx| pane.step_back_about_subview(cx))
+                    {
                     } else if this
                         .settings_search_input
                         .read(cx)
@@ -32063,12 +32163,18 @@ impl DeskApp {
             })
             .children(shortcuts_card);
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
-            let server = self.settings_pane.read(cx).server_version.trim();
+            let pane_snap = self.settings_pane.read(cx);
+            let app_ver = pane_snap.app_update.installed.display_label();
+            let server = if pane_snap.server_connected && !pane_snap.server_switched_unverified {
+                pane_snap.server_version.trim()
+            } else {
+                ""
+            };
             let info = lang_format!(
                 lang,
                 "Nara {} · 서버 {} · 프로젝트 {}개",
                 "Nara {} · Server {} · {} projects",
-                env!("CARGO_PKG_VERSION"),
+                app_ver,
                 if server.is_empty() {
                     lang.text("버전 확인 불가", "version unknown")
                 } else {

@@ -2,23 +2,49 @@ import type { UpdateStatus } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { create } from "zustand";
-import { useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
 import { isStrictSemver, useUpdateNoticeStore } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 
 export const updatesKey = ["updates"] as const;
 
+export function updatesHostKey(hostKey: string) {
+  return [...updatesKey, hostKey] as const;
+}
+
 export function useUpdates() {
   const client = useClient();
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
   return useQuery({
-    queryKey: updatesKey,
+    queryKey: updatesHostKey(hostKey),
     queryFn: async () => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const requestPeriod = useConnectionStore.getState().connectionPeriod;
+      const requestOrigin = serverOrigin;
       const next = await client.getUpdates();
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod ||
+        serverOrigin !== requestOrigin
+      ) {
+        throw new Error("Connection scope changed while checking updates");
+      }
       if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
-        useUpdateNoticeStore.getState().recordSuccess({
-          latest: next.latest,
-          checkedAt: next.checkedAt,
-          serverVersion: next.current,
-        });
+        useUpdateNoticeStore.getState().recordSuccess(
+          {
+            latest: next.latest,
+            checkedAt: next.checkedAt,
+            serverVersion: next.current,
+          },
+          requestHostKey,
+        );
       }
       return next;
     },

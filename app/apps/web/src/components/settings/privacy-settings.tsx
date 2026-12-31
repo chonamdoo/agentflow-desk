@@ -1,9 +1,14 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { type CSSProperties, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { platform } from "@/lib/platform";
 import { useSnapshotData } from "@/lib/queries";
+import { getSnapshotHost } from "@/lib/snapshot-inbox";
+import { useBrowserOnline } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export type WebPermissionState = "granted" | "denied" | "prompt" | "unverifiable" | "unsupported";
@@ -132,12 +137,22 @@ export async function probeBrowserMediaPermission(
 export function PrivacySettings() {
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const serverVersion = useSnapshotData((s) => s.serverVersion ?? null, null);
+  const queryClient = useQueryClient();
+  const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
+  const rawHostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const snapshotHost = getSnapshotHost(queryClient);
+  const rawServerVersion = useSnapshotData((s) => s.serverVersion ?? null, null);
+  const serverVersionTrusted =
+    online && !connectionLost && !hostOriginExpired && snapshotHost === rawHostInstanceId;
+  const serverVersion = serverVersionTrusted ? rawServerVersion : null;
   const capabilitiesLoaded = useSnapshotData((s) => Boolean(s.capabilities), false);
 
   const [previewOpen, setPreviewOpen] = useState(false);
   const [permissionsExpanded, setPermissionsExpanded] = useState(false);
-  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const [confirmingCopy, setConfirmingCopy] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "cancelled" | "copied" | "failed">("idle");
   const [requestingNoti, setRequestingNoti] = useState(false);
   const [probingPermissions, setProbingPermissions] = useState(false);
 
@@ -178,6 +193,7 @@ export function PrivacySettings() {
 
   const handleTogglePreview = () => {
     const nextOpen = !previewOpen;
+    setConfirmingCopy(false);
     setCopyStatus("idle");
     setPreviewOpen(nextOpen);
     if (nextOpen) {
@@ -269,8 +285,20 @@ export function PrivacySettings() {
     }
   };
 
-  const handleCopyPreview = async () => {
+  const handleRequestCopyConfirm = () => {
+    if (!previewJson || probingPermissions) return;
+    setCopyStatus("idle");
+    setConfirmingCopy(true);
+  };
+
+  const handleCancelCopy = () => {
+    setConfirmingCopy(false);
+    setCopyStatus("cancelled");
+  };
+
+  const handleConfirmCopy = async () => {
     if (!previewJson) return;
+    setConfirmingCopy(false);
     const ok = await platform.writeClipboard(previewJson);
     setCopyStatus(ok ? "copied" : "failed");
   };
@@ -339,17 +367,50 @@ export function PrivacySettings() {
               >
                 {isKo ? "대화 본문·계정 제외 · 전송 안 됨" : "No chats or accounts · Not sent"}
               </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={probingPermissions}
-                data-testid="privacy-diagnostics-copy-btn"
-                onClick={() => void handleCopyPreview()}
-              >
-                {isKo ? "진단 내용 복사" : "Copy preview"}
-              </Button>
+              {!confirmingCopy && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={probingPermissions}
+                  data-testid="privacy-diagnostics-copy-btn"
+                  onClick={handleRequestCopyConfirm}
+                >
+                  {isKo ? "진단 내용 복사" : "Copy preview"}
+                </Button>
+              )}
             </div>
+            {confirmingCopy && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-[var(--s3u)] py-[var(--s2u)]"
+                data-testid="privacy-diagnostics-copy-confirm-bar"
+              >
+                <span className="text-xs text-[var(--fg2)]">
+                  {isKo
+                    ? "위 진단 미리보기만 클립보드에 복사합니다. 취소하면 복사하지 않습니다."
+                    : "Copy only the preview above to your clipboard. Cancel copies nothing."}
+                </span>
+                <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="privacy-diagnostics-copy-cancel"
+                    onClick={handleCancelCopy}
+                  >
+                    {isKo ? "취소" : "Cancel"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="privacy-diagnostics-copy-confirm"
+                    onClick={() => void handleConfirmCopy()}
+                  >
+                    {isKo ? "복사 확인" : "Confirm copy"}
+                  </Button>
+                </div>
+              </div>
+            )}
             {probingPermissions ? (
               <p className="text-xs text-[var(--fg3)]" data-testid="privacy-diagnostics-loading">
                 {isKo ? "권한 상태를 확인하는 중…" : "Checking permission states…"}
@@ -362,14 +423,24 @@ export function PrivacySettings() {
                 {previewJson}
               </pre>
             )}
+            {copyStatus === "cancelled" && (
+              <p
+                className="text-xs text-[var(--fg3)]"
+                data-testid="privacy-diagnostics-copy-status"
+              >
+                {isKo
+                  ? "복사를 취소했어요. 클립보드에 복사하지 않았어요."
+                  : "Copy cancelled. Nothing was written to the clipboard."}
+              </p>
+            )}
             {copyStatus === "copied" && (
               <p
                 className="text-xs text-[var(--done)]"
                 data-testid="privacy-diagnostics-copy-status"
               >
                 {isKo
-                  ? "클립보드에 복사했습니다. 외부로 전송되지 않았습니다."
-                  : "Copied to clipboard. Nothing was sent externally."}
+                  ? "클립보드에 복사했습니다. 이 화면에서 외부 전송 요청을 보내지 않습니다."
+                  : "Copied to clipboard. This screen sends no external requests."}
               </p>
             )}
             {copyStatus === "failed" && (
@@ -384,6 +455,43 @@ export function PrivacySettings() {
             )}
           </div>
         )}
+
+        <SettingRow
+          label={isKo ? "개인정보 처리방침 주소" : "Privacy policy URL"}
+          help={
+            isKo
+              ? "미확인 사유: 저장소에 공개 정책 주소가 없어요. 기존 보안 문서는 app/SECURITY.md를 확인하세요. 담당 범위: 저장소 문서·배포 설정 확인 필요."
+              : "Unverified: no public policy URL is configured in this repository. See existing app/SECURITY.md for security reporting. Owner scope: repository docs and deployment configuration."
+          }
+        >
+          <span
+            className="badge"
+            data-testid="privacy-policy-url-status"
+            style={{ "--tone": "var(--needs)" } as CSSProperties}
+          >
+            {isKo ? "미확인" : "Unverified"}
+          </span>
+        </SettingRow>
+
+        <SettingRow
+          label={isKo ? "관련 안내 및 진단 경로" : "Related notices & diagnostics"}
+          help={
+            isKo
+              ? "현재 웹 빌드의 오픈소스 고지와 기존 안전·진단 화면으로 이동합니다."
+              : "Open bundled open-source notices or the existing Safety & diagnostics screen."
+          }
+        >
+          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+            <Button asChild size="sm" variant="outline" data-testid="privacy-go-about">
+              <Link to="/settings/$section" params={{ section: "about" }}>
+                {isKo ? "정보 · 오픈소스 고지" : "About & notices"}
+              </Link>
+            </Button>
+            <Button asChild size="sm" variant="outline" data-testid="privacy-go-incidents">
+              <Link to="/incidents">{isKo ? "안전·진단" : "Safety & diagnostics"}</Link>
+            </Button>
+          </div>
+        </SettingRow>
       </SettingsSection>
 
       <SettingsSection
