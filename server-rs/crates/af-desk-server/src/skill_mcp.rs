@@ -3917,6 +3917,7 @@ fn bot_skill_db_error_code(err: &af_desk_db::DbError) -> &'static str {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn prepare_pins(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -3926,13 +3927,38 @@ async fn prepare_pins(
     query: &str,
     gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
 ) -> Option<ActiveSkillMcpSession> {
+    prepare_pins_with_skipped(
+        db,
+        data_dir,
+        bot_id,
+        Some(af_bin),
+        transport,
+        query,
+        gardener_filter,
+    )
+    .await
+    .0
+}
+
+async fn prepare_pins_with_skipped(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    af_bin: Option<PathBuf>,
+    transport: SkillTransport,
+    query: &str,
+    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
+) -> (
+    Option<ActiveSkillMcpSession>,
+    Vec<bot_skill_host::SkippedPin>,
+) {
     let query = query.to_owned();
     let bid = bot_id.trim().to_string();
     if bid.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let bots_root = data_dir.join("bots");
-    let (resolved_inputs, skipped_pins) = run_db(&db, move |conn_db| {
+    let Ok((resolved_inputs, skipped_pins)) = run_db(&db, move |conn_db| {
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
         let mut skipped = Vec::new();
@@ -4081,12 +4107,17 @@ async fn prepare_pins(
         Ok((out, skipped))
     })
     .await
-    .ok()?;
+    else {
+        return (None, Vec::new());
+    };
 
     if resolved_inputs.is_empty() {
-        return None;
+        return (None, skipped_pins);
     }
-    let mut session = tokio::task::spawn_blocking(move || {
+    let Some(af_bin) = af_bin else {
+        return (None, skipped_pins);
+    };
+    let Some(mut session) = tokio::task::spawn_blocking(move || {
         if !probe_af_supports_skill_mcp(&af_bin) {
             return None;
         }
@@ -4095,11 +4126,14 @@ async fn prepare_pins(
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten() else {
+        return (None, skipped_pins);
+    };
     session.skipped_pins = skipped_pins;
-    Some(session)
+    (Some(session), Vec::new())
 }
 
+#[cfg(test)]
 async fn prepare_bot_catalog(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -4108,11 +4142,27 @@ async fn prepare_bot_catalog(
     query: &str,
     gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
 ) -> Option<ActiveSkillMcpSession> {
+    prepare_bot_catalog_with_skipped(db, data_dir, bot_id, transport, query, gardener_filter)
+        .await
+        .0
+}
+
+async fn prepare_bot_catalog_with_skipped(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    transport: SkillTransport,
+    query: &str,
+    gardener_filter: Option<crate::providers::improvement_scope::GardenerSkillFilter>,
+) -> (
+    Option<ActiveSkillMcpSession>,
+    Vec<bot_skill_host::SkippedPin>,
+) {
     if is_skill_mcp_class_b_off() {
-        return None;
+        return (None, Vec::new());
     }
-    let af_bin = resolve_af_executable(&data_dir, None).ok()?;
-    prepare_pins(
+    let af_bin = resolve_af_executable(&data_dir, None).ok();
+    prepare_pins_with_skipped(
         db,
         data_dir,
         bot_id,

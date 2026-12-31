@@ -508,10 +508,19 @@ impl BotSkillContext {
         if !permission.allows_skill_mcp(IsolationScope::Bot) {
             return ctx;
         }
-        let Some(active) =
-            super::prepare_bot_catalog(db, data_dir, bot_id, transport, &query, gardener_filter)
-                .await
-        else {
+        let (active, skipped_pins) = super::prepare_bot_catalog_with_skipped(
+            db,
+            data_dir,
+            bot_id,
+            transport,
+            &query,
+            gardener_filter,
+        )
+        .await;
+        let Some(active) = active else {
+            if !matches!(turn, BotTurnContext::DeepDrillPass1) {
+                ctx.apply_skipped_notice(&skipped_pins, &query);
+            }
             return ctx;
         };
         ctx.attach(active, turn, &query).await;
@@ -527,28 +536,38 @@ impl BotSkillContext {
         }
     }
 
+    fn apply_skipped_notice(&mut self, skipped_pins: &[SkippedPin], text: &str) {
+        let requested_skipped: Vec<&SkippedPin> = skipped_pins
+            .iter()
+            .filter(|pin| named_request(text, &pin.name))
+            .collect();
+        if requested_skipped.is_empty() {
+            return;
+        }
+        let prompt = &self.prompt;
+        let summary = requested_skipped
+            .iter()
+            .map(|pin| format!("{} ({})", pin.name, pin.reason_code))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.prompt = format!(
+            "Nara could not verify the requested skill ({summary}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}"
+        );
+    }
+
     pub async fn resolve(&mut self, active: &ActiveSkillMcpSession, text: &str) {
+        let pins =
+            selected_pins_with_skipped(text, &active.pins, &active.reviewed, &active.skipped_pins);
+        if pins.is_empty() {
+            self.apply_skipped_notice(&active.skipped_pins, text);
+            return;
+        }
         let requested_skipped: Vec<&SkippedPin> = active
             .skipped_pins
             .iter()
             .filter(|pin| named_request(text, &pin.name))
             .collect();
-        let pins =
-            selected_pins_with_skipped(text, &active.pins, &active.reviewed, &active.skipped_pins);
         let prompt = &self.prompt;
-        if pins.is_empty() {
-            if !requested_skipped.is_empty() {
-                let summary = requested_skipped
-                    .iter()
-                    .map(|pin| format!("{} ({})", pin.name, pin.reason_code))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.prompt = format!(
-                    "Nara could not verify the requested skill ({summary}). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n{prompt}"
-                );
-            }
-            return;
-        }
         let bodies = if let Some(plan) = plan_ref_loads(
             &pins,
             af_skill_bundle::auto_resolve::DEFAULT_AUTO_SKILLS_BYTE_BUDGET as u64,

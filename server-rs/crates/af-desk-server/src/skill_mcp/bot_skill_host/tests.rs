@@ -1476,7 +1476,10 @@ async fn revoked_reviewed_bot_pin_is_blocked_on_new_turn_and_resume_does_not_esc
         "revoked pin must not attach on a new turn"
     );
     assert!(new_turn_ctx.events.is_empty());
-    assert_eq!(new_turn_ctx.prompt, "/skill project-review");
+    assert_eq!(
+        new_turn_ctx.prompt,
+        "Nara could not verify the requested skill (project-review (skill_revoked)). Do not substitute local files or claim the skill was applied. Report this limitation.\n\n/skill project-review"
+    );
 
     assert_eq!(active_snapshot.pins[0].source, "reviewed");
     assert_eq!(active_snapshot.pins[0].version.as_deref(), Some("1.0.1"));
