@@ -725,15 +725,22 @@ public struct RootView: View {
             .accessibilityHidden(coversMainWithOverlay)
 
             if tier == .narrow && layoutState.isLeftDrawerOpen {
-                palette.scrim
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        layoutState.setLeftDrawerOpen(false)
-                    }
-                adaptiveSidebar(presentation: .overlayDrawer)
-                    .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
-                    .transition(.move(edge: .leading))
-                    .zIndex(2)
+                ZStack(alignment: .leading) {
+                    palette.scrim
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                        .accessibilityLabel("대화 목록 닫기")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                    adaptiveSidebar(presentation: .overlayDrawer)
+                        .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
+                        .transition(.move(edge: .leading))
+                }
+                .zIndex(2)
             }
 
             if !tier.docksRightPanelInline && tier != .phone,

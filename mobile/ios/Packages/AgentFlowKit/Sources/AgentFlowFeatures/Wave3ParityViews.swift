@@ -350,14 +350,21 @@ struct UsageSettingsSectionView: View {
         let parsedPct: Int?
         if trimmedPct.isEmpty {
             parsedPct = nil
-        } else if let value = Int(trimmedPct) {
+        } else if let value = Int(trimmedPct), (1...100).contains(value) {
             parsedPct = value
         } else {
+            statusMessage = nil
             errorIsLocalValidation = true
             errorMessage = "한도 경고 비율은 1~100 사이 정수여야 합니다."
             return
         }
         let editedTimezone = trimmedTz.isEmpty ? nil : trimmedTz
+        if let editedTimezone, editedTimezone.count > 128 {
+            statusMessage = nil
+            errorIsLocalValidation = true
+            errorMessage = "시간대 값은 128자 이내여야 합니다."
+            return
+        }
         isSaving = true
         errorMessage = nil
         errorIsLocalValidation = false
@@ -382,9 +389,12 @@ struct UsageSettingsSectionView: View {
                 : "사용량 설정을 저장했습니다."
         } catch {
             guard DirectoryScope(connection.state) == expectedScope else { return }
-            if case DomainError.invalidInput = error {
+            switch error {
+            case DomainError.invalidInput:
                 errorIsLocalValidation = true
-            } else {
+            case DomainError.serverRefused(let code, _) where code == "invalid_usage_settings":
+                errorIsLocalValidation = true
+            default:
                 errorIsLocalValidation = false
             }
             errorMessage = (error as? DomainError)?.userFacingMessageKo ?? "사용량 설정을 저장하지 못했습니다."

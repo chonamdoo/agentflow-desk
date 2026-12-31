@@ -191,6 +191,7 @@ internal fun ProjectDetailHeader(
                     imageVector = DsIcons.Back,
                     contentDescription = customBackDescription,
                     tint = tokens.fg2,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                 )
             }
         }
@@ -213,6 +214,7 @@ internal fun ProjectDetailHeader(
                     imageVector = DsIcons.Dots,
                     contentDescription = "프로젝트 도구",
                     tint = tokens.fg2,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                 )
             }
             DropdownMenu(

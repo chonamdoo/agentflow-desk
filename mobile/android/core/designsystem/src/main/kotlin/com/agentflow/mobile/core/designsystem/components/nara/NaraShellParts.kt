@@ -152,7 +152,7 @@ private fun NaraHeadIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (enabled) tokens.fg2 else tokens.fg4,
-            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
     }
 }
