@@ -288,14 +288,14 @@ function Workspace() {
         );
         const preserveInlineRight =
           !next.isPhone &&
-          ((liveMirrorActiveNow &&
-            canFitThreePaneWithMirrorCollapsed({
-              viewportWidth: window.innerWidth,
-              inlineSidebar: !next.drawerNav,
-            })) ||
-            (liveState.keepRightInlineAfterMirror &&
+          (liveMirrorActiveNow
+            ? canFitThreePaneWithMirrorCollapsed({
+                viewportWidth: window.innerWidth,
+                inlineSidebar: !next.drawerNav,
+              })
+            : liveState.keepRightInlineAfterMirror &&
               window.innerWidth >= 860 &&
-              window.innerWidth < 1180));
+              window.innerWidth < 1180);
         const preserveChanged = prevPreserveInlineRightRef.current !== preserveInlineRight;
         if (
           !preserveChanged &&
@@ -401,9 +401,9 @@ function Workspace() {
     prevMirrorPreserveKeyRef.current = mirrorPreserveKey;
     prevPreserveInlineRightRef.current =
       !viewport.phone &&
-      ((liveMirrorActive &&
-        canFitThreePaneWithMirrorCollapsed({ viewportWidth, inlineSidebar })) ||
-        (keepRightInlineAfterMirror && viewportWidth >= 860 && viewportWidth < 1180));
+      (liveMirrorActive
+        ? canFitThreePaneWithMirrorCollapsed({ viewportWidth, inlineSidebar })
+        : keepRightInlineAfterMirror && viewportWidth >= 860 && viewportWidth < 1180);
   }
   const {
     sidebarWidth,
@@ -476,13 +476,10 @@ function Workspace() {
     pmWorkTasksAvailable && resolvePmWorkTasksParentId(currentSession ?? projectChat),
   );
   const showRightStack = Boolean(
-    panel &&
-      !inlineDockOpen &&
-      !viewport.phone &&
-      !liveMirrorActive &&
-      (hasDockPanel || hasPmWorkTasksContext),
+    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || hasPmWorkTasksContext),
   );
-  const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
+  const showRightOverview = responsive.showRightOverview && !liveMirrorActive;
+  const rightOverviewVisible = Boolean(showRightStack && showRightOverview);
   const syncAutoCollapsedRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
@@ -615,6 +612,7 @@ function Workspace() {
               <HostResourcesBar
                 rightOverviewVisible={rightOverviewVisible}
                 inlineDockOpen={inlineDockOpen}
+                liveMirrorActive={liveMirrorActive}
                 sessionId={panel}
                 currentProjectId={activeHostProjectId}
                 hasWorkbench={hasWorkbench}
@@ -644,10 +642,7 @@ function Workspace() {
                   }
                   inert={desktopExpandedLiveMirror || undefined}
                 >
-                  <SessionRightStack
-                    sessionId={panel}
-                    showOverview={responsive.showRightOverview}
-                  />
+                  <SessionRightStack sessionId={panel} showOverview={showRightOverview} />
                 </div>
               ) : null}
             </div>

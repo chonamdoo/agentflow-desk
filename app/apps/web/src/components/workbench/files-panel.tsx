@@ -894,7 +894,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
       </div>
 
-      <div className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin">
+      <div
+        data-panel-scroll="files-tree"
+        className="max-h-[48%] shrink-0 overflow-y-auto border-b border-[var(--line,var(--border))] p-2 scroll-thin"
+      >
         {changedFiles.length > 0 && (
           <Card
             flat
@@ -1104,7 +1107,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin">
+        <div
+          data-panel-scroll="files-preview"
+          className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin"
+        >
           {matches && (
             <div
               data-testid="files-content-matches"

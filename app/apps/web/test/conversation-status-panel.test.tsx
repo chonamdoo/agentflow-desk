@@ -1,5 +1,6 @@
 import type { Session } from "@codeden/contracts";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { RightPanel } from "@/components/workbench/right-panel";
 import { createMockClient } from "@/lib/api/mock";
@@ -130,28 +131,54 @@ describe("conversation status panel (#4275)", () => {
       }),
     };
 
-    const first = renderWithClient(<RightPanel sessionId={orchA.id} width={380} fill />, client, {
+    function Switcher() {
+      const [activeId, setActiveId] = useState(orchA.id);
+      return (
+        <>
+          <button type="button" onClick={() => setActiveId(orchA.id)}>
+            switch-a
+          </button>
+          <button type="button" onClick={() => setActiveId(orchB.id)}>
+            switch-b
+          </button>
+          <RightPanel sessionId={activeId} width={380} fill />
+        </>
+      );
+    }
+
+    const view = renderWithClient(<Switcher />, client, {
       withRouter: true,
     });
     await screen.findByTestId("overview-session-status");
     expect(screen.queryByRole("tablist")).toBeNull();
-    expect(first.container.querySelector('[data-part="dock"] b')?.textContent).toBeTruthy();
+    expect(view.container.querySelector('[data-part="dock"] b')?.textContent).toBeTruthy();
 
-    const scrollA = first.container.querySelector<HTMLElement>(".overflow-y-auto");
+    const scrollA = view.container.querySelector<HTMLElement>('[data-panel-scroll="details"]');
     expect(scrollA).toBeTruthy();
     if (scrollA) {
       scrollA.scrollTop = 180;
       fireEvent.scroll(scrollA);
     }
-    first.unmount();
 
-    const second = renderWithClient(<RightPanel sessionId={orchB.id} width={380} fill />, client, {
-      withRouter: true,
-    });
-    await screen.findByTestId("overview-session-status");
-    const scrollB = second.container.querySelector<HTMLElement>(".overflow-y-auto");
-    expect(scrollB?.scrollTop).toBe(0);
-    second.unmount();
+    fireEvent.click(screen.getByRole("button", { name: "switch-b" }));
+    const scrollB = view.container.querySelector<HTMLElement>('[data-panel-scroll="details"]');
+    expect(scrollB).toBe(scrollA);
+    await waitFor(() => expect(scrollB?.scrollTop).toBe(0));
+    if (scrollB) {
+      scrollB.scrollTop = 60;
+      fireEvent.scroll(scrollB);
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "switch-a" }));
+    const scrollAReturn = view.container.querySelector<HTMLElement>('[data-panel-scroll="details"]');
+    expect(scrollAReturn).toBe(scrollA);
+    await waitFor(() => expect(scrollAReturn?.scrollTop).toBe(180));
+
+    fireEvent.click(screen.getByRole("button", { name: "switch-b" }));
+    const scrollBReturn = view.container.querySelector<HTMLElement>('[data-panel-scroll="details"]');
+    expect(scrollBReturn).toBe(scrollA);
+    await waitFor(() => expect(scrollBReturn?.scrollTop).toBe(60));
+    view.unmount();
 
     const restored = renderWithClient(
       <RightPanel sessionId={orchA.id} width={380} fill />,
@@ -159,7 +186,9 @@ describe("conversation status panel (#4275)", () => {
       { withRouter: true },
     );
     await screen.findByTestId("overview-session-status");
-    const scrollARestored = restored.container.querySelector<HTMLElement>(".overflow-y-auto");
+    const scrollARestored = restored.container.querySelector<HTMLElement>(
+      '[data-panel-scroll="details"]',
+    );
     await waitFor(() => expect(scrollARestored?.scrollTop).toBe(180));
   });
 });

@@ -85,20 +85,8 @@ function saveRightPanelScroll(key: string, scrollTop: number) {
   }
 }
 
-function findScrollableBodyChild(root: HTMLElement): HTMLElement | null {
-  const candidates = root.querySelectorAll<HTMLElement>("*");
-  for (const candidate of candidates) {
-    if (
-      candidate.scrollHeight > candidate.clientHeight ||
-      candidate.classList.contains("overflow-y-auto")
-    ) {
-      return candidate;
-    }
-    const overflowY =
-      typeof window !== "undefined" ? window.getComputedStyle(candidate).overflowY : "";
-    if (overflowY === "auto" || overflowY === "scroll") return candidate;
-  }
-  return null;
+function findPanelScrollContainers(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>("[data-panel-scroll]"));
 }
 
 function formatTabCount(count: number): string {
@@ -805,7 +793,7 @@ export function RightPanel({
           (locale === "ko" ? "세부 정보" : "Details"));
 
   const scrollKey = `${sessionId}:${active}`;
-  const skipScrollRestore = active === "thread" && Boolean(child?.focusItemId);
+  const skipScrollRestore = active === "thread" || active === "side-chat" || active === "browser";
   const observeBrowser = useCallback(
     (node: HTMLDivElement | null) => {
       bodyRef.current = node;
@@ -813,39 +801,120 @@ export function RightPanel({
       const sync = () =>
         setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
       sync();
+      if (skipScrollRestore) {
+        const observer =
+          typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+        observer?.observe(node, { childList: true, subtree: true });
+        return () => observer?.disconnect();
+      }
+      const initialized = new WeakSet<HTMLElement>();
+      const pending = new Map<HTMLElement, { target: number; maxScroll: number }>();
+      const programmaticTop = new Map<HTMLElement, number>();
+      const keyFor = (el: HTMLElement) => {
+        const marker = el.getAttribute("data-panel-scroll");
+        return marker ? `${scrollKey}:${marker}` : null;
+      };
+      const applyToElement = (el: HTMLElement) => {
+        const key = keyFor(el);
+        if (!key) return;
+        const target = rightPanelScrollPositions.get(key) ?? 0;
+        if (!initialized.has(el)) {
+          initialized.add(el);
+          el.scrollTop = target;
+          programmaticTop.set(el, el.scrollTop);
+          if (target > 0 && Math.abs(el.scrollTop - target) > 1) {
+            pending.set(el, {
+              target,
+              maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+            });
+          } else {
+            pending.delete(el);
+          }
+          return;
+        }
+        const entry = pending.get(el);
+        if (!entry) return;
+        const nextMax = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (nextMax <= entry.maxScroll && nextMax < entry.target) return;
+        el.scrollTop = entry.target;
+        programmaticTop.set(el, el.scrollTop);
+        if (Math.abs(el.scrollTop - entry.target) <= 1) {
+          pending.delete(el);
+        } else {
+          pending.set(el, { target: entry.target, maxScroll: nextMax });
+        }
+      };
+      const applyAll = () => {
+        for (const el of findPanelScrollContainers(node)) {
+          applyToElement(el);
+        }
+      };
+      const cancelPending = (event: Event) => {
+        const raw = event.target;
+        if (!(raw instanceof Element) || !node.contains(raw)) return;
+        const container = raw.closest<HTMLElement>("[data-panel-scroll]");
+        if (!container || !node.contains(container)) return;
+        if (event.type === "keydown") {
+          const key = (event as KeyboardEvent).key;
+          if (
+            key !== "ArrowDown" &&
+            key !== "ArrowUp" &&
+            key !== "PageDown" &&
+            key !== "PageUp" &&
+            key !== "Home" &&
+            key !== "End" &&
+            key !== " "
+          ) {
+            return;
+          }
+        }
+        pending.delete(container);
+      };
       const onScroll = (event: Event) => {
         const target = event.target;
         if (!(target instanceof HTMLElement) || !node.contains(target)) return;
-        if (
-          target.scrollHeight > target.clientHeight ||
-          target.scrollTop > 0 ||
-          target.classList.contains("overflow-y-auto")
-        ) {
-          saveRightPanelScroll(scrollKey, target.scrollTop);
+        const key = keyFor(target);
+        if (!key) return;
+        const pendingEntry = pending.get(target);
+        const expected = programmaticTop.get(target);
+        if (pendingEntry) {
+          if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) return;
+          pending.delete(target);
+          programmaticTop.delete(target);
+          saveRightPanelScroll(key, target.scrollTop);
+          return;
         }
+        if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) {
+          programmaticTop.delete(target);
+          return;
+        }
+        programmaticTop.delete(target);
+        saveRightPanelScroll(key, target.scrollTop);
       };
       node.addEventListener("scroll", onScroll, { capture: true, passive: true });
+      node.addEventListener("wheel", cancelPending, { capture: true, passive: true });
+      node.addEventListener("pointerdown", cancelPending, { capture: true, passive: true });
+      node.addEventListener("touchstart", cancelPending, { capture: true, passive: true });
+      node.addEventListener("keydown", cancelPending, { capture: true });
+      applyAll();
       let raf: number | null = null;
-      if (!skipScrollRestore) {
-        const saved = rightPanelScrollPositions.get(scrollKey);
-        if (saved && saved > 0) {
-          const apply = () => {
-            const scrollable = findScrollableBodyChild(node);
-            if (scrollable && scrollable.scrollTop === 0) {
-              scrollable.scrollTop = saved;
-            }
-          };
-          apply();
-          if (typeof requestAnimationFrame === "function") {
-            raf = requestAnimationFrame(apply);
-          }
-        }
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(applyAll);
       }
       const observer =
-        typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+        typeof MutationObserver !== "undefined"
+          ? new MutationObserver(() => {
+              sync();
+              applyAll();
+            })
+          : null;
       observer?.observe(node, { childList: true, subtree: true });
       return () => {
         node.removeEventListener("scroll", onScroll, true);
+        node.removeEventListener("wheel", cancelPending, true);
+        node.removeEventListener("pointerdown", cancelPending, true);
+        node.removeEventListener("touchstart", cancelPending, true);
+        node.removeEventListener("keydown", cancelPending, true);
         if (raf !== null && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(raf);
         }
@@ -942,7 +1011,10 @@ export function RightPanel({
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
           {active === "work-tasks" && pmWorkParentId && (
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
+            <div
+              data-panel-scroll="work-tasks"
+              className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin"
+            >
               <PmWorkTasksPanel
                 sessionId={pmWorkParentId}
                 activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}

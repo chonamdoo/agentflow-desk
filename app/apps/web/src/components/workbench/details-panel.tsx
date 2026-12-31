@@ -167,6 +167,7 @@ export function DetailsPanel({ session }: { session: Session }) {
       data-part="view"
       data-view-kind="text"
       data-testid="details-panel"
+      data-panel-scroll="details"
       className="h-full min-h-0 overflow-y-auto px-4 pb-12 scroll-pb-12 scroll-thin"
     >
       <div className="divide-y divide-[var(--line)]">

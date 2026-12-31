@@ -407,6 +407,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       surfaceId,
       connection: nextConnection,
       sidebarForceExpanded: false,
+      keepRightInlineAfterMirror: false,
       powerOffInFlight: null,
     });
     if (
