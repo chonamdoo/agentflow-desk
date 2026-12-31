@@ -599,39 +599,55 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     queryClient.removeQueries({ queryKey: snapshotKey });
   };
   let lastVerifiedDraftScope: DraftScope | null = conn().draftScope;
+  let lastVerifiedDraftHostInstanceId: string | null = conn().hostInstanceId;
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
     const prevAccount = prev.draftScope?.accountScope ?? prev.accountScope ?? null;
     const nextAccount = next.draftScope?.accountScope ?? next.accountScope ?? null;
-    if (
-      (next.auth === "unauthorized" && prev.auth !== "unauthorized") ||
-      prev.accountScope !== next.accountScope ||
-      prevAccount !== nextAccount
-    ) {
-      clearSuggestionQueries();
-    }
     const hostInstanceChanged =
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
     const hostInstanceCleared = prev.hostInstanceId !== null && next.hostInstanceId === null;
     const authRevoked = next.auth === "unauthorized" && prev.auth !== "unauthorized";
-    let draftScopeAccountChanged = false;
+    let draftScopeHostChanged = false;
+    let draftIdentityChanged = false;
+    const prevDraftHostInstanceId = lastVerifiedDraftHostInstanceId;
     if (next.auth === "unauthorized") {
       lastVerifiedDraftScope = null;
-    } else if (next.draftScope !== null) {
-      if (
-        lastVerifiedDraftScope !== null &&
-        (lastVerifiedDraftScope.origin !== next.draftScope.origin ||
-          lastVerifiedDraftScope.hostEnvironmentId !== next.draftScope.hostEnvironmentId ||
+      lastVerifiedDraftHostInstanceId = null;
+    } else if (
+      next.draftScope !== null &&
+      (next.draftScope !== prev.draftScope || lastVerifiedDraftHostInstanceId === null)
+    ) {
+      if (lastVerifiedDraftScope !== null) {
+        draftScopeHostChanged =
+          lastVerifiedDraftScope.origin !== next.draftScope.origin ||
+          lastVerifiedDraftScope.hostEnvironmentId !== next.draftScope.hostEnvironmentId;
+        draftIdentityChanged =
           lastVerifiedDraftScope.accountScope !== next.draftScope.accountScope ||
-          lastVerifiedDraftScope.deviceId !== next.draftScope.deviceId)
-      ) {
-        draftScopeAccountChanged = true;
+          lastVerifiedDraftScope.deviceId !== next.draftScope.deviceId;
       }
       lastVerifiedDraftScope = next.draftScope;
+      lastVerifiedDraftHostInstanceId = next.hostInstanceId;
     }
-    const accountChanged = prev.accountScope !== next.accountScope || draftScopeAccountChanged;
+    const draftScopeAlreadyHostSwitched =
+      draftScopeHostChanged &&
+      !draftIdentityChanged &&
+      next.accountScope === prev.accountScope &&
+      !hostInstanceChanged &&
+      prev.draftScope === null &&
+      prevDraftHostInstanceId !== null &&
+      next.hostInstanceId !== null &&
+      next.hostInstanceId !== prevDraftHostInstanceId &&
+      getSnapshotHost(queryClient) === next.hostInstanceId;
+    const draftScopePendingHostClear = draftScopeHostChanged && !draftScopeAlreadyHostSwitched;
+    const hostChanged = hostInstanceChanged || draftScopePendingHostClear;
+    const accountChanged = prev.accountScope !== next.accountScope || draftIdentityChanged;
+    const sameHostAccountChanged = accountChanged && !draftScopeHostChanged;
+    if (authRevoked || accountChanged || prevAccount !== nextAccount || draftScopeHostChanged) {
+      clearSuggestionQueries();
+    }
     const prevReadScope = resolveSessionReadScope({
       draftScope: prev.draftScope,
       accountScope: prev.accountScope,
@@ -645,8 +661,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (next.hostInstanceId !== prev.hostInstanceId) {
       useTranscriptsStore.getState().setHostScope(next.hostInstanceId);
     }
-    if (hostInstanceChanged || hostInstanceCleared || authRevoked || accountChanged) {
+    if (hostChanged || hostInstanceCleared || authRevoked || accountChanged) {
       clearHostQueries();
+    } else if (draftScopeAlreadyHostSwitched) {
+      clearPolicyScopeQueries();
     } else if (
       prev.hostInstanceId === null &&
       next.hostInstanceId !== null &&
@@ -655,20 +673,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     ) {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
     }
-    if (authRevoked) {
+    if (authRevoked || accountChanged || draftScopePendingHostClear) {
       useTranscriptsStore.getState().clearAll();
+    }
+    if (authRevoked || sameHostAccountChanged) {
       useSessionReadStore.getState().clearForAuthLoss();
-    } else if (accountChanged) {
-      useTranscriptsStore.getState().clearAll();
-      useSessionReadStore.getState().clearForAuthLoss();
-      if (nextReadScope !== null && nextReadScope !== prevReadScope) {
-        useSessionReadStore.getState().setHostScope(nextReadScope);
-      }
-    } else if (nextReadScope !== null && nextReadScope !== prevReadScope) {
+    }
+    if (!authRevoked && nextReadScope !== null && nextReadScope !== prevReadScope) {
       useSessionReadStore.getState().setHostScope(nextReadScope);
     }
     if (
       hostInstanceChanged ||
+      draftScopeHostChanged ||
       accountChanged ||
       (prev.auth === "unauthorized" && next.auth === "ok")
     ) {
@@ -686,7 +702,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.connectionPeriod !== next.connectionPeriod
     ) {
       clearLiveControls();
-    } else if (hostInstanceChanged) {
+    } else if (hostChanged) {
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
     }
@@ -742,7 +758,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (
       (prev.disconnected && !next.disconnected && next.auth === "ok" && !restartInProgress) ||
-      (hostInstanceChanged && next.auth === "ok" && !restartInProgress)
+      (hostChanged && next.auth === "ok" && !restartInProgress)
     ) {
       void queryClient.invalidateQueries({ queryKey: ["session"] });
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
