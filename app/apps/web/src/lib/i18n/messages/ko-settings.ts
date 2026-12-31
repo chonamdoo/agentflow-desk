@@ -618,15 +618,15 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.openaiKeyHelp": "OpenAI 이미지 생성과 공유됩니다.",
   "settings.voice.readAloudTitle": "소리 내어 읽기",
   "settings.voice.readAloudDesc":
-    "세션 턴이 끝나면 코드와 마크다운을 제거한 에이전트의 최종 메시지를 읽어줍니다.",
-  "settings.voice.readAloudEnable": "최종 메시지 소리 내어 읽기",
+    "자동 읽기는 기본으로 꺼져 있어요. 끄더라도 각 답변 메뉴에서 선택한 메시지 1건을 수동으로 읽고 멈출 수 있어요.",
+  "settings.voice.readAloudEnable": "답변 완료 시 자동 읽기",
   "settings.voice.readAloudEnableHelp":
-    "메시지가 순서대로 재생되며 끄면 현재 재생이 중지됩니다. 개별 세션은 세부 정보 탭에서 음소거할 수 있습니다.",
+    "기본 꺼짐입니다. 수동으로 '지금 한 번 읽기'를 눌러도 이 설정은 바뀌지 않아요. 끄면 현재 재생을 멈춥니다.",
   "settings.voice.whatToRead": "읽을 내용",
   "settings.voice.summaryHelp":
-    "유틸리티 모델이 생성한 1~2문장 요약: 완료된 내용과 확인이 필요한지 여부.",
+    "긴 글(220자 초과)은 연결 서버가 마크다운·코드를 빼고 앞 2문장(220자 이내)을 추립니다. AI 모델 호출은 0건이며 짧은 글은 서버로 보내지 않아요.",
   "settings.voice.fullHelp": "최종 메시지 전체, 최대 {max}자(약 5분 분량).",
-  "settings.voice.tldr": "요약 (TL;DR)",
+  "settings.voice.tldr": "요약 (220자)",
   "settings.voice.fullMessage": "전체 메시지",
   "settings.voice.announceSpeaker": "발화자 안내",
   "settings.voice.announceSpeakerHelp":
@@ -640,6 +640,23 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.test": "테스트",
   "settings.voice.playError": "음성을 재생할 수 없습니다",
   "settings.voice.onlyUnfocused": "탭이 비활성 상태일 때만 재생",
+  "settings.voice.onlyUnfocusedHelp":
+    "자동 읽기는 다른 탭이나 창을 보고 있을 때만 재생해요. 직접 누른 '지금 한 번 읽기'는 보고 있는 창에서도 1건 재생해요.",
+  "settings.voice.quietHours": "조용한 시간",
+  "settings.voice.quietHoursHelp":
+    "이 시간에는 자동 읽기를 재생하지 않아요. 직접 누른 '지금 한 번 읽기'만 예외로 1건 재생해요.",
+  "settings.voice.quietHoursStartAria": "조용한 시간 시작",
+  "settings.voice.quietHoursEndAria": "조용한 시간 종료",
+  "settings.voice.quietHoursTo": "~",
+  "settings.voice.scopeNoteTitle": "요약 전송과 음성 합성 전송은 따로 동작합니다",
+  "settings.voice.scopeSummaryBrowser":
+    "긴 글 요약은 연결 서버가 문장을 추립니다(AI 모델 호출 0건). 브라우저 음성 재생은 기기 안에서 처리하며 외부 음성 합성으로 보내지 않아요. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullBrowser":
+    "전체 읽기에서는 서버 요약 요청이 없고, 브라우저 음성 재생은 외부 음성 합성으로 보내지 않습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeSummaryExternal":
+    "긴 글 요약은 연결 서버가 앞 2문장을 추립니다(AI 모델 호출 0건). 외부 음성 합성(ElevenLabs)에는 추려진 텍스트만 별도로 보내며, 요약이나 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
+  "settings.voice.scopeFullExternal":
+    "전체 읽기에서는 서버 요약 요청이 없고, 정리한 전체 텍스트를 외부 음성 합성(ElevenLabs)으로 별도 전송합니다. 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.elevenKey": "ElevenLabs API 키",
   "settings.voice.elevenKeyHelp": "ElevenLabs 음성 및 음성 입력용 선택 항목입니다.",
   "settings.network.title": "네트워크 접근",

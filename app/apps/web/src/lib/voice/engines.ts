@@ -44,7 +44,15 @@ export interface SpeechToText {
 export interface TextToSpeech {
   readonly supported: boolean;
   /** `onEnd` runs once when the utterance finishes, fails or is cancelled. */
-  speak(text: string, opts?: { voice?: string | null; rate?: number; onEnd?: () => void }): void;
+  speak(
+    text: string,
+    opts?: {
+      voice?: string | null;
+      rate?: number;
+      onEnd?: () => void;
+      onError?: (reason: string) => void;
+    },
+  ): void;
   cancel(): void;
   voices(): { id: string; label: string; lang: string }[];
 }
@@ -176,23 +184,44 @@ export function createBrowserStt(): SpeechToText {
   };
 }
 
+function browserSpeechSynthesis(): SpeechSynthesis | undefined {
+  if (typeof window === "undefined") return undefined;
+  return window.speechSynthesis;
+}
+
 export function createBrowserTts(): TextToSpeech {
-  const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
   return {
-    supported: Boolean(synth),
+    get supported() {
+      return Boolean(browserSpeechSynthesis()) && typeof SpeechSynthesisUtterance === "function";
+    },
     speak(text, opts) {
-      if (!synth || !text) {
+      const synth = browserSpeechSynthesis();
+      if (!text) {
         opts?.onEnd?.();
+        return;
+      }
+      if (!synth || typeof SpeechSynthesisUtterance !== "function") {
+        if (opts?.onError) opts.onError("unsupported");
+        else opts?.onEnd?.();
         return;
       }
       synth.cancel();
       const u = new SpeechSynthesisUtterance(text);
       let ended = false;
-      // Cancelling fires `error` ("interrupted") in some browsers and `end` in others.
-      u.onend = u.onerror = () => {
+      u.onend = () => {
         if (ended) return;
         ended = true;
         opts?.onEnd?.();
+      };
+      u.onerror = (event) => {
+        if (ended) return;
+        ended = true;
+        const reason = event?.error ?? "failed";
+        if (reason === "canceled" || reason === "interrupted" || !opts?.onError) {
+          opts?.onEnd?.();
+          return;
+        }
+        opts.onError(reason);
       };
       const voice = synth.getVoices().find((v) => v.voiceURI === opts?.voice);
       if (voice) u.voice = voice;
@@ -200,10 +229,10 @@ export function createBrowserTts(): TextToSpeech {
       synth.speak(u);
     },
     cancel() {
-      synth?.cancel();
+      browserSpeechSynthesis()?.cancel();
     },
     voices() {
-      return (synth?.getVoices() ?? []).map((v) => ({
+      return (browserSpeechSynthesis()?.getVoices() ?? []).map((v) => ({
         id: v.voiceURI,
         label: v.name,
         lang: v.lang,

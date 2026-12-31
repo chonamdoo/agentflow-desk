@@ -1342,6 +1342,22 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "answer.quote": "이 답변으로 이어 묻기",
   "answer.quoteEmpty": "인용할 글이 없어요.",
   "answer.quoteNeedsLatest": "최신 대화로 돌아가면 쓸 수 있어요.",
+  "answer.readAloud.group": "이 답변 읽기 (수동 · 자동 안 바뀜)",
+  "answer.readAloud.playOnce": "지금 한 번 읽기",
+  "answer.readAloud.stop": "읽기 정지",
+  "answer.readAloud.destDevice": "기기 내",
+  "answer.readAloud.destDeviceSummary": "기기 내 · 요약 서버",
+  "answer.readAloud.destExternal": "외부 전송",
+  "answer.readAloud.preparing": "읽기 준비 중",
+  "answer.readAloud.playing": "이 답변 읽는 중",
+  "answer.readAloud.errorUnsupported":
+    "이 브라우저에서 음성을 재생할 수 없어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorSummary":
+    "요약을 만들지 못해 외부 음성 합성을 진행하지 않았어요. 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorSynthesis":
+    "음성을 만들지 못했어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
+  "answer.readAloud.errorPlayback":
+    "음성을 재생하지 못했어요. 다른 외부 경로로 넘기지 않았고 입력 초안은 그대로입니다.",
   "answer.copy": "복사하기",
   "answer.copyThis": "이 답변",
   "answer.copyMarkdown": "대화 전체 · Markdown",

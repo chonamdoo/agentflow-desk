@@ -1353,6 +1353,22 @@ export const enPages = {
   "answer.quote": "Quote this answer",
   "answer.quoteEmpty": "There is no text to quote.",
   "answer.quoteNeedsLatest": "Go back to the latest messages to use this.",
+  "answer.readAloud.group": "Read this answer (once · auto unchanged)",
+  "answer.readAloud.playOnce": "Read once now",
+  "answer.readAloud.stop": "Stop reading",
+  "answer.readAloud.destDevice": "On device",
+  "answer.readAloud.destDeviceSummary": "Device · server excerpt",
+  "answer.readAloud.destExternal": "External",
+  "answer.readAloud.preparing": "Preparing audio",
+  "answer.readAloud.playing": "Reading this answer",
+  "answer.readAloud.errorUnsupported":
+    "This browser can't play speech. Nothing was sent to an external voice service, and your draft is unchanged.",
+  "answer.readAloud.errorSummary":
+    "Summary failed, so nothing was sent to external speech synthesis. Your draft is unchanged.",
+  "answer.readAloud.errorSynthesis":
+    "Couldn't synthesize speech. Nothing was routed to another external service, and your draft is unchanged.",
+  "answer.readAloud.errorPlayback":
+    "Couldn't play speech. Nothing was routed to another external service, and your draft is unchanged.",
   "answer.copy": "Copy",
   "answer.copyThis": "This answer",
   "answer.copyMarkdown": "Whole chat · Markdown",

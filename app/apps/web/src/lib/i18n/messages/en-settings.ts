@@ -628,16 +628,16 @@ export const enSettings = {
   "settings.voice.openaiKeyHelp": "Shared with OpenAI Images.",
   "settings.voice.readAloudTitle": "Read aloud",
   "settings.voice.readAloudDesc":
-    "Speaks an agent's final message when any session finishes a turn, with code and markdown stripped.",
-  "settings.voice.readAloudEnable": "Read final messages aloud",
+    "Auto read-aloud is off by default. Even when off, you can manually read or stop any single message from its answer menu.",
+  "settings.voice.readAloudEnable": "Auto-read finished messages",
   "settings.voice.readAloudEnableHelp":
-    "Messages play one after another; switching this off stops the current one. Mute single sessions from their Details tab.",
+    "Off by default. Using manual 'Read once now' never changes this setting. Turning it off stops current playback.",
   "settings.voice.whatToRead": "What to read",
   "settings.voice.summaryHelp":
-    "A one or two sentence TL;DR from the utility model: what was done and whether it needs you.",
+    "Long replies (over 220 characters) are trimmed by the connected server to the first 1–2 sentences with 0 AI model calls. Short replies stay on device.",
   "settings.voice.fullHelp":
     "The whole final message, up to {max} characters (about five minutes).",
-  "settings.voice.tldr": "TL;DR",
+  "settings.voice.tldr": "Summary (220 chars)",
   "settings.voice.fullMessage": "Full message",
   "settings.voice.announceSpeaker": "Say who's speaking",
   "settings.voice.announceSpeakerHelp":
@@ -651,6 +651,23 @@ export const enSettings = {
   "settings.voice.test": "Test",
   "settings.voice.playError": "Couldn't play the voice",
   "settings.voice.onlyUnfocused": "Only when the tab isn't focused",
+  "settings.voice.onlyUnfocusedHelp":
+    "Auto read-aloud plays only while this tab is unfocused. Manual 'Read once now' still plays that one message while focused.",
+  "settings.voice.quietHours": "Quiet hours",
+  "settings.voice.quietHoursHelp":
+    "Auto read-aloud stays silent in this window. Manual 'Read once now' is an explicit one-message exception.",
+  "settings.voice.quietHoursStartAria": "Quiet hours start",
+  "settings.voice.quietHoursEndAria": "Quiet hours end",
+  "settings.voice.quietHoursTo": "to",
+  "settings.voice.scopeNoteTitle": "Summary extraction and voice synthesis are separate",
+  "settings.voice.scopeSummaryBrowser":
+    "Long-message summaries are extracted by your connected server (0 AI model calls). Browser playback stays on device with no external synthesis, and failures never fall back to an external route.",
+  "settings.voice.scopeFullBrowser":
+    "Full mode makes no server summary request, and browser playback sends nothing to external voice synthesis. Failures never fall back to an external route.",
+  "settings.voice.scopeSummaryExternal":
+    "Long messages are trimmed to 1–2 sentences on your connected server (0 AI model calls). Only that prepared text is sent to ElevenLabs, and summary or synthesis failures never fall back to another external route.",
+  "settings.voice.scopeFullExternal":
+    "Full mode skips server summary and sends the stripped message text to ElevenLabs. Failures never fall back to another external route.",
   "settings.voice.elevenKey": "ElevenLabs API key",
   "settings.voice.elevenKeyHelp": "Optional, for ElevenLabs voices and dictation.",
   "settings.network.title": "Network access",

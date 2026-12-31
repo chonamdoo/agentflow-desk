@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { NaraNote } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -16,6 +17,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
+import { stopManualReadAloud } from "@/lib/voice/manual-read-aloud";
 import { speak, speechQueue } from "@/lib/voice/speak";
 import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
 import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
@@ -57,20 +59,28 @@ export function VoiceSettings() {
     ? (voices.data?.voices ?? []).map((vo) => ({ id: vo.id, label: vo.name }))
     : browserVoices.map((vo) => ({ id: vo.id, label: `${vo.label} (${vo.lang})` }));
   const testVoice = useMutation({
-    // Plays straight away, ahead of (and stopping) any queued read-aloud.
     mutationFn: async () =>
       speechQueue.playNow({
         key: `test-${Date.now()}`,
-        play: () =>
+        play: (signal) =>
           speak(
             client,
             settings,
             "The checkout flake is fixed and verified with fifty green runs.",
+            { signal },
           ).catch((e: Error) => {
             toast.error(t("settings.voice.playError"), { description: e.message });
           }),
       }),
   });
+  const scopeReasonKey =
+    v.readAloud.content === "summary"
+      ? cloudTts
+        ? "settings.voice.scopeSummaryExternal"
+        : "settings.voice.scopeSummaryBrowser"
+      : cloudTts
+        ? "settings.voice.scopeFullExternal"
+        : "settings.voice.scopeFullBrowser";
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
   const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
@@ -204,6 +214,15 @@ export function VoiceSettings() {
         title={t("settings.voice.readAloudTitle")}
         description={t("settings.voice.readAloudDesc")}
       >
+        <div className="px-[var(--s4u)] py-[var(--s3u)]">
+          <NaraNote
+            testId="read-aloud-scope-note"
+            title={t("settings.voice.scopeNoteTitle")}
+            reason={t(scopeReasonKey)}
+            tone="info"
+            iconAlign="start"
+          />
+        </div>
         <SettingRow
           label={t("settings.voice.readAloudEnable")}
           help={t("settings.voice.readAloudEnableHelp")}
@@ -212,8 +231,7 @@ export function VoiceSettings() {
             aria-label={t("settings.voice.readAloudEnable")}
             checked={v.readAloud.enabled}
             onCheckedChange={(enabled) => {
-              // Switching it off also stops what's playing and drops the queue.
-              if (!enabled) speechQueue.clear();
+              if (!enabled) stopManualReadAloud("user");
               update({ voice: { readAloud: { enabled } } });
             }}
           />
@@ -303,7 +321,10 @@ export function VoiceSettings() {
             </Button>
           </div>
         </SettingRow>
-        <SettingRow label={t("settings.voice.onlyUnfocused")}>
+        <SettingRow
+          label={t("settings.voice.onlyUnfocused")}
+          help={t("settings.voice.onlyUnfocusedHelp")}
+        >
           <Switch
             aria-label={t("settings.voice.onlyUnfocused")}
             checked={v.readAloud.onlyWhenUnfocused}

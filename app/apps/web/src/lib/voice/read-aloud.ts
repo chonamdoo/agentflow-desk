@@ -15,17 +15,45 @@ import { onLiveEvent } from "@/lib/realtime";
 import { type TranscriptState, transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { finalAssistantText } from "@/lib/transcript/timeline";
 import { useVoiceStore } from "@/stores/voice";
-import { speak, speechQueue } from "./speak";
+import { isAbortLikeError, ReadAloudError, raceAbort, speak, speechQueue } from "./speak";
 import { speakerName, withSpeaker } from "./speaker";
 import type { SpeechQueue } from "./speech-queue";
 import { shouldReadAloud, stripForSpeech } from "./speech-text";
 
-/** A session went from working to idle: its root turn just finished. */
+export interface ReadAloudPlan {
+  plain: string;
+  isLong: boolean;
+  usesServerExcerpt: boolean;
+  usesExternalSynthesis: boolean;
+  synthesisPreviewText: string;
+  serverExcerptSourceText: string | null;
+}
+
+export function describeReadAloudPlan(settings: Settings, markdown: string): ReadAloudPlan {
+  const plain = stripForSpeech(markdown);
+  const isLong = plain.length > READ_ALOUD_SUMMARY_MAX_CHARS;
+  const usesServerExcerpt = settings.voice.readAloud.content === "summary" && isLong;
+  const usesExternalSynthesis = settings.voice.readAloud.engine === "elevenlabs";
+  const synthesisPreviewText =
+    settings.voice.readAloud.content === "full"
+      ? speechExcerpt(plain, READ_ALOUD_FULL_MAX_CHARS)
+      : isLong
+        ? speechExcerpt(plain, READ_ALOUD_SUMMARY_MAX_CHARS, 2)
+        : plain;
+  return {
+    plain,
+    isLong,
+    usesServerExcerpt,
+    usesExternalSynthesis,
+    synthesisPreviewText,
+    serverExcerptSourceText: usesServerExcerpt ? markdown : null,
+  };
+}
+
 export function turnJustFinished(prev: SessionStatus | undefined, next: SessionStatus): boolean {
   return (prev === "running" || prev === "waiting") && (next === "idle" || next === "completed");
 }
 
-/** The newest completed turn of the root thread, if the newest turn completed. */
 export function latestCompletedRootTurn(state: TranscriptState): string | null {
   const turns = Object.values(state.turns)
     .filter((t) => t.threadId === state.rootThreadId)
@@ -34,16 +62,13 @@ export function latestCompletedRootTurn(state: TranscriptState): string | null {
   return last && last.status === "completed" ? last.id : null;
 }
 
-/**
- * What to speak for a final message (§11.3), following `voice.readAloud.content`. `full`: the
- * whole stripped message (capped). `summary`: short messages as they are, long ones as the
- * utility model's TL;DR, or their first sentence or two when that fails. Never the whole report.
- */
 export async function readAloudText(
   client: Pick<CodeDenClient, "speechSummary">,
   settings: Settings,
   markdown: string,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<string> {
+  if (opts.signal?.aborted) return "";
   const plain = stripForSpeech(markdown);
   if (settings.voice.readAloud.content === "full") {
     return speechExcerpt(plain, READ_ALOUD_FULL_MAX_CHARS);
@@ -51,21 +76,24 @@ export async function readAloudText(
   if (plain.length <= READ_ALOUD_SUMMARY_MAX_CHARS) return plain;
   const short = (text: string) => speechExcerpt(text, READ_ALOUD_SUMMARY_MAX_CHARS, 2);
   try {
-    const summary = (await client.speechSummary(markdown)).text.trim();
+    const summary = (
+      await raceAbort(client.speechSummary(markdown, opts.signal), opts.signal)
+    ).text.trim();
+    if (opts.signal?.aborted) return "";
     return short(summary || plain);
   } catch (error) {
+    if (isAbortLikeError(error, opts.signal)) return "";
+    if (settings.voice.readAloud.engine === "elevenlabs") {
+      throw new ReadAloudError(
+        "summary_failed",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     console.warn("read-aloud: no TL;DR, speaking the first sentences", error);
     return short(plain);
   }
 }
 
-/**
- * Read-aloud for every session (§11.3), not only the one on screen: watches the domain event
- * stream for sessions whose turn just finished, loads that session's snapshot, and queues its
- * final message (a TL;DR or the whole stripped message, per settings, introduced by who it is
- * from) on the global speech queue, so messages play one after another. Honours the global toggle, per-session mutes,
- * quiet hours and "only when unfocused", both when queueing and when an item's turn comes.
- */
 export function startReadAloud(
   client: CodeDenClient,
   queryClient: QueryClient,
@@ -95,7 +123,6 @@ export function startReadAloud(
   const readFinished = async (session: Session) => {
     const sessionId = session.id;
     if (!allowed(sessionId)) return;
-    // The turn that just finished is among the latest few.
     const state = transcriptFromSnapshot(
       await client.getSessionSnapshot(sessionId, { turns: 3, countEarlier: false }),
     );
@@ -103,21 +130,25 @@ export function startReadAloud(
     const text = turnId ? finalAssistantText(state, turnId) : null;
     const s = settings();
     if (!turnId || !text || !s || queue.has(turnId)) return;
-    // The TL;DR is prepared straight away, while earlier messages are still playing.
     const speaker = s.voice.readAloud.announceSpeaker
       ? speakerName(session, projectName(session.projectId))
       : null;
-    const spokenText = readAloudText(client, s, text)
-      .then((words) => (words && speaker ? withSpeaker(speaker, words) : words))
-      .catch(() => "");
     queue.enqueue({
       key: turnId,
       allowed: () => allowed(sessionId),
       play: async (signal) => {
-        const words = await spokenText;
-        const now = settings();
-        if (!words || !now || signal.aborted) return;
-        await speak(client, now, words);
+        const nowBefore = settings();
+        if (!nowBefore || !allowed(sessionId) || signal.aborted) return;
+        let words: string;
+        try {
+          words = await readAloudText(client, nowBefore, text, { signal });
+        } catch {
+          return;
+        }
+        const nowAfter = settings();
+        if (!words || !nowAfter || !allowed(sessionId) || signal.aborted) return;
+        const spoken = speaker ? withSpeaker(speaker, words) : words;
+        await speak(client, nowAfter, spoken, { signal });
       },
     });
   };
