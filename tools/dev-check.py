@@ -163,13 +163,31 @@ def client_scope_lock_path(folder, scope):
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
-def rust_target_scope(task, env=None):
+def explicit_target_dir(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    found = None
+    it = iter(flags)
+    for flag in it:
+        if flag == "--target-dir":
+            value = next(it, "").strip()
+            if value:
+                found = value
+        elif flag.startswith("--target-dir="):
+            value = flag.split("=", 1)[1].strip()
+            if value:
+                found = value
+        elif flag in CARGO_VALUE_FLAGS:
+            next(it, None)
+    return found
+
+
+def rust_target_scope(task, env=None, args=()):
     if TASKS[task][0] != "rust":
         return None
     directory = TASKS[task][1]
     base = ROOT / directory if directory else ROOT
     source = os.environ if env is None else env
-    explicit = source.get("CARGO_TARGET_DIR", "").strip()
+    explicit = (explicit_target_dir(args) or source.get("CARGO_TARGET_DIR", "")).strip()
     target = Path(explicit) if explicit else base / "target"
     if not target.is_absolute():
         target = base / target
@@ -1455,9 +1473,11 @@ def cacheable(task, args):
         return bool(names) and len(names) == len(args) and all(
             name.rsplit(":", 1)[-1].startswith("test") for name in names)
     if task == "server":
-        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR")
-        if migrations and migrations != str(ROOT / "server-rs/crates/af-desk-db/migrations"):
-            return False
+        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR", "").strip()
+        if migrations:
+            default_migrations = ROOT / "server-rs/crates/af-desk-db/migrations"
+            if not os.path.isabs(migrations) or os.path.realpath(migrations) != os.path.realpath(default_migrations):
+                return False
     if task in ("server", "gpui"):
         return "--no-run" not in args
     return True
@@ -2456,7 +2476,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     observe_dest = gpui_observe_dest()
                     lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                     acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env, args)
                 level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
             except TimeoutError as exc:
                 reported = True
