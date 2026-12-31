@@ -1105,3 +1105,31 @@
 | 서버 기본 로그인 구분 (#4849) | `screen=accountBadge&acctCase=host&acctOpen=1`, `acctCase=hostLegacy&acctOpen=1` | 등록 계정이 있고 같은 제공자의 세션에서 `accountId` 없이 `hostLoginInUse === true`이거나 이전 버전의 `accountId`가 정확히 `default:<같은 제공자 ID>`다. | 입력창과 `nara-acct-current-summary`에 `@`(`data-badge-kind="host"`)와 ‘서버 기본 로그인’이 보인다. 왼쪽 목록에는 실제 등록 계정만 있고 가상 계정은 없다. `nara-acct-host-notice`가 ‘프로젝트 기본 계정’과 별개임을 안내한다. 같은 제공자의 등록 계정 이름을 보여 준다. 모델만 바꿀 때도 `nara-acct-apply`가 활성화되며 서버 기본 로그인을 유지한다. 취소·닫기·Escape는 변경을 버린다. |
 | 서버 기본 로그인 단독 · 단일 배치 (#4849) | `screen=accountBadge&acctCase=hostSingle` | 모든 제공자에 등록 계정이 없는 기본 로그인만의 상황이다. | 입력창은 기존 단일 배치를 유지하며 `nara-acct-corner-badge`가 없다. `title`·`aria-label`과 선택기 `nara-acct-current-summary`는 제공자와 모델만 읽어 준다. ‘서버 기본 로그인’ 문구와 안내는 숨긴다. 계정 목록에 `nara-acct-empty-rail`이 보이고 현재 로그인으로 모델을 바꿀 수 있다. |
 | 새 계정 이름 필수 (#4849) | `screen=accountBadge&acctOpen=add` | `nara-acct-add`로 열거나 첫 계정을 등록한다. | `nara-acct-name`은 처음에 비어 있다. 공백, 자동 번호, 같은 서비스의 중복 이름은 거부한다. 14자 이내의 유효한 이름을 직접 입력하면 추가할 수 있다. 추가한 계정을 고른 뒤 적용 전에는 기존 계정이 유지된다. 기존 계정의 재로그인은 이름을 다시 묻지 않는다. |
+
+### 13.37 받아쓰기 위치·한국어 경고(#4731)와 알림 분류 요약(#4742) 시안
+
+시안 경로: [말하기 Mac](../design/nara/Nara-설정-비교.html?screen=voiceSettings&platform=mac&layout=b) · [말하기 웹](../design/nara/Nara-설정-비교.html?screen=voiceSettings&platform=web&layout=b&size=1100x800) · [말하기 웹 한국어+base.en](../design/nara/Nara-설정-비교.html?screen=voiceSettings&platform=web&layout=b&size=1100x800&state=edge) · [마이크 전 안내](../design/nara/Nara-설정-비교.html?screen=listen&platform=web&layout=b) · [알림 Mac](../design/nara/Nara-설정-비교.html?screen=noti&platform=mac&layout=b) · [알림 웹](../design/nara/Nara-설정-비교.html?screen=noti&platform=web&layout=b&size=1100x800) · [알림 거절·차단](../design/nara/Nara-설정-비교.html?screen=noti&platform=web&layout=b&size=1100x800&state=edge). 기존 공용 부품(`.netline`, `.netline.cached`, `.netline.isError`, `.row`, `.rowControls`, `.segment`, `.select`, `.switch`, `.soft`)만 재사용한다. 자동 다운로드, 실제 권한 변경, 유료 호출과 외부 전송은 하지 않는다. 기존 승인 범위([§13.34](#1334-설정-4개-화면-승인-시안-2026-12-31-0418-kst-4725--4726--4727--4729--4730--4743) `#4725`·`#4743` · [§13.35](#1335-설정에서-확인하는-동작-8종-2026-12-31-승인) `#4746`)와 `#4653`·`#4289` 범위는 건드리지 않는다.
+
+| 화면·시나리오 | 시안 전용 경로 | 사전 조건 | 조작과 확인할 결과 |
+| --- | --- | --- | --- |
+| Mac 기기 내 도우미와 서버 설정 분리 (#4731) | `screen=voiceSettings&platform=mac&layout=b` | Mac 설정의 `말하기` 화면을 연다. | 상단 `이 Mac 받아쓰기 (기기 내 도우미)`(`Dictation.swift` · `SFSpeechRecognizer(locale: .current)` · `requiresOnDeviceRecognition = true`)는 이 Mac 안에서만 처리하고 시스템 언어를 따른다. 하단 `웹 · 서버에 저장되는 받아쓰기 설정`은 연결한 서버에 저장되는 값으로 구분한다. |
+| 녹음 전 처리 위치 4종과 한국어+`base.en` 경고 (#4731) | `screen=voiceSettings&platform=web&layout=b&size=1100x800&state=edge` · `screen=listen&platform=web&layout=b` | 연결 서버의 기본 모델이 `base.en`(영어 전용)이고 언어가 `한국어 (ko)`다. | 마이크를 켜기 전에 `이 Mac 기기 내 도우미`·`브라우저 음성 기능`(기기 내 전용 미보장)·`연결한 서버 (로컬 Whisper)`·`외부 제공자 (OpenAI·ElevenLabs)`를 구분하고 기기 이탈 여부를 표시한다. 한국어+`base.en` 조합에서는 녹음 전 경고 배너를 보이고, 설치된 다국어 모델(`base`)을 수동 선택으로만 안내한다(자동 교체·자동 다운로드·유료 호출 0건). 기본 언어 `자동(auto)`과 기존 설치를 보존한다. |
+| 호스트 전환·보존·늦은 인식문 폐기 (#4731) | `screen=voiceSettings&platform=web&layout=b&size=1100x800` | `이 Mac 서버`와 `원격 작업 서버`를 전환하거나 예외 확인 버튼을 누른다. | 서버를 바꾸면 처리 대상·설치 모델·사용 가능 상태를 새로 표시한다. 사용 불가·권한 거부·다운로드 취소에도 기존 모델을 보존하고 외부 제공자로 전환하지 않는다. 대화 이동·계정 철회 뒤 도착한 늦은 인식문은 이전 대화나 새 초안에 넣지 않는다. 실제 한국어 정확도는 별도 미확인으로 구분한다. |
+| `전체`·`확인 필요`·`직접 선택` 파생 요약과 바꾼 키만 저장 (#4742) | `screen=noti&platform=web&layout=b&size=1100x800` · `screen=noti&platform=mac&layout=b` | `알림 받을 항목`의 요약 선택과 세부 분류 스위치를 조작한다. | 요약 선택은 실제 분류 불리언에서 파생하며 별도 요약 키를 저장하지 않는다. 세부 분류가 하나라도 달라지면 즉시 `직접 선택`으로 바뀌고 다시 열어도 같다. Mac과 웹은 바꾼 키만 `PATCH /api/settings`로 보내 다른 화면의 수정을 보존한다. 저장 거절(`?state=edge`) 시 마지막 확정값을 유지한다. |
+| 신규 서버(5분류)·구형 서버(4분류)와 설치 기준 (#4742) | `screen=noti&platform=web&layout=b&size=1100x800` | 서버 지원 범위(`신규 서버 (5분류)` / `구형 서버 (4분류)`)를 전환한다. | `capabilities.items["notifications.turn_completed_category"]`가 켜진 신규 서버만 `일반 대화 완료`(`turn_completed`)를 표시한다. 구형 서버에는 지원하는 4분류만 보여 준다. 신규 설치는 `turn_completed` 끔·웹 앱 안 알림만 켬(`toasts=true`, `browser=false`, `sound=false`)이고, 기존·불명 설치에는 신규 기본을 적용하지 않는다. |
+| Mac·웹 채널 구분과 항상 대기 유지 (#4742) | `screen=noti&platform=mac&layout=b` · `screen=noti&platform=web&layout=b&size=1100x800&state=edge` | 모든 채널 또는 모든 분류를 끄고 Mac과 웹 화면을 대조한다. | Mac에서는 `웹 알림 (이 서버에 연결한 웹에서만 적용)`으로 표시하며 웹 설정이 Mac 시스템 알림을 제어한다고 표시하지 않는다. 전달 권한이 있을 때 `확인 필요`를 고르면 일반 성공 알림은 0건, 승인·질문은 각 대기 1건, 실패는 해당 채널 1건이다. 모든 채널·분류를 꺼도 승인·질문 대기는 남고 승인 전 실행은 0건이다. |
+
+**#4742 분류 구성표 (별도 저장 요약 키 없음 · 근거: `mobile_push_events.rs:863`, `af-desk-db-base/src/settings.rs:32`)**
+
+| 분류 키 | 전체 | 확인 필요 | 직접 선택 | 신규 설치 기본값 | 구형 서버 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `needs_you` (확인 필요) | 켬 | 켬 | 위 두 조합과 다를 때 | 켬 | 지원 |
+| `failure` (실패) | 켬 | 켬 | 〃 | 켬 | 지원 |
+| `turn_completed` (일반 대화 완료) | 켬 | 끔 | 〃 | 끔 (기존·불명은 `needs_you` 유지) | 미지원 (숨김) |
+| `factory` (팩토리 활동) | 켬 | 끔 | 〃 | 끔 | 지원 |
+| `automation` (자동화) | 켬 | 끔 | 〃 | 켬 (`turn_completed`와 분리) | 지원 |
+
+- **항상 대기 (`always = true`)**: `session.tool_approval.requested`, `approval`, `spec_approval`, `question`은 분류·채널을 꺼도 확인함에 대기로 남고 승인 전 실행은 0건이다.
+- **자동화 분류와 예외**: `started_by == "automation"` 또는 자동화 실행 세션의 완료는 `turn_completed`가 아니라 `automation`으로 분류한다. `interrupted == true`, 보관 세션, `af_bound`, `pm`/`orchestrator` 시작, 추가 작업 진행 중(`running`/`starting`/`queued`)은 완료 알림을 보내지 않는다. `attach_needs_interactive`, 예산 보류(`item_budget`), 한도 초기화(`limit_reset`)는 비차단 확인함 항목으로 처리한다.
+- **현행 신규 설치 요약 상태**: 현행 서버 신규 설치 기본값(`needs_you=켬`, `failure=켬`, `turn_completed=끔`, `factory=끔`, `automation=켬`)은 `automation`이 켜져 있어 `전체`·`확인 필요`가 아닌 `직접 선택`으로 표시한다.
+- **피처맵 원본 · 검사 안내**: `docs/qa/desk-feature-map.md`, `docs/design/nara/Nara-피처맵.html`, `docs/design/nara/Nara-설정-비교.html`은 별도 생성기 없이 원본을 직접 편집한다. 주 담당 검증 명령: `node docs/design/nara/check.mjs`, `node docs/design/nara/check-feature-links.mjs focused noti`, `node docs/design/nara/check-feature-links.mjs focused voiceSettings`, `node docs/design/nara/check-feature-links.mjs focused listen`.
