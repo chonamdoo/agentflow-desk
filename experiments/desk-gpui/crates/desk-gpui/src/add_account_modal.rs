@@ -857,8 +857,6 @@ impl Render for AddAccountModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -880,21 +878,12 @@ impl Render for AddAccountModal {
                             }),
                     )
                     .child(
-                        div()
-                            .id("add-account-close")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::legacy::R6))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_close_header())
-                            .child("✕"),
+                        crate::ui_components::render_modal_close_button(
+                            "add-account-close",
+                            lang.text("닫기", "Close"),
+                            palette,
+                        )
+                        .on_click(move |_, _, _| on_close_header()),
                     ),
             );
 

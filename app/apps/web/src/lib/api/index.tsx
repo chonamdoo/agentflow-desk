@@ -7,6 +7,8 @@ import { serverOrigin } from "./origin";
 
 export type {
   AfCompositionsApi,
+  ArchiveSessionResult,
+  ArchiveWorktreeCleanupOutcome,
   BotRouteStepRecord,
   BotRouteStepSlot,
   CodeDenClient,

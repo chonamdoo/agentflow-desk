@@ -854,6 +854,7 @@ pub enum BackendMsg {
     SessionUnarchived {
         session_id: String,
         session_title: Option<String>,
+        worktree_removed: bool,
         result: Result<(), &'static str>,
         queued: UnarchiveQueueState,
     },
@@ -15691,23 +15692,23 @@ fn format_host_resume_error(err: &DeskError) -> String {
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
+    let unknown = "대화를 보관했는지 확인하지 못했어요. 연결한 뒤 보관함을 확인해 주세요.";
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
-        DeskError::Transport(_) => {
-            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
-        }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("af_run_not_ended") {
-                return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
-                    .to_string();
+            match err.api_error_code().as_deref().unwrap_or(message.as_str()) {
+                "af_run_not_ended" => {
+                    "진행 중인 작업은 보관할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
+                        .to_string()
+                }
+                "not_archivable" => "이 대화는 보관할 수 없습니다.".to_string(),
+                "capability_unavailable" => "이 서버에서는 대화를 보관할 수 없어요.".to_string(),
+                _ if *status >= 500 || *status == 408 => unknown.to_string(),
+                _ => "대화를 보관하지 못했어요.".to_string(),
             }
-            if lower.contains("not_archivable") {
-                return "이 대화는 삭제할 수 없습니다.".to_string();
-            }
-            format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
         }
-        _ => "대화를 삭제하지 못했습니다.".to_string(),
+        DeskError::InvalidConfig(_) => "서버 연결 설정을 확인해 주세요.".to_string(),
+        _ => unknown.to_string(),
     }
 }
 
@@ -21160,8 +21161,19 @@ Idle: 2
         };
         assert_eq!(
             format_archive_session_error(&non_archivable),
-            "이 대화는 삭제할 수 없습니다."
+            "이 대화는 보관할 수 없습니다."
         );
+
+        for err in [
+            DeskError::Transport("network".into()),
+            DeskError::HttpStatus {
+                status: 500,
+                message: "internal".into(),
+            },
+            DeskError::Decode(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+        ] {
+            assert!(format_archive_session_error(&err).contains("보관했는지 확인하지 못했어요"));
+        }
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));

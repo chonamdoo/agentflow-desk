@@ -139,10 +139,16 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "sidebar.archiveChat": "대화 보관",
   "sidebar.archiveChatNamed": "{title} 보관",
   "sidebar.archiveChatBody":
-    "이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
+    "이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
   "sidebar.archiveChatConfirm": "보관하기",
   "sidebar.archiveChatDone": "대화를 보관했어요",
   "sidebar.archiveChatFailed": "대화를 보관하지 못했어요",
+  "sidebar.archiveChatStatusUnknown": "보관 처리 여부를 확인하지 못했어요",
+  "sidebar.archiveChatStatusUnknownDetail":
+    "응답이 끊겼어요. 같은 요청을 다시 보내지 말고 최신 상태를 다시 확인해 주세요.",
+  "sidebar.archiveChatRecheck": "다시 확인",
+  "sidebar.archiveChatNotArchived": "이 대화는 아직 보관되지 않았어요.",
+  "sidebar.archiveChatServerSwitched": "연결된 서버가 바뀌어 보관 결과를 확인하지 못했어요.",
   "sidebar.openArchive": "보관함 열기",
   "footer.more": "추가 작업",
   "footer.search": "전체 검색",

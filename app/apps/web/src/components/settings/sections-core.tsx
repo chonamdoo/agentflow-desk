@@ -1,7 +1,8 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useSyncExternalStore } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -12,6 +13,12 @@ import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-p
 import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+  isArchiveServerIdentityCertain,
+  isWorktreeSaveAborted,
+} from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
 import { useI18n } from "@/lib/i18n";
@@ -22,6 +29,8 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { AgentEnvironmentSettings } from "./agent-environment";
@@ -82,8 +91,95 @@ function StopAllSettingRow() {
   );
 }
 
+type SaveWorktreeDays = ReturnType<typeof useSettings>["updateAsync"];
+
+function createWorktreeDaysStore() {
+  type Save = {
+    scope: ArchiveConnectionGuard;
+    days: number;
+    update: SaveWorktreeDays;
+    inFlight: boolean;
+  };
+  let pending: Save | null = null;
+  const listeners = new Set<() => void>();
+  let detach: (() => void) | undefined;
+  function changed() {
+    for (const listener of listeners) listener();
+  }
+  function clear() {
+    pending = null;
+    detach?.();
+    detach = undefined;
+    changed();
+  }
+  async function flush() {
+    const save = pending;
+    if (!save) return;
+    if (isWorktreeSaveAborted(save.scope)) return clear();
+    if (
+      save.inFlight ||
+      !isArchiveServerIdentityCertain(save.scope) ||
+      useConnectionStore.getState().disconnected
+    )
+      return;
+    save.inFlight = true;
+    const afterDays = save.days;
+    try {
+      await save.update({ worktrees: { afterDays } });
+    } catch {
+      if (pending === save) clear();
+      return;
+    } finally {
+      save.inFlight = false;
+    }
+    if (pending !== save) return;
+    if (afterDays === save.days) return clear();
+    await flush();
+  }
+  return {
+    read: () => pending?.days ?? null,
+    subscribe(onChange: () => void) {
+      listeners.add(onChange);
+      return () => {
+        listeners.delete(onChange);
+      };
+    },
+    save(days: number, update: SaveWorktreeDays) {
+      if (pending && !isWorktreeSaveAborted(pending.scope)) {
+        pending.days = days;
+      } else {
+        pending = { scope: captureArchiveConnectionGuard(), days, update, inFlight: false };
+      }
+      if (!detach) {
+        const offConnection = useConnectionStore.subscribe(flush);
+        const offEpoch = useComposerDraftAuthEpoch.subscribe(flush);
+        detach = () => {
+          offConnection();
+          offEpoch();
+        };
+      }
+      changed();
+      return flush();
+    },
+  };
+}
+
+const daysByClient = new WeakMap<QueryClient, ReturnType<typeof createWorktreeDaysStore>>();
+
+function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
+  const client = useQueryClient();
+  let store = daysByClient.get(client);
+  if (!store) {
+    store = createWorktreeDaysStore();
+    daysByClient.set(client, store);
+  }
+  const draft = useSyncExternalStore(store.subscribe, store.read, store.read);
+  return [draft ?? saved, (days: number) => store.save(days, update)] as const;
+}
+
 export function GeneralSettings() {
-  const { settings, update } = useSettings();
+  const { settings, update, updateAsync } = useSettings();
+  const [days, changeDays] = useWorktreeDays(settings.worktrees.afterDays, updateAsync);
   const afState = useSnapshotData((s) => s.af, undefined);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
@@ -215,15 +311,17 @@ export function GeneralSettings() {
         <StopAllSettingRow />
         <UpdateModeSummaryRow />
       </SettingsSection>
-      <SettingsSection
-        title={t("settings.general.worktreesTitle")}
-        description={t("settings.general.worktreesDesc")}
-      >
+      <SettingsSection title={t("settings.general.worktreesTitle")}>
+        <SettingRow
+          label={t("settings.general.worktreesImmediateTitle")}
+          help={t("settings.general.worktreesImmediateHelp")}
+        />
         <SettingRow
           label={t("settings.general.worktreesCleanup")}
           help={t("settings.general.worktreesCleanupHelp")}
         >
           <Switch
+            aria-label={t("settings.general.worktreesCleanup")}
             checked={settings.worktrees.cleanup}
             onCheckedChange={(v) => update({ worktrees: { cleanup: v } })}
           />
@@ -232,18 +330,40 @@ export function GeneralSettings() {
           label={t("settings.general.inactiveFor")}
           help={t("settings.general.inactiveForHelp")}
         >
-          <div className="flex items-baseline gap-[var(--s2u)] text-xs text-muted-foreground">
+          <div className="flex items-center gap-[var(--s1_5u)] text-xs text-muted-foreground">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label={t("settings.general.daysDecrease")}
+              title={t("settings.general.daysDecrease")}
+              disabled={!settings.worktrees.cleanup || days <= 1}
+              onClick={() => void changeDays(Math.max(1, days - 1))}
+            >
+              −
+            </Button>
             <NumberField
               min={1}
               max={365}
               aria-label={t("settings.general.daysBeforeCleanup")}
               disabled={!settings.worktrees.cleanup}
-              value={settings.worktrees.afterDays}
-              onChange={(afterDays) => update({ worktrees: { afterDays } })}
+              value={days}
+              onChange={changeDays}
               wrapperClassName="w-20"
               className="h-8 text-xs"
             />
-            {t("settings.general.days")}
+            <span>{t("settings.general.days")}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label={t("settings.general.daysIncrease")}
+              title={t("settings.general.daysIncrease")}
+              disabled={!settings.worktrees.cleanup || days >= 365}
+              onClick={() => void changeDays(Math.min(365, days + 1))}
+            >
+              +
+            </Button>
           </div>
         </SettingRow>
       </SettingsSection>

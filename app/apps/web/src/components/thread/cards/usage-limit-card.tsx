@@ -314,6 +314,13 @@ export function UsageLimitCard({
     });
   };
 
+  const hasDistinctResetAndResume = (() => {
+    if (matchedResume?.state !== "scheduled" || !resetsAt) return false;
+    const resetMs = Date.parse(resetsAt);
+    const resumeMs = Date.parse(matchedResume.resumeAt);
+    return Number.isFinite(resetMs) && Number.isFinite(resumeMs) && resetMs !== resumeMs;
+  })();
+
   return (
     <div
       role="status"
@@ -328,6 +335,19 @@ export function UsageLimitCard({
       <div className="min-w-0 flex-1">
         <strong>{title}</strong>
         {active && <p data-testid="usage-limit-outlook">{outlookText()}</p>}
+        {active &&
+          hasDistinctResetAndResume &&
+          resetsAt &&
+          matchedResume?.state === "scheduled" && (
+            <p
+              data-testid="usage-limit-time-comparison"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums"
+            >
+              {lang === "ko"
+                ? `한도 초기화 ${limitResetLabel(resetsAt, lang)} · 자동 이어 하기 예약 ${limitResetLabel(matchedResume.resumeAt, lang)}`
+                : `Limit resets ${limitResetLabel(resetsAt, lang)} · Auto-continue scheduled ${limitResetLabel(matchedResume.resumeAt, lang)}`}
+            </p>
+          )}
         {target && (
           <>
             <p>{t(opensNew ? "limit.otherAccount" : "limit.otherAccountHere")}</p>

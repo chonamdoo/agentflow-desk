@@ -35,6 +35,7 @@ import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useCachedProviders } from "@/lib/queries";
 import { isMacPlatform } from "@/lib/shortcuts";
+import { formatQuotaInstant } from "@/lib/usage-limit";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
@@ -105,23 +106,31 @@ function useShortLandscape(): boolean {
 function LimitBar({
   label,
   remainingPercent,
+  usedPercentDisplay,
   remainingTimePercent,
+  isSubOnePercent = false,
+  isLow = false,
   isExhausted,
   tall = false,
   lang,
 }: {
   label: string;
   remainingPercent: number | null;
+  usedPercentDisplay: number | null;
   remainingTimePercent: number | null;
+  isSubOnePercent?: boolean;
+  isLow?: boolean;
   isExhausted: boolean;
   tall?: boolean;
   lang: UiLanguage;
 }) {
   if (remainingPercent === null) return null;
+  const barWidth = isSubOnePercent ? 1 : Math.max(0, Math.min(100, remainingPercent));
+  const used = usedPercentDisplay ?? Math.max(0, 100 - remainingPercent);
   const ariaLabel =
     lang === "ko"
-      ? `${label} 한도는 ${remainingPercent}%${remainingTimePercent !== null ? `, 시간은 ${Math.round(remainingTimePercent)}%` : ""} 남음`
-      : `${label}: ${remainingPercent}% left${remainingTimePercent !== null ? `, ${Math.round(remainingTimePercent)}% time remaining` : ""}`;
+      ? `${label}: 호출량 한도 ${isSubOnePercent ? "1% 미만 남음" : `${remainingPercent}% 남음`}(${isSubOnePercent ? "99% 초과 사용" : `${used}% 사용`}${isExhausted ? ", 소진됨" : isLow ? ", 곧 차요" : ""}), 막대 방향 남음${remainingTimePercent !== null ? `, 초기화까지 남은 시간 ${Math.round(remainingTimePercent)}%(호출량 아님)` : ""}`
+      : `${label}: usage limit ${isSubOnePercent ? "< 1% left" : `${remainingPercent}% left`} (${isSubOnePercent ? "> 99% used" : `${used}% used`}${isExhausted ? ", exhausted" : isLow ? ", low" : ""}), bar shows remaining${remainingTimePercent !== null ? `, ${Math.round(remainingTimePercent)}% time until reset (not call quota)` : ""}`;
   return (
     <div className="relative py-1" role="img" aria-label={ariaLabel} data-testid="usage-limit-bar">
       <div
@@ -139,9 +148,9 @@ function LimitBar({
         <div
           className={cn(
             "h-full rounded-[var(--r-pill)]",
-            isExhausted ? "bg-[var(--failed)]" : "bg-[var(--fg2)]",
+            isExhausted ? "bg-[var(--failed)]" : "bg-[var(--fg)]",
           )}
-          style={{ width: `${Math.max(0, Math.min(100, remainingPercent))}%` }}
+          style={{ width: `${barWidth}%` }}
         />
       </div>
       {remainingTimePercent !== null && (
@@ -212,7 +221,7 @@ function formatRemainingText(
   lang: UiLanguage,
 ): string {
   if (remainingPercent === null) {
-    return statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown");
+    return statusLabel ?? (lang === "ko" ? "확인 안 됨" : "Unknown");
   }
   if (isSubOnePercent) {
     return lang === "ko" ? "1% 미만 남음" : "< 1% left";
@@ -220,16 +229,34 @@ function formatRemainingText(
   return lang === "ko" ? `${remainingPercent}% 남음` : `${remainingPercent}% left`;
 }
 
+function formatUsedPairText(row: UsageLimitRowView, lang: UiLanguage): string | null {
+  if (row.isStale || row.isExpired) {
+    if (row.lastRemainingPercent !== null && row.lastUsedPercent !== null) {
+      return lang === "ko"
+        ? `이전 측정 ${row.lastRemainingPercent}% 남음 · ${row.lastUsedPercent}% 사용`
+        : `Previous ${row.lastRemainingPercent}% left · ${row.lastUsedPercent}% used`;
+    }
+    return null;
+  }
+  if (row.remainingPercent === null) {
+    if (row.isLimited) return null;
+    return lang === "ko" ? "측정 기록 없음 (0% 아님)" : "No reading (not 0%)";
+  }
+  if (row.isSubOnePercent) {
+    return lang === "ko" ? "99% 초과 사용" : "> 99% used";
+  }
+  const used = row.usedPercentDisplay ?? Math.max(0, 100 - row.remainingPercent);
+  return lang === "ko" ? `${used}% 사용` : `${used}% used`;
+}
+
 function LimitRowCard({
   row,
-  measuredAtLabel,
   mobile,
   nowMs,
   lang,
   showOrigin = false,
 }: {
   row: UsageLimitRowView;
-  measuredAtLabel: string;
   mobile: boolean;
   nowMs: number;
   lang: UiLanguage;
@@ -241,6 +268,8 @@ function LimitRowCard({
     row.statusLabel,
     lang,
   );
+  const usedPairText = formatUsedPairText(row, lang);
+  const effectiveMeasuredAt = formatShortClock(row.measuredAt, lang, nowMs);
   const resetText =
     row.resetsAt === null
       ? null
@@ -251,11 +280,20 @@ function LimitRowCard({
         : lang === "ko"
           ? `${resetCountdown(row.resetsAt, lang, nowMs)} 뒤 초기화`
           : `Resets in ${resetCountdown(row.resetsAt, lang, nowMs)}`;
+  const nowDate = new Date(nowMs);
+  const resetInstantText =
+    row.resetsAt !== null
+      ? formatQuotaInstant(row.resetsAt, lang, nowDate, { alwaysDate: true })
+      : "";
   const shouldShowOrigin =
     showOrigin ||
     row.quotaOrigin === "shared" ||
     row.quotaOrigin === "stale" ||
-    row.quotaOrigin === "unknown";
+    row.quotaOrigin === "unknown" ||
+    row.quotaOrigin === "zero" ||
+    row.usedPercentDisplay === 0;
+  const mutedHero =
+    row.isStale || row.isExpired || (row.remainingPercent === null && !row.isExhausted);
 
   if (mobile) {
     return (
@@ -269,16 +307,31 @@ function LimitRowCard({
           <strong
             className={cn(
               "shrink-0 font-semibold tabular-nums",
-              row.isExhausted ? "text-[var(--failed)]" : "text-[var(--fg)]",
+              row.isExhausted
+                ? "text-[var(--failed)]"
+                : mutedHero
+                  ? "text-[var(--fg3)]"
+                  : "text-[var(--fg)]",
             )}
           >
             {remainingText}
           </strong>
         </div>
+        {usedPairText && (
+          <div
+            data-testid="usage-used-pair"
+            className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums"
+          >
+            {usedPairText}
+          </div>
+        )}
         <LimitBar
           label={row.label}
           remainingPercent={row.remainingPercent}
+          usedPercentDisplay={row.usedPercentDisplay}
           remainingTimePercent={row.remainingTimePercent}
+          isSubOnePercent={row.isSubOnePercent}
+          isLow={row.isLow}
           isExhausted={row.isExhausted}
           tall
           lang={lang}
@@ -297,6 +350,39 @@ function LimitRowCard({
             )}
           </div>
         )}
+        {(resetInstantText || row.remainingTimePercent !== null || row.isStale) && (
+          <div className="mt-1 space-y-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+            {resetInstantText && (
+              <div
+                className="flex items-center justify-between gap-2"
+                data-testid="usage-reset-instant"
+              >
+                <span>{lang === "ko" ? "한도 초기화" : "Limit resets"}</span>
+                <span className="font-medium text-[var(--fg2)]">{resetInstantText}</span>
+              </div>
+            )}
+            {row.remainingTimePercent !== null && (
+              <div
+                className="flex items-center justify-between gap-2"
+                data-testid="usage-time-ratio"
+              >
+                <span>
+                  {lang === "ko"
+                    ? "구간 남은 시간 (호출량 아님)"
+                    : "Window time left (not call quota)"}
+                </span>
+                <span>{Math.round(row.remainingTimePercent)}%</span>
+              </div>
+            )}
+            {row.isStale && (
+              <p className="text-[var(--fg3)]">
+                {lang === "ko"
+                  ? "이전 기록이라 최신 막대를 그리지 않아요."
+                  : "Previous reading; live bar is hidden."}
+              </p>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -312,19 +398,31 @@ function LimitRowCard({
           <span>{row.label}</span>
           {shouldShowOrigin && <QuotaOriginBadge origin={row.quotaOrigin} lang={lang} />}
         </span>
-        {measuredAtLabel && (
-          <time className="shrink-0 text-[var(--fg3)] tabular-nums">{measuredAtLabel}</time>
+        {effectiveMeasuredAt && (
+          <time className="shrink-0 text-[var(--fg3)] tabular-nums">{effectiveMeasuredAt}</time>
         )}
       </div>
-      <div className="mt-1 mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+      <div className="mt-1 mb-2 flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <strong
           className={cn(
             "text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] tabular-nums",
-            row.isExhausted ? "text-[var(--failed)]" : "text-[var(--fg)]",
+            row.isExhausted
+              ? "text-[var(--failed)]"
+              : mutedHero
+                ? "text-[var(--fg3)]"
+                : "text-[var(--fg)]",
           )}
         >
           {remainingText}
         </strong>
+        {usedPairText && (
+          <span
+            data-testid="usage-used-pair"
+            className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums"
+          >
+            {usedPairText}
+          </span>
+        )}
         {row.isLow && <LowWarningBadge lang={lang} />}
         {resetText && (
           <span
@@ -338,10 +436,45 @@ function LimitRowCard({
       <LimitBar
         label={row.label}
         remainingPercent={row.remainingPercent}
+        usedPercentDisplay={row.usedPercentDisplay}
         remainingTimePercent={row.remainingTimePercent}
+        isSubOnePercent={row.isSubOnePercent}
+        isLow={row.isLow}
         isExhausted={row.isExhausted}
         lang={lang}
       />
+      {(resetInstantText || row.remainingTimePercent !== null || row.isStale) && (
+        <div className="mt-2 space-y-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+          {resetInstantText && (
+            <div
+              className="flex items-center justify-between gap-2"
+              data-testid="usage-reset-instant"
+            >
+              <span>{lang === "ko" ? "한도 초기화" : "Limit resets"}</span>
+              <span className="font-medium text-[var(--fg2)]">{resetInstantText}</span>
+            </div>
+          )}
+          {row.remainingTimePercent !== null && (
+            <div className="flex items-center justify-between gap-2" data-testid="usage-time-ratio">
+              <span>
+                {lang === "ko"
+                  ? "구간 남은 시간 (호출량 아님)"
+                  : "Window time left (not call quota)"}
+              </span>
+              <span>
+                {Math.round(row.remainingTimePercent)}%{row.paceLabel ? ` · ${row.paceLabel}` : ""}
+              </span>
+            </div>
+          )}
+          {row.isStale && (
+            <p className="text-[var(--fg3)]">
+              {lang === "ko"
+                ? "이전 기록이라 최신 막대를 그리지 않아요."
+                : "Previous reading; live bar is hidden."}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -373,7 +506,7 @@ function ProviderLimitGroup({
       parts.push(lang === "ko" ? "새로고침 대기" : "Stale");
     }
     if (includeTime && !account.billingInactive && account.measuredAt) {
-      const clock = formatShortClock(account.measuredAt, lang);
+      const clock = formatShortClock(account.measuredAt, lang, nowMs);
       if (clock) parts.push(clock);
     }
     return parts.join(" · ");
@@ -412,7 +545,6 @@ function ProviderLimitGroup({
         group.accounts.map((account, index) => {
           const isFirst = index === 0;
           const isExpanded = expandedKeys.has(account.key);
-          const measuredClock = formatShortClock(account.measuredAt, lang);
           const subtitle = renderAccountSubtitle(account, mobile && (isFirst || isExpanded));
 
           if (account.billingInactive) {
@@ -475,7 +607,6 @@ function ProviderLimitGroup({
                     <LimitRowCard
                       key={row.key}
                       row={row}
-                      measuredAtLabel={measuredClock}
                       mobile={mobile}
                       nowMs={nowMs}
                       lang={lang}
@@ -773,11 +904,13 @@ function AccountLimitRowCard({
   account,
   hostFiltered,
   onSelect,
+  nowMs,
   lang,
 }: {
   account: UsageAccountGroupView;
   hostFiltered: boolean;
   onSelect: (key: string) => void;
+  nowMs: number;
   lang: UiLanguage;
 }) {
   const statusText = account.billingInactive
@@ -795,7 +928,7 @@ function AccountLimitRowCard({
   if (account.displaySuffix) subtitleParts.push(account.displaySuffix);
   if (!hostFiltered && account.hostName) subtitleParts.push(account.hostName);
   if (account.measuredAt && !account.billingInactive) {
-    const clock = formatShortClock(account.measuredAt, lang);
+    const clock = formatShortClock(account.measuredAt, lang, nowMs);
     if (clock) subtitleParts.push(clock);
   }
   return (
@@ -876,7 +1009,7 @@ function AccountDetailView({
   const label = account?.accountLabel ?? reportCard?.accountLabel ?? "";
   const accountId = account?.accountId ?? reportCard?.accountId ?? "";
   const idHint = maskAccountIdHint(accountId);
-  const measuredClock = formatShortClock(account?.measuredAt, lang);
+  const measuredClock = formatShortClock(account?.measuredAt, lang, nowMs);
   const reportUnpriced =
     reportCard !== null &&
     (reportCard.costStatus === "unknown" ||
@@ -952,7 +1085,6 @@ function AccountDetailView({
                 <LimitRowCard
                   key={row.key}
                   row={row}
-                  measuredAtLabel={measuredClock}
                   mobile={mobile}
                   nowMs={nowMs}
                   lang={lang}
@@ -1600,6 +1732,7 @@ export function NaraUsageOverlay({
               account={account}
               hostFiltered={Boolean(hostFilter)}
               onSelect={(key) => setSelectedAccountKey(key)}
+              nowMs={effectiveNow}
               lang={lang}
             />
           ))}
@@ -1626,8 +1759,8 @@ export function NaraUsageOverlay({
         {hasPaceTick && (
           <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
             {lang === "ko"
-              ? "세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요."
-              : "The vertical tick marks remaining time until reset. Bars extending past the tick have headroom."}
+              ? "세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요. 남은 시간 비율은 호출량이 아니며, 서로 다른 구간과 계정의 %는 더하지 않아요."
+              : "The vertical tick marks remaining time until reset. Bars extending past the tick have headroom. Remaining time is not call quota, and percentages from different windows or accounts are never added."}
           </p>
         )}
       </div>

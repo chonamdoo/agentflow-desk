@@ -49,11 +49,37 @@ export const AgentSkill = z.object({
 });
 export type AgentSkill = z.infer<typeof AgentSkill>;
 
+export const ProjectSkillApproval = z
+  .object({
+    slug: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    source: z.string().min(1),
+    sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    scope: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type ProjectSkillApproval = z.infer<typeof ProjectSkillApproval>;
+
+export const ProjectSkillTrust = z.object({
+  candidates: z.array(
+    z.object({
+      approval: ProjectSkillApproval,
+      description: z.string(),
+      approved: z.boolean(),
+    }),
+  ),
+  saved: z.array(ProjectSkillApproval),
+  limit: z.number().int().positive(),
+});
+export type ProjectSkillTrust = z.infer<typeof ProjectSkillTrust>;
+
 /**
  * `GET /api/agent-config/skills?projectId=`: the user's skills, plus the project's when given,
  * each with its state for the project's checkout (user settings only without a project).
  */
-export const AgentSkillListResponse = z.object({ skills: z.array(AgentSkill) });
+export const AgentSkillListResponse = z.object({
+  skills: z.array(AgentSkill),
+  projectTrust: ProjectSkillTrust.optional(),
+});
 export type AgentSkillListResponse = z.infer<typeof AgentSkillListResponse>;
 
 /**

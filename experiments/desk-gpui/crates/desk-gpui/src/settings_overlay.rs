@@ -165,8 +165,6 @@ pub(crate) fn render_settings_overlay_shell(
         .overflow_hidden()
         .rounded(px(radius::XL))
         .bg(rgb(palette.bg))
-        .border_1()
-        .border_color(rgba(palette.line))
         .text_color(rgb(palette.fg))
         .shadow(palette.lift_3())
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

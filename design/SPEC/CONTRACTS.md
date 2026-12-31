@@ -794,9 +794,20 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
 | `encrypted-remote` (옵트인, 기본 비활성, `ADR-0044`) | 기존 Desk HTTP 서버 루프백 유지(가짜 루프백 생성·`127.0.0.1:4317` 직접 프록시 금지) | 승인된 Web·Mac GPUI·iOS·Android 및 원격 실행/QA 노드(기존 `tailscale-remote`·`ssh-attach` 유지) | 호스트가 시작한 서울(`asia-northeast3`) 아웃바운드 E2EE 연결(`Noise_IK_25519_AESGCM_SHA256`), 고정 호스트 공개키 + P-256 기기 키(네이티브: iOS Secure Enclave·Android StrongBox/TEE·Mac Keychain Secure Enclave 하드웨어 보호 키; Web: 비내보내기 `SubtleCrypto`/Passkey 결속 키; 검증 불가·비보호 키 거절; QR 1회용 128비트/2분 또는 승인 기기 서명), 연결별 임시 키; 설치 토큰 호스트 외부 전달·내부 주입 금지 | 기본 `mobile:readonly`(호스트 명시 승인 시 `desktop:attach`·`mobile:standard`·`qa:node`·범위 제한 worker lease 분리 부여), 허용 프로젝트 범위의 REST·WS·SSE 다중화(`nara-remote-v1`), `normal` 모드 정책 범위 허용(`boot-hold`에서는 읽기 전용 조회만 유지하고 신규 등록·변경 거절), `clientMessageId` 멱등성·저장 커서(`seq` / `Last-Event-ID`) 재생 | 공인 인바운드 포트 개방(0개 유지), `quarantine`·`adopting` 상태의 중계 등록 및 데이터 연결, `boot-hold` 중 신규 중계 등록·변경 요청(fail-closed, `normal` 복귀 전 거절), 검증 불가·비보호 기기 키 수락, 기존 원격 거절 목록(`/mcp`, `/runner/*`, `/api/shutdown`, `/api/secrets`, `/api/network` 관리, `/api/files`, `/api/directories`, `/api/fs`, `/api/lsp/*`, `/ws/pty`, 미등록 신규 경로), 클라이언트 지정 `Host`/`Origin`/`Cookie`/`Authorization`/`Forwarded`/`X-Forwarded-*`/`Connection`/`Transfer-Encoding`·절대 URL·`CONNECT`, 암호화 협상 실패 시 평문·무인증 폴백, 업무 데이터 0-RTT |
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
-| `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
+| `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | 등록부에서 격리와 조회를 검증한 `Session`·`Bot` 어댑터만 | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). 아래 #4794의 접근 조건을 모두 적용한다 | `skills_list`, `skills_get` 읽기 전용. 필수 본문은 기존 전체 인라인 유지 | 원장·파일 쓰기, 네트워크, 호스트 스킬 폴더 탐색, `AfWorker` 런 번들 우회, 요청 전 선택형 파일 읽기·복사·전송 |
 | `afdesk_lsp` (외부 LSP 읽기 전용 브리지, §36, `#1015`) | 자식 프로세스 stdio 또는 턴 결속 루프백 전용(외부 네트워크 바인딩 0; `ssh-attach`·모바일 비노출) | Desk 단일 에이전트 세션 프로바이더(`claude`, `codex`, `agy`); 1차 `AfWorker` 미첨부 | 세션 `(project_id, canonical_worktree_root)` 강제 결속, 보호 경로(`.git`/`.agent-flow`/자격증명)·심볼릭 탈출 차단. `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`·`NoTools`·`UnattendedReject`·`estop=1` 시 미첨부·즉시 거절 | 읽기 전용 LSP 질의(정의·참조·호버·진단·심볼 조회) | 파일 쓰기(`workspace/applyEdit`·rename)·명령 실행·무인 설치·원격 노출·`af` 원장 간섭·모델 출력 카드 기반 설치 |
 | `afdesk_report` (턴 결속 인라인 보고서 MCP, §37 제9~10항, D17 S0) | 턴 결속 루프백(`127.0.0.1:<포트>`) 전용(외부 네트워크·`ssh-attach`·모바일 비노출) | 사용자가 직접 시작한 일반·프로젝트 세션의 프로바이더(`claude`, `codex`, `agy`). `NoTools`·`UnattendedReject`·`AfWorker`·자동화 턴은 미첨부 | 기존 `mcp_http` 규칙: 단일 루프백 `Host`, `Origin` 거절, 턴별 bearer 토큰, 열린 턴 `(session_id, turn_id, attempt_id)` 서버 결속 | `render_report` (`version: 1`, `local_write(true)`, 턴당 성공 1회·검증 실패 후 수정 1회; 임시 보고서 보관) | 외부 네트워크, 파일 읽기·쓰기, 다른 세션 지정, `bot_approvals` 생성, `af` 원장·실행 상태 변경 |
+
+**작업자별 스킬 조회 (#4794, 2026-12-31).** 아래는 구현 수락 기준이다. 기존 어댑터도 검증을 마친 기능만 지원으로 표시한다.
+
+1. PM은 목표·범위·선행 결과·완료 조건을 전달한다. PM의 스킬과 권한은 상속하지 않는다. 개발과 비개발은 단독 또는 병렬로 진행한다. 세션, PM 작업 세션, 봇, 코어 실행은 각자의 승인 범위를 쓴다. 봇은 소유자의 고정 범위를 넘지 않는다. `AfWorker`는 세션 MCP를 붙이지 않고 코어 런 번들에서 필수 읽기와 선택형 조회를 분리한다.
+2. 기존 필수 부착·읽기 검증, 고객이 해당 작업에 직접 지정한 항목과 순서, 직접 지정 전용 제한을 보존한다. 권한·무결성·예산을 우회하지 않는다. 전달하지 못한 지정 항목은 누락으로 표시한다. 서버가 요청 문장으로 선택형 후보를 정하거나 순위를 매기거나 필수로 바꾸지 않는다.
+3. 작업자는 허용된 전체 목록에서 필요한 항목을 하나도 고르지 않거나 여러 개 고를 수 있다. 배포·승인할 때 출처, 식별자, 버전, 이름, 정제한 설명, 본문과 각 허용 참고 파일의 지문·크기를 고정한다. 실행 중에는 저장한 메타데이터만 조회한다. 목록에는 경로·본문을 넣지 않는다. 고정된 순서와 범위에 묶인 다음 페이지로 끝까지 조회할 수 있어야 한다. 예산 소진과 제외는 표시한다. 설명은 데이터이며 지시가 아니다.
+4. 작업자가 출처와 항목을 지정하면 해당 본문만 연다. 그 뒤 같은 항목의 허용 참고 파일을 따로 요청하면 그 파일만 연다. 제품 배포본, 프로젝트 소유자가 승인한 파일, 고객이 연결한 외부 MCP는 서로의 권한을 대체하지 않는다. 같은 이름을 다른 출처에서 대신 찾지 않는다. 고객 파일을 제품 `af_skills`의 배포본으로 등록하지 않는다. 임의 경로와 링크를 따라가지 않는다.
+5. 목록·페이지·각 파일 요청마다 프로젝트·폴더·작업자·시도·턴, 현재 승인 버전, 취소 여부, 고정 버전과 잔여 예산을 재확인한다. 파일은 요청 후 안전하게 연 같은 바이트의 지문을 검증한다. 응답 확정 때 권한과 취소를 재확인하고 동시 요청도 예산을 한 번씩 차감한다. 변경·철회·취소·한도 초과·검증 실패 시 해당 내용은 0바이트다. 재개·압축·재시도 시 과거 권한과 응답을 재사용하지 않는다. 철회한 자료가 남은 제공자 대화는 이어 쓰지 않는다.
+6. `AF_B_OFF=1`, `AFDESK_B_OFF=1`, `NoTools`, `UnattendedReject`, 기존 무인 제한, 잠금·버전·프로브·매니페스트 검증 실패 시 해당 MCP를 붙이지 않는다. `AFDESK_B_OFF=1`이면 세션의 선제 자동 주입도 0바이트이며 봇의 기존 지시문은 유지한다. 선택형 조회를 끄거나 허용된 조회 경로가 없으면 그 사유를 표시한다. 읽을 수 없는 목록·선택형 본문·사전 사본으로 대체하지 않는다. 선택형 미지원만으로 일반 대화를 막지 않는다.
+7. `claude`·`codex`·`agy`·`grok`과 이후 등록 어댑터는 같은 검사를 받는다. 각 기능은 기본 거부다. 작업별 임시 설정과 자식 프로세스를 격리하고 종료·취소 시 정리한다. 사용자 공용 설정을 수정하지 않는다. 동시 작업 간 접근 차단과 요청·응답을 검증한 범위만 연다. 스킬 조회, 외부 MCP, PM 결과 제출(§54.3)은 독립적이다. CLI에서 도구가 보인다는 이유로 연결 권한을 늘리지 않는다.
+8. 시도별 목록 제공·요청·본문 응답·참고 파일 응답·거부·잘림·관측 불가를 구분한다. 성공 응답에 실제 출처·버전·바이트 수를 남긴다. 경로·본문·비밀·모델 내부 추론을 기록하지 않는다. 목록·응답·자기 보고를 결과 적용이나 완료의 증거로 쓰지 않는다.
 
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
@@ -4816,7 +4827,9 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **프로젝트의 답.** 읽기 전용 `GET /api/projects/:id/coding-workers`는 `{"selected", "workers":[{"provider","attached":B,"managed":B}], "dailyUnpricedRuns":{"limit","used"}}`다. `B`는 `{"state":"available","notice"}` 또는 위와 같은 `unavailable`이며 1–10을 사람의 시작 기준으로 본다. `notice`는 `null`이거나 시작한 뒤 사람이 할 일이다(요구사항 확인, 터미널에서 잇기). 화면은 이 값을 그대로 보이고 판정하지 않는다. 서버는 시작 요청에서 다시 판정한다. 이 API가 없는 옛 서버에서는 `afCodingDelegation`을 따른다.
 - 클라이언트는 쓸 수 없는 프로바이더를 숨기지 않고 `message`를 보인다. 다른 프로바이더를 대신 고르지 않는다.
 - 프로바이더 기록이 없는 진행 중 run은 `unrecorded_worker`가 이어받고 화면에 그 사실을 보인다. 끝난 run은 바꾸지 않는다.
-- PM 병렬 작업(`start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`)도 모두 `select_coding_worker`를 탄다. 비활성 프로바이더는 `409 provider_disabled`, 등록되지 않은 id는 `400 unknown_provider`, 코딩 위임 능력이 없는 프로바이더는 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절하고 `af start`를 0회 호출한다. 작업 세션(`desk_session`)이 MCP 도구 전송이 없는 프로바이더(`SkillTransport::Host`)로 턴을 결과 없이 마치면 `no_result` 대신 `needs_review` 이유 `provider_mcp_unsupported`를 보인다.
+- PM은 `start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`에서 지정한 프로바이더의 등록과 활성 상태를 먼저 확인한다. 작업자를 선택하지 않으면 `400 provider_not_selected`로 거절한다. 미등록이면 `400 unknown_provider`, 비활성이면 `409 provider_disabled`로 거절한다. 다른 프로바이더로 바꾸지 않는다.
+- 단일 코딩 시작(`start_session`)과 `completion=checks`는 `select_coding_worker`를 거친다. 붙이기 능력이 없으면 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절한다. 거절 시 `af start`와 제공자 호출은 0회다.
+- `human_choice`와 `human_approval`은 작업 세션(`desk_session`)을 쓴다. 코딩 붙이기 능력을 요구하지 않는다. §54.3의 결과 제출과 격리를 둘 다 확인해야 실행할 수 있다. 혼합 계획에서도 각 항목의 `completion`으로 판정한다. 표시용 `kind`와 선택형 스킬 조회 가능 여부는 이 판정에 쓰지 않는다.
 - Desk의 선택은 허가가 아니다. 코어는 띄우기 직전에 켜짐, 주체, 고정 해시, 샌드박스, 실측 기록을 다시 본다.
 
 ### 53.4 코어 답과 기록 (`afdesk/10`)
@@ -4946,6 +4959,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.3 시작 근거
 
+결과 제출이 필요한 작업 세션은 실행 직전에 해당 시도의 `desk.session.work.submit_result` 전송 능력과 허가를 확인한다. 해당 작업자·시도·프로젝트에만 도구와 자료를 허용하는 격리도 확인한다. 제출이나 격리를 확인할 수 없으면 승인 소비·작업 턴 시작·제공자 호출 없이 §54.4의 `provider_mcp_unsupported`를 표시한다. 이미 진행 중인 턴이나 처리할 요청·결과가 있으면 먼저 기존 상태를 표시한다. 일반 대화와 `checks` 실행에는 이 검사를 적용하지 않는다.
+
+메시지를 세션에 인계한 뒤 실제 연결 준비가 실패하면 해당 시도를 실패로 남긴다. 일반 대화 권한으로 바꾸거나 인계한 메시지를 자동으로 다시 보내지 않는다. 재개는 §54.7을 따른다. 게시·메일에는 §54.6의 별도 승인이 필요하다.
+
 `af start`와 작업 세션의 첫 턴은 아래 근거 가운데 하나를 갖는다. 호스트가 DB에서 정한다. 도구 인자, 요청 본문, 환경 변수에서 읽지 않는다.
 
 | 근거 | 조건 | 사람이 시작한 것인가 |
@@ -4958,7 +4975,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - 승인 하나로 작업 하나를 한 번만 시작한다. `approved → submitting` 전이가 승인을 쓴다. 결과를 모르면 `unknown`이고 스스로 다시 시작하지 않는다. 다시 시작은 사람의 새 조작이다.
 - 정지로 풀린 승인은 사람이 `이어서`를 눌러 지금 `estop_epoch`로 다시 묶는다. 그 조작이 같은 `plan_sha`에 대한 새 승인이다.
 - **시작할 수 있는가만 정한다.** 유효 권한, 무인 상한, 승인 질문의 처리(§30.5)는 바꾸지 않는다. PM이 시작한 실행은 계속 사람이 지켜보지 않는 실행이다.
-- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–4번과 6–10번은 그대로 본다.
+- **§53.3의 5번.** `approved_plan`이면 `owner_start_required`가 아니다. 1–3번은 모든 작업에 적용한다. 코딩 시작에는 4번을 적용한다. 작업 세션에는 4번 대신 §54.3의 결과 제출·격리 확인을 적용한다. 6–10번의 적용 조건과 각 실행 경로의 기존 보호 규칙은 그대로 유지한다.
 - **`AF_HUMAN_SURFACE`를 붙이지 않는다.** 근거를 따로 넘긴다. 이 호출은 계속 `human: false`다.
 
 | 방법 | 넘어가는 권한 | 판단 |
@@ -4987,7 +5004,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `done` | 완료 | `null` |
 
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
-- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 작업 세션의 프로바이더가 MCP 도구 전송을 지원하지 않아 `desk.session.work.submit_result`를 부를 수 없을 때 턴이 결과 없이 끝난 경우다.
+- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 §54.3에서 결과 제출 또는 격리를 확인할 수 없어 시작을 보류했거나, 제출 경로가 없는 기존 작업 세션이 결과 없이 끝난 경우다. 두 경우 모두 `needs_review`다. §54.7의 재개 금지를 지킨다. 지원되는 제공자로 계획을 수정하고 다시 승인할 수 있다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
@@ -5226,6 +5243,14 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ---
 
 ## 변경 기록
+
+### 2026-12-31 · PM 작업의 실행 조건 분리 (#4804)
+
+소유자 승인에 따라 §53.3과 §54.3에서 코딩 시작은 붙이기 능력을, 작업 세션은 결과 제출과 격리를 확인한다. 활성 상태, 승인, 중단, 외부 발송과 완료 규칙을 유지한다.
+
+### 2026-12-31 · 작업자가 선택한 파일만 조회 (#4794)
+
+§7.6·§53.3·§54.3–4에서 선택형 전문 폴백과 제출 불가 작업의 늦은 감지를 바꾼다. 필수·직접 지정과 §54.7의 재개 규칙은 유지한다. 대상은 Desk 세션·봇·PM과 코어 런 번들이다. 구현은 #4773, #4775–#4781, #4795–#4797에서 추적한다.
 
 ### 2026-12-29 · `P0-05`·`P0-06` 소유자 승인 `design-change` 반영 (`§26`·`§28`, `ADR-0043`)
 

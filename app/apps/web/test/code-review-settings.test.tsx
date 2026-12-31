@@ -820,6 +820,31 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     const weeklyBadge = restricted.find((b) => b.kind === "quota_weekly");
     expect(weeklyBadge?.label).toBe("주간 한도 소진");
     expect(weeklyBadge?.tone).toBe("failed");
+    for (const [usedPercent, expected] of [
+      [88.5, "12% 남음 (88% 사용)"],
+      [99.6, "1% 남음 (99% 사용)"],
+    ] as const) {
+      const badges = classifyUnitLifecycleBadges({
+        unit,
+        accounts: [],
+        windows: [
+          {
+            provider: "codex",
+            windowId: "weekly",
+            label: "Weekly",
+            status: "warning",
+            usedPercent,
+            usedPercentAt: now,
+            resetsAt: null,
+            observedAt: now,
+            stale: false,
+          },
+        ],
+        projectHeld: false,
+        activeRunReviews: [],
+      });
+      expect(badges.find((b) => b.kind === "quota_weekly")?.detail).toContain(expected);
+    }
   });
 
   it("resolves provider aliases dynamically from descriptors and avoids defaulting empty units to claude", () => {

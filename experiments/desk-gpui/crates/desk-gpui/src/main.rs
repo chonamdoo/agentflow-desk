@@ -1875,15 +1875,18 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             } else {
                 task_title.as_str()
             };
-            let suffix = " 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다.";
+            let suffix = " 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요.";
             let start = PREFIX.len();
             let end = start + target.len();
             DeleteConfirmDialogCopy {
-                title: "대화 삭제",
+                title: "대화 보관",
                 body: format!("{PREFIX}{target}{suffix}"),
-                secondary_body: None,
+                secondary_body: Some(
+                    "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+                        .to_string(),
+                ),
                 highlight_range: start..end,
-                confirm_label: "삭제",
+                confirm_label: "보관하기",
             }
         }
         PendingDeleteConfirm::Bot { bot_name, .. } => {
@@ -22130,11 +22133,19 @@ impl DeskApp {
             BackendMsg::SessionUnarchived {
                 session_id,
                 session_title,
+                worktree_removed,
                 result,
                 queued,
             } => {
                 self.side_chat_parent_checks.remove(&session_id);
-                self.finish_archive_restore(&session_id, session_title, result, queued, cx);
+                self.finish_archive_restore(
+                    &session_id,
+                    session_title,
+                    worktree_removed,
+                    result,
+                    queued,
+                    cx,
+                );
             }
             BackendMsg::AddSideChatToParent {
                 parent_session_id,
@@ -38249,12 +38260,17 @@ mod tests {
             task_title: "결제 웹훅 정리".into(),
         };
         let task_copy = build_delete_confirm_copy(&task_confirm);
-        assert_eq!(task_copy.title, "대화 삭제");
-        assert_eq!(task_copy.confirm_label, "삭제");
-        assert_eq!(task_copy.secondary_body, None);
+        assert_eq!(task_copy.title, "대화 보관");
+        assert_eq!(task_copy.confirm_label, "보관하기");
+        assert_eq!(
+            task_copy.secondary_body.as_deref(),
+            Some(
+                "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+            )
+        );
         assert_eq!(
             task_copy.body,
-            "이 작업은 결제 웹훅 정리 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 결제 웹훅 정리 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요."
         );
         assert_eq!(
             &task_copy.body[task_copy.highlight_range.clone()],
@@ -38267,12 +38283,17 @@ mod tests {
             task_title: "모바일 앱 대화".into(),
         };
         let pm_copy = build_delete_confirm_copy(&pm_confirm);
-        assert_eq!(pm_copy.title, "대화 삭제");
-        assert_eq!(pm_copy.confirm_label, "삭제");
-        assert_eq!(pm_copy.secondary_body, None);
+        assert_eq!(pm_copy.title, "대화 보관");
+        assert_eq!(pm_copy.confirm_label, "보관하기");
+        assert_eq!(
+            pm_copy.secondary_body.as_deref(),
+            Some(
+                "사용 중이거나 변경 사항·외부 등록 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요."
+            )
+        );
         assert_eq!(
             pm_copy.body,
-            "이 작업은 모바일 앱 대화 대화만 삭제합니다. 파일은 디스크에 그대로 남아 있습니다."
+            "이 작업은 모바일 앱 대화 대화를 보관함으로 옮깁니다. 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요."
         );
         assert_eq!(
             &pm_copy.body[pm_copy.highlight_range.clone()],

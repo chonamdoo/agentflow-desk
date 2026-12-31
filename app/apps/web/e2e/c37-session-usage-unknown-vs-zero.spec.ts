@@ -465,7 +465,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await expect(unknownReading).toHaveText("— / 200K tokens");
       await expect(unknownReading).toHaveAttribute("data-usage-status", "unknown");
       await expect(page.getByText(/No usage yet|아직 사용량 없음/)).toBeVisible();
-      await expect(page.getByTestId("session-cost")).toHaveCount(0);
+      await expect(page.getByTestId("details-total-tokens")).toHaveCount(0);
 
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(zeroRun.sessionId)}`, {
         waitUntil: "networkidle",
@@ -486,7 +486,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await expect(zeroReading).toHaveText("0 / 200K tokens · 0%");
       await expect(zeroReading).toHaveAttribute("data-usage-status", "observed");
       await expect(page.getByTestId("details-cost")).toContainText("$0.00");
-      await expect(page.getByTestId("session-cost")).toContainText("0 tok");
+      await expect(page.getByTestId("details-total-tokens")).toContainText("0 tok");
 
       await page.goto(`${uiOrigin}/sessions/${encodeURIComponent(positiveRun.sessionId)}`, {
         waitUntil: "networkidle",
@@ -511,7 +511,7 @@ test.describe("real af-desk-server C37/C58 session usage unknown vs observed 0 v
       await expect(positiveReading).toHaveText(positiveExpected);
       await expect(positiveReading).toHaveAttribute("data-usage-status", "observed");
       await expect(page.getByTestId("details-cost")).toContainText("$0.42");
-      await expect(page.getByTestId("session-cost")).toContainText("150k tok");
+      await expect(page.getByTestId("details-total-tokens")).toContainText("150k tok");
 
       expect(pageErrors).toEqual([]);
     } catch (err) {

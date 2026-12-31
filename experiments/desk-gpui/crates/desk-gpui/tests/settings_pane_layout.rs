@@ -934,7 +934,7 @@ const GENERAL_SECTIONS: &[&str] = &[
     "후속 제안 · 세션 동작",
     "기억과 스킬 자동 사용",
     "토큰 절약 모드",
-    "백그라운드 · 작업트리 · 업데이트",
+    "백그라운드 · 작업 폴더 · 업데이트",
     "Nara 데이터 폴더",
 ];
 
@@ -1098,6 +1098,16 @@ fn measure_settings_detail(
         check_settings_button(pane, "settings-mobile-account-management", outer)?;
     } else {
         check_settings_button(body, "settings-copy-info", content)?;
+        check_settings_button(pane, "settings-worktree-cleanup", outer)?;
+        assert_observed_no_failover_controls(
+            "settings worktrees",
+            pane,
+            &[
+                "대화를 보관하거나 영구 삭제할 때",
+                "보관한 작업 폴더 다시 정리",
+                "기간 정리 기준",
+            ],
+        )?;
     }
     assert_observed_no_failover_controls("settings overlay", nodes, &[title])?;
     assert_observed_no_failover_controls("settings body", pane, required_texts)?;

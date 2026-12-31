@@ -748,6 +748,7 @@ pub struct OptInSettingsPatchTouch {
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
     pub(crate) sessions_pm_work_tasks: bool,
+    pub(crate) project_skill_approvals: bool,
     pub(crate) bots_section_invalid: bool,
     pub(crate) bots_memory_restore_review: bool,
     pub(crate) providers_section_invalid: bool,
@@ -771,6 +772,7 @@ impl OptInSettingsPatchTouch {
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
             || self.sessions_pm_work_tasks
+            || self.project_skill_approvals
             || self.providers_section_invalid
             || self.providers_multi_account_login
             || self.providers_agy_read_only_sandbox
@@ -778,8 +780,21 @@ impl OptInSettingsPatchTouch {
     }
 }
 
+pub fn touches_project_skill_approvals(patch: &Value) -> bool {
+    patch
+        .get("projects")
+        .and_then(Value::as_object)
+        .is_some_and(|map| {
+            map.values()
+                .any(|entry| entry.get("approvedSkills").is_some())
+        })
+}
+
 pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
-    let mut out = OptInSettingsPatchTouch::default();
+    let mut out = OptInSettingsPatchTouch {
+        project_skill_approvals: touches_project_skill_approvals(patch),
+        ..Default::default()
+    };
     match patch.get("lsp") {
         None => {}
         Some(Value::Object(obj)) => {

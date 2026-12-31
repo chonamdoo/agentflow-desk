@@ -55,7 +55,7 @@ function clock(date: Date, lang: UiLanguage): string {
   return date.toLocaleTimeString(DATE_LOCALE[lang], {
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 
@@ -74,7 +74,7 @@ export function until(iso: string, lang: UiLanguage, now = Date.now()): string {
   }
   const time = clock(target, lang);
   const today = new Date(now);
-  const tomorrow = new Date(now + 86_400_000);
+  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
   if (target.toDateString() === today.toDateString()) return `${ko ? "오늘" : "today"} ${time}`;
   if (target.toDateString() === tomorrow.toDateString())
     return `${ko ? "내일" : "tomorrow"} ${time}`;

@@ -692,3 +692,16 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ## 설계가 바뀔 때
 
 `SPEC/IMPLEMENTER-GUIDE.md` §8의 설계 변경 절차: 반례를 찾은 사람은 `design-change` 이슈를 열고, 설계 담당이 **먼저 이 폴더의 모델을 고쳐** 그 반례를 변이로 넣고 설계에서 반례 0을 보인 뒤에 SPEC을 고친다.
+
+## 작업자가 요청한 스킬만 전달하는 모델 (#4794)
+
+`cargo run --release --manifest-path design/model/Cargo.toml --bin worker_skills_model -- --trace`로 실패 경로를 확인한다. 기본 출력은 [worker_skills_output.txt](worker_skills_output.txt)에 둔다.
+
+#4804에서 `coverage.tsv`의 기준 커밋을 `af35b9a421`로 갱신했다. 이 버전의 `pm_mcp.rs`와 `pm_runtime.rs`는 작업 세션에도 `select_coding_worker`를 적용한다. 모델은 등록·활성·승인·중단 조건을 공유하고 `completion`별로 붙이기와 제출·격리 검사를 분리한다. `RequireAttachedForWork`는 제출 가능한 작업을 거절하는 반례를, `LaunchWithoutIsolation`은 격리되지 않은 작업을 시작하는 반례를 찾는다. 새 전달 규칙은 목표 설계다. 모델 통과만으로 제품의 배선이나 모델의 선택 품질을 확인할 수 없다.
+
+- 시작과 목록은 `providers/mod.rs`의 `allows_skill_mcp`, `work_items.rs`의 `supports_scoped_session_mcp`, `orchestration/pm_work.rs`의 `start`, `pm_work_view.rs`의 `is_mcp_unsupported`에 대응한다. 일반 대화, 단일 코딩, 검사, 작업 세션별로 붙이기·결과 제출·격리·선택형 스킬 조회를 독립적으로 조합한다. `approved`는 그 경로의 유효한 시작 근거다. 단일 코딩은 사용자 턴으로 시작할 수 있고 추가 계획 승인을 요구하지 않는다.
+- 이미 승인한 혼합 계획에서 검사 항목과 작업 세션을 한 쌍씩 대조한다. 혼합 쌍은 양쪽이 `approved && !stopped` 일반 게이트를 공유한 상태만 보며, 단독 입장 검사는 네 게이트를 모두 따로 검사한다. 한쪽이 다른 쪽의 능력을 빌리거나 실행을 잘못 막는 변이를 확인한다. 승인 전 계획 전체의 유효성 판정은 별도다.
+- 작업 세션 입장에서는 승인만 소비하고(`run=false`) 즉시 `HandedOver { read }`로 이동한다(`RunBeforeHandover` 검출). 여기서 `connect_ok`면 `Listed` 또는 `Unsupported`(`run=true`)로, `connect_fail`이면 `ConnectFailed`(`run=false`, `failure_recorded`)로 이동한다. `invariant`는 실제 전이 사건(`Event::ConnectOk`·`Event::ConnectFail`·`Event::Reevaluate`)을 직접 받아 결과 상태로 성공을 역추정하지 않으며, `connect_fail`에서 성공 결과(`run=true`, `failure_recorded=false`, `Listed`/`Unsupported`)를 돌려주는 변이(`SuccessOnConnectFail`)와 `HandedOver`에서 `Listed`로 옮길 때 선제 `copy=true`를 일으키는 변이(`CopyOnHandoverList`)를 함께 검사한다. 실패 순간과 이후 재평가(`reevaluate`)에서 재발송·권한 축소·제공자 호출·실패 누락 변이를 모두 검사한다. `Listed`와 `Unsupported`에서는 인계 및 무효화 초기화를 두지 않는다. 실제 인계와 연결 사이의 경합은 #4797과 #4799 통합 시험에서 확인한다.
+- 조회 전 주입·복사는 `skill_mcp.rs`의 `maybe_prepare_session_skill_mcp_with_af_bin`과 `maybe_prepare_bot_skill_mcp_with_af_bin`에 대응한다. 후보를 좁히는 `auto_resolve.rs`의 `resolve_auto_skills_from_candidates`는 후속 구현에서 별도로 검사한다.
+- 승인과 응답은 `project_skill_trust.rs`의 `allowed`, `external_repo:agentFlow/crates/af-cli/src/skill_mcp.rs`와 `external_repo:agentFlow/crates/af-core/src/render.rs`에 대응한다. 전용 마이그레이션은 없다. 승인·시도 변경은 기존 권한을 무효화하는 사건으로 모델링한다.
+- 한 작업자의 선택형 항목 하나와 참고 파일 하나를 다룬다. 요청 전후에 한 조건이 깨지는 경우와 파일 0·1·2개 분량의 예산을 탐색한다. 다른 작업자와 프로젝트는 요청 주체 불일치로 표현한다. 실제 경합·바이트 계산·여러 페이지의 완전성은 통합 시험으로 확인한다. 필수 부착과 직접 지정은 이 모델의 범위 밖이다.

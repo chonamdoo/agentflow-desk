@@ -560,7 +560,6 @@
   background: var(--bg);
   border-radius: var(--r-xl);
   box-shadow: var(--sh2);
-  border: var(--border-hairline) solid var(--line);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -571,9 +570,12 @@
   align-items: center;
   gap: var(--s2u);
   padding: var(--s3u) var(--s4u);
-  border-bottom: var(--border-hairline) solid var(--line);
   flex: none;
   flex-wrap: wrap;
+}
+
+.nut-shell[data-touch] .nut-uhd {
+  border-bottom: var(--border-hairline) solid var(--line);
 }
 
 .nut-uhd h2 {
