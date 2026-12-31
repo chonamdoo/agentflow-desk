@@ -19,6 +19,20 @@ export const catalogScreens = {
   'settings-usage-time': ['usageTime']
 }
 
+export const catalogFiles = [
+  'docs/design/nara/composer.css',
+  'docs/design/nara/composer.js',
+  'docs/design/nara/common-parts.css',
+  'docs/design/nara/common-parts.js',
+  'docs/design/nara/icons.js',
+  'docs/design/nara/onboarding.js',
+  ...Object.keys(catalogScreens).flatMap(name => ['css','js'].map(ext => `docs/design/nara/${name}.${ext}`)),
+  'docs/design/nara/check-feature-links.mjs',
+  'docs/design/nara/index.html',
+  'docs/design/nara/Nara-피처맵.html',
+  'docs/design/nara/Nara-설정-비교.html'
+]
+
 export const table = {
   checks:{doc:[],copy:['focused'],code:['focused','pair'],guard:['focused','pair','mutation'],
     access:['focused','pair','property','mutation'],data:['focused','pair','property','mutation'],ordering:order,policy:order},

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-import { catalogScreens } from './qa-scope.mjs'
+import { catalogFiles, catalogScreens } from './qa-scope.mjs'
 
 const here = realpathSync(fileURLToPath(import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -427,19 +427,20 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [], s
   const folder = join(base, 'docs/design/nara')
   const execution = { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false }
   const targets = new Set(screens)
+  let needsScreens = false
   for (const { path, oldPath } of changes) {
     for (const file of [path, oldPath]) {
       const name = /^docs\/design\/nara\/([^/]+)\.(css|js)$/.exec(file)?.[1]
       if (Object.hasOwn(catalogScreens, name)) {
         for (const query of catalogScreens[name]) targets.add(query)
-      }
-      if (file === 'docs/design/nara/onboarding.js') targets.add('onboarding')
+      } else if (file === 'docs/design/nara/onboarding.js') targets.add('onboarding')
+      else if (catalogFiles.includes(file)) needsScreens = true
     }
   }
   const aliases = new Map([['menus','menuBot'],['gallery','gallerySwarm'],['approvals','threadApprovals'],['onboarding','onboardTools']])
   const first = targets.values().next().value
   async function run(mode, signal, query = '') {
-    check(targets.size && [...targets].every(target => typeof target === 'string' && target.trim() && target === target.trim()), 'design_scope_missing')
+    check((!needsScreens || screens.length) && targets.size && [...targets].every(target => typeof target === 'string' && target.trim() && target === target.trim()), 'design_scope_missing')
     for (const path of ['check-feature-links.mjs', 'index.html', 'Nara-설정-비교.html', 'Nara-피처맵.html', '../../qa/desk-feature-map.md', '../../../app/apps/web/package.json']) {
       check(realpathSync(join(folder, path)).startsWith(base + sep), 'design_path_escape')
     }

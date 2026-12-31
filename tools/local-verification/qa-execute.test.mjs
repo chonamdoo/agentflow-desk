@@ -640,8 +640,10 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   resetCalls()
   commit(dir+'popup-menus.js','const working = true\n')
   const mixed=commit(dir+'index.html','<body>changed index</body>\n')
-  assert.equal(run(mixed,{base:empty}).result.state,'passed')
-  assert.deepEqual(actions(),[['focused','menus']])
+  assert.equal(run(mixed,{base:empty}).result.state,'held')
+  assert.deepEqual(readCalls(),[])
+  assert.equal(run(mixed,{base:empty,screens:'updates,menus'}).result.state,'passed')
+  assert.deepEqual(actions(),[['focused','updates'],['focused','menus']])
   onboardingBase=mixed
   for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
     resetCalls()

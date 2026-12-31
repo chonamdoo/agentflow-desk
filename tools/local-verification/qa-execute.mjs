@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createPureMemo, runQa } from './qa-run.mjs'
-import { catalogScreens, fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
+import { catalogFiles, fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks } from './qa-shadow.mjs'
 import { conflictProbes, designCatalogProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
 
@@ -109,19 +109,6 @@ const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'t
 const designInputs = [
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
-]
-const catalogFiles = [
-  'docs/design/nara/composer.css',
-  'docs/design/nara/composer.js',
-  'docs/design/nara/common-parts.css',
-  'docs/design/nara/common-parts.js',
-  'docs/design/nara/icons.js',
-  'docs/design/nara/onboarding.js',
-  ...Object.keys(catalogScreens).flatMap(name => ['css','js'].map(ext => `docs/design/nara/${name}.${ext}`)),
-  'docs/design/nara/check-feature-links.mjs',
-  'docs/design/nara/index.html',
-  'docs/design/nara/Nara-피처맵.html',
-  'docs/design/nara/Nara-설정-비교.html'
 ]
 const designFiles = [
   'docs/design/nara/composer.css',
@@ -653,6 +640,13 @@ function handlersFor(targets, ids, context) {
   }))
 }
 
+export function parseScreens(value) {
+  check(typeof value === 'string','invalid_screens')
+  const screens = value.split(',')
+  check(screens.every(name => /^[+a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,99}$/.test(name)), 'invalid_screens')
+  return [...new Set(screens)]
+}
+
 export function parseRequest([action, ...rest]) {
   check(action==='run' && rest.length>=flags.length*2 && rest.length<=(flags.length+optionalFlags.length)*2 && rest.length%2===0,'invalid_arguments')
   const values = {}
@@ -666,10 +660,7 @@ export function parseRequest([action, ...rest]) {
   check(['claude','codex','agy','grok'].includes(values.provider),'invalid_provider')
   check(taskId.test(values.task),'invalid_task')
   check(values.evidence.startsWith('/'),'invalid_evidence_folder')
-  if (values.screens!==undefined) {
-    values.screens = values.screens.split(',')
-    check(values.screens.every(name => /^[+a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,99}$/.test(name)), 'invalid_screens')
-  }
+  if (values.screens!==undefined) values.screens = parseScreens(values.screens)
   if (values.concurrency!==undefined) {
     check(/^[1-4]$/.test(values.concurrency),'invalid_concurrency')
     values.concurrency = Number(values.concurrency)

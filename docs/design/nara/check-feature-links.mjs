@@ -1372,7 +1372,7 @@ try {
       await index.goto(url.href);
       for (const theme of ["light", "dark"]) {
         await index.selectOption("#theme", theme);
-        const frame = currentPreview(index);
+        const frame = index.frameLocator("iframe");
         await frame.getByTestId("toggle-inspector-btn").click();
         for (const id of ["bot-toggle-pause", "bot-delete"]) {
           assert.equal(await frame.locator(`[data-item-id=${id}]`).isDisabled(), true, `${screen} ${theme} readOnly ${id}`);
@@ -3310,12 +3310,13 @@ try {
       if (/^\d+행$/.test(target)) return { tab: "피처맵", needle: target };
       const matches = item => item[3] === target || new URL(address(item), location.href).searchParams.get("screen") === target;
       const shot = shots.find(matches);
-      const entry = shot ?? steps.find(matches) ?? details.find(matches);
+      const step = steps.find(matches);
+      const entry = shot ?? step ?? details.find(matches);
       const row = entry && map.find(item => item[3].includes(entry[3]));
       if (row) return { tab: "피처맵", needle: row[0].split(" · ").at(-1) };
       if (!entry) return { tab: "피처맵", needle: target };
       return {
-        tab: shot ? "최신 시안" : "세부 동작",
+        tab: shot ? "최신 시안" : step ? "세부 동작" : "동작 대조",
         needle: entry[3],
         screen: new URL(address(entry), location.href).searchParams.get("screen"),
       };
