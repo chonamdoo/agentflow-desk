@@ -1534,12 +1534,53 @@ fn personal_reply_style_settings_writes_enforce_install_origin_and_rollback_boun
         serde_json::json!("notify")
     );
     assert_eq!(
+        persisted_new["notifications"]["toasts"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["browser"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["sound"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["categories"]["turn_completed"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
         db_new.resolve_effective_sessions_limit_policy(&dir_new),
         EffectiveSessionsLimitPolicy::Active {
             auto_retry: true,
             limit_resume_mode: LimitResumeMode::Notify,
             explicit_limit_resume_mode: true,
         }
+    );
+
+    let files_disable = Files::new();
+    let dir_disable = files_disable.0.clone();
+    let mut db_disable = files_disable.open();
+    db_disable.start_personal_drafts();
+    db_disable
+        .set_personal_feature_disabled(Some(&dir_disable))
+        .unwrap();
+    let persisted_disable = try_read_persisted_settings_json(&dir_disable).unwrap();
+    assert_eq!(
+        persisted_disable["notifications"]["toasts"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["browser"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["sound"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["categories"]["turn_completed"],
+        serde_json::json!(false)
     );
 
     let files_existing = Files::new();
@@ -1568,6 +1609,7 @@ fn personal_reply_style_settings_writes_enforce_install_origin_and_rollback_boun
             .get("limitResumeMode")
             .is_none()
     );
+    assert!(persisted_existing.get("notifications").is_none());
     assert_eq!(
         db_existing.resolve_effective_sessions_limit_policy(&dir_existing),
         EffectiveSessionsLimitPolicy::Active {

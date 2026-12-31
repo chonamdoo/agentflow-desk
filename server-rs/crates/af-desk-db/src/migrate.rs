@@ -71,17 +71,10 @@ impl DeskDb {
             fs::create_dir_all(parent)?;
         }
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        let is_verified_new_install =
-            is_fresh_db_path(db_path) && is_settings_file_absent(data_dir);
         let (conn, personal_assist_ready) = if init_install_origin {
-            open_connection_with_install_origin(
-                db_path,
-                migrations_dir,
-                data_dir,
-                is_verified_new_install,
-            )?
+            open_connection_with_install_origin(db_path, migrations_dir, data_dir)?
         } else {
-            open_connection_plain(db_path, migrations_dir, data_dir, is_verified_new_install)?
+            open_connection_plain(db_path, migrations_dir, data_dir)?
         };
         let path = conn
             .path()
@@ -341,8 +334,13 @@ fn open_connection_plain(
     db_path: &Path,
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
-    is_verified_new_install: bool,
 ) -> Result<(Connection, bool), DbError> {
+    let is_verified_new_install = matches!(
+        inspect_pre_open_db_state(db_path, data_dir),
+        PreOpenDbState::BrandNew
+    ) && are_existing_install_artifacts_absent(data_dir)
+        && af_desk_db_base::settings::probe_limit_resume_install_origin(false, false, data_dir)
+            == af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedNewInstall;
     if fs::symlink_metadata(db_path).is_ok() {
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -399,17 +397,16 @@ fn all_sidecars_confirmed_absent(db_path: &Path) -> bool {
     })
 }
 
-fn is_fresh_db_path(db_path: &Path) -> bool {
-    matches!(fs::symlink_metadata(db_path), Err(err) if err.kind() == ErrorKind::NotFound)
-        && all_sidecars_confirmed_absent(db_path)
-}
-
-fn is_settings_file_absent(data_dir: Option<&Path>) -> bool {
+fn are_existing_install_artifacts_absent(data_dir: Option<&Path>) -> bool {
     let Some(dir) = data_dir else {
         return false;
     };
-    fs::symlink_metadata(dir.join("settings.json"))
-        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+    ["settings.json", "desk.db", "codeden.db"]
+        .iter()
+        .all(|filename| {
+            fs::symlink_metadata(dir.join(filename))
+                .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+        })
 }
 
 fn inspect_pre_open_db_state(db_path: &Path, data_dir: Option<&Path>) -> PreOpenDbState {
@@ -659,7 +656,6 @@ fn open_connection_with_install_origin(
     db_path: &Path,
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
-    is_verified_new_install: bool,
 ) -> Result<(Connection, bool), DbError> {
     match inspect_pre_open_db_state(db_path, data_dir) {
         PreOpenDbState::BrandNew => {
@@ -669,6 +665,9 @@ fn open_connection_with_install_origin(
                     false,
                     Some(dir),
                 );
+                let is_verified_new_install = origin_probe
+                    == af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedNewInstall
+                    && are_existing_install_artifacts_absent(Some(dir));
                 if let Some(opened) = open_fresh_staged(
                     db_path,
                     migrations_dir,
@@ -1994,6 +1993,58 @@ mod tests {
                 .expect("plain origin"),
             af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
         );
+    }
+
+    #[test]
+    fn legacy_sibling_db_and_uri_prevent_new_install_notification_origin() {
+        let migrations = crate::test_support::migrations_dir();
+        for legacy_name in ["desk.db", "codeden.db"] {
+            let root = template::PrivateDir::new().expect("temp dir");
+            let data_dir = root.0.join(format!("legacy-{legacy_name}"));
+            fs::create_dir_all(&data_dir).expect("mkdir data");
+            fs::write(data_dir.join(legacy_name), b"").expect("seed legacy db");
+            let db_path = data_dir.join("agentflow.db");
+            let db = DeskDb::open(&db_path, Some(&migrations)).expect("open db");
+            assert_eq!(
+                db.notification_install_origin(),
+                crate::settings::NotificationInstallOrigin::ExistingOrUnknown,
+                "{legacy_name}"
+            );
+            let view = db
+                .try_read_settings_json_with_reply_style(&data_dir, false)
+                .expect("read settings");
+            assert_eq!(
+                view["notifications"]["categories"]["turn_completed"],
+                serde_json::json!(true),
+                "{legacy_name}"
+            );
+            assert!(
+                view.pointer("/notifications/sound").is_none(),
+                "{legacy_name}"
+            );
+            db.close().expect("close db");
+            drop(db);
+
+            let plain_dir = root.0.join(format!("plain-{legacy_name}"));
+            fs::create_dir_all(&plain_dir).expect("mkdir plain data");
+            fs::write(plain_dir.join(legacy_name), b"").expect("seed plain legacy db");
+            let plain_db = DeskDb::open_without_install_origin_init(
+                &plain_dir.join("agentflow.db"),
+                Some(&migrations),
+            )
+            .expect("open plain db");
+            assert_eq!(
+                plain_db.notification_install_origin(),
+                crate::settings::NotificationInstallOrigin::ExistingOrUnknown,
+                "plain {legacy_name}"
+            );
+            plain_db.close().expect("close plain db");
+        }
+        let uri_root = template::PrivateDir::new().expect("temp dir");
+        assert!(matches!(
+            inspect_pre_open_db_state(Path::new("file:/tmp/agentflow.db"), Some(&uri_root.0)),
+            PreOpenDbState::Indeterminate
+        ));
     }
 
     #[test]

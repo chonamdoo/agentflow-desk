@@ -1891,6 +1891,26 @@ fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
             "{label} must pin notify on verified new install first write"
         );
         assert_eq!(
+            persisted["notifications"]["toasts"],
+            json!(true),
+            "{label} must keep toasts on for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["browser"],
+            json!(false),
+            "{label} must keep browser off for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["sound"],
+            json!(false),
+            "{label} must keep sound off for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["categories"]["turn_completed"],
+            json!(false),
+            "{label} must keep turn_completed off for verified new install"
+        );
+        assert_eq!(
             db_new.resolve_effective_sessions_limit_policy(&dir_new),
             EffectiveSessionsLimitPolicy::Active {
                 auto_retry: true,
@@ -1950,6 +1970,7 @@ fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
             .get("limitResumeMode")
             .is_none()
     );
+    assert!(persisted_existing.get("notifications").is_none());
     assert_eq!(
         db_existing.resolve_effective_sessions_limit_policy(&dir_existing),
         EffectiveSessionsLimitPolicy::Active {

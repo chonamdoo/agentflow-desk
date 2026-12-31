@@ -407,6 +407,203 @@ describe("session tool approval attention", () => {
     expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
     expect(effects.setBadge).toHaveBeenLastCalledWith(0);
   });
+
+  it("alerts for a new tool approval when the next turn repeats requestId in the same session", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects, { debounceMs: 0 });
+    const snap = snapshot(10, [], { toasts: true, browser: true, sound: true });
+    const turn1 = toolApprovalRecord("apr-turn-1", {
+      sessionId: "s1",
+      turnId: "t1",
+      requestId: "req-1",
+    });
+    const turn2 = toolApprovalRecord("apr-turn-2", {
+      sessionId: "s1",
+      turnId: "t2",
+      requestId: "req-1",
+    });
+    const turn3 = toolApprovalRecord("apr-turn-3", {
+      sessionId: "s1",
+      turnId: "t3",
+      requestId: "req-1",
+    });
+
+    const f1 = attention.beginPendingFetch();
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1000,
+      pendingToolApprovalsFetchSeq: f1,
+    });
+
+    attention.onEvent(approvalRequested(11, turn1), snap);
+    attention.onEvent(
+      {
+        seq: 12,
+        sessionId: turn1.sessionId,
+        ts: approvalTs,
+        type: "session.tool_approval.resolved",
+        payload: {
+          approvalId: turn1.approvalId,
+          sessionId: turn1.sessionId,
+          turnId: turn1.turnId,
+          provider: turn1.provider,
+          requestId: turn1.requestId,
+          status: "approved",
+          decision: "approve",
+          decidedAt: approvalTs,
+        },
+      },
+      snap,
+    );
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+
+    attention.onEvent(approvalRequested(13, turn2), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(2);
+    expect(effects.showToast).toHaveBeenCalledTimes(2);
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+    expect(effects.setTitle).toHaveBeenLastCalledWith({ count: 1, flashing: false });
+
+    attention.reconcilePending();
+    const f2 = attention.beginPendingFetch();
+    attention.sync(snap, false, {
+      pendingToolApprovals: [turn2, turn3],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 2000,
+      pendingToolApprovalsFetchSeq: f2,
+    });
+    expect(effects.chime).toHaveBeenCalledTimes(3);
+    expect(effects.notify).toHaveBeenCalledTimes(1);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(2);
+
+    attention.onEvent(
+      {
+        seq: 14,
+        sessionId: turn2.sessionId,
+        ts: approvalTs,
+        type: "session.tool_approval.resolved",
+        payload: {
+          approvalId: turn2.approvalId,
+          sessionId: turn2.sessionId,
+          turnId: turn2.turnId,
+          provider: turn2.provider,
+          requestId: turn2.requestId,
+          status: "denied",
+          decision: "deny",
+          decidedAt: approvalTs,
+        },
+      },
+      snap,
+    );
+    expect(effects.dismissToast).toHaveBeenCalledWith(toolApprovalInboxId("apr-turn-2"));
+    expect(effects.dismissToast).not.toHaveBeenCalledWith(toolApprovalInboxId("apr-turn-3"));
+    expect(effects.setFavicon).toHaveBeenLastCalledWith(true);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+  });
+
+  it("suppresses delayed inbox.created after uncached remote tool_approval.resolved and dismisses cross-id toasts", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects, { debounceMs: 0 });
+    const snap = snapshot(10, [], { toasts: true, browser: true, sound: true });
+
+    attention.sync(snap, true, {
+      pendingToolApprovals: [],
+      pendingToolApprovalsLoaded: true,
+      pendingToolApprovalsUpdatedAt: 1000,
+    });
+
+    attention.onEvent(
+      {
+        seq: 11,
+        sessionId: "s1",
+        ts: approvalTs,
+        type: "session.tool_approval.resolved",
+        payload: {
+          approvalId: "apr-1",
+          sessionId: "s1",
+          turnId: "t1",
+          provider: "claude",
+          requestId: "req-1",
+          status: "approved",
+          decision: "approve",
+          decidedAt: approvalTs,
+        },
+      },
+      snap,
+    );
+
+    const delayedInbox = inboxItem("inb-1", "approval", {
+      sessionId: "s1",
+      requestId: "req-1",
+      status: "open",
+    });
+    attention.onEvent(
+      created(12, delayedInbox),
+      snapshot(12, [delayedInbox], snap.settings.notifications),
+    );
+    expect(effects.chime).not.toHaveBeenCalled();
+    expect(effects.showToast).not.toHaveBeenCalled();
+    expect(effects.notify).not.toHaveBeenCalled();
+
+    const nextTurnApproval = toolApprovalRecord("apr-2", {
+      sessionId: "s1",
+      turnId: "t2",
+      requestId: "req-1",
+    });
+    attention.onEvent(approvalRequested(13, nextTurnApproval), snap);
+    expect(effects.chime).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.setBadge).toHaveBeenLastCalledWith(1);
+
+    const openInbox = inboxItem("inb-open", "approval", {
+      sessionId: "s2",
+      requestId: "req-cross-1",
+      status: "open",
+    });
+    attention.onEvent(
+      created(14, openInbox),
+      snapshot(14, [openInbox], snap.settings.notifications),
+    );
+    expect(effects.showToast).toHaveBeenCalledTimes(2);
+    attention.onEvent(
+      {
+        seq: 15,
+        sessionId: "s2",
+        ts: approvalTs,
+        type: "session.tool_approval.resolved",
+        payload: {
+          approvalId: "apr-cross-1",
+          sessionId: "s2",
+          requestId: "req-cross-1",
+          status: "approved",
+          decision: "approve",
+          decidedAt: approvalTs,
+        },
+      },
+      snapshot(15, [openInbox], snap.settings.notifications),
+    );
+    expect(effects.dismissToast).toHaveBeenCalledWith("inb-open");
+
+    const openApproval = toolApprovalRecord("apr-cross-2", {
+      sessionId: "s3",
+      requestId: "req-cross-2",
+    });
+    attention.onEvent(approvalRequested(16, openApproval), snap);
+    const resolvedInbox = inboxItem("inb-cross-2", "approval", {
+      sessionId: "s3",
+      requestId: "req-cross-2",
+      status: "resolved",
+    });
+    attention.onEvent(
+      updated(17, resolvedInbox),
+      snapshot(17, [resolvedInbox], snap.settings.notifications),
+    );
+    expect(effects.dismissToast).toHaveBeenCalledWith(toolApprovalInboxId("apr-cross-2"));
+  });
 });
 
 describe("visible question toast suppression", () => {
@@ -680,6 +877,104 @@ describe("web delivery channel coordination (#4743)", () => {
 
     expect(masterConnections).toBe(1);
     expect(oscillatorStarts).toBe(2);
+  });
+
+  it("refreshes the pending resume deadline when a newer chime arrives during a slow resume", async () => {
+    let clock = 0;
+    let masterConnections = 0;
+    let oscillatorStarts = 0;
+    const pending: { resume?: () => void } = {};
+    class FakeAudioContext {
+      state: AudioContextState = "suspended";
+      currentTime = 0;
+      destination = { isDestination: true };
+      resume() {
+        return new Promise<void>((resolve) => {
+          pending.resume = () => {
+            this.state = "running";
+            resolve();
+          };
+        });
+      }
+      createGain() {
+        return {
+          gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect(node: unknown) {
+            if (node && typeof node === "object" && "isDestination" in node) {
+              masterConnections += 1;
+            }
+            return node;
+          },
+        };
+      }
+      createOscillator() {
+        return {
+          type: "sine",
+          frequency: { setValueAtTime() {} },
+          connect(node: unknown) {
+            return node;
+          },
+          start() {
+            oscillatorStarts += 1;
+          },
+          stop() {},
+        };
+      }
+    }
+
+    const chime = createChime(
+      () => FakeAudioContext as unknown as new () => AudioContext,
+      () => clock,
+    );
+    chime.unlock();
+    chime.play();
+    clock = 5000;
+    chime.play();
+    clock = 5200;
+    pending.resume?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(masterConnections).toBe(1);
+    expect(oscillatorStarts).toBe(2);
+
+    const stalePending: { resume?: () => void } = {};
+    let stalePlays = 0;
+    let staleClock = 0;
+    class StaleAudioContext extends FakeAudioContext {
+      override resume() {
+        return new Promise<void>((resolve) => {
+          stalePending.resume = () => {
+            this.state = "running";
+            resolve();
+          };
+        });
+      }
+      override createGain() {
+        return {
+          gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect(node: unknown) {
+            if (node && typeof node === "object" && "isDestination" in node) {
+              stalePlays += 1;
+            }
+            return node;
+          },
+        };
+      }
+    }
+
+    const staleChime = createChime(
+      () => StaleAudioContext as unknown as new () => AudioContext,
+      () => staleClock,
+    );
+    staleChime.unlock();
+    staleChime.play();
+    staleClock = 5200;
+    stalePending.resume?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(stalePlays).toBe(0);
   });
 
   it("returns whether createWebPlatform().notify succeeded across granted, denied, unsupported, and throwing Notification", () => {

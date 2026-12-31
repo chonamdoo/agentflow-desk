@@ -63,6 +63,7 @@ export function createChime(
 ): Chime {
   let context: AudioContext | null = null;
   let pendingResume: Promise<void> | null = null;
+  let pendingRequestedAt = 0;
 
   const ensureContext = (): AudioContext | null => {
     if (context) return context;
@@ -96,11 +97,11 @@ export function createChime(
         const ctx = context;
         if (!ctx || ctx.state === "closed") return;
         if (ctx.state === "running") return scheduleNotes(ctx);
+        pendingRequestedAt = now();
         if (pendingResume) return;
-        const requested = now();
         pendingResume = resume(ctx)
           .then(() => {
-            if (ctx.state === "running" && now() - requested < LATE_MS) {
+            if (ctx.state === "running" && now() - pendingRequestedAt < LATE_MS) {
               try {
                 scheduleNotes(ctx);
               } catch {}

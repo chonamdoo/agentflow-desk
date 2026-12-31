@@ -1129,7 +1129,7 @@ impl DeskDb {
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
-                    let prev_persisted = try_read_persisted_settings_json(data_dir)?;
+                    let prev_persisted = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
                     let mut current = prev_persisted.clone();
                     crate::personal_safety::disable_feature_state_on_conn(tx)?;
                     if current["personalAssist"]["replyStyleEnabled"] != false {
@@ -1295,7 +1295,7 @@ impl DeskDb {
         data_dir: &Path,
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            let persisted = try_read_persisted_settings_json(data_dir)?;
+            let persisted = try_read_persisted_settings_json_on_conn(conn, data_dir)?;
             let settings = if crate::settings::read_provider_allowlist(&persisted).is_some() {
                 persisted
             } else {
