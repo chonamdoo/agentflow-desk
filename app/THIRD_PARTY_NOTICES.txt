@@ -52,7 +52,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-JavaScript / Node Packages (627)
+JavaScript / Node Packages (628)
 -----------------------------------------
 - @babel/code-frame@7.29.7 (MIT) - https://babel.dev/docs/en/next/babel-code-frame
 - @babel/compat-data@7.29.7 (MIT) - https://github.com/babel/babel#readme
