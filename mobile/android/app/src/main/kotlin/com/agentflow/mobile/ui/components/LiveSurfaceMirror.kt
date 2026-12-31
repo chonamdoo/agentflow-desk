@@ -657,7 +657,13 @@ internal fun LiveSurfaceMirrorContent(
                         contentAlignment = Alignment.Center,
                     ) {
                         val currentBitmap = bitmap
-                        if (currentBitmap != null && !sensitiveRedacted && !deviceLocked && !state.isPaused) {
+                        if (currentBitmap != null &&
+                            !sensitiveRedacted &&
+                            !deviceLocked &&
+                            !state.isPaused &&
+                            !state.isDisconnected &&
+                            !state.isReconnecting
+                        ) {
                             if (isRotated) {
                                 val bw = currentBitmap.width.toFloat().coerceAtLeast(1f)
                                 val bh = currentBitmap.height.toFloat().coerceAtLeast(1f)
