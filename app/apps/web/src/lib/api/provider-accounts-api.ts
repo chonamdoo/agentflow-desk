@@ -103,7 +103,7 @@ const ACCOUNT_ALIAS_PATTERN = /^[\p{L}\p{N} _.-]{1,14}$/u;
 const ACCOUNT_NAME_PATTERN = /^[\p{L}\p{N} _.-]+$/u;
 const ACCOUNT_NAME_HAS_TEXT_PATTERN = /[\p{L}\p{N}]/u;
 const PRIVATE_ACCOUNT_VALUE =
-  /^(?:sk-|gh[pousr]_|xox[baprs]-|aiza[a-z0-9_-]{10,}|ya29\.|(?:basic|bearer)\s+[a-z0-9._-]{6,})/i;
+  /^(?:(?:sk-|gh[pousr]_|xox[baprs]-|ya29\.)[a-z0-9._-]{12,}|aiza[a-z0-9_-]{16,}|(?:basic|bearer)\s+[a-z0-9._+/=-]{12,})/i;
 const RESERVED_ACCOUNT_NUMBER_PATTERN = /^계정 [0-9]+$/;
 const RESERVED_ACCOUNT_NAME_PATTERN = /^(계정|account) *[0-9]+$/i;
 
