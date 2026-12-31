@@ -515,6 +515,7 @@ function WorkTaskRequestPanel({
   const [answerText, setAnswerText] = useState("");
   const [revisionNote, setRevisionNote] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
+  const responding = useRef(false);
   const activeScopeRef = useRef(scopeKey);
   activeScopeRef.current = scopeKey;
 
@@ -553,6 +554,9 @@ function WorkTaskRequestPanel({
       return client.respond(targetSessionId, targetRequestId, response);
     },
     onMutate: () => setErrorText(null),
+    onSettled: () => {
+      responding.current = false;
+    },
     onSuccess: async (_data, { targetSessionId, guard, expectedScope }) => {
       if (!isConnectionResponseGuardCurrent(guard)) return;
       if (activeScopeRef.current === expectedScope) {
@@ -581,7 +585,8 @@ function WorkTaskRequestPanel({
 
   const disabled = !canMutate || respondMutation.isPending;
   const submit = (response: RuntimeResponse) => {
-    if (disabled) return;
+    if (disabled || responding.current) return;
+    responding.current = true;
     respondMutation.mutate({
       targetSessionId: session.id,
       targetRequestId: request.id,
@@ -667,7 +672,15 @@ function WorkTaskRequestPanel({
                       size="sm"
                       disabled={disabled}
                       data-testid={`pm-send-approve-${task.id}`}
-                      onClick={() => submit({ kind: "approval", decision: "allow_once" })}
+                      onKeyDown={(event) => {
+                        if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+                          event.preventDefault();
+                        }
+                      }}
+                      onClick={(event) => {
+                        if (event.detail > 1) return;
+                        submit({ kind: "approval", decision: "allow_once" });
+                      }}
                       className="min-h-9 pointer-coarse:min-h-11"
                     >
                       발송 승인
@@ -957,6 +970,7 @@ export function WorkTaskSessionDock({
       {task && parentSessionId && task.request ? (
         verifiedRequest ? (
           <WorkTaskRequestPanel
+            key={verifiedRequest.id}
             session={session}
             parentSessionId={parentSessionId}
             task={task}
