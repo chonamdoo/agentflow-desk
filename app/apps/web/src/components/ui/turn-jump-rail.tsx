@@ -199,7 +199,9 @@ function TurnJumpRailInner({
 }: TurnJumpRailProps) {
   const { t } = useI18n();
   const helpId = useId();
+  const filterEmptyId = useId();
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null);
   const sliderRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLFieldSetElement | null>(null);
   const openerFocusRef = useRef<HTMLElement | null>(null);
@@ -238,6 +240,7 @@ function TurnJumpRailInner({
     readonly open: boolean;
   } | null>(null);
   const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
+  const [filterHoveredOrFocused, setFilterHoveredOrFocused] = useState(false);
   const [localAnnouncement, setLocalAnnouncement] = useState("");
   const [measuredCard, setMeasuredCard] = useState<{
     readonly key: string;
@@ -373,6 +376,22 @@ function TurnJumpRailInner({
     }, EXIT_GRACE_MS);
   }, [clearExitTimer]);
 
+  const originalIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item && !map.has(item.id)) map.set(item.id, i);
+    }
+    return map;
+  }, [items]);
+
+  const rawActiveIndex = useMemo(() => {
+    const targetId = jumpId ?? activeId;
+    if (!targetId) return items.length > 0 ? items.length - 1 : -1;
+    const found = items.findIndex((item) => item.id === targetId);
+    return found >= 0 ? found : items.length - 1;
+  }, [activeId, items, jumpId]);
+
   const displayItems = useMemo(
     () => (bookmarkedOnly ? items.filter((item) => isBookmarked(item)) : items),
     [bookmarkedOnly, isBookmarked, items],
@@ -400,11 +419,11 @@ function TurnJumpRailInner({
     [currentRange, displayItems],
   );
   const activeGlobalIndex = useMemo(() => {
+    if (!bookmarkedOnly) return rawActiveIndex;
     const targetId = jumpId ?? activeId;
-    if (!targetId) return displayItems.length > 0 ? displayItems.length - 1 : -1;
-    const found = displayItems.findIndex((item) => item.id === targetId);
-    return found >= 0 ? found : displayItems.length - 1;
-  }, [activeId, displayItems, jumpId]);
+    if (!targetId) return -1;
+    return displayItems.findIndex((item) => item.id === targetId);
+  }, [activeId, bookmarkedOnly, displayItems, jumpId, rawActiveIndex]);
 
   const geometry = useMemo(
     () =>
@@ -524,6 +543,9 @@ function TurnJumpRailInner({
   if (bookmarkedOnly && (hardHidden || bookmarkLocked)) {
     setBookmarkedOnly(false);
   }
+  if (filterHoveredOrFocused && (hardHidden || !bookmarkedOnly)) {
+    setFilterHoveredOrFocused(false);
+  }
 
   const popRange = useCallback(() => {
     if (rangeStack.length === 0) return;
@@ -581,18 +603,54 @@ function TurnJumpRailInner({
         return;
       }
       event.preventDefault();
-      const current = exploreGlobalIndex >= 0 ? exploreGlobalIndex : Math.max(0, activeGlobalIndex);
-      const nextIdx =
-        event.key === "ArrowUp"
-          ? Math.max(0, current - 1)
-          : Math.min(displayItems.length - 1, current + 1);
-      const targetItem = displayItems[nextIdx];
+      let targetItem: TurnRailItem | undefined;
+      if (bookmarkedOnly) {
+        const exploredItem = exploreGlobalIndex >= 0 ? displayItems[exploreGlobalIndex] : null;
+        const currentFullIndex = exploredItem
+          ? (originalIndexById.get(exploredItem.id) ?? rawActiveIndex)
+          : rawActiveIndex;
+        if (event.key === "ArrowUp") {
+          if (currentFullIndex < 0) {
+            targetItem = displayItems.at(-1);
+          } else {
+            for (let i = displayItems.length - 1; i >= 0; i--) {
+              const candidate = displayItems[i];
+              const orig = candidate ? (originalIndexById.get(candidate.id) ?? -1) : -1;
+              if (orig >= 0 && orig < currentFullIndex) {
+                targetItem = candidate;
+                break;
+              }
+            }
+          }
+        } else if (currentFullIndex < 0) {
+          targetItem = displayItems[0];
+        } else {
+          for (const candidate of displayItems) {
+            const orig = originalIndexById.get(candidate.id) ?? -1;
+            if (orig > currentFullIndex) {
+              targetItem = candidate;
+              break;
+            }
+          }
+        }
+      } else {
+        const current =
+          exploreGlobalIndex >= 0 ? exploreGlobalIndex : Math.max(0, activeGlobalIndex);
+        const nextIdx =
+          event.key === "ArrowUp"
+            ? Math.max(0, current - 1)
+            : Math.min(displayItems.length - 1, current + 1);
+        targetItem = displayItems[nextIdx];
+      }
       if (!targetItem) return;
+      const targetOriginalIndex = originalIndexById.get(targetItem.id) ?? -1;
       setRangeStack([]);
       closePreviewImmediately(false);
-      setLocalAnnouncement(
-        t("turnRail.valueText", { index: nextIdx + 1, total: displayItems.length }),
-      );
+      if (targetOriginalIndex >= 0) {
+        setLocalAnnouncement(
+          t("turnRail.valueText", { index: targetOriginalIndex + 1, total: items.length }),
+        );
+      }
       onJump(targetItem);
       return;
     }
@@ -625,7 +683,7 @@ function TurnJumpRailInner({
       setBookmarkedOnly(false);
       setLocalAnnouncement(
         t("turnRail.valueText", {
-          index: Math.max(1, items.findIndex((item) => item.id === (jumpId ?? activeId)) + 1),
+          index: rawActiveIndex >= 0 ? rawActiveIndex + 1 : 1,
           total: items.length,
         }),
       );
@@ -793,17 +851,36 @@ function TurnJumpRailInner({
         popRange();
         return;
       }
+      if (exploreState?.open) {
+        suppressedUntilInputRef.current = true;
+        closePreviewImmediately(true);
+        return;
+      }
+      if (bookmarkedOnly) {
+        setBookmarkedOnly(false);
+        setLocalAnnouncement(
+          t("turnRail.valueText", {
+            index: rawActiveIndex >= 0 ? rawActiveIndex + 1 : 1,
+            total: items.length,
+          }),
+        );
+        return;
+      }
       suppressedUntilInputRef.current = true;
       closePreviewImmediately(true);
       return;
     }
-    const currentGlobal =
-      exploreGlobalIndex >= 0 ? exploreGlobalIndex : Math.max(0, activeGlobalIndex);
+    const currentGlobal = exploreGlobalIndex >= 0 ? exploreGlobalIndex : activeGlobalIndex;
     let nextGlobal: number | null = null;
-    if (event.key === "ArrowDown") nextGlobal = Math.min(displayItems.length - 1, currentGlobal + 1);
-    else if (event.key === "ArrowUp") nextGlobal = Math.max(0, currentGlobal - 1);
-    else if (event.key === "Home") nextGlobal = 0;
-    else if (event.key === "End") nextGlobal = displayItems.length - 1;
+    if (event.key === "ArrowDown") {
+      nextGlobal = currentGlobal < 0 ? 0 : Math.min(displayItems.length - 1, currentGlobal + 1);
+    } else if (event.key === "ArrowUp") {
+      nextGlobal = currentGlobal < 0 ? displayItems.length - 1 : Math.max(0, currentGlobal - 1);
+    } else if (event.key === "Home") {
+      nextGlobal = 0;
+    } else if (event.key === "End") {
+      nextGlobal = displayItems.length - 1;
+    }
     if (nextGlobal !== null) {
       event.preventDefault();
       keyboardNavRef.current = true;
@@ -819,8 +896,12 @@ function TurnJumpRailInner({
         setRangeStack([]);
       }
       const nextTotal = targetRange[1] - targetRange[0];
-      const nextTopReserve =
-        FILTER_SLOT_HEIGHT + (leavingRange ? (hasMoreBefore ? EARLIER_SLOT_HEIGHT : 0) : topReserve - FILTER_SLOT_HEIGHT);
+      const nextExtraReserve = leavingRange
+        ? hasMoreBefore
+          ? EARLIER_SLOT_HEIGHT
+          : 0
+        : topReserve - FILTER_SLOT_HEIGHT;
+      const nextTopReserve = FILTER_SLOT_HEIGHT + nextExtraReserve;
       const nextVertical = leavingRange
         ? computeVerticalSlots(nextTotal, metrics.height, nextTopReserve)
         : vertical;
@@ -847,6 +928,22 @@ function TurnJumpRailInner({
       }
       const result = toggleBookmark(item.bookmarkRef);
       if (result.ok) {
+        if (bookmarkedOnly && !result.bookmarked) {
+          const remaining = displayItems.filter((entry) => entry.id !== item.id).length;
+          if (cardRef.current?.contains(document.activeElement)) {
+            if (remaining === 0) {
+              filterBtnRef.current?.focus({ preventScroll: true });
+            } else {
+              sliderRef.current?.focus({ preventScroll: true });
+            }
+          }
+          setLocalAnnouncement(
+            remaining === 0
+              ? `${t("turnRail.bookmarkRemoved")} ${t("turnRail.filterEmpty")}`
+              : t("turnRail.bookmarkRemoved"),
+          );
+          return;
+        }
         setLocalAnnouncement(
           result.bookmarked ? t("turnRail.bookmarkSaved") : t("turnRail.bookmarkRemoved"),
         );
@@ -856,7 +953,7 @@ function TurnJumpRailInner({
         setLocalAnnouncement(t("turnRail.bookmarkFailed"));
       }
     },
-    [t, toggleBookmark],
+    [bookmarkedOnly, displayItems, t, toggleBookmark],
   );
 
   const handleBookmarkClick = () => {
@@ -865,16 +962,28 @@ function TurnJumpRailInner({
 
   const activeValueIndex = useMemo(() => {
     if (exploreGlobalIndex >= 0) return exploreGlobalIndex;
-    return Math.max(0, activeGlobalIndex);
+    return activeGlobalIndex;
   }, [activeGlobalIndex, exploreGlobalIndex]);
 
-  const activeValueItem = displayItems[activeValueIndex];
-  const valueTextParts = [
-    t("turnRail.valueText", { index: activeValueIndex + 1, total: displayItems.length }),
-    activeValueItem?.title ?? "",
-    activeValueItem?.id === activeId ? t("turnRail.current") : "",
-    isBookmarked(activeValueItem) ? t("turnRail.bookmarked") : "",
-  ].filter(Boolean);
+  const activeValueItem = activeValueIndex >= 0 ? displayItems[activeValueIndex] : undefined;
+  const activeValueOriginalIndex = activeValueItem
+    ? (originalIndexById.get(activeValueItem.id) ?? activeValueIndex)
+    : -1;
+  const valueTextParts = (
+    activeValueOriginalIndex >= 0
+      ? [
+          t("turnRail.valueText", { index: activeValueOriginalIndex + 1, total: items.length }),
+          activeValueItem?.title ?? "",
+          activeValueItem?.id === activeId ? t("turnRail.current") : "",
+          isBookmarked(activeValueItem) ? t("turnRail.bookmarked") : "",
+        ]
+      : [
+          t("turnRail.filterBookmarked"),
+          rawActiveIndex >= 0
+            ? t("turnRail.valueText", { index: rawActiveIndex + 1, total: items.length })
+            : "",
+        ]
+  ).filter(Boolean);
 
   const previewItem = exploreItem;
   const previewBookmarked = isBookmarked(previewItem ?? undefined);
@@ -912,31 +1021,49 @@ function TurnJumpRailInner({
             {t("turnRail.help")}
           </span>
           <button
+            ref={filterBtnRef}
             type="button"
             data-testid="turn-rail-filter-bookmarked"
             aria-label={t("turnRail.filterBookmarked")}
             aria-pressed={bookmarkedOnly}
+            aria-describedby={
+              bookmarkedOnly && displayItems.length === 0 && filterHoveredOrFocused
+                ? filterEmptyId
+                : undefined
+            }
             title={t("turnRail.filterBookmarked")}
             disabled={bookmarkLocked && !bookmarkedOnly}
             className="turn-rail-filter"
             style={{ top: `${VERTICAL_SAFE_MARGIN}px` }}
+            onPointerEnter={() => setFilterHoveredOrFocused(true)}
+            onPointerLeave={() => setFilterHoveredOrFocused(false)}
+            onFocus={() => setFilterHoveredOrFocused(true)}
+            onBlur={() => setFilterHoveredOrFocused(false)}
             onClick={() => {
               const next = !bookmarkedOnly;
               setBookmarkedOnly(next);
               setRangeStack([]);
               setExploreState(null);
+              const nextItems = next ? items.filter((item) => isBookmarked(item)) : items;
+              const targetId = jumpId ?? activeId;
+              const activeMatch = targetId
+                ? nextItems.find((item) => item.id === targetId)
+                : nextItems.at(-1);
+              const activeOrigIdx = activeMatch
+                ? (originalIndexById.get(activeMatch.id) ?? -1)
+                : -1;
               if (next) {
-                const count = items.filter((item) => isBookmarked(item)).length;
                 setLocalAnnouncement(
-                  count === 0 ? "" : t("turnRail.valueText", { index: 1, total: count }),
+                  nextItems.length === 0
+                    ? t("turnRail.filterEmpty")
+                    : activeOrigIdx >= 0
+                      ? t("turnRail.valueText", { index: activeOrigIdx + 1, total: items.length })
+                      : t("turnRail.filterBookmarked"),
                 );
               } else {
                 setLocalAnnouncement(
                   t("turnRail.valueText", {
-                    index: Math.max(
-                      1,
-                      items.findIndex((item) => item.id === (jumpId ?? activeId)) + 1,
-                    ),
+                    index: rawActiveIndex >= 0 ? rawActiveIndex + 1 : 1,
                     total: items.length,
                   }),
                 );
@@ -949,9 +1076,9 @@ function TurnJumpRailInner({
               fill={bookmarkedOnly ? "currentColor" : "none"}
             />
           </button>
-          {bookmarkedOnly && displayItems.length === 0 && (
+          {bookmarkedOnly && displayItems.length === 0 && filterHoveredOrFocused && (
             <p
-              role="status"
+              id={filterEmptyId}
               data-testid="turn-rail-filter-empty"
               className="turn-rail-filter-empty"
               style={{
@@ -1002,7 +1129,7 @@ function TurnJumpRailInner({
                 aria-orientation="vertical"
                 aria-valuemin={1}
                 aria-valuemax={displayItems.length}
-                aria-valuenow={activeValueIndex + 1}
+                aria-valuenow={activeValueIndex >= 0 ? activeValueIndex + 1 : undefined}
                 aria-valuetext={valueTextParts.join(", ")}
                 aria-describedby={helpId}
                 className="turn-rail-slider"
@@ -1020,7 +1147,7 @@ function TurnJumpRailInner({
                     !suppressedUntilInputRef.current &&
                     displayItems.length > 0
                   ) {
-                    const targetIdx = Math.max(0, activeGlobalIndex);
+                    const targetIdx = activeGlobalIndex >= 0 ? activeGlobalIndex : 0;
                     const target = displayItems[targetIdx];
                     if (target) {
                       const localIdx = Math.max(
@@ -1115,9 +1242,15 @@ function TurnJumpRailInner({
                 aria-label={
                   activeExploreSlot.isBucket
                     ? t("turnRail.rangeAria", {
-                        start: activeExploreSlot.globalStart + 1,
-                        end: activeExploreSlot.globalEnd,
-                        total: displayItems.length,
+                        start:
+                          (originalIndexById.get(
+                            displayItems[activeExploreSlot.globalStart]?.id ?? "",
+                          ) ?? activeExploreSlot.globalStart) + 1,
+                        end:
+                          (originalIndexById.get(
+                            displayItems[activeExploreSlot.globalEnd - 1]?.id ?? "",
+                          ) ?? activeExploreSlot.globalEnd - 1) + 1,
+                        total: items.length,
                       })
                     : previewItem.title
                 }
@@ -1156,9 +1289,15 @@ function TurnJumpRailInner({
                     {activeExploreSlot.isBucket && (
                       <span className="turn-rail-card-range">
                         {t("turnRail.rangeText", {
-                          start: activeExploreSlot.globalStart + 1,
-                          end: activeExploreSlot.globalEnd,
-                          rep: exploreGlobalIndex + 1,
+                          start:
+                            (originalIndexById.get(
+                              displayItems[activeExploreSlot.globalStart]?.id ?? "",
+                            ) ?? activeExploreSlot.globalStart) + 1,
+                          end:
+                            (originalIndexById.get(
+                              displayItems[activeExploreSlot.globalEnd - 1]?.id ?? "",
+                            ) ?? activeExploreSlot.globalEnd - 1) + 1,
+                          rep: (originalIndexById.get(previewItem.id) ?? exploreGlobalIndex) + 1,
                         })}{" "}
                       </span>
                     )}
