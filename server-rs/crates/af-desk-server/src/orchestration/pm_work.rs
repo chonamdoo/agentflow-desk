@@ -348,18 +348,7 @@ impl WorkTasks {
             }
         }
         for task in &snapshot.tasks {
-            let needs_check = task.plan_approved
-                && !task.is_accepted()
-                && task.slice.state != SliceState::Withdrawn
-                && !task.has_active_turn()
-                && !task
-                    .request
-                    .as_ref()
-                    .is_some_and(|request| request.phase != WorkRequestPhase::Open)
-                && task.open_request().is_none()
-                && (task.slice.state == SliceState::Approved
-                    || (task.runs_in_session() && task.session_id.is_some()));
-            if !needs_check {
+            if !super::pm_work_view::needs_provider_check(task) {
                 continue;
             }
             let session_provider = snapshot

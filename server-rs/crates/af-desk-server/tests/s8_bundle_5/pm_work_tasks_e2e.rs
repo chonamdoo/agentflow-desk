@@ -4171,7 +4171,51 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
     })
     .await
     .expect("af start after re-enabling provider");
+    let launched = fx
+        .until(&desk, "app run id persisted", |view| {
+            let app = task(view, "app");
+            app["status"] == "running" && app["runId"] == "run-1"
+        })
+        .await;
     assert_eq!(fx.af_calls("start").len(), 1);
+    let running_app = task(&launched, "app");
+    fx.ok(Method::POST, &desk.action(&running_app, "pause"), None)
+        .await;
+    assert!(
+        fx.af_calls("pause")
+            .first()
+            .is_some_and(|line| line.contains("run-1 human=1")),
+        "{:?}",
+        fx.af_calls("pause")
+    );
+    fx.until_status(&desk, &[("app", "paused", Some("user"))])
+        .await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": ["codex"] } })),
+    )
+    .await;
+    let paused_app = task(&fx.tasks(&desk).await, "app");
+    assert_eq!(paused_app["status"], "paused", "{paused_app}");
+    assert_eq!(paused_app["reason"], "user", "{paused_app}");
+    assert_eq!(paused_app["canResume"], true, "{paused_app}");
+    let (status, resumed) = fx
+        .call(Method::POST, &desk.action(&paused_app, "resume"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["task"]["status"], "running", "{resumed}");
+    assert_eq!(
+        fx.af_calls("resume").len(),
+        1,
+        "{:?}",
+        fx.af_calls("resume")
+    );
+    assert!(
+        fx.af_calls("resume")[0].contains("run-1 human=1"),
+        "{:?}",
+        fx.af_calls("resume")
+    );
     fx.release("follow");
 }
 
@@ -4780,6 +4824,7 @@ async fn mixed_checks_and_unsupported_human_plan_starts_only_checks() {
             let app = task(view, "app");
             let blocked = task(view, "blocked");
             app["status"] == "running"
+                && app["runId"] == "run-1"
                 && !matches!(blocked["status"].as_str(), Some("waiting" | "running"))
         })
         .await;

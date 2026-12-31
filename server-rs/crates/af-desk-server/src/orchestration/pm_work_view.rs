@@ -123,6 +123,16 @@ impl Standing {
     }
 }
 
+pub fn needs_provider_check(task: &PmWorkTask) -> bool {
+    task.plan_approved
+        && !task.is_accepted()
+        && task.slice.state != SliceState::Withdrawn
+        && !task.has_active_turn()
+        && task.request.is_none()
+        && (task.slice.state == SliceState::Approved
+            || (task.runs_in_session() && task.session_id.is_some()))
+}
+
 impl WorkSnapshot {
     fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
         self.runs.get(&task.slice.slice_id)
@@ -311,13 +321,10 @@ impl WorkSnapshot {
     }
 
     pub fn lacks_session_mcp(&self, task: &PmWorkTask) -> bool {
-        task.plan_approved
+        needs_provider_check(task)
             && task.runs_in_session()
             && !self.is_done(task)
             && !self.is_over(task)
-            && task.open_request().is_none()
-            && !task.has_active_turn()
-            && !Self::is_sending(task)
             && !self.provider_refusals.contains_key(&task.slice.slice_id)
             && self.session_lacks_mcp(task)
     }
