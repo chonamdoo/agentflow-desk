@@ -8,8 +8,8 @@ import {
   stripRenderedA2UiFences,
 } from "@/components/thread/session-decision-surface";
 import { sanitizeAttachmentName } from "@/lib/attachments";
-import { foldDigest } from "@/lib/orchestration";
 import type { MessageKey, MessageParams } from "@/lib/i18n";
+import { foldDigest } from "@/lib/orchestration";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { summarizeWork, type TimelineRow } from "@/lib/transcript/timeline";
 import type { TurnBookmarkRef } from "@/stores/turn-bookmarks";
@@ -23,7 +23,6 @@ const MIN_CARD_WIDTH = 208;
 const MAX_CARD_WIDTH = 288;
 const MIN_BESIDE_GAP =
   RAIL_OUTER_MARGIN + RAIL_HIT_WIDTH + RAIL_BRIDGE_WIDTH + MIN_CARD_WIDTH + RAIL_OUTER_MARGIN;
-export const MOBILE_RAIL_BREAKPOINT = 768;
 export const MIN_RAIL_HEIGHT = 122;
 const THREE_LINE_MIN_HEIGHT = 142;
 export const VERTICAL_SAFE_MARGIN = 12;
@@ -44,7 +43,7 @@ const PREVIEW_MAX_GRAPHEMES = 320;
 const CARD_HEIGHT_TWO_LINES = 98;
 const CARD_HEIGHT_THREE_LINES = 118;
 
-export type TurnRailMode = "hidden" | "overlay" | "beside" | "mobile";
+export type TurnRailMode = "hidden" | "overlay" | "beside";
 
 export interface TurnRailGeometry {
   readonly mode: TurnRailMode;
@@ -811,7 +810,9 @@ export function extractRoomTurnItems({
       anchorId: entry.messageId,
       rowKey: `room-message-${entry.messageId}`,
       firstRowIndex: entry.firstIndex,
-      lastRowIndex: nextEntry ? Math.max(entry.lastIndex, nextEntry.firstIndex - 1) : messages.length - 1,
+      lastRowIndex: nextEntry
+        ? Math.max(entry.lastIndex, nextEntry.firstIndex - 1)
+        : messages.length - 1,
       title: entry.title,
       preview:
         entry.preview ||

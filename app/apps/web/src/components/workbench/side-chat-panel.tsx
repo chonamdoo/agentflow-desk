@@ -80,7 +80,6 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
             threadId={threadId}
             sessionId={sessionId}
             earlier={earlier}
-            disableDesktopFallback
             contentClassName="max-w-none px-4 pt-4"
             footer={
               <SessionSecretRequests

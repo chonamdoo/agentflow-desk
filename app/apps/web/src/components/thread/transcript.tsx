@@ -81,7 +81,6 @@ export function Transcript({
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
   hideTurnRail = false,
-  disableDesktopFallback = false,
   preserveScroll = false,
   className,
   contentClassName,
@@ -105,7 +104,6 @@ export function Transcript({
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
   hideTurnRail?: boolean;
-  disableDesktopFallback?: boolean;
   preserveScroll?: boolean;
   className?: string;
   contentClassName?: string;
@@ -456,7 +454,7 @@ export function Transcript({
     snap();
     const frame = requestAnimationFrame(snap);
     return () => cancelAnimationFrame(frame);
-  }, [cancelPendingRailAlign, scrollToBottomSignal]);
+  }, [cancelPendingRailAlign, scrollToBottomSignal, updateHasNewResponse]);
 
   const handleJumpToEnd = useCallback(() => {
     const el = scrollRef.current;
@@ -541,7 +539,6 @@ export function Transcript({
           loadingEarlier={Boolean(earlier?.loading)}
           scrollElement={scrollEl}
           contentElement={contentEl}
-          disableDesktopFallback={disableDesktopFallback}
           onJump={scrollToMessage}
           announcement={railAnnouncement}
         />
