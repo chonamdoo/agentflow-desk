@@ -133,7 +133,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.queryByTestId("ambient-bar")).toBeNull();
     expect(screen.queryByTestId("ambient-footer")).toBeNull();
     expect(screen.getAllByTestId("settings-section-heading")).toHaveLength(1);
-    expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("정보");
     expect(screen.getByTestId("settings-exit-btn").getAttribute("aria-label")).toBe("설정 닫기");
 
     const usage = within(rail).getByTestId("settings-nav-usage");
