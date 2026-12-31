@@ -3319,6 +3319,7 @@ pub struct BotsPane {
     pub(crate) on_load_bot_work_board: Option<BotWorkBoardLoadHandler>,
     work_board_open: bool,
     work_board_focus: FocusHandle,
+    work_board_restore_focus: bool,
     work_board_serial: u64,
     work_board_bot_id: Option<String>,
     work_board_scope_key: String,
@@ -3649,6 +3650,7 @@ impl BotsPane {
             on_load_bot_work_board: None,
             work_board_open: false,
             work_board_focus: cx.focus_handle().tab_stop(true),
+            work_board_restore_focus: false,
             work_board_serial: 0,
             work_board_bot_id: None,
             work_board_scope_key: String::new(),
@@ -4025,6 +4027,9 @@ impl BotsPane {
             }
             self.selected_run_id = None;
             self.context_menu = None;
+            self.close_bot_header_menu();
+            self.reset_search_state();
+            self.reset_work_board_state(false);
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
             if self.selection.selected_bot_id().is_none() {
@@ -4155,6 +4160,9 @@ impl BotsPane {
         if was_selected {
             self.selected_run_id = None;
             self.context_menu = None;
+            self.close_bot_header_menu();
+            self.reset_search_state();
+            self.reset_work_board_state(false);
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
             self.inspector_open = false;
@@ -6541,6 +6549,9 @@ impl BotsPane {
             reset,
         );
         if reset {
+            self.close_bot_header_menu();
+            self.reset_search_state();
+            self.reset_work_board_state(false);
             self.prune_deferred_temp_attachments();
             self.page_viewer = None;
             self.dictation = None;
@@ -9800,6 +9811,15 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn focus_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skill_release_form.clear_focus();
+        self.delegate_af.clear_focus();
+        self.search_focused = true;
+        CursorBlink::touch(self, |v| &mut v.search_cursor_blink, cx);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
     fn reset_search_state(&mut self) {
         self.search_open = false;
         self.search_focused = false;
@@ -9944,6 +9964,9 @@ impl BotsPane {
         self.work_board_bot_id = None;
         self.work_board_scope_key.clear();
         if !keep_open {
+            if self.work_board_open {
+                self.work_board_restore_focus = true;
+            }
             self.work_board_open = false;
             self.work_board_bucket = None;
         }
@@ -9978,6 +10001,7 @@ impl BotsPane {
 
     pub(crate) fn close_work_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_work_board_state(false);
+        self.work_board_restore_focus = false;
         self.focus_handle.focus(window);
         cx.notify();
     }
@@ -13345,7 +13369,16 @@ impl Render for BotsPane {
                 .bg(rgb(ThemePalette::for_mode(self.theme_mode).bg))
                 .track_focus(&self.work_board_focus)
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" && !(mods.control || mods.alt || mods.platform)
+                    {
+                        if mods.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
                         this.close_work_board(window, cx);
                         cx.stop_propagation();
                     }
@@ -13355,6 +13388,10 @@ impl Render for BotsPane {
                     ThemePalette::for_mode(self.theme_mode),
                     cx,
                 ));
+        }
+        if self.work_board_restore_focus {
+            self.work_board_restore_focus = false;
+            self.focus_handle.focus(window);
         }
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
@@ -14843,19 +14880,14 @@ impl BotsPane {
                 });
             }),
         });
-        let board_label = match self.active_work_board_snapshot(&bot.bot_id) {
-            Some(snap) => {
-                let total = snap
-                    .bots
-                    .iter()
-                    .find(|b| b.bot_id == bot.bot_id)
-                    .map_or(snap.working_count + snap.needs_you_count, |b| {
-                        b.working_count + b.needs_you_count
-                    });
-                format!("작업 보드 ({total}건)")
-            }
-            None => "작업 보드".to_string(),
-        };
+        let board_runs = self
+            .runs_by_bot
+            .get(&bot.bot_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (running_count, pending_count) =
+            self.work_board_counts_for_bot(&bot.bot_id, board_runs);
+        let board_label = format!("작업 보드 ({}건)", running_count + pending_count);
         let board_bid = bot_id_for_menu.clone();
         let board_pane = pane_weak.clone();
         items.push(crate::ui_components::choice_menu::MenuItem::Action {
@@ -15653,12 +15685,6 @@ impl BotsPane {
                 .flex()
                 .items_center()
                 .gap(px(space::S1_5U))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
                 .when(!self.connected, |d| {
                     d.child(self.render_bot_offline_button("bots-search-offline-btn", palette, cx))
                 })
@@ -15680,12 +15706,7 @@ impl BotsPane {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.skill_release_form.clear_focus();
-                                this.delegate_af.clear_focus();
-                                this.search_focused = true;
-                                CursorBlink::touch(this, |v| &mut v.search_cursor_blink, cx);
-                                this.focus_handle.focus(window);
-                                cx.notify();
+                                this.focus_search_input(window, cx);
                             }),
                         )
                         .child(icon_svg(
@@ -15735,14 +15756,7 @@ impl BotsPane {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.search_composer.clear();
                                         this.on_search_query_changed(cx);
-                                        this.search_focused = true;
-                                        this.focus_handle.focus(window);
-                                        CursorBlink::touch(
-                                            this,
-                                            |v| &mut v.search_cursor_blink,
-                                            cx,
-                                        );
-                                        cx.notify();
+                                        this.focus_search_input(window, cx);
                                     }))
                                     .child(icon_svg(
                                         IconName::Close,
@@ -15773,8 +15787,7 @@ impl BotsPane {
                         .focus(|s| s.bg(palette.sidebar_active_bg()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.step_search_match(-1, cx);
-                            this.search_focused = true;
-                            this.focus_handle.focus(window);
+                            this.focus_search_input(window, cx);
                         }))
                 })
                 .child(
@@ -15806,8 +15819,7 @@ impl BotsPane {
                         .focus(|s| s.bg(palette.sidebar_active_bg()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.step_search_match(1, cx);
-                            this.search_focused = true;
-                            this.focus_handle.focus(window);
+                            this.focus_search_input(window, cx);
                         }))
                 })
                 .child(icon_svg(
@@ -15831,17 +15843,20 @@ impl BotsPane {
                 .flex()
                 .items_center()
                 .gap(px(space::S0_5U))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| {
-                        cx.stop_propagation();
-                    }),
-                )
                 .child(prev_btn)
                 .child(next_btn)
                 .child(close_btn);
 
-            return container.child(search_left).child(search_actions);
+            return container
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_search_input(window, cx);
+                    }),
+                )
+                .child(search_left)
+                .child(search_actions);
         }
 
         let display_title = display_bot_title(bot).to_string();
