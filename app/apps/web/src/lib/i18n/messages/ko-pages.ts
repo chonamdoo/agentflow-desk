@@ -761,6 +761,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.speed.label": "속도: {level}",
   "composer.options": "옵션",
   "composer.effort.default": "기본",
+  "composer.effort.missing":
+    "목록에서 빠진 모델이에요. 생각하는 정도를 설정하려면 다른 모델을 선택해 주세요.",
+  "composer.effort.empty": "이 모델은 생각하는 정도를 조절할 수 없어요.",
   "composer.model.defaultRecommended": "기본 (권장)",
   "composer.model.defaultWithName": "기본 ({name})",
   "composer.model.defaultShort": "기본",
