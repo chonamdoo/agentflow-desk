@@ -5972,7 +5972,7 @@ async fn prepare_session_turn_context_with_options(
         .project_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty());
-    let skill_workspace = if role_lower == "orchestrator" || session.session_mode.is_some() {
+    let skill_workspace = if role_lower == "orchestrator" || is_everyday_session_record(session) {
         None
     } else {
         project_meta.skill_scan_dir.clone()
