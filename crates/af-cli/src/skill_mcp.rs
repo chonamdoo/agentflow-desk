@@ -47,7 +47,13 @@ pub struct Opts {
 #[serde(deny_unknown_fields)]
 struct PinManifest {
     schema: u64,
+    #[serde(default, deserialize_with = "explicit_budget")]
+    read_budget_bytes: Option<u64>,
     skills: Vec<PinManifestSkill>,
+}
+
+fn explicit_budget<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -103,7 +109,23 @@ struct PinnedSkill {
     files: BTreeMap<String, PinnedEntry>,
 }
 
+struct HostGrant {
+    path: PathBuf,
+    digest: String,
+    read_budget_bytes: u64,
+}
+
+impl HostGrant {
+    fn check(&self) -> Result<(), RpcErr> {
+        match read_manifest_path_nofollow(&self.path, MANIFEST_MAX_BYTES) {
+            Ok(content) if sha256_hex(&content) == self.digest => Ok(()),
+            _ => Err(RpcErr::resource_error("host skill grant expired")),
+        }
+    }
+}
+
 struct Catalog {
+    host_grant: Option<HostGrant>,
     run_dir: Option<RunDir>,
     skills: BTreeMap<String, PinnedSkill>,
 }
@@ -111,6 +133,9 @@ struct Catalog {
 struct SessionState {
     protocol_version: String,
     initialized: bool,
+    delivered: BTreeSet<String>,
+    delivered_bytes: u64,
+    revoked: bool,
 }
 
 impl Default for SessionState {
@@ -118,6 +143,9 @@ impl Default for SessionState {
         Self {
             protocol_version: PROTOCOL_FALLBACK.to_owned(),
             initialized: false,
+            delivered: BTreeSet::new(),
+            delivered_bytes: 0,
+            revoked: false,
         }
     }
 }
@@ -601,6 +629,7 @@ fn load_run_catalog(
         skills.insert(name.clone(), build_run_skill(&dir, &run, name, pin)?);
     }
     Ok(Catalog {
+        host_grant: None,
         run_dir: Some(dir),
         skills,
     })
@@ -666,12 +695,15 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
             "invalid pin manifest JSON {manifest_path_str:?}: {e}"
         ))
     })?;
-    if manifest.schema != 1 {
-        return Err(err2(format!(
-            "unsupported pin manifest schema {} (expected 1)",
-            manifest.schema
-        )));
-    }
+    let host_grant = match (manifest.schema, manifest.read_budget_bytes) {
+        (1, None) => None,
+        (2, Some(read_budget_bytes)) => Some(HostGrant {
+            path: manifest_abs,
+            digest: sha256_hex(&bytes),
+            read_budget_bytes,
+        }),
+        _ => return Err(err2("invalid pin manifest schema or read budget")),
+    };
     let mut skills = BTreeMap::new();
     for skill in manifest.skills {
         if !is_name(&skill.name) || skills.contains_key(&skill.name) {
@@ -684,22 +716,38 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
             return Err(err2(format!("invalid sha256 for skill {:?}", skill.name)));
         }
         let main_path = resolve_safe_abs_path(&skill.path, false).map_err(err2)?;
-        let raw_main = read_manifest_path_nofollow(&main_path, SKILL_TOTAL_MAX_BYTES)
-            .map_err(|e| err2(format!("{}: {e}", main_path.display())))?;
-        let skill_bytes = skill.bytes.unwrap_or(raw_main.len() as u64);
-
-        let (frontmatter, desc) = if let Some(mut fm) = skill.frontmatter {
-            let d =
-                validate_frontmatter_map(&mut fm, &skill.name, &skill.description).map_err(err2)?;
-            (fm, d)
-        } else if raw_main.len() as u64 == skill_bytes
-            && sha256_hex(&raw_main) == skill.sha256
-            && let Ok(text) = String::from_utf8(raw_main)
-        {
-            parse_verbatim_frontmatter(&text, &skill.name, &skill.description).map_err(err2)?
+        let (skill_bytes, frontmatter, desc) = if host_grant.is_some() {
+            if skill.frontmatter.is_some() {
+                return Err(err2("session pins accept only the pinned description"));
+            }
+            let size = skill
+                .bytes
+                .ok_or_else(|| err2("session skill size is required"))?;
+            let desc = normalize_one_line(&skill.description);
+            if desc.is_empty() {
+                return Err(err2("session skill description is required"));
+            }
+            (size, fallback_frontmatter(&skill.name, &desc), desc)
         } else {
-            let d = normalize_one_line(&skill.description);
-            (fallback_frontmatter(&skill.name, &d), d)
+            let raw_main = read_manifest_path_nofollow(&main_path, SKILL_TOTAL_MAX_BYTES)
+                .map_err(|e| err2(format!("{}: {e}", main_path.display())))?;
+            let skill_bytes = skill.bytes.unwrap_or(raw_main.len() as u64);
+
+            let (frontmatter, desc) = if let Some(mut fm) = skill.frontmatter {
+                let d = validate_frontmatter_map(&mut fm, &skill.name, &skill.description)
+                    .map_err(err2)?;
+                (fm, d)
+            } else if raw_main.len() as u64 == skill_bytes
+                && sha256_hex(&raw_main) == skill.sha256
+                && let Ok(text) = String::from_utf8(raw_main)
+            {
+                parse_verbatim_frontmatter(&text, &skill.name, &skill.description).map_err(err2)?
+            } else {
+                let d = normalize_one_line(&skill.description);
+                (fallback_frontmatter(&skill.name, &d), d)
+            };
+
+            (skill_bytes, frontmatter, desc)
         };
 
         let mut files = BTreeMap::new();
@@ -723,13 +771,19 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
                 )));
             }
             let file_abs = resolve_safe_abs_path(&f.path, false).map_err(err2)?;
-            let raw_f = read_manifest_path_nofollow(&file_abs, SKILL_TOTAL_MAX_BYTES)
-                .map_err(|e| err2(format!("{}: {e}", file_abs.display())))?;
+            let size = if host_grant.is_some() {
+                f.bytes
+                    .ok_or_else(|| err2("session reference size is required"))?
+            } else {
+                let raw_f = read_manifest_path_nofollow(&file_abs, SKILL_TOTAL_MAX_BYTES)
+                    .map_err(|e| err2(format!("{}: {e}", file_abs.display())))?;
+                f.bytes.unwrap_or(raw_f.len() as u64)
+            };
             insert_entry(
                 &mut files,
                 &f.rel,
                 &f.sha256,
-                f.bytes.unwrap_or(raw_f.len() as u64),
+                size,
                 EntrySource::ManifestPath { abs_path: file_abs },
             );
         }
@@ -748,14 +802,26 @@ fn load_pin_manifest(manifest_path_str: &str) -> Result<Catalog, (String, u8)> {
         );
     }
     Ok(Catalog {
+        host_grant,
         run_dir: None,
         skills,
     })
 }
 
 impl Catalog {
+    fn check_grant(&self, session: &mut SessionState) -> Result<(), RpcErr> {
+        if session.revoked {
+            return Err(RpcErr::resource_error("host skill grant expired"));
+        }
+        if let Some(grant) = &self.host_grant {
+            grant.check().inspect_err(|_| session.revoked = true)?;
+        }
+        Ok(())
+    }
+
     fn read_verified_text(
         &self,
+        session: &mut SessionState,
         skill_name: &str,
         rel: &str,
     ) -> Result<(&PinnedSkill, &PinnedEntry, String), RpcErr> {
@@ -766,6 +832,20 @@ impl Catalog {
         let entry = skill.files.get(rel).ok_or_else(|| {
             RpcErr::invalid_params(format!("unknown pinned file {rel} for skill {skill_name}"))
         })?;
+        if let Some(grant) = &self.host_grant {
+            if rel != "SKILL.md" && !session.delivered.contains(skill_name) {
+                return Err(RpcErr::resource_error(
+                    "read the skill body before its references",
+                ));
+            }
+            if entry.bytes
+                > grant
+                    .read_budget_bytes
+                    .saturating_sub(session.delivered_bytes)
+            {
+                return Err(RpcErr::resource_error("skill read budget exhausted"));
+            }
+        }
         let bytes = match &entry.source {
             EntrySource::RunBundle { subdir, filename } => {
                 let dir = self
@@ -777,10 +857,11 @@ impl Catalog {
                     _ => return Err(sha_err(skill_name, rel)),
                 }
             }
-            EntrySource::ManifestPath { abs_path } => {
-                read_manifest_path_nofollow(abs_path, SKILL_TOTAL_MAX_BYTES)
-                    .map_err(|_| sha_err(skill_name, rel))?
-            }
+            EntrySource::ManifestPath { abs_path } => read_manifest_path_nofollow(
+                abs_path,
+                entry.bytes.min(SKILL_TOTAL_MAX_BYTES as u64) as usize,
+            )
+            .map_err(|_| sha_err(skill_name, rel))?,
         };
         if bytes.len() > SKILL_TOTAL_MAX_BYTES
             || bytes.len() as u64 != entry.bytes
@@ -789,6 +870,10 @@ impl Catalog {
             return Err(sha_err(skill_name, rel));
         }
         let text = String::from_utf8(bytes).map_err(|_| sha_err(skill_name, rel))?;
+        if self.host_grant.is_some() {
+            session.delivered_bytes += entry.bytes;
+            session.delivered.insert(skill_name.to_owned());
+        }
         Ok((skill, entry, text))
     }
 }
@@ -950,13 +1035,15 @@ fn handle_server_discover(session: &mut SessionState, params: &Value) -> Value {
     )
 }
 
-fn handle_tools_list() -> Value {
-    let annotations = json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-    });
+fn handle_tools_list(catalog: &Catalog) -> Value {
+    let annotations = |idempotent: bool| {
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": idempotent,
+            "openWorldHint": false
+        })
+    };
     json!({
         "tools": [
             {
@@ -967,7 +1054,7 @@ fn handle_tools_list() -> Value {
                     "properties": { "cursor": { "type": "string" } },
                     "additionalProperties": false
                 },
-                "annotations": annotations
+                "annotations": annotations(true)
             },
             {
                 "name": "skills_get",
@@ -983,7 +1070,7 @@ fn handle_tools_list() -> Value {
                     },
                     "additionalProperties": false
                 },
-                "annotations": annotations
+                "annotations": annotations(catalog.host_grant.is_none())
             }
         ]
     })
@@ -1015,7 +1102,11 @@ fn call_skills_list(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
     }))
 }
 
-fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
+fn call_skills_get(
+    session: &mut SessionState,
+    catalog: &Catalog,
+    args: &Value,
+) -> Result<Value, RpcErr> {
     let obj = args
         .as_object()
         .ok_or_else(|| RpcErr::invalid_params("arguments must be an object"))?;
@@ -1069,7 +1160,7 @@ fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
         }
     }
 
-    let (_, entry, text) = catalog.read_verified_text(&skill_name, &rel_path)?;
+    let (_, entry, text) = catalog.read_verified_text(session, &skill_name, &rel_path)?;
     let byte_len = text.len();
     let uri = skill_uri(&skill_name, &rel_path);
     Ok(json!({
@@ -1087,7 +1178,11 @@ fn call_skills_get(catalog: &Catalog, args: &Value) -> Result<Value, RpcErr> {
     }))
 }
 
-fn handle_tools_call(catalog: &Catalog, params: &Value) -> Result<Value, RpcErr> {
+fn handle_tools_call(
+    session: &mut SessionState,
+    catalog: &Catalog,
+    params: &Value,
+) -> Result<Value, RpcErr> {
     let obj = params
         .as_object()
         .ok_or_else(|| RpcErr::invalid_params("params must be an object"))?;
@@ -1096,7 +1191,7 @@ fn handle_tools_call(catalog: &Catalog, params: &Value) -> Result<Value, RpcErr>
     let args = params.get("arguments").unwrap_or(&Value::Null);
     match tool {
         "skills_list" => call_skills_list(catalog, args),
-        "skills_get" => call_skills_get(catalog, args),
+        "skills_get" => call_skills_get(session, catalog, args),
         other => Err(RpcErr::invalid_params(format!("unknown tool: {other}"))),
     }
 }
@@ -1143,6 +1238,7 @@ fn handle_skills_list(
 }
 
 fn handle_skills_get(
+    session: &mut SessionState,
     catalog: &Catalog,
     params: &Value,
     is_sep_2026: bool,
@@ -1173,9 +1269,18 @@ fn handle_skills_get(
             "skills/get requires SKILL.md skill URI",
         ));
     }
-    let (skill, _, text) = catalog.read_verified_text(&name, "SKILL.md")?;
-    let (frontmatter, _) = parse_verbatim_frontmatter(&text, &skill.name, &skill.description)
-        .map_err(RpcErr::resource_error)?;
+    let (skill, frontmatter) = if catalog.host_grant.is_some() {
+        let skill = catalog
+            .skills
+            .get(&name)
+            .ok_or_else(|| RpcErr::invalid_params("unknown pinned skill"))?;
+        (skill, skill.frontmatter.clone())
+    } else {
+        let (skill, _, text) = catalog.read_verified_text(session, &name, "SKILL.md")?;
+        let (frontmatter, _) = parse_verbatim_frontmatter(&text, &skill.name, &skill.description)
+            .map_err(RpcErr::resource_error)?;
+        (skill, frontmatter)
+    };
     Ok(shape_sep_result(
         json!({
             "skill": {
@@ -1209,6 +1314,7 @@ fn handle_resources_list(catalog: &Catalog, is_sep_2026: bool) -> Value {
 }
 
 fn handle_resources_read(
+    session: &mut SessionState,
     catalog: &Catalog,
     params: &Value,
     is_sep_2026: bool,
@@ -1219,7 +1325,7 @@ fn handle_resources_read(
     let uri_str = opt_str_param(obj, "uri")?
         .ok_or_else(|| RpcErr::invalid_params("resources/read requires string uri"))?;
     let (name, rel) = parse_skill_uri(uri_str)?;
-    let (_, _, text) = catalog.read_verified_text(&name, &rel)?;
+    let (_, _, text) = catalog.read_verified_text(session, &name, &rel)?;
     Ok(shape_sep_result(
         json!({
             "contents": [{
@@ -1280,18 +1386,29 @@ fn handle_line(catalog: &Catalog, session: &mut SessionState, raw_line: &str) ->
     let is_sep_2026 = meta_protocol_version(params)
         .map(is_sep_2026_version)
         .unwrap_or_else(|| session.is_sep_2026());
-    let outcome = match method {
-        "initialize" => Ok(handle_initialize(session, params)),
-        "ping" => Ok(json!({})),
-        "server/discover" => Ok(handle_server_discover(session, params)),
-        "tools/list" => Ok(handle_tools_list()),
-        "tools/call" => handle_tools_call(catalog, params),
-        "skills/list" => handle_skills_list(catalog, params, is_sep_2026),
-        "skills/get" => handle_skills_get(catalog, params, is_sep_2026),
-        "resources/list" => Ok(handle_resources_list(catalog, is_sep_2026)),
-        "resources/read" => handle_resources_read(catalog, params, is_sep_2026),
-        other => Err(RpcErr::method_not_found(other)),
-    };
+    let outcome = catalog
+        .check_grant(session)
+        .and_then(|()| match method {
+            "initialize" => Ok(handle_initialize(session, params)),
+            "ping" => Ok(json!({})),
+            "server/discover" => Ok(handle_server_discover(session, params)),
+            "tools/list" => Ok(handle_tools_list(catalog)),
+            "tools/call" => handle_tools_call(session, catalog, params),
+            "skills/list" => handle_skills_list(catalog, params, is_sep_2026),
+            "skills/get" => handle_skills_get(session, catalog, params, is_sep_2026),
+            "resources/list" => Ok(handle_resources_list(catalog, is_sep_2026)),
+            "resources/read" => handle_resources_read(session, catalog, params, is_sep_2026),
+            other => Err(RpcErr::method_not_found(other)),
+        })
+        .and_then(|mut result| {
+            catalog.check_grant(session)?;
+            if catalog.host_grant.is_some()
+                && let Some(ttl) = result.get_mut("ttlMs")
+            {
+                *ttl = json!(0);
+            }
+            Ok(result)
+        });
     Some(match outcome {
         Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Err(err) => rpc_error_response(id, err),
@@ -1488,6 +1605,7 @@ mod tests {
     #[test]
     fn protocol_version_shaping_gates_sep_2026_fields() {
         let catalog = Catalog {
+            host_grant: None,
             run_dir: None,
             skills: BTreeMap::new(),
         };
@@ -1547,6 +1665,7 @@ mod tests {
     #[test]
     fn non_date_protocol_and_server_discover_meta_negotiation() {
         let catalog = Catalog {
+            host_grant: None,
             run_dir: None,
             skills: BTreeMap::new(),
         };
@@ -1638,6 +1757,7 @@ mod tests {
     #[test]
     fn serve_rejects_oversized_jsonrpc_line_and_recovers() {
         let catalog = Catalog {
+            host_grant: None,
             run_dir: None,
             skills: BTreeMap::new(),
         };
@@ -1666,6 +1786,7 @@ mod tests {
         let dir = RunDir::create(&tmp, "test-run-names").unwrap();
         let lock = dir.lock().unwrap();
         let mut catalog = Catalog {
+            host_grant: None,
             run_dir: Some(dir),
             skills: BTreeMap::new(),
         };

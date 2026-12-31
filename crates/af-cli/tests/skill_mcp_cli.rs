@@ -122,6 +122,94 @@ fn init_git_repo(ws: &TempWorkspace, name: &str) -> PathBuf {
 }
 
 #[test]
+fn session_manifest_opens_only_requested_files_and_expires_with_the_host_grant() {
+    use std::io::{BufRead, BufReader};
+    let ws = TempWorkspace::new("af-lazy-pins");
+    let dir = &ws.root;
+    let pin = dir.join("catalog.json");
+    let main = dir.join("SKILL.md");
+    let note = dir.join("example.md");
+    let body = "---\nname: demo\ndescription: Demo\n---\nOnly on request.";
+    let text = "A private reference";
+    let manifest = json!({
+        "schema": 2,
+        "read_budget_bytes": body.len() + text.len(),
+        "skills": [{
+            "name": "demo", "description": "Demo", "path": main,
+            "sha256": sha256_hex(body.as_bytes()), "bytes": body.len(),
+            "files": [{"rel": "example.md", "path": note,
+                       "sha256": sha256_hex(text.as_bytes()), "bytes": text.len()}]
+        }]
+    });
+    std::fs::write(&pin, manifest.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_af"))
+        .args(["skill", "mcp", "--pin-manifest"])
+        .arg(&pin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &ws.home)
+        .env("AGENT_FLOW_STATE_ROOT", &ws.state)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut call = |method: &str, params: Value| -> Value {
+        let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        writeln!(child.stdin.as_mut().unwrap(), "{req}").unwrap();
+        serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
+    };
+    let list = call(
+        "skills/list",
+        json!({"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}),
+    );
+    assert_eq!(list["result"]["ttlMs"], 0);
+    let metadata = call("skills/get", json!({"name":"demo"}));
+    assert_eq!(
+        metadata["result"]["skill"]["frontmatter"]["description"],
+        "Demo"
+    );
+    let tools = call("tools/list", json!({}));
+    let get_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "skills_get")
+        .unwrap();
+    assert_eq!(get_tool["annotations"]["idempotentHint"], false);
+    assert_eq!(
+        list["result"]["skills"][0]["frontmatter"]["description"],
+        "Demo"
+    );
+    assert!(!list.to_string().contains(dir.to_str().unwrap()));
+    let get = json!({"name":"skills_get","arguments":{"id":"demo"}});
+    let resource = json!({"uri":"skill://run/demo/example.md"});
+    assert!(call("tools/call", get.clone())["error"].is_object());
+    std::fs::write(&note, text).unwrap();
+    assert!(call("resources/read", resource.clone())["error"].is_object());
+    std::fs::write(&main, body).unwrap();
+    assert_eq!(
+        call("tools/call", get.clone())["result"]["content"][0]["text"],
+        body
+    );
+    std::fs::write(&note, "different").unwrap();
+    assert!(call("resources/read", resource.clone())["error"].is_object());
+    std::fs::write(&note, text).unwrap();
+    assert_eq!(
+        call("resources/read", resource)["result"]["contents"][0]["text"],
+        text
+    );
+    assert!(call("tools/call", get)["error"].is_object());
+    std::fs::remove_file(&pin).unwrap();
+    assert!(call("skills/list", json!({}))["error"].is_object());
+    std::fs::write(&pin, manifest.to_string()).unwrap();
+    assert!(call("initialize", json!({}))["error"].is_object());
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn pin_manifest_dual_protocol_and_raw_bytes_e2e() {
     let ws = TempWorkspace::new("af-skill-mcp-pin");
     let skill_dir = ws.root.join("skills/alpha-skill");
