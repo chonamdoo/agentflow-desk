@@ -1775,13 +1775,23 @@ impl DeskApp {
                 viewport_width,
                 viewport_height,
             ) == crate::ui_components::nara::NaraDesktopTier::Narrow;
+        let effective_width = if self.active_right_panel() == ActiveRightPanel::LiveSurface
+            && crate::media_preview::can_show_live_surface_with_side_thread(
+                viewport_width,
+                viewport_height,
+            )
+        {
+            viewport_width.max(nara_layout::NARA_WIDE_MIN_WIDTH_PX)
+        } else {
+            viewport_width
+        };
         should_open_overview(
             self.center_mode,
             self.project_tab,
             self.show_target_switcher_menu,
             self.right_drawer_hides_overview() || narrow_left_drawer_open,
             self.overview_override,
-            viewport_width,
+            effective_width,
             viewport_height,
         )
     }
