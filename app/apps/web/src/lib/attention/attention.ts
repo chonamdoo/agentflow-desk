@@ -7,8 +7,14 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import { sessionToolApprovalToInboxItem } from "@/lib/tool-approvals";
-import { isOpenBlocking, mergeAttentionInboxItems, toolApprovalInboxId } from "./blocking";
+import {
+  attentionEventKey,
+  isOpenBlocking,
+  mergeAttentionInboxItems,
+  toolApprovalInboxId,
+} from "./blocking";
 import { CHIME_DEBOUNCE_MS, createChimeDebouncer } from "./chime";
+import { deliverNotificationChannel } from "./delivery";
 import type { TitleState } from "./title";
 
 /** What the attention logic does to the outside world; the app passes the real ones. */
@@ -20,7 +26,8 @@ export interface AttentionEffects {
   setTitle(state: TitleState): void;
   canOfferNotifications(): boolean;
   setBadge?(count: number): void;
-  notify?(item: InboxItem): void;
+  notify?(item: InboxItem): boolean;
+  isFocused?(): boolean;
 }
 
 export interface AttentionSyncOptions {
@@ -85,6 +92,8 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   >();
   const cacheApprovals = new Map<string, InboxItem>();
   const resolvedApprovals = new Set<string>();
+  const resolvedKeys = new Set<string>();
+  const chimedKeys = new Set<string>();
   /** The toast currently carrying the desktop notification offer. */
   let offerItemId: string | null = null;
   const requestChime = createChimeDebouncer(
@@ -93,10 +102,52 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
     opts.now,
   );
 
-  const seed = (items: InboxItem[], except?: string): Set<string> => {
-    known = new Set(items.filter((i) => i.id !== except).map((i) => i.id));
-    return known;
+  const rememberKnown = (
+    target: Set<string>,
+    item: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+  ) => {
+    target.add(item.id);
+    target.add(attentionEventKey(item));
   };
+
+  const hasKnown = (
+    target: Set<string>,
+    item: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+  ): boolean => target.has(item.id) || target.has(attentionEventKey(item));
+
+  const isResolvedInSnapshot = (
+    snapshot: Snapshot,
+    item: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+  ): boolean => {
+    const eventKey = attentionEventKey(item);
+    return snapshot.inbox.some(
+      (existing) =>
+        (existing.id === item.id || attentionEventKey(existing) === eventKey) &&
+        existing.status !== "open",
+    );
+  };
+
+  const seed = (
+    items: InboxItem[],
+    except?: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+  ): Set<string> => {
+    const next = new Set<string>();
+    const exceptKey = except ? attentionEventKey(except) : null;
+    for (const entry of items) {
+      const entryKey = attentionEventKey(entry);
+      if (except && entry.status === "open" && (entry.id === except.id || entryKey === exceptKey)) {
+        continue;
+      }
+      rememberKnown(next, entry);
+      if (entry.status !== "open") {
+        resolvedKeys.add(entryKey);
+      }
+    }
+    known = next;
+    return next;
+  };
+
+  const currentFocused = (): boolean => (effects.isFocused ? effects.isFocused() : lastFocused);
 
   const dismiss = (itemId: string) => {
     toasts.delete(itemId);
@@ -120,24 +171,36 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   const toPendingInboxItem = (rec: SessionToolApprovalRecord, snapshot: Snapshot): InboxItem =>
     sessionToolApprovalToInboxItem(rec, rec.projectId ?? projectIdFor(snapshot, rec.sessionId));
 
-  const notifyApproval = (item: InboxItem, snapshot: Snapshot, raisedAt: number) => {
+  const deliverBlockingAlert = (
+    item: InboxItem,
+    snapshot: Snapshot,
+    raisedAt: number,
+    focused: boolean,
+  ) => {
     if (!isOpenBlocking(item)) return;
+    const eventKey = attentionEventKey(item);
     const notifications = snapshot.settings.notifications;
-    if (notifications.sound) requestChime();
-    if (notifications.browser && !lastFocused) {
-      effects.notify?.(item);
+    if (notifications.sound && !chimedKeys.has(eventKey)) {
+      chimedKeys.add(eventKey);
+      requestChime();
     }
-    if (notifications.toasts) {
-      const offerNotifications = offerItemId === null && effects.canOfferNotifications();
-      if (offerNotifications) offerItemId = item.id;
-      toasts.set(item.id, raisedAt);
-      toastMeta.set(item.id, {
-        sessionId: item.sessionId ?? null,
-        requestId: item.requestId ?? null,
-        kind: item.kind,
-      });
-      effects.showToast(item, { offerNotifications });
-    }
+    deliverNotificationChannel({
+      focused,
+      toasts: notifications.toasts && !isSuppressedQuestionToast(item),
+      browser: notifications.browser,
+      sendSystem: () => effects.notify?.(item) === true,
+      sendInApp: () => {
+        const offerNotifications = offerItemId === null && effects.canOfferNotifications();
+        if (offerNotifications) offerItemId = item.id;
+        toasts.set(item.id, raisedAt);
+        toastMeta.set(item.id, {
+          sessionId: item.sessionId ?? null,
+          requestId: item.requestId ?? null,
+          kind: item.kind,
+        });
+        effects.showToast(item, { offerNotifications });
+      },
+    });
   };
 
   const effectiveItems = (snapshot: Snapshot): InboxItem[] => {
@@ -186,7 +249,13 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   return {
     sync(snapshot, focused, syncOpts) {
       lastFocused = focused;
-      if (!known) seed(snapshot.inbox);
+      const seen = known ?? seed(snapshot.inbox);
+      for (const entry of snapshot.inbox) {
+        if (entry.status !== "open") {
+          rememberKnown(seen, entry);
+          resolvedKeys.add(attentionEventKey(entry));
+        }
+      }
       if (syncOpts?.pendingToolApprovals !== undefined) {
         const loaded = syncOpts.pendingToolApprovalsLoaded ?? true;
         const updatedAt = syncOpts.pendingToolApprovalsUpdatedAt;
@@ -214,15 +283,25 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
           for (const rec of syncOpts.pendingToolApprovals) {
             if (rec.status !== "pending") continue;
             const itemId = toolApprovalInboxId(rec.approvalId);
-            if (resolvedApprovals.has(itemId)) continue;
             const item = toPendingInboxItem(rec, snapshot);
+            const eventKey = attentionEventKey(item);
+            if (
+              resolvedApprovals.has(itemId) ||
+              resolvedKeys.has(eventKey) ||
+              isResolvedInSnapshot(snapshot, item)
+            ) {
+              resolvedApprovals.add(itemId);
+              resolvedKeys.add(eventKey);
+              rememberKnown(seen, item);
+              continue;
+            }
             nextPendingIds.add(itemId);
             cacheApprovals.set(itemId, item);
             if (!pendingSeeded) {
-              known?.add(itemId);
-            } else if (!known?.has(itemId)) {
-              known?.add(itemId);
-              notifyApproval(item, snapshot, snapshot.seq);
+              rememberKnown(seen, item);
+            } else if (!hasKnown(seen, item)) {
+              rememberKnown(seen, item);
+              deliverBlockingAlert(item, snapshot, snapshot.seq, focused);
             }
           }
           if (!pendingSeeded) {
@@ -256,23 +335,30 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
     onEvent(env, snapshot) {
       if (env.type === "inbox.created") {
         const item = env.payload.item;
-        const seen = known ?? seed(snapshot.inbox, item.id);
-        if (seen.has(item.id)) return;
-        seen.add(item.id);
-        if (!isOpenBlocking(item)) return;
-        const notifications = snapshot.settings.notifications;
-        if (notifications.sound) requestChime();
-        if (!notifications.toasts) return;
-        if (isSuppressedQuestionToast(item)) return;
-        const offerNotifications = offerItemId === null && effects.canOfferNotifications();
-        if (offerNotifications) offerItemId = item.id;
-        toasts.set(item.id, env.seq);
-        toastMeta.set(item.id, {
-          sessionId: item.sessionId ?? null,
-          requestId: item.requestId ?? null,
-          kind: item.kind,
-        });
-        effects.showToast(item, { offerNotifications });
+        const eventKey = attentionEventKey(item);
+        const seen = known ?? seed(snapshot.inbox, item);
+        if (
+          resolvedApprovals.has(item.id) ||
+          resolvedKeys.has(eventKey) ||
+          isResolvedInSnapshot(snapshot, item)
+        ) {
+          resolvedKeys.add(eventKey);
+          rememberKnown(seen, item);
+          return;
+        }
+        if (hasKnown(seen, item)) return;
+        rememberKnown(seen, item);
+        deliverBlockingAlert(item, snapshot, env.seq, currentFocused());
+        return;
+      }
+
+      if (env.type === "inbox.updated") {
+        const item = env.payload.item;
+        if (item.status !== "open") {
+          resolvedKeys.add(attentionEventKey(item));
+          if (known) rememberKnown(known, item);
+          if (toasts.has(item.id)) dismiss(item.id);
+        }
         return;
       }
 
@@ -284,18 +370,29 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
           toolInput: parsed.data.toolInput ?? null,
         };
         const item = toPendingInboxItem(rec, snapshot);
-        if (resolvedApprovals.has(item.id)) return;
-        const seen = known ?? seed(snapshot.inbox, item.id);
-        if (seen.has(item.id)) return;
-        seen.add(item.id);
+        const eventKey = attentionEventKey(item);
+        if (
+          resolvedApprovals.has(item.id) ||
+          resolvedKeys.has(eventKey) ||
+          isResolvedInSnapshot(snapshot, item)
+        ) {
+          resolvedApprovals.add(item.id);
+          resolvedKeys.add(eventKey);
+          if (known) rememberKnown(known, item);
+          return;
+        }
+        const seen = known ?? seed(snapshot.inbox, item);
+        if (hasKnown(seen, item)) return;
+        rememberKnown(seen, item);
         liveApprovals.set(item.id, {
           item,
           seenInCache: cacheApprovals.has(item.id),
           staleOnNextFreshCache: false,
           requestedAtFetchSeq: fetchSeq,
         });
-        notifyApproval(item, snapshot, env.seq);
-        updateCues(snapshot, lastFocused);
+        const focused = currentFocused();
+        deliverBlockingAlert(item, snapshot, env.seq, focused);
+        updateCues(snapshot, focused);
         return;
       }
 
@@ -303,12 +400,21 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
         const parsed = SessionToolApprovalResolvedPayload.safeParse(env.payload);
         if (!parsed.success || parsed.data.status === "pending") return;
         const itemId = toolApprovalInboxId(parsed.data.approvalId);
+        const existing =
+          liveApprovals.get(itemId)?.item ??
+          cacheApprovals.get(itemId) ??
+          snapshot.inbox.find((entry) => entry.id === itemId);
         resolvedApprovals.add(itemId);
         known?.add(itemId);
+        if (existing) {
+          const eventKey = attentionEventKey(existing);
+          resolvedKeys.add(eventKey);
+          known?.add(eventKey);
+        }
         liveApprovals.delete(itemId);
         cacheApprovals.delete(itemId);
         if (toasts.has(itemId)) dismiss(itemId);
-        updateCues(snapshot, lastFocused);
+        updateCues(snapshot, currentFocused());
       }
     },
 
@@ -353,6 +459,8 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       liveApprovals.clear();
       cacheApprovals.clear();
       resolvedApprovals.clear();
+      resolvedKeys.clear();
+      chimedKeys.clear();
       toastMeta.clear();
       visibleQuestion = null;
       offerItemId = null;

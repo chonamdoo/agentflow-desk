@@ -2,7 +2,11 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::settings::try_read_persisted_settings_json;
+use crate::settings::{
+    NOTIFICATION_INSTALL_ORIGIN_LEGACY, NOTIFICATION_INSTALL_ORIGIN_NEW,
+    NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY, NotificationInstallOrigin,
+    try_read_persisted_settings_json_for_origin,
+};
 use af_desk_db_core::{
     DbError, append_serialized_event_on_conn, is_map_delete_container, new_uuid, now_millis,
     with_write_tx,
@@ -52,7 +56,7 @@ pub fn append_personal_reply_style_event_on_conn(
     struct SettingsUpdated<'a> {
         settings: &'a Value,
     }
-    let mut current = try_read_persisted_settings_json(data_dir)?;
+    let mut current = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
     merge_settings_value(
         &mut current,
         &json!({"personalAssist": {"replyStyleEnabled": enabled}}),
@@ -230,6 +234,53 @@ pub fn ensure_policy_actor_tracking_since_on_conn(conn: &Connection) -> Result<(
         )?;
         Ok(())
     })
+}
+
+pub fn ensure_notification_install_origin_on_conn(
+    conn: &Connection,
+    is_verified_new_install: bool,
+) -> Result<(), DbError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let origin = if is_verified_new_install {
+        NOTIFICATION_INSTALL_ORIGIN_NEW
+    } else {
+        NOTIFICATION_INSTALL_ORIGIN_LEGACY
+    };
+    with_write_tx(conn, |tx| {
+        tx.execute(
+            "INSERT OR IGNORE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![
+                NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY,
+                origin,
+                now_ms
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn notification_install_origin_on_conn(conn: &Connection) -> NotificationInstallOrigin {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if stored.as_deref() == Some(NOTIFICATION_INSTALL_ORIGIN_NEW) {
+        NotificationInstallOrigin::VerifiedNewInstall
+    } else {
+        NotificationInstallOrigin::ExistingOrUnknown
+    }
+}
+
+pub fn try_read_persisted_settings_json_on_conn(
+    conn: &Connection,
+    data_dir: &Path,
+) -> Result<Value, DbError> {
+    try_read_persisted_settings_json_for_origin(data_dir, notification_install_origin_on_conn(conn))
 }
 
 pub fn prefix_exclusive_upper_bound(prefix: &str) -> Option<String> {

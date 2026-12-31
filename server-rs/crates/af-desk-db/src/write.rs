@@ -1065,7 +1065,7 @@ impl DeskDb {
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
-                    let mut current = try_read_persisted_settings_json(data_dir)?;
+                    let mut current = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
                     crate::personal_safety::disable_feature_state_on_conn(tx)?;
                     if current["personalAssist"]["replyStyleEnabled"] != false {
                         merge_settings_value(&mut current, patch);
@@ -1244,10 +1244,16 @@ impl DeskDb {
         reply_style_enabled: bool,
     ) -> Result<Value, DbError> {
         self.with_conn(|conn| {
-            af_desk_db_base::write::try_read_settings_json_for_limit_resume_on_conn(
-                conn,
-                data_dir,
-                reply_style_enabled,
+            let raw = try_read_persisted_settings_json_on_conn(conn, data_dir)?;
+            let policy = af_desk_db_base::write::resolve_effective_sessions_limit_policy_on_conn(
+                conn, data_dir,
+            );
+            Ok(
+                crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
+                    &raw,
+                    reply_style_enabled,
+                    policy,
+                ),
             )
         })
     }
@@ -1313,7 +1319,7 @@ impl DeskDb {
         announce_event: bool,
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
         let fast_path = self.with_conn(|conn| {
-            let persisted = try_read_persisted_settings_json(data_dir)?;
+            let persisted = try_read_persisted_settings_json_on_conn(conn, data_dir)?;
             if crate::settings::read_provider_allowlist(&persisted).is_some()
                 && all_transit_providers_seeded_on_conn(conn)?
             {
@@ -1447,7 +1453,7 @@ impl DeskDb {
         command: GlobalFactoryCommand,
     ) -> Result<GlobalFactoryState, DbError> {
         self.with_write_tx(|tx| {
-            let mut settings = try_read_persisted_settings_json(data_dir)?;
+            let mut settings = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
             let mut state = GlobalFactoryState::from_settings(&settings)?;
             state.kill_switch =
                 match command {
@@ -6629,7 +6635,7 @@ fn ensure_initial_provider_policy_seeded_for_server_on_conn(
     data_dir: &Path,
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-    let mut base = try_read_persisted_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
     let disabled = disabled_providers_from_settings(&base);
     if crate::settings::read_provider_allowlist(&base).is_some() {
         ensure_limit_resume_settings_write_allowed_on_conn(tx)?;
@@ -6952,7 +6958,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
-    let prev_persisted = try_read_persisted_settings_json(data_dir)?;
+    let prev_persisted = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
     let mut base = prev_persisted.clone();
     validate_account_failover_accounts_on_conn(tx, patch, &base)?;
     crate::settings_names::validate_changed_settings(
@@ -7071,7 +7077,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
-    let mut base = try_read_persisted_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json_on_conn(tx, data_dir)?;
     validate_account_failover_accounts_on_conn(tx, patch, &base)?;
     crate::settings_names::validate_changed_settings(
         patch,
@@ -7176,14 +7182,16 @@ pub use af_desk_db_base::write::{
     MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES, MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
     POLICY_ACTOR_TRACKING_SINCE_KEY, append_personal_reply_style_event_on_conn,
     effective_mcp_install_risk_tier, ensure_limit_resume_settings_write_allowed_on_conn,
+    ensure_notification_install_origin_on_conn,
     ensure_policy_actor_tracking_since_on_conn, is_mutating_filesystem_mcp_catalog_entry,
     is_mutating_filesystem_mcp_install, is_mutating_filesystem_mcp_package_name,
     is_mutating_filesystem_mcp_spec, merge_settings_value,
     migrate_legacy_filesystem_mcp_risk_tier_on_conn, normalize_mcp_catalog_entry_effective_surface,
-    persist_guarded_settings_on_conn, persist_settings_on_conn,
-    persist_settings_on_conn_with_reply_style, persist_settled_settings_on_conn_with_reply_style,
-    prefix_exclusive_upper_bound, prune_orphaned_home_bound_turns_on_conn,
-    prune_orphaned_queued_turn_provenance_on_conn, set_policy_flag_on_tx, union_string_array,
+    notification_install_origin_on_conn, persist_guarded_settings_on_conn,
+    persist_settings_on_conn, persist_settings_on_conn_with_reply_style,
+    persist_settled_settings_on_conn_with_reply_style, prefix_exclusive_upper_bound,
+    prune_orphaned_home_bound_turns_on_conn, prune_orphaned_queued_turn_provenance_on_conn,
+    set_policy_flag_on_tx, try_read_persisted_settings_json_on_conn, union_string_array,
     write_atomic_json_file, write_settings_file_best_effort,
 };
 pub use af_desk_db_core::is_map_delete_container;

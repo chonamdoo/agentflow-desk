@@ -1,24 +1,19 @@
-import {
-  type InboxItem,
-  isAgentEnvelope,
-  isBotEnvelope,
-  type Snapshot,
-  type UiLanguage,
-} from "@codeden/contracts";
+import { isAgentEnvelope, isBotEnvelope, type Snapshot, type UiLanguage } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
 import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
-import { attentionTarget, isBlockingKind } from "@/lib/attention/blocking";
+import { isBlockingKind } from "@/lib/attention/blocking";
+import { deliverNotificationChannel } from "@/lib/attention/delivery";
 import {
   createUpdateGrouper,
   describeUpdates,
   notifiesFor,
   UPDATE_TOAST_MS,
 } from "@/lib/attention/updates";
-import { type MessageKey, t } from "@/lib/i18n";
+import { t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -41,10 +36,6 @@ const ROOM_TURN_EVENTS = new Set<string>([
   "room.halted_budget",
   "room.halted_loop",
 ]);
-const blockingVerbKey: Partial<Record<InboxItem["kind"], MessageKey>> = {
-  approval: "approval.needed",
-  question: "attention.question",
-};
 
 /**
  * Side effects of live events: update toasts and desktop notifications for new inbox items
@@ -162,37 +153,29 @@ export function LiveEffects() {
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
       if (!snap) return;
       const item = env.payload.item;
+      if (isBlockingKind(item)) return;
       const settings = snap.settings.notifications;
-      const background = settings.browser && !platform.isFocused();
-      if (isBlockingKind(item)) {
-        // The sticky toast comes from useAttention; this is its desktop notification.
-        if (background) {
-          const verbKey = blockingVerbKey[item.kind];
-          platform.notify(verbKey ? t(verbKey) : "Nara", {
-            body: item.title,
-            tag: item.id,
-            onClick: () => void navigate(attentionTarget(item)),
-          });
-        }
-        return;
-      }
+      if (!settings.toasts && !settings.browser) return;
       if (!notifiesFor(item, settings)) return;
       const batch = grouper.add(item);
       const view = describeUpdates(batch.items);
       const open = () => void navigate(view.target);
-      if (settings.toasts) {
-        const show = view.tone === "error" ? toast.error : toast;
-        show(view.title, {
-          id: batch.id,
-          description: view.description,
-          duration: UPDATE_TOAST_MS,
-          action: { label: view.action, onClick: open },
-        });
-      }
-      // Same tag for the whole batch, so a burst replaces one notification.
-      if (background) {
-        platform.notify(view.title, { body: view.description, tag: batch.id, onClick: open });
-      }
+      deliverNotificationChannel({
+        focused: platform.isFocused(),
+        toasts: settings.toasts,
+        browser: settings.browser,
+        sendSystem: () =>
+          platform.notify(view.title, { body: view.description, tag: batch.id, onClick: open }),
+        sendInApp: () => {
+          const show = view.tone === "error" ? toast.error : toast;
+          show(view.title, {
+            id: batch.id,
+            description: view.description,
+            duration: UPDATE_TOAST_MS,
+            action: { label: view.action, onClick: open },
+          });
+        },
+      });
     });
     return () => {
       offBot();

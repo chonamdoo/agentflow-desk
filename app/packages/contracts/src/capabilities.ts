@@ -109,6 +109,7 @@ export const CapabilityId = z.enum([
   "live.chrome",
   "live.remote_control",
   "remote.encrypted",
+  "notifications.turn_completed_category",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

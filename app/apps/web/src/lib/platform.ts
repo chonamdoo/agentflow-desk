@@ -6,7 +6,7 @@ import { copyText } from "./clipboard";
 export interface PlatformBridge {
   notificationPermission(): NotificationPermission | "unsupported";
   requestNotificationPermission(): Promise<NotificationPermission | "unsupported">;
-  notify(title: string, opts?: { body?: string; tag?: string; onClick?: () => void }): void;
+  notify(title: string, opts?: { body?: string; tag?: string; onClick?: () => void }): boolean;
   openExternal(url: string): void;
   /** Unread count on the app icon (or the tab title as a fallback). */
   setBadge(count: number): void;
@@ -22,25 +22,44 @@ type BadgeNavigator = Navigator & {
   clearAppBadge?: () => Promise<void>;
 };
 
+function notificationApi(): typeof Notification | null {
+  if (typeof window === "undefined" || !("Notification" in window)) return null;
+  const api = window.Notification;
+  return typeof api === "function" ? api : null;
+}
+
 export function createWebPlatform(): PlatformBridge {
-  const hasNotifications = typeof window !== "undefined" && "Notification" in window;
   const nav = (typeof navigator !== "undefined" ? navigator : undefined) as
     | BadgeNavigator
     | undefined;
   return {
-    notificationPermission: () => (hasNotifications ? Notification.permission : "unsupported"),
+    notificationPermission: () => {
+      const api = notificationApi();
+      return api ? api.permission : "unsupported";
+    },
     async requestNotificationPermission() {
-      if (!hasNotifications) return "unsupported";
-      return Notification.requestPermission();
+      const api = notificationApi();
+      if (!api) return "unsupported";
+      try {
+        return await api.requestPermission();
+      } catch {
+        return api.permission;
+      }
     },
     notify(title, opts) {
-      if (!hasNotifications || Notification.permission !== "granted") return;
-      const n = new Notification(title, { body: opts?.body, tag: opts?.tag, icon: "/favicon.svg" });
-      n.onclick = () => {
-        window.focus();
-        opts?.onClick?.();
-        n.close();
-      };
+      const api = notificationApi();
+      if (api?.permission !== "granted") return false;
+      try {
+        const n = new api(title, { body: opts?.body, tag: opts?.tag, icon: "/favicon.svg" });
+        n.onclick = () => {
+          window.focus();
+          opts?.onClick?.();
+          n.close();
+        };
+        return true;
+      } catch {
+        return false;
+      }
     },
     openExternal(url) {
       window.open(url, "_blank", "noopener,noreferrer");

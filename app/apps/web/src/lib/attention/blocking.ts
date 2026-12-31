@@ -31,6 +31,15 @@ export function toolApprovalInboxId(approvalId: string): string {
   return `tool-approval:${approvalId}`;
 }
 
+export function attentionEventKey(
+  item: Pick<InboxItem, "id" | "kind" | "sessionId" | "requestId">,
+): string {
+  if ((item.kind === "approval" || item.kind === "question") && item.sessionId && item.requestId) {
+    return `${item.kind}::${item.sessionId}::${item.requestId}`;
+  }
+  return `id::${item.id}`;
+}
+
 export function mergeAttentionInboxItems(
   inbox: readonly InboxItem[],
   toolApprovals: readonly InboxItem[],
@@ -38,10 +47,7 @@ export function mergeAttentionInboxItems(
   const seen = new Map<string, InboxItem>();
   const order: string[] = [];
   for (const item of [...inbox, ...toolApprovals]) {
-    const key =
-      item.kind === "approval" && item.sessionId && item.requestId
-        ? `approval::${item.sessionId}::${item.requestId}`
-        : `id::${item.id}`;
+    const key = attentionEventKey(item);
     const existing = seen.get(key);
     if (!existing) {
       seen.set(key, item);

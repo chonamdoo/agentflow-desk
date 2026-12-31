@@ -62,6 +62,7 @@ export function createChime(
   now: () => number = () => Date.now(),
 ): Chime {
   let context: AudioContext | null = null;
+  let pendingResume: Promise<void> | null = null;
 
   const ensureContext = (): AudioContext | null => {
     if (context) return context;
@@ -92,23 +93,23 @@ export function createChime(
     unlock,
     play() {
       try {
-        // Never create the context here: without a gesture it would stay locked.
         const ctx = context;
         if (!ctx || ctx.state === "closed") return;
         if (ctx.state === "running") return scheduleNotes(ctx);
+        if (pendingResume) return;
         const requested = now();
-        void resume(ctx).then(() => {
-          if (ctx.state === "running" && now() - requested < LATE_MS) {
-            try {
-              scheduleNotes(ctx);
-            } catch {
-              // Audio failures are never the user's problem.
+        pendingResume = resume(ctx)
+          .then(() => {
+            if (ctx.state === "running" && now() - requested < LATE_MS) {
+              try {
+                scheduleNotes(ctx);
+              } catch {}
             }
-          }
-        });
-      } catch {
-        // Audio failures are never the user's problem.
-      }
+          })
+          .finally(() => {
+            pendingResume = null;
+          });
+      } catch {}
     },
     installUnlock(target = typeof window === "undefined" ? undefined : window) {
       if (!target) return () => undefined;
