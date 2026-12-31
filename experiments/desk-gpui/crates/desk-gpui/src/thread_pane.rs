@@ -9587,7 +9587,7 @@ impl ThreadPane {
             .filter(|(k, o)| {
                 k.session_id() == session_id
                     && o.check_state == crate::ui_components::nara::QuestionCheckFirstState::Checking
-                    && thread_gen.is_none_or(|g| o.min_thread_gen.is_none_or(|min_g| g >= min_g))
+                    && thread_gen.is_none_or(|g| o.min_thread_gen.is_some_and(|min_g| g >= min_g))
             })
             .map(|(k, o)| (k.clone(), o.generation))
             .collect();
@@ -10429,6 +10429,9 @@ impl ThreadPane {
                 .active_payload
                 .as_ref()
                 .is_some_and(|p| p.key == key);
+            let can_restore_active = self.session_id.as_deref()
+                == Some(pending.session_id.as_str())
+                && self.displayed_session_id.as_deref() == Some(pending.session_id.as_str());
             if failed {
                 self.question_dock
                     .submitted_a2ui_keys
@@ -10436,10 +10439,7 @@ impl ThreadPane {
                 if uncertain {
                     self.question_dock.draft_mut(&key).inline_error = None;
                     self.question_dock
-                        .mark_outcome_uncertain(key, Some(pending.sent_text));
-                    if self.session_id.as_deref() == Some(pending.session_id.as_str()) {
-                        self.question_dock.active_payload = Some(pending.payload);
-                    }
+                        .mark_outcome_uncertain(key.clone(), Some(pending.sent_text));
                 } else {
                     if self
                         .question_dock
@@ -10451,8 +10451,22 @@ impl ThreadPane {
                     }
                     self.question_dock.draft_mut(&key).inline_error =
                         Some("답을 보내지 못했어요. 다시 시도해 주세요.".to_string());
-                    if self.session_id.as_deref() == Some(pending.session_id.as_str()) {
-                        self.question_dock.active_payload = Some(pending.payload);
+                }
+                if can_restore_active {
+                    let restore_text = (!matches_active).then(|| {
+                        let draft = self.question_dock.draft_for(&key);
+                        let q_len = pending.payload.questions.len();
+                        let ix = draft.current_index.min(q_len.saturating_sub(1));
+                        pending
+                            .payload
+                            .questions
+                            .get(ix)
+                            .map(|q| draft.free_text(&q.id).to_string())
+                            .unwrap_or_default()
+                    });
+                    self.question_dock.active_payload = Some(pending.payload);
+                    if let Some(text) = restore_text {
+                        self.apply_question_dock_text_silently(&text);
                     }
                 }
             } else {

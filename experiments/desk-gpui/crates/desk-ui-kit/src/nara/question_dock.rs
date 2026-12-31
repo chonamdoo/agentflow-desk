@@ -1030,6 +1030,7 @@ pub fn render_question_dock_with_outcome(
     let card_focus_for_collapse = props.card_focus_handle.cloned();
     let card_focus_for_opts = props.card_focus_handle.cloned();
     let card_focus_for_submit = props.card_focus_handle.cloned();
+    let card_focus_for_check = props.card_focus_handle.cloned();
     let input_focus_for_well = props.input_focus_handle.cloned();
 
     let card_scroll = props.window_height.is_finite()
@@ -1114,7 +1115,7 @@ pub fn render_question_dock_with_outcome(
                         cx.stop_propagation();
                         on_check_click();
                     })
-                    .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                    .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
                         let ks = &event.keystroke;
                         if ks.modifiers.control
                             || ks.modifiers.alt
@@ -1125,6 +1126,9 @@ pub fn render_question_dock_with_outcome(
                         }
                         if matches!(ks.key.as_str(), "enter" | "space") {
                             cx.stop_propagation();
+                            if let Some(fh) = &card_focus_for_check {
+                                fh.focus(window);
+                            }
                             on_check_key();
                         }
                     })
