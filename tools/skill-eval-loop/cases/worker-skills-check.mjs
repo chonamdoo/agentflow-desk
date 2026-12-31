@@ -1097,6 +1097,8 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
   const observedSet = new Set();
   const failedSet = new Set();
   const unobservedSet = new Set();
+  const failedFeatureGatedSet = new Set();
+  const unobservedFeatureGatedSet = new Set();
   const unregistered = [];
   for (const obs of observations) {
     const id = obs?.provider;
@@ -1104,21 +1106,33 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
       unregistered.push(id ?? null);
       continue;
     }
-    const isUnobserved = obs?.unobserved === true || obs?.status === "unobserved";
-    const isFailed =
-      obs?.ok === false ||
-      obs?.status === "error" ||
-      obs?.status === "failed" ||
-      obs?.status === "incomplete";
+    const isUnconditional = unconditionalSet.has(id);
+    const hasUnobserved = "unobserved" in obs && obs.unobserved !== undefined;
+    const isUnobserved =
+      obs.status === "unobserved" ||
+      obs.unobserved === true ||
+      (typeof obs.unobserved === "number" && Number.isFinite(obs.unobserved) && obs.unobserved > 0);
+    const invalidUnobserved =
+      hasUnobserved && obs.unobserved !== false && obs.unobserved !== 0 && !isUnobserved;
+    const invalidStatus =
+      "status" in obs &&
+      obs.status !== undefined &&
+      obs.status !== "ok" &&
+      obs.status !== "complete" &&
+      obs.status !== "unobserved";
+    const invalidOk = "ok" in obs && obs.ok !== undefined && obs.ok !== true;
+    const isFailed = invalidStatus || invalidOk || invalidUnobserved;
     if (isUnobserved) {
-      if (unconditionalSet.has(id)) unobservedSet.add(id);
-      continue;
+      if (isUnconditional) unobservedSet.add(id);
+      else unobservedFeatureGatedSet.add(id);
     }
     if (isFailed) {
-      if (unconditionalSet.has(id)) failedSet.add(id);
-      continue;
+      if (isUnconditional) failedSet.add(id);
+      else failedFeatureGatedSet.add(id);
     }
-    observedSet.add(id);
+    if (!isUnobserved && !isFailed) {
+      observedSet.add(id);
+    }
   }
   const observed = unconditionalIds.filter(
     (id) => observedSet.has(id) && !failedSet.has(id) && !unobservedSet.has(id),
@@ -1128,7 +1142,11 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
   const missingUnconditional = unconditionalIds.filter(
     (id) => !observedSet.has(id) && !failedSet.has(id) && !unobservedSet.has(id),
   );
-  const featureGatedObserved = featureGatedIds.filter((id) => observedSet.has(id));
+  const featureGatedObserved = featureGatedIds.filter(
+    (id) => observedSet.has(id) && !failedFeatureGatedSet.has(id) && !unobservedFeatureGatedSet.has(id),
+  );
+  const failedFeatureGated = featureGatedIds.filter((id) => failedFeatureGatedSet.has(id));
+  const unobservedFeatureGated = featureGatedIds.filter((id) => unobservedFeatureGatedSet.has(id));
   return {
     totalUnconditional: unconditionalIds.length,
     featureGatedCount: featureGatedIds.length,
@@ -1137,12 +1155,16 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
     unobservedUnconditional,
     missingUnconditional,
     featureGatedObserved,
+    failedFeatureGated,
+    unobservedFeatureGated,
     unregistered,
     complete:
       unconditionalIds.length > 0 &&
       missingUnconditional.length === 0 &&
       failedUnconditional.length === 0 &&
       unobservedUnconditional.length === 0 &&
+      failedFeatureGated.length === 0 &&
+      unobservedFeatureGated.length === 0 &&
       unregistered.length === 0,
   };
 }
@@ -1179,6 +1201,7 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
   const scenariosCovered = new Set();
   let checksRun = 0;
   let checksPassed = 0;
+  let failedChecks = 0;
   let faultsDetected = 0;
   let unobserved = 0;
   let violations = 0;
@@ -1191,12 +1214,21 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
     unobserved += res.unobserved.length;
     usedReads += res.usedReads;
     usedBytes += res.usedBytes;
-    if (!res.ok || res.unobserved.length > 0) {
+    if (res.unobserved.length > 0) {
+      if (res.violations.length > 0) {
+        violations += res.violations.length;
+        failedChecks += 1;
+      }
+      return false;
+    }
+    if (!res.ok) {
       violations += res.violations.length;
+      failedChecks += 1;
       return false;
     }
     if (verifyExtra && !verifyExtra(res)) {
       violations += 1;
+      failedChecks += 1;
       return false;
     }
     checksPassed += 1;
@@ -1212,6 +1244,7 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
       faultsDetected += 1;
       return true;
     }
+    failedChecks += 1;
     return false;
   };
 
@@ -1534,10 +1567,13 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
   const missingScenarios = Object.keys(CONTRAST_SCENARIOS).filter((name) => !scenariosCovered.has(name));
   const ok =
     checksPassed === checksRun &&
+    failedChecks === 0 &&
     unobserved === 0 &&
     violations === 0 &&
     missingScenarios.length === 0;
-  const status = ok ? "complete" : unobserved > 0 ? "unobserved" : "failed";
+  const hasFailure =
+    violations > 0 || failedChecks > 0 || (missingScenarios.length > 0 && unobserved === 0);
+  const status = ok ? "complete" : hasFailure ? "failed" : "unobserved";
 
   return {
     provider: providerId,
@@ -1548,6 +1584,7 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
     ok,
     checksRun,
     checksPassed,
+    failedChecks,
     faultsDetected,
     unobserved,
     violations,
@@ -1557,7 +1594,7 @@ function runProviderControlSuite(providerId, byId, registeredProviders) {
   };
 }
 
-export function runWorkerSkillsControlCheck() {
+export function runWorkerSkillsControlCheck({ throwOnFailure = true } = {}) {
   const registeredProviders = loadRegisteredProviders();
   const unconditional = registeredProviders.filter((p) => !p.featureGated);
   assert(unconditional.length > 0, "Expected at least one unconditional registered provider");
@@ -1612,7 +1649,7 @@ export function runWorkerSkillsControlCheck() {
     directPinCases: doc.cases.filter((c) => c.directPins.length > 0).length,
   };
 
-  return {
+  const report = {
     source: "synthetic-evidence-controls",
     claimsModelQuality: false,
     provesLiveCliSupport: false,
@@ -1628,6 +1665,18 @@ export function runWorkerSkillsControlCheck() {
     faultsDetected,
     remainingGaps: REMAINING_GAPS,
   };
+
+  if (throwOnFailure) {
+    const failedProviders = byProvider
+      .filter((row) => !row.featureGated && row.ok !== true)
+      .map((row) => `${row.provider}:${row.status}`);
+    assert(
+      coverage.complete && failedProviders.length === 0,
+      `worker_skills_controls_failed:${failedProviders.join(",") || "incomplete_coverage"}`,
+    );
+  }
+
+  return report;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -1635,7 +1684,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error("Usage: node worker-skills-check.mjs --check");
     process.exitCode = 1;
   } else {
-    const report = runWorkerSkillsControlCheck();
+    const report = runWorkerSkillsControlCheck({ throwOnFailure: false });
     console.log(JSON.stringify(report, null, 2));
     if (
       !report.coverage.complete ||

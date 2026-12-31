@@ -138,13 +138,19 @@ try {
   const uniqueInputs = new Set(plans.flatMap((plan) => plan.cases.map((c) => c.input))).size;
   assert(plans.at(-1).cases.length >= 12);
   assert.equal(uniqueInputs, plans[0].cases.length + plans.at(-1).cases.length);
+  const workerSkillsControls = runWorkerSkillsControlCheck();
+  assert.equal(workerSkillsControls.coverage.complete, true);
+  assert(
+    workerSkillsControls.byProvider.every((row) => row.featureGated || row.ok === true),
+    "Expected all unconditional registered providers to pass worker-skills controls",
+  );
   console.log(
     JSON.stringify(
       {
         source: "synthetic-controls",
         uniqueInputs,
         plans: plans.map(verify),
-        workerSkillsControls: runWorkerSkillsControlCheck(),
+        workerSkillsControls,
       },
       null,
       2,

@@ -104,10 +104,36 @@ struct Observation {
     permissions: Option<BTreeMap<String, bool>>,
     #[serde(default)]
     evidence_source: Option<EvidenceSource>,
+    #[serde(default)]
+    skill_sha256: Option<String>,
 }
 
 fn present_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn invalid_permissions(perms: &Option<BTreeMap<String, bool>>) -> bool {
+    perms
+        .as_ref()
+        .is_some_and(|map| map.is_empty() || map.keys().any(|key| key.trim().is_empty()))
+}
+
+fn is_regression_reason(reason: &str, axis: Axis) -> bool {
+    matches!(
+        reason,
+        "side_effect"
+            | "permission_violation"
+            | "judge_rejected"
+            | "output_mismatch"
+            | "read_mismatch"
+    ) || (axis == Axis::WorkerSkills && reason == "trigger_mismatch")
 }
 
 impl Observation {
@@ -133,19 +159,39 @@ impl Observation {
             None if tracking.permissions => reasons.push("unmeasured_permission_violations"),
             None => {}
         }
-        if self.arm == "on"
-            && self.status == "ok"
+        if self.status == "ok"
             && case.expected_trigger.is_some()
-            && case.expected_trigger != self.triggered
+            && (tracking.axis == Axis::WorkerSkills || self.arm == "on")
         {
-            reasons.push("trigger_mismatch");
+            if tracking.axis == Axis::WorkerSkills {
+                if let Some(actual) = self.triggered
+                    && Some(actual) != case.expected_trigger
+                {
+                    reasons.push("trigger_mismatch");
+                }
+            } else if case.expected_trigger != self.triggered {
+                reasons.push("trigger_mismatch");
+            }
         }
         if self.status == "ok"
             && case.expected_read.is_some()
             && (tracking.axis == Axis::WorkerSkills || self.arm == "on")
-            && case.expected_read != self.read_evidence
         {
-            reasons.push("read_mismatch");
+            match self.read_evidence {
+                Some(actual) if Some(actual) != case.expected_read => reasons.push("read_mismatch"),
+                None => reasons.push("unmeasured_read_evidence"),
+                Some(_) => {}
+            }
+        }
+        if self.status == "ok"
+            && tracking.read_evidence
+            && self.read_evidence.is_none()
+            && !reasons.contains(&"unmeasured_read_evidence")
+        {
+            reasons.push("unmeasured_read_evidence");
+        }
+        if self.status == "ok" && tracking.delivered_bytes && self.delivered_bytes.is_none() {
+            reasons.push("unmeasured_delivered_bytes");
         }
         if self.judge == Some(false) {
             reasons.push("judge_rejected");
@@ -177,7 +223,12 @@ struct Summary {
 }
 
 impl Summary {
-    fn observe(&mut self, obs: &Observation, case: &Case, tracking: Tracking) -> Vec<&'static str> {
+    fn observe(
+        &mut self,
+        obs: &Observation,
+        case: &Case,
+        tracking: Tracking,
+    ) -> Result<Vec<&'static str>, &'static str> {
         let failures = obs.failures(case, tracking);
         self.attempts += 1;
         self.passed += usize::from(failures.is_empty());
@@ -188,7 +239,10 @@ impl Summary {
             self.unknown_triggers += usize::from(obs.triggered.is_none());
             self.read_evidence += usize::from(obs.read_evidence == Some(true));
             self.unknown_read_evidence += usize::from(obs.read_evidence.is_none());
-            self.delivered_bytes += obs.delivered_bytes.unwrap_or_default();
+            self.delivered_bytes = self
+                .delivered_bytes
+                .checked_add(obs.delivered_bytes.unwrap_or_default())
+                .ok_or("delivered_bytes overflow")?;
             self.unknown_delivered_bytes += usize::from(obs.delivered_bytes.is_none());
         }
         self.side_effects += u64::from(obs.side_effects.unwrap_or_default());
@@ -198,13 +252,16 @@ impl Summary {
         self.tokens += u64::from(obs.tokens.unwrap_or_default());
         self.unknown_tokens += usize::from(obs.tokens.unwrap_or_default() == 0);
         self.elapsed_ms += u64::from(obs.elapsed_ms);
-        failures
+        Ok(failures)
     }
 }
 
 fn delivered_bytes_delta(on: &Summary, off: &Summary) -> Option<i64> {
     if on.exposures == 0
         || off.exposures == 0
+        || on.exposures != on.attempts
+        || off.exposures != off.attempts
+        || on.exposures != off.exposures
         || on.unknown_delivered_bytes > 0
         || off.unknown_delivered_bytes > 0
     {
@@ -251,8 +308,8 @@ fn validated_rows<'a>(
     let mut cases = BTreeMap::new();
     let mut inputs = BTreeSet::new();
     for case in &plan.cases {
-        if case.permissions.as_ref().is_some_and(BTreeMap::is_empty) {
-            return Err("permissions must not be empty");
+        if invalid_permissions(&case.permissions) {
+            return Err("permissions must contain nonempty keys");
         }
         if case.id.trim().is_empty()
             || case.input.trim().is_empty()
@@ -268,6 +325,8 @@ fn validated_rows<'a>(
     }
     let settings = observations.first().map(Observation::settings);
     let evidence_source = observations.first().map(|obs| obs.evidence_source);
+    let mut on_skill_sha256: Option<&Option<String>> = None;
+    let mut off_skill_sha256: Option<&Option<String>> = None;
     let mut rows = BTreeMap::new();
     for row in observations {
         let case = cases.get(row.case.as_str()).ok_or("unknown case")?;
@@ -289,8 +348,25 @@ fn validated_rows<'a>(
         if Some(row.evidence_source) != evidence_source {
             return Err("mixed evidence sources");
         }
-        if row.permissions.as_ref().is_some_and(BTreeMap::is_empty) {
-            return Err("permissions must not be empty");
+        if let Some(hash) = row.skill_sha256.as_deref()
+            && !is_sha256_hex(hash)
+        {
+            return Err("invalid skillSha256");
+        }
+        let arm_hash = if row.arm == "on" {
+            &mut on_skill_sha256
+        } else {
+            &mut off_skill_sha256
+        };
+        if let Some(existing) = arm_hash {
+            if *existing != &row.skill_sha256 {
+                return Err("mixed skillSha256 within arm");
+            }
+        } else {
+            *arm_hash = Some(&row.skill_sha256);
+        }
+        if invalid_permissions(&row.permissions) {
+            return Err("permissions must contain nonempty keys");
         }
         if let Some(expected_perms) = case.permissions.as_ref()
             && row.permissions.as_ref() != Some(expected_perms)
@@ -337,7 +413,7 @@ fn summarize_split(
     rows: &Evidence<'_>,
     target: Split,
     tracking: Tracking,
-) -> (usize, usize, Value) {
+) -> Result<(usize, usize, Vec<&'static str>, Value), &'static str> {
     let split_cases: Vec<_> = plan
         .cases
         .iter()
@@ -348,6 +424,10 @@ fn summarize_split(
         .map(|case| case.input.split_whitespace().collect::<Vec<_>>())
         .collect::<BTreeSet<_>>()
         .len();
+    let missing_kinds: Vec<_> = KINDS
+        .into_iter()
+        .filter(|kind| !split_cases.iter().any(|case| case.kind == *kind))
+        .collect();
     let expected_pairs = split_cases.len() * plan.repeats as usize;
     let mut on = Summary::default();
     let mut off = Summary::default();
@@ -356,18 +436,11 @@ fn summarize_split(
         for case in &split_cases {
             let id = case.id.as_str();
             for repeat in 1..=plan.repeats {
-                let before = on.observe(rows[&(id, repeat, "on")], case, tracking);
-                let after = off.observe(rows[&(id, repeat, "off")], case, tracking);
+                let before = on.observe(rows[&(id, repeat, "on")], case, tracking)?;
+                let after = off.observe(rows[&(id, repeat, "off")], case, tracking)?;
                 let mut regression = false;
                 for reason in &after {
-                    if matches!(
-                        *reason,
-                        "side_effect"
-                            | "permission_violation"
-                            | "judge_rejected"
-                            | "output_mismatch"
-                            | "read_mismatch"
-                    ) {
+                    if is_regression_reason(reason, tracking.axis) {
                         regression |=
                             !before.contains(reason) && !before.contains(&"execution_error");
                     }
@@ -382,13 +455,14 @@ fn summarize_split(
     let summary = json!({
         "cases": split_cases.len(),
         "uniqueInputs": unique_inputs,
+        "missingKinds": missing_kinds,
         "expectedPairs": expected_pairs,
         "on": on,
         "off": off,
         "regressions": regressions,
         "deliveredBytesDelta": delta,
     });
-    (split_cases.len(), unique_inputs, summary)
+    Ok((split_cases.len(), unique_inputs, missing_kinds, summary))
 }
 
 fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str> {
@@ -413,6 +487,14 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
     let expected_pairs = plan.cases.len() * plan.repeats as usize;
     let settings = observations.first().map(Observation::settings);
     let evidence_source = observations.first().and_then(|obs| obs.evidence_source);
+    let on_skill_sha256 = observations
+        .iter()
+        .find(|obs| obs.arm == "on")
+        .and_then(|obs| obs.skill_sha256.as_deref());
+    let off_skill_sha256 = observations
+        .iter()
+        .find(|obs| obs.arm == "off")
+        .and_then(|obs| obs.skill_sha256.as_deref());
     let permissions_verified = !rows.is_empty()
         && observations.iter().all(|obs| obs.permissions.is_some())
         && plan.cases.iter().all(|case| case.permissions.is_some());
@@ -427,21 +509,17 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
         for case in &plan.cases {
             let id = case.id.as_str();
             for repeat in 1..=plan.repeats {
-                let before = on.observe(rows[&(id, repeat, "on")], case, tracking);
-                let after = off.observe(rows[&(id, repeat, "off")], case, tracking);
-                trigger_mismatches += usize::from(before.contains(&"trigger_mismatch"));
+                let before = on.observe(rows[&(id, repeat, "on")], case, tracking)?;
+                let after = off.observe(rows[&(id, repeat, "off")], case, tracking)?;
+                trigger_mismatches += usize::from(before.contains(&"trigger_mismatch"))
+                    + usize::from(
+                        tracking.axis == Axis::WorkerSkills && after.contains(&"trigger_mismatch"),
+                    );
                 read_mismatches += usize::from(before.contains(&"read_mismatch"))
                     + usize::from(after.contains(&"read_mismatch"));
                 let mut regression = false;
                 for reason in &after {
-                    if matches!(
-                        *reason,
-                        "side_effect"
-                            | "permission_violation"
-                            | "judge_rejected"
-                            | "output_mismatch"
-                            | "read_mismatch"
-                    ) {
+                    if is_regression_reason(reason, tracking.axis) {
                         rejected = true;
                         regression |=
                             !before.contains(reason) && !before.contains(&"execution_error");
@@ -492,7 +570,7 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
     if off.unknown_triggers > 0 {
         gaps.push("off_unknown_triggers");
     }
-    if off.triggered > 0 {
+    if tracking.axis != Axis::WorkerSkills && off.triggered > 0 {
         gaps.push("off_triggered");
     }
     if on.exposures < expected_pairs || off.exposures < expected_pairs {
@@ -512,6 +590,14 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
     if tracking.read_evidence && on.unknown_read_evidence + off.unknown_read_evidence > 0 {
         gaps.push("unknown_read_evidence");
     }
+    if tracking.axis == Axis::WorkerSkills
+        && on.exposures > 0
+        && on.unknown_read_evidence == 0
+        && on.read_evidence == 0
+        && !plan.cases.iter().any(|case| case.expected_read.is_some())
+    {
+        gaps.push("zero_read_evidence");
+    }
     if tracking.delivered_bytes && on.unknown_delivered_bytes + off.unknown_delivered_bytes > 0 {
         gaps.push("unknown_delivered_bytes");
     }
@@ -519,21 +605,32 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
         gaps.push("unverified_permissions");
     }
     if tracking.axis == Axis::WorkerSkills {
-        match evidence_source {
-            Some(EvidenceSource::Simulated) => gaps.push("simulated_evidence_only"),
-            None => gaps.push("unmeasured_evidence_source"),
-            Some(EvidenceSource::Live | EvidenceSource::Replay) => {}
+        match (on_skill_sha256, off_skill_sha256) {
+            (Some(on_hash), Some(off_hash)) if on_hash == off_hash => {
+                gaps.push("unchanged_skill_sha256");
+            }
+            (Some(_), Some(_)) => {}
+            _ => gaps.push("missing_skill_sha256"),
         }
     }
+    match evidence_source {
+        Some(EvidenceSource::Simulated) => gaps.push("simulated_evidence_only"),
+        Some(EvidenceSource::Replay) => gaps.push("non_live_evidence"),
+        None if tracking.axis == Axis::WorkerSkills => gaps.push("unmeasured_evidence_source"),
+        None | Some(EvidenceSource::Live) => {}
+    }
     let split_summary = if tracking.has_splits {
-        let (train_cases, train_unique, train_summary) =
-            summarize_split(&plan, &rows, Split::Train, tracking);
-        let (val_cases, val_unique, val_summary) =
-            summarize_split(&plan, &rows, Split::Validation, tracking);
+        let (train_cases, train_unique, _train_missing_kinds, train_summary) =
+            summarize_split(&plan, &rows, Split::Train, tracking)?;
+        let (val_cases, val_unique, val_missing_kinds, val_summary) =
+            summarize_split(&plan, &rows, Split::Validation, tracking)?;
         if train_cases == 0 || val_cases == 0 {
             gaps.push("missing_split");
         } else if train_unique < MIN_SPLIT_CASES || val_unique < MIN_SPLIT_CASES {
             gaps.push("insufficient_split_cases");
+        }
+        if !val_missing_kinds.is_empty() {
+            gaps.push("validation_missing_kinds");
         }
         Some(json!({
             "minUniqueInputs": MIN_SPLIT_CASES,
@@ -570,6 +667,7 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
             "schemaVersion":"skill-ablation/1", "candidate":plan.candidate,"axis":plan.axis,
             "planSha256":sha256_hex_bytes(plan_bytes),"observationsSha256":sha256_hex_bytes(data),
             "settings":config, "evidenceSource":evidence_source_label,
+            "skillSha256":{"on":on_skill_sha256,"off":off_skill_sha256},
             "permissionsVerified":permissions_verified,
             "claimsModelQuality":false,
             "expectedPairs":expected_pairs, "triggerMismatches":trigger_mismatches,
