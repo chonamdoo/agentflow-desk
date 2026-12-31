@@ -1,4 +1,11 @@
-import { isAgentEnvelope, isBotEnvelope, type Snapshot, type UiLanguage } from "@codeden/contracts";
+import {
+  type InboxItem,
+  inboxAttempts,
+  isAgentEnvelope,
+  isBotEnvelope,
+  type Snapshot,
+  type UiLanguage,
+} from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
@@ -20,7 +27,7 @@ import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isDeletingSessionLocally } from "@/lib/session-actions";
 import { getSnapshotHost } from "@/lib/snapshot-inbox";
 import { startReadAloud } from "@/lib/voice/read-aloud";
-import { useConnectionStore } from "@/stores/connection";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
@@ -36,6 +43,44 @@ const ROOM_TURN_EVENTS = new Set<string>([
   "room.halted_budget",
   "room.halted_loop",
 ]);
+
+function createUpdateHistory(host: string | null, unauthorized: boolean) {
+  let active: {
+    key: string;
+    seen: Map<string, number>;
+    seeded: boolean;
+    grouper: ReturnType<typeof createUpdateGrouper>;
+  } | undefined;
+  return () => {
+    const state = useConnectionStore.getState();
+    if (unauthorized || draftsLocked(state) || state.hostOriginExpired || state.hostInstanceId !== host) {
+      return;
+    }
+    const scope = state.draftScope;
+    const key = JSON.stringify([
+      scope?.origin,
+      scope?.hostEnvironmentId,
+      scope?.accountScope ?? state.accountScope,
+      scope?.deviceId,
+    ]);
+    if (active?.key !== key) {
+      active = { key, seen: new Map(), seeded: false, grouper: createUpdateGrouper() };
+    }
+    return active;
+  };
+}
+
+function rememberUpdate(seen: Map<string, number>, item: InboxItem): boolean {
+  const attempts = inboxAttempts(item);
+  if ((seen.get(item.id) ?? 0) >= attempts) return false;
+  seen.delete(item.id);
+  seen.set(item.id, attempts);
+  if (seen.size > 2048) {
+    const oldest = seen.keys().next().value;
+    if (oldest !== undefined) seen.delete(oldest);
+  }
+  return true;
+}
 
 /**
  * Side effects of live events: update toasts and desktop notifications for new inbox items
@@ -63,20 +108,23 @@ export function LiveEffects() {
   const lastSyncedLanguageRef = useRef<UiLanguage | null>(null);
   const lastSyncedThemeRef = useRef<ThemePreference | null>(null);
   const unauthorized = auth === "unauthorized";
-  const updates = useMemo(
-    () => ({
-      hostInstanceId,
-      accountScope,
-      unauthorized,
-      seen: new Set<string>(),
-      grouper: createUpdateGrouper(),
-    }),
-    [hostInstanceId, accountScope, unauthorized],
+  const updateHistory = useMemo(
+    () => createUpdateHistory(hostInstanceId, unauthorized),
+    [hostInstanceId, unauthorized],
   );
 
   useEffect(() => {
+    const snapshotHost = getSnapshotHost(queryClient);
+    const updates = updateHistory();
+    if (updates && data?.inbox && (snapshotHost == null || snapshotHost === hostInstanceId)) {
+      for (const entry of data.inbox) {
+        if (!isBlockingKind(entry) && (!updates.seeded || entry.status !== "open")) {
+          rememberUpdate(updates.seen, entry);
+        }
+      }
+      updates.seeded = true;
+    }
     if (data?.sessions) {
-      const snapshotHost = getSnapshotHost(queryClient);
       const readScope = resolveSessionReadScope({
         draftScope,
         accountScope,
@@ -108,6 +156,8 @@ export function LiveEffects() {
   }, [
     queryClient,
     data?.sessions,
+    data?.inbox,
+    updateHistory,
     activeSessionId,
     hostInstanceId,
     draftScope,
@@ -161,24 +211,22 @@ export function LiveEffects() {
       }
       if (env.type !== "inbox.created" && env.type !== "inbox.updated") return;
       const item = env.payload.item;
-      if (updates.unauthorized || isBlockingKind(item) || updates.seen.has(item.id)) return;
-      if (env.type === "inbox.updated" && item.status === "open") return;
-      const current = useConnectionStore.getState();
-      if (
-        current.auth === "unauthorized" ||
-        current.hostInstanceId !== updates.hostInstanceId ||
-        current.accountScope !== updates.accountScope
-      ) return;
+      if (isBlockingKind(item) || (env.type === "inbox.updated" && item.status === "open")) return;
+      const updates = updateHistory();
+      if (!updates) return;
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
-      if (!snap) return;
       const host = getSnapshotHost(queryClient);
-      if (host !== undefined && host !== updates.hostInstanceId) return;
-      updates.seen.add(item.id);
-      if (updates.seen.size > 2048) {
-        const oldest = updates.seen.values().next().value;
-        if (oldest !== undefined) updates.seen.delete(oldest);
+      if (!snap || (host != null && host !== hostInstanceId)) return;
+      if (!rememberUpdate(updates.seen, item)) return;
+      const itemAttempts = inboxAttempts(item);
+      if (
+        item.status !== "open" ||
+        snap.inbox.some(
+          (i) => i.id === item.id && inboxAttempts(i) >= itemAttempts && i.status !== "open",
+        )
+      ) {
+        return;
       }
-      if (item.status !== "open" || snap.inbox.some((i) => i.id === item.id && i.status !== "open")) return;
       const settings = snap.settings.notifications;
       if (!settings.toasts && !settings.browser) return;
       if (!notifiesFor(item, settings)) return;
@@ -206,7 +254,7 @@ export function LiveEffects() {
       offBot();
       offLive();
     };
-  }, [queryClient, navigate, router, updates]);
+  }, [queryClient, navigate, router, hostInstanceId, updateHistory]);
 
   // Read the final message aloud when any session's turn completes (§11.3).
   useEffect(() => startReadAloud(client, queryClient), [client, queryClient]);
