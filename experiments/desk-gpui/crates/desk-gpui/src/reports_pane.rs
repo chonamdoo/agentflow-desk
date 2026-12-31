@@ -1039,7 +1039,6 @@ impl ReportsPane {
         accounts: &[desk_protocol::ProviderAccountWithStatus],
         cx: &mut Context<Self>,
     ) {
-        let lang = self.display_lang;
         self.quota_accounts = accounts
             .iter()
             .map(|a| ReportQuotaAccount {
@@ -1049,7 +1048,7 @@ impl ReportsPane {
                     &self.registry,
                     a,
                     accounts,
-                    lang,
+                    NaraDisplayLang::Ko,
                 ),
                 subscribed: a.account.enabled
                     && a.account.archived_at.is_none()
@@ -2672,9 +2671,10 @@ pub(crate) fn render_quota_grid_for_lang(
         let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
         let display = format_provider_display_name(registry, prov);
         let label = account
-            .and_then(|a| crate::provider_accounts_view::safe_display_account_name(&a.label));
+            .and_then(|a| crate::provider_accounts_view::safe_display_account_name(&a.label))
+            .map(|s| crate::provider_accounts_view::localize_account_name_text(s, lang));
         let title = match label {
-            Some(s) if s.starts_with(&display) => s.to_owned(),
+            Some(s) if s.starts_with(&display) => s,
             Some(s) => format!("{display} · {s}"),
             None => match crate::provider_accounts_view::safe_display_account_name(id) {
                 Some(safe_id) => format!("{display} · {safe_id}"),

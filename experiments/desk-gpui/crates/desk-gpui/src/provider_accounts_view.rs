@@ -1,6 +1,6 @@
 use crate::theme::dim;
-use crate::ui_components::nara::{NaraDisplayLang, is_internal_account_identifier};
 pub use crate::ui_components::nara::is_sensitive_account_name;
+use crate::ui_components::nara::{NaraDisplayLang, is_internal_account_identifier};
 use crate::ui_components::{
     render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_tight,
@@ -287,7 +287,7 @@ fn safe_account_name(item: &ProviderAccountWithStatus) -> Option<&str> {
         .or_else(|| safe_display_account_name(&item.account.label))
 }
 
-fn localize_account_name_text(name: &str, lang: NaraDisplayLang) -> String {
+pub(crate) fn localize_account_name_text(name: &str, lang: NaraDisplayLang) -> String {
     if lang == NaraDisplayLang::En && is_reserved_account_number(name) {
         return name.replacen("계정", "Account", 1);
     }
@@ -342,18 +342,22 @@ pub(crate) fn resolve_usage_account_display_name<'a>(
     account_id: &str,
     lang: NaraDisplayLang,
 ) -> String {
+    let matched_id = matched_account.map(|_| account_id.trim());
     if let Some(alias) = matched_account
         .and_then(|a| a.account.display_alias.as_deref())
         .and_then(safe_display_account_name)
     {
         return localize_account_name_text(alias, lang);
     }
-    if let Some(label) = summary_label.and_then(safe_display_account_name) {
+    if let Some(label) = summary_label
+        .and_then(safe_display_account_name)
+        .filter(|s| matched_id != Some(*s))
+    {
         return localize_account_name_text(label, lang);
     }
     if let Some(label) = fallback_labels
         .into_iter()
-        .find_map(safe_display_account_name)
+        .find_map(|raw| safe_display_account_name(raw).filter(|s| matched_id != Some(*s)))
     {
         return localize_account_name_text(label, lang);
     }
@@ -636,7 +640,10 @@ pub fn account_badges_for_provider(
         std::collections::BTreeMap::new();
     for item in accounts {
         let key = account_badge_mark(raw_account_name_for_badge(item));
-        groups.entry(key).or_default().push(item.account.id.as_str());
+        groups
+            .entry(key)
+            .or_default()
+            .push(item.account.id.as_str());
     }
     for ids in groups.values_mut() {
         ids.sort_unstable();
@@ -1955,10 +1962,13 @@ impl ProviderAccountsViewState {
                         .as_deref()
                         .and_then(safe_display_account_name)
                         .is_some();
+                    let entry_id = entry.account_id.trim();
+                    let item_id = item.account.id.trim();
                     let safe_entry_label = entry
                         .account_label
                         .as_deref()
-                        .and_then(safe_display_account_name);
+                        .and_then(safe_display_account_name)
+                        .filter(|s| *s != entry_id && *s != item_id);
                     let name = entry.display_name.trim();
                     let name = if name.is_empty() {
                         entry.provider.as_str()
