@@ -1067,6 +1067,36 @@ try {
     assert.equal(rendered.light, theme === "light", label);
     assert.ok(rendered.text, label);
     assert.ok(rendered.fits, label);
+    if (target === "action68" || target === "action481") {
+      const shortcuts = target === "action68";
+      const dialog = frame.getByRole("dialog", { name: shortcuts ? "키보드 단축키" : "대화 보관", exact: true });
+      const dismiss = shortcuts ? dialog.getByTestId("shortcuts-dialog-close-btn") : dialog.getByRole("button", { name: "취소" });
+      const surface = await dialog.evaluate(node => {
+        const style = getComputedStyle(node);
+        const outer = node.closest("dialog");
+        return {
+          border: style.borderTopWidth,
+          ring: outer && getComputedStyle(outer).boxShadow.includes("0px 0px 0px 1px"),
+          divider: outer && getComputedStyle(outer.querySelector(".modalhead")).borderBottomWidth,
+        };
+      });
+      assert.deepEqual(surface, { border: "0px", ring: false, divider: "0px" }, label);
+      const style = await dismiss.evaluate(node => {
+        const css = getComputedStyle(node);
+        return { border: css.borderTopWidth, background: css.backgroundColor, size: Math.min(node.offsetWidth, node.offsetHeight) };
+      });
+      if (shortcuts) {
+        assert.equal(style.background, "rgba(0, 0, 0, 0)", label);
+        assert.equal(style.border, "0px", label);
+        assert.ok(style.size >= 44, label);
+      } else {
+        assert.ok(parseFloat(style.border) > 0, label);
+      }
+      await dismiss.focus();
+      assert.ok(await dismiss.evaluate(node => node.matches(":focus-visible")), label);
+      await dismiss.press("Enter");
+      await dialog.waitFor({ state: "hidden" });
+    }
     assert.ok(await frame.locator(".netline:visible").count() <= 1, label);
   };
   const runPendingQueue = async (pending, actionChecks, onItemDone) => {

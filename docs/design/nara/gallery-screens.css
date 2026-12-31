@@ -295,7 +295,7 @@
   max-height: calc(100% - 24px);
   overflow-y: auto;
   background: var(--card);
-  border: var(--border-hairline) solid var(--line);
+  border: 0;
   border-radius: var(--r4);
   box-shadow: var(--sh2);
   padding: 0;

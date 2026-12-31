@@ -539,8 +539,38 @@
   }
 }
 
-.unit[role="dialog"],
-.af-modal-card[role="dialog"],
-.n4328-popover[role="alertdialog"] {
-  border: none !important;
+dialog[open] {
+  box-shadow: var(--sh2);
+}
+
+dialog.flowDialog .modalhead {
+  border-bottom: 0;
+}
+
+dialog.botBuilder :is(.bbBody, .bbFoot) {
+  border-top: 0;
+}
+
+:is(.unit, .af-modal-card, .af-lightbox, .n4325-dialog-backdrop, .n4328-popover):is([role="dialog"], [role="alertdialog"]),
+div:not([class])[style]:is([role="dialog"], [role="alertdialog"]):not([aria-label$=" 시트"]) {
+  border: 0 !important;
+}
+
+.unit[role="dialog"]:is([aria-label="대화 보관"], [aria-label="대화 영구 삭제"]) > .bar {
+  justify-content: flex-end;
+}
+
+.unit[role="dialog"]:is([aria-label="대화 보관"], [aria-label="대화 영구 삭제"]) > .bar > button:last-child:not(.primary) {
+  border: var(--border-hairline) solid var(--line);
+}
+
+.unit[role="dialog"]:is([aria-label="대화 보관"], [aria-label="대화 영구 삭제"]) > .bar > button.primary {
+  order: 1;
+  background: var(--red);
+  color: var(--ink);
+}
+
+[data-testid="shortcuts-dialog-close-btn"] {
+  background: transparent !important;
+  border: 0 !important;
 }
