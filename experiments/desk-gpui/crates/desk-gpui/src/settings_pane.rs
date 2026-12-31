@@ -3800,56 +3800,79 @@ impl SettingsPane {
             .collect()
     }
 
+    fn normalize_utility_provider_key(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
     fn followup_status_help(
         lang: NaraDisplayLang,
         show_followups: bool,
         job_enabled: bool,
         utility_provider: &str,
+        raw_providers: &[PickerProvider],
         enabled_providers: &[&PickerProvider],
         one_shot_provider_ids: &[String],
     ) -> &'static str {
         if !show_followups && !job_enabled {
             return lang.text(
-                "꺼짐: 후속 제안 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
-                "Off: both showing follow-up suggestions and the utility job are off. New suggestion calls: 0. No reply is sent.",
+                "꺼짐: 후속 제안 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: both showing follow-up suggestions and the utility job are off. New suggestion calls: 0. No reply is sent for suggestions.",
             );
         }
         if !show_followups {
             return lang.text(
-                "꺼짐: 후속 제안 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
-                "Off: showing follow-up suggestions is off, so even with the utility job on, new suggestion calls: 0. No reply is sent.",
+                "꺼짐: 후속 제안 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: showing follow-up suggestions is off, so even with the utility job on, new suggestion calls: 0. No reply is sent for suggestions.",
             );
         }
         if !job_enabled {
             return lang.text(
-                "꺼짐: 보조 모델의 후속 제안 생성이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
-                "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent.",
+                "꺼짐: 보조 모델의 후속 제안 생성이 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent for suggestions.",
             );
         }
-        if matches!(utility_provider, "none" | "off" | "disabled") {
+        let normalized = Self::normalize_utility_provider_key(utility_provider);
+        if matches!(normalized.as_str(), "none" | "off" | "disabled") {
             return lang.text(
                 "꺼짐: 보조 모델이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
                 "Off: the utility model is off, so new suggestion calls: 0. No reply is sent.",
             );
         }
-        if utility_provider == "auto" {
+        if normalized == "auto" {
             return lang.text(
                 "준비 필요: 보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요. 자동은 외부 보조 호출이 0건이고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
                 "Setup needed: only created when you pick a utility model. Choosing one calls that model once more after each reply. Auto makes 0 extra helper calls, sends no reply, and does not switch to the main model.",
             );
         }
-        let supported = enabled_providers
+        let Some(selected) = raw_providers
             .iter()
-            .any(|p| p.id == utility_provider && one_shot_provider_ids.contains(&p.id));
-        if supported {
+            .find(|p| p.id.trim().to_ascii_lowercase() == normalized)
+        else {
+            return lang.text(
+                "준비 필요: 이 목록에서 선택한 제공자를 확인할 수 없어 지원 여부를 단정할 수 없어요. 서버가 허용한 단발 글 호출 제공자·모델이면 추가 요청으로 답변을 보낼 수 있고, 아니면 호출하지 않으며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider could not be confirmed from this list. If the server allows it as a one-shot text provider and model, an extra request with the reply may run; otherwise no call is made and it does not switch to the main model.",
+            );
+        };
+        if !enabled_providers.iter().any(|p| p.id == selected.id) {
+            return lang.text(
+                "꺼짐: 선택한 제공자가 비활성화되어 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
+                "Off: the selected provider is disabled, so new suggestion calls are 0, no reply is sent for suggestions, and it does not switch to the main model.",
+            );
+        }
+        if one_shot_provider_ids.contains(&selected.id) {
             lang.text(
-                "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 제안 수로 요청 수나 요금은 알 수 없어요.",
-                "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. Suggestion count does not show request count or cost.",
+                "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
+                "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
             )
         } else {
             lang.text(
-                "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않거나 쓸 수 없어요. 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
-                "Setup needed: the selected provider does not support one-shot text calls or is unavailable. New suggestion calls: 0, and it does not switch to the main model.",
+                "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
             )
         }
     }
@@ -5094,16 +5117,32 @@ this.spawn_computer_action(cx, async move {
         let followups_send = self.settings.followups.send_on_click;
         let utility_model_available =
             self.is_capability_available(CapabilityId::SettingsUtilityModel);
-        let followup_status = {
+        let followup_help = if utility_model_available {
             let enabled_providers = self.enabled_raw_providers();
             Self::followup_status_help(
                 ui_lang,
                 followups_enabled,
                 self.settings.utility_model.jobs.followups,
                 &self.settings.utility_model.provider,
+                &self.raw_providers,
                 &enabled_providers,
                 &self.one_shot_provider_ids,
             )
+            .to_string()
+        } else if self.capabilities.is_none() {
+            ui_lang
+                .text(
+                    "보조 모델 기능 지원 여부를 확인하는 중입니다. 확인 전에는 추가 요청 여부를 단정할 수 없습니다.",
+                    "Checking utility model support. Whether extra requests run cannot be confirmed yet.",
+                )
+                .to_string()
+        } else {
+            ui_lang
+                .text(
+                    "이 서버에서는 보조 모델 설정이 꺼져 있습니다. 응답 완료 후 이미 만들어진 제안이 있으면 표시하고, 새 제안 생성 조건은 서버 설정을 따릅니다.",
+                    "Utility model settings are unavailable on this server. Existing suggestions are shown after replies, and new generation follows server settings.",
+                )
+                .to_string()
         };
         let followups_send_help = if followups_send {
             ui_lang.text(
@@ -5152,8 +5191,10 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 UiCopyKey::SettingsFollowupsEnabled.text(ui_lang),
-                Some(followup_status.to_string()),
+                Some(followup_help),
                 div()
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -5161,7 +5202,7 @@ this.spawn_computer_action(cx, async move {
                     .when(utility_model_available, |d| {
                         d.child(Self::render_action_button(
                             "settings-followups-utility-link",
-                            ui_lang.text("보조 모델 설정", "Utility model settings"),
+                            ui_lang.text("모델 설정 열기", "Open model settings"),
                             false,
                             palette,
                             |this, _, cx| {
@@ -6332,13 +6373,19 @@ this.spawn_computer_action(cx, async move {
 
         if self.is_capability_available(CapabilityId::SettingsUtilityModel) {
             let util_prov = self.settings.utility_model.provider.clone();
+            let normalized_util_prov = Self::normalize_utility_provider_key(&util_prov);
+            let display_util_prov = if util_prov.trim().is_empty() {
+                "auto"
+            } else {
+                util_prov.trim()
+            };
             let util_model = self
                 .settings
                 .utility_model
                 .model
                 .clone()
                 .unwrap_or_else(|| {
-                    if util_prov == "auto" {
+                    if normalized_util_prov == "auto" {
                         lang.text("모델 없이 로컬 규칙만 사용", "Local rules only, no model")
                             .to_string()
                     } else {
@@ -6360,22 +6407,28 @@ this.spawn_computer_action(cx, async move {
                     self.settings.followups.enabled,
                     self.settings.utility_model.jobs.followups,
                     &util_prov,
+                    &self.raw_providers,
                     &enabled_providers,
                     &self.one_shot_provider_ids,
                 );
-                let detail = if matches!(util_prov.as_str(), "none" | "off" | "disabled") {
+                let detail = if matches!(normalized_util_prov.as_str(), "none" | "off" | "disabled")
+                {
                     lang_format!(
                         lang,
-                        "현재: {util_prov} · 보조 모델이 꺼져 있어 외부 보조 호출은 0건입니다.",
-                        "Current: {util_prov} · The utility model is off, so external utility calls are 0."
+                        "현재: {display_util_prov} · 보조 모델이 꺼져 있어 외부 보조 호출은 0건입니다.",
+                        "Current: {display_util_prov} · The utility model is off, so external utility calls are 0."
                     )
-                } else if util_prov == "auto" {
+                } else if normalized_util_prov == "auto" {
                     lang_format!(
                         lang,
-                        "현재: {util_prov} · {util_model}",
-                        "Current: {util_prov} · {util_model}"
+                        "현재: {display_util_prov} · {util_model}",
+                        "Current: {display_util_prov} · {util_model}"
                     )
-                } else if let Some(p) = self.raw_providers.iter().find(|p| p.id == util_prov) {
+                } else if let Some(p) = self
+                    .raw_providers
+                    .iter()
+                    .find(|p| p.id.trim().to_ascii_lowercase() == normalized_util_prov)
+                {
                     if !enabled_providers.iter().any(|ep| ep.id == p.id) {
                         lang_format!(
                             lang,
@@ -6393,15 +6446,15 @@ this.spawn_computer_action(cx, async move {
                     } else {
                         lang_format!(
                             lang,
-                            "현재: {util_prov} · {util_model}",
-                            "Current: {util_prov} · {util_model}"
+                            "현재: {display_util_prov} · {util_model} · 서버가 허용한 모델일 때만 호출",
+                            "Current: {display_util_prov} · {util_model} · Called only for server-allowed models"
                         )
                     }
                 } else {
                     lang_format!(
                         lang,
-                        "현재: {util_prov} · 사용할 수 없는 제공자라 보조 모델을 부르지 않습니다. 본문 모델로 바꾸지 않습니다.",
-                        "Current: {util_prov} · This provider is unavailable, so no utility model is called. It does not switch to the main model."
+                        "현재: {display_util_prov} · 목록에서 확인할 수 없어 지원 여부를 단정할 수 없습니다. 서버가 허용한 단발 글 호출 제공자·모델이면 호출될 수 있고, 아니면 부르지 않으며 본문 모델로 바꾸지 않습니다.",
+                        "Current: {display_util_prov} · Could not be confirmed from this list. It may be called if the server allows it as a one-shot text provider and model; otherwise no call is made and it does not switch to the main model."
                     )
                 };
                 (status, detail)
@@ -6412,7 +6465,11 @@ this.spawn_computer_action(cx, async move {
                 Some(util_detail),
                 Self::render_action_button(
                     "settings-utility-provider-cycle",
-                    lang_format!(lang, "전환: {util_prov}", "Switch: {util_prov}"),
+                    lang_format!(
+                        lang,
+                        "전환: {display_util_prov}",
+                        "Switch: {display_util_prov}"
+                    ),
                     false,
                     palette,
                     |this, _, cx| this.cycle_utility_provider(cx),
@@ -6424,14 +6481,7 @@ this.spawn_computer_action(cx, async move {
                 (
                     "followups",
                     lang.text("후속 제안 생성", "Create follow-up suggestions"),
-                    Some(format!(
-                        "{} {}",
-                        lang.text(
-                            "에이전트가 직접 제안하지 않았을 때 보조 모델로 후속 질문을 만듭니다.",
-                            "Uses the utility model when the agent did not suggest follow-ups itself.",
-                        ),
-                        followup_status
-                    )),
+                    Some(followup_status.to_string()),
                     jobs.followups,
                 ),
                 (
@@ -6439,8 +6489,8 @@ this.spawn_computer_action(cx, async move {
                     lang.text("세션 제목 자동 생성", "Create session titles"),
                     Some(
                         lang.text(
-                            "제목이 비어 있을 때 첫 답변에서 짧은 제목을 만듭니다. 직접 고친 제목은 덮어쓰지 않으며 본문에 지침을 섞지 않습니다.",
-                            "Creates a short title from the first reply when empty. Does not overwrite edited titles or mix instructions into the main reply.",
+                            "첫 답변 뒤 제목이 비어 있거나 첫 질문에서 자동으로 만든 제목이면 짧게 바꿔요. 직접 고친 제목은 덮어쓰지 않으며 본문에 지침을 섞지 않아요. auto에서는 외부 보조 호출이 없어요.",
+                            "After the first reply, creates a short title if empty or auto-created from the first message. Does not overwrite edited titles or mix instructions into the main reply. On auto, no external utility call is made.",
                         )
                         .to_string(),
                     ),
@@ -6494,6 +6544,7 @@ this.spawn_computer_action(cx, async move {
                 div()
                     .id("settings-utility-model-section")
                     .w_full()
+                    .min_w_0()
                     .child(util_card),
             );
         }
