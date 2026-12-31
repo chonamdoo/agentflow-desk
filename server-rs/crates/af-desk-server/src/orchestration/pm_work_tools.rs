@@ -372,6 +372,26 @@ pub async fn execute_work_task_tool(
     session_id: &str,
     db: &Arc<DeskDb>,
 ) -> Result<Value, DbError> {
+    execute_work_task_tool_inner(tool, args, session_id, None, db).await
+}
+
+pub async fn execute_work_task_tool_with_token_hash(
+    tool: &str,
+    args: &Value,
+    session_id: &str,
+    token_hash: &str,
+    db: &Arc<DeskDb>,
+) -> Result<Value, DbError> {
+    execute_work_task_tool_inner(tool, args, session_id, Some(token_hash), db).await
+}
+
+async fn execute_work_task_tool_inner(
+    tool: &str,
+    args: &Value,
+    session_id: &str,
+    token_hash: Option<&str>,
+    db: &Arc<DeskDb>,
+) -> Result<Value, DbError> {
     if !crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir()) {
         return Err(DbError::Conflict {
             code: af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE,
@@ -384,6 +404,7 @@ pub async fn execute_work_task_tool(
         .ok_or_else(|| invalid("arguments must be an object"))?;
     let tool = tool.to_string();
     let session_id = session_id.to_string();
+    let token_hash = token_hash.map(ToOwned::to_owned);
     let request = run_db(db, move |db| {
         let task = db
             .pm_work_task_for_session(&session_id)?
@@ -397,7 +418,12 @@ pub async fn execute_work_task_tool(
             REQUEST_SEND => send_request(&args, &db.list_pm_work_send_channels()?)?,
             _ => return Err(invalid("Unknown work task tool")),
         };
-        db.open_pm_work_request(&session_id, &input)
+        match token_hash.as_deref() {
+            Some(token_hash) => {
+                db.open_pm_work_request_with_token_hash(&session_id, token_hash, &input)
+            }
+            None => db.open_pm_work_request(&session_id, &input),
+        }
     })
     .await?;
     Ok(json!({

@@ -11,6 +11,7 @@ use af_desk_db_core::append_event_on_conn;
 pub const WORK_REQUEST_PREFIX: &str = "wreq-";
 pub const WORK_SESSION_PURPOSE: &str = "work_task";
 pub const WORK_RUN_FAILED_SUFFIX: &str = "run_failed";
+pub const MCP_ROLE_SESSION_WORK_TASK: &str = "session_work_task";
 pub const PAUSED_BY_USER: &str = "user";
 pub const PAUSED_BY_RESTART: &str = "server_restarted";
 pub const PAUSED_BY_INTERRUPT: &str = "turn_interrupted";
@@ -1234,6 +1235,56 @@ fn mark_paused(conn: &Connection, task_id: &str, at: &str, reason: &str) -> Resu
     Ok(())
 }
 
+pub fn clear_auto_pause_for_session_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let Some(task) = load_work_task(conn, "session_id", session_id)? else {
+        return Ok(false);
+    };
+    if !task.plan_approved || task.is_accepted() || task.slice.state == SliceState::Withdrawn {
+        return Ok(false);
+    }
+    if attempts::is_prior_work_attempt_on_conn(conn, session_id)? {
+        return Ok(false);
+    }
+    let updated = conn.execute(
+        "UPDATE pm_swarm_slices SET stopped_at = NULL, stop_reason = NULL \
+         WHERE slice_id = ?1 AND accepted_at IS NULL AND state <> 'withdrawn' \
+         AND stop_reason IS NOT NULL AND stop_reason <> ?2",
+        params![task.slice.slice_id, PAUSED_BY_USER],
+    )?;
+    Ok(updated > 0)
+}
+
+pub fn revoke_session_work_task_tokens_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE mcp_tokens SET revoked_at = ?1 \
+         WHERE role = ?2 AND session_id = ?3 AND revoked_at IS NULL",
+        params![now_iso(), MCP_ROLE_SESSION_WORK_TASK, session_id],
+    )?)
+}
+
+fn is_work_task_token_active_on_conn(
+    conn: &Connection,
+    token_hash: &str,
+    session_id: &str,
+) -> Result<bool, DbError> {
+    let active: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM mcp_tokens \
+             WHERE token_hash = ?1 AND role = ?2 AND session_id = ?3 AND revoked_at IS NULL \
+             LIMIT 1",
+            params![token_hash, MCP_ROLE_SESSION_WORK_TASK, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(active.is_some())
+}
+
 fn unfinished_session_tasks(conn: &Connection) -> Result<Vec<PmWorkTask>, DbError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {} {WORK_FROM} AND s.session_id IS NOT NULL AND s.accepted_at IS NULL \
@@ -2373,7 +2424,41 @@ impl SessionsDb<'_> {
             &str,
         ) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
     ) -> Result<WorkRequest, DbError> {
+        self.open_pm_work_request_inner(session_id, None, input, get_inbox)
+    }
+
+    pub fn open_pm_work_request_with_token_hash(
+        &self,
+        session_id: &str,
+        token_hash: &str,
+        input: &NewWorkRequest,
+        get_inbox: fn(
+            &Connection,
+            &str,
+        ) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
+    ) -> Result<WorkRequest, DbError> {
+        self.open_pm_work_request_inner(session_id, Some(token_hash), input, get_inbox)
+    }
+
+    fn open_pm_work_request_inner(
+        &self,
+        session_id: &str,
+        token_hash: Option<&str>,
+        input: &NewWorkRequest,
+        get_inbox: fn(
+            &Connection,
+            &str,
+        ) -> Result<af_desk_db_core::models::InboxItemRecord, DbError>,
+    ) -> Result<WorkRequest, DbError> {
         self.with_write_tx(|conn| {
+            if let Some(token_hash) = token_hash
+                && !is_work_task_token_active_on_conn(conn, token_hash, session_id)?
+            {
+                return Err(DbError::Forbidden {
+                    code: "mcp_token_revoked",
+                    message: "The work task token is no longer active".to_string(),
+                });
+            }
             let task = require_session_task(conn, session_id)?;
             if attempts::is_prior_work_attempt_on_conn(conn, session_id)? {
                 return Err(conflict(
@@ -2490,6 +2575,7 @@ impl SessionsDb<'_> {
                 mark_paused(conn, task_id, &now_iso(), PAUSED_BY_USER)?;
             }
             if let Some(session_id) = task.session_id.as_deref() {
+                revoke_session_work_task_tokens_on_conn(conn, session_id)?;
                 end_limit_resume(conn, session_id, LimitResumeReason::Stopped)?;
             }
             require_work_task(conn, task_id)
@@ -2503,6 +2589,11 @@ impl SessionsDb<'_> {
     pub fn resume_pm_work_task(&self, task_id: &str) -> Result<PmWorkTask, DbError> {
         self.with_write_tx(|conn| {
             let task = require_resumable(conn, task_id)?;
+            if let Some(session_id) = task.session_id.as_deref()
+                && (task.pause().is_some() || !task.has_active_turn())
+            {
+                revoke_session_work_task_tokens_on_conn(conn, session_id)?;
+            }
             let epoch = estop_epoch_on_conn(conn)?;
             let now = now_iso();
             conn.execute(

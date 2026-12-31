@@ -2015,11 +2015,24 @@ async fn handle_tool_call(
                 && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
             {
                 mutated = true;
-                crate::orchestration::pm_work_tools::execute_work_task_tool(
-                    tool, &args, session_id, ctx.db,
-                )
-                .await
-                .map(McpToolOutput::structured)
+                match bearer_token(ctx.headers) {
+                    Some(raw_tok) => {
+                        let token_hash = af_desk_db::write::sha256_lower_hex(raw_tok.as_bytes());
+                        crate::orchestration::pm_work_tools::execute_work_task_tool_with_token_hash(
+                            tool,
+                            &args,
+                            session_id,
+                            &token_hash,
+                            ctx.db,
+                        )
+                        .await
+                        .map(McpToolOutput::structured)
+                    }
+                    None => Err(DbError::Forbidden {
+                        code: "mcp_token_revoked",
+                        message: "The work task token is no longer active".to_string(),
+                    }),
+                }
             } else if is_fallback_caller
                 && tool == af_protocol::session_todos::SESSION_TODO_FALLBACK_TOOL_NAME
             {
