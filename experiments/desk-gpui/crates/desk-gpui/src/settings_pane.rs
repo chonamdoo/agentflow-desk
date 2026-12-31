@@ -1483,6 +1483,7 @@ pub struct SettingsPane {
     pub server_switched_unverified: bool,
     pub server_version_checked_at: Option<String>,
     pub setup_status: Option<SetupStatusResponse>,
+    pub setup_status_error: Option<String>,
     pub raw_providers: Vec<PickerProvider>,
     one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
@@ -1575,6 +1576,7 @@ impl SettingsPane {
             server_switched_unverified: false,
             server_version_checked_at: None,
             setup_status: None,
+            setup_status_error: None,
             raw_providers: Vec::new(),
             one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
@@ -2086,10 +2088,14 @@ impl SettingsPane {
         let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
         self.permission_scope
             .set_raw_policy_settings_key(raw_policy_key);
-        if !server_version.trim().is_empty() {
-            self.server_version = server_version.trim().to_string();
-            self.server_connected = true;
-            self.server_switched_unverified = false;
+        self.server_connected = true;
+        self.server_switched_unverified = false;
+        let trimmed_server_version = server_version.trim();
+        if !trimmed_server_version.is_empty() {
+            self.server_version = trimmed_server_version.to_string();
+            self.server_version_checked_at = Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
         } else {
             self.server_version.clear();
             self.server_version_checked_at = None;
@@ -2108,6 +2114,15 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) {
         self.setup_status = status;
+        if self.setup_status.is_some() {
+            self.setup_status_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_setup_status_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.setup_status = None;
+        self.setup_status_error = Some(error);
         cx.notify();
     }
 
@@ -2665,14 +2680,6 @@ impl SettingsPane {
         }
         match result {
             Ok(status) => {
-                if let Some(checked) = status
-                    .checked_at
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.server_version_checked_at = Some(checked.to_string());
-                }
                 self.updates = Some(status);
             }
             Err(err) => {
@@ -2698,6 +2705,7 @@ impl SettingsPane {
         let had_any = self.capabilities.is_some()
             || !self.server_version.is_empty()
             || self.setup_status.is_some()
+            || self.setup_status_error.is_some()
             || !self.connected_devices.is_empty()
             || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
@@ -2707,6 +2715,7 @@ impl SettingsPane {
         self.server_connected = false;
         self.server_switched_unverified = true;
         self.setup_status = None;
+        self.setup_status_error = None;
         self.af_state = None;
         self.computer_status = None;
         self.connected_devices.clear();

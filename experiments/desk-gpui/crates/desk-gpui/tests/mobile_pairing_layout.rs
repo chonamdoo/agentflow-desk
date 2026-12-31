@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     DeskClient, DeskConfig, MobilePairCandidate, MobilePairResponse, MobileScope, NetworkAddress,
-    NetworkAddressKind, NetworkListeningMode, NetworkStatus, RemoteDevice, TailscalePairResponse,
-    TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
+    NetworkAddressKind, NetworkListeningMode, NetworkStatus, RemoteDevice, TailscaleActivePairing,
+    TailscalePairResponse, TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, Pixels, Render,
@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::mobile_pairing_view::{
     IssuanceSource, MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
-    PairingIssuance, PendingPairingRequestItem, parse_rfc3339_unix_secs,
+    PairingIssuance, parse_rfc3339_unix_secs,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -466,48 +466,80 @@ fn build_view_for_scenario(
                 );
             }
             Scenario::PendingRequests => {
-                view.apply_network_state(
-                    NetworkStatus {
-                        enabled: true,
-                        password_set: true,
-                        password_set_at: Some("2026-11-29T00:00:00.000Z".to_string()),
-                        listening: NetworkListeningMode::Network,
-                        port: 4317,
-                        addresses: Vec::new(),
-                        candidates: Vec::new(),
-                        devices: sample_devices(),
-                        remote: false,
-                    },
-                    None,
+                let net = NetworkStatus {
+                    enabled: true,
+                    password_set: true,
+                    password_set_at: Some("2026-11-29T00:00:00.000Z".to_string()),
+                    listening: NetworkListeningMode::Network,
+                    port: 4317,
+                    addresses: Vec::new(),
+                    candidates: Vec::new(),
+                    devices: sample_devices(),
+                    remote: false,
+                };
+                let before_devices = net.devices.len();
+                let dismissed_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-dismissed".to_string(),
+                        scope: MobileScope::MobileReadonly,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(
+                    1,
+                    net.clone(),
+                    Some(dismissed_ts.clone()),
                     None,
                     None,
                     cx,
                 );
-                view.set_pending_requests(
-                    vec![
-                        PendingPairingRequestItem {
-                            id: "req-iphone".to_string(),
-                            device_label: "iPhone".to_string(),
-                            scope: MobileScope::MobileStandard,
-                            expires_at_secs: Some(fixed_live_now_secs() + 600),
-                        },
-                        PendingPairingRequestItem {
-                            id: "req-tablet".to_string(),
-                            device_label: "Tablet Browser".to_string(),
-                            scope: MobileScope::MobileReadonly,
-                            expires_at_secs: Some(fixed_live_now_secs() - 30),
-                        },
-                    ],
-                    cx,
-                );
-                let before_devices = view.network.devices.len();
-                assert!(view.dismiss_pending_request("req-iphone", cx));
                 assert_eq!(view.pending_requests.len(), 1);
-                assert_eq!(view.pending_requests[0].id, "req-tablet");
+                assert!(view.dismiss_pending_request("req-dismissed", cx));
+                assert!(view.pending_requests.is_empty());
                 assert_eq!(view.network.devices.len(), before_devices);
+
+                view.apply_network_state_with_gen(
+                    2,
+                    net.clone(),
+                    Some(dismissed_ts.clone()),
+                    None,
+                    None,
+                    cx,
+                );
+                assert!(view.pending_requests.is_empty());
+
+                view.on_connection_generation_changed(cx);
+                let live_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-iphone".to_string(),
+                        scope: MobileScope::MobileStandard,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(3, net.clone(), Some(live_ts), None, None, cx);
+                assert_eq!(view.pending_requests.len(), 1);
+                assert_eq!(view.pending_requests[0].id, "req-iphone");
+
+                let stale_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-stale".to_string(),
+                        scope: MobileScope::MobileReadonly,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(2, net, Some(stale_ts), None, None, cx);
+                assert_eq!(view.pending_requests.len(), 1);
+                assert_eq!(view.pending_requests[0].id, "req-iphone");
             }
             Scenario::RemoteReadonly => {
-                view.apply_network_state(
+                view.apply_network_state_with_gen(
+                    1,
                     NetworkStatus {
                         enabled: false,
                         password_set: false,
@@ -534,18 +566,17 @@ fn build_view_for_scenario(
                         devices: sample_devices(),
                         remote: true,
                     },
+                    Some(TailscaleStatus {
+                        state: TailscaleServeState::PairingOpen,
+                        active_pairing: Some(TailscaleActivePairing {
+                            pair_id: "req-readonly".to_string(),
+                            scope: MobileScope::MobileReadonly,
+                            expires_at: FIXED_EXPIRES_AT.to_string(),
+                        }),
+                        ..Default::default()
+                    }),
                     None,
                     None,
-                    None,
-                    cx,
-                );
-                view.set_pending_requests(
-                    vec![PendingPairingRequestItem {
-                        id: "req-readonly".to_string(),
-                        device_label: "Tablet".to_string(),
-                        scope: MobileScope::MobileReadonly,
-                        expires_at_secs: Some(fixed_live_now_secs() + 300),
-                    }],
                     cx,
                 );
                 assert!(!view.dismiss_pending_request("req-readonly", cx));

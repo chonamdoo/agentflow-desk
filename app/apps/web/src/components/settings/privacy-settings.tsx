@@ -141,17 +141,11 @@ export function PrivacySettings() {
   const online = useBrowserOnline();
   const connectionLost = useLiveConnectionLost();
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
-  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
+  const rawHostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const snapshotHost = getSnapshotHost(queryClient);
   const rawServerVersion = useSnapshotData((s) => s.serverVersion ?? null, null);
   const serverVersionTrusted =
-    online &&
-    !connectionLost &&
-    !hostOriginExpired &&
-    (snapshotHost === undefined ||
-      snapshotHost === null ||
-      hostKey === "local" ||
-      snapshotHost === hostKey);
+    online && !connectionLost && !hostOriginExpired && snapshotHost === rawHostInstanceId;
   const serverVersion = serverVersionTrusted ? rawServerVersion : null;
   const capabilitiesLoaded = useSnapshotData((s) => Boolean(s.capabilities), false);
 

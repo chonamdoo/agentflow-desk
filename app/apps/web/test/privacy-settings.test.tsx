@@ -158,6 +158,13 @@ describe("PrivacySettings", () => {
     const jsonNode = await screen.findByTestId("privacy-diagnostics-json");
     const parsed = JSON.parse(jsonNode.textContent ?? "{}");
     expect(parsed.serverVersion).toBeNull();
+
+    setSnapshotHost(queryClient, null);
+    fireEvent.click(screen.getByTestId("privacy-diagnostics-preview-toggle"));
+    fireEvent.click(await screen.findByTestId("privacy-diagnostics-preview-toggle"));
+    const clearedNode = await screen.findByTestId("privacy-diagnostics-json");
+    const clearedParsed = JSON.parse(clearedNode.textContent ?? "{}");
+    expect(clearedParsed.serverVersion).toBeNull();
   });
 
   it("distinguishes unverifiable and unsupported browser permissions without fake controls", async () => {

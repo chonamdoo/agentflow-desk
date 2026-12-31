@@ -14986,21 +14986,37 @@ impl DeskApp {
             BackendMsg::NavigateSettingsIncidents => {
                 self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::FactoryIncidents;
+                self.sync_swarm_submit_guard();
                 self.sync_sidebar_selection(cx);
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
                 let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|id| self.workflow_records.has_project(id));
                 let mode = pid
                     .as_deref()
                     .and_then(|id| self.workflow_records.project_mode(id))
                     .map(str::to_owned);
+                let limits = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_factory_limits(id))
+                    .cloned();
                 self.factory_incidents_pane.update(cx, |pane, cx| {
                     pane.set_context(client, pid, pname, mode.as_deref(), cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
+                    }
                     pane.set_tab(
                         crate::factory_incidents_pane::FactoryIncidentsTab::Incidents,
                         cx,
                     );
                 });
+                self.settings_return_focus =
+                    Some(self.factory_incidents_pane.read(cx).focus_handle.clone());
+                self.pending_settings_return_focus = true;
                 cx.notify();
             }
             BackendMsg::SyncSidebarUpdateNotice(version) => {
@@ -21645,8 +21661,12 @@ impl DeskApp {
                         }
                     }
                     Err(err) => {
+                        let err_for_settings = err.clone();
                         self.setup_state.auto_entry_evaluated = true;
                         self.setup_state.status_error = Some(err);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status_error(err_for_settings, cx);
+                        });
                     }
                 }
                 cx.notify();

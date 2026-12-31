@@ -456,6 +456,7 @@ test("settings overlay verifies about versions, runtime mismatch, lookup failure
     const envBody = (await envRes.json()) as {
       serverVersion: string;
       afVersion: string | null;
+      instanceId?: string | null;
     };
     expect(envBody.serverVersion).toBeTruthy();
     expect(envBody.afVersion).toBe("0.1.0");
@@ -489,11 +490,28 @@ test("settings overlay verifies about versions, runtime mismatch, lookup failure
       `웹 번들 v${CODEDEN_VERSION}`,
     );
     await expect(page.getByTestId("about-version-row-cli-af")).toContainText("v0.1.0");
-    if (envBody.serverVersion !== CODEDEN_VERSION) {
-      await expect(page.getByTestId("about-status-banner")).toContainText(
-        "웹 번들과 연결된 서버 버전이 달라요",
-      );
-    }
+    const mismatchVersion = CODEDEN_VERSION === "99.0.0" ? "98.0.0" : "99.0.0";
+    const mismatchEnv = server.onPageRequest("/.well-known/afdesk/environment", () => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...envBody,
+        serverVersion: mismatchVersion,
+        version: mismatchVersion,
+      }),
+    }));
+    await page.goto(`${server.url}/settings/about`);
+    await expect(page.getByTestId("about-primary-version")).toContainText(
+      `서버 v${mismatchVersion}`,
+    );
+    await expect(page.getByTestId("about-status-banner")).toContainText(
+      "웹 번들과 연결된 서버 버전이 달라요",
+    );
+    mismatchEnv();
+    await page.goto(`${server.url}/settings/about`);
+    await expect(page.getByTestId("about-primary-version")).toContainText(
+      `서버 v${envBody.serverVersion}`,
+    );
     await expect(page.getByTestId("about-privacy-policy-status")).toHaveText("미확인");
     await expect(page.getByTestId("about-help-section")).toContainText("app/SECURITY.md");
     await expect(

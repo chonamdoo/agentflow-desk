@@ -770,7 +770,20 @@ mod tests {
         assert!(!is_err);
         assert!(msg.contains("0건"));
 
-        let preview = build_redacted_diagnostics_preview("", None, false, 0, false);
+        let synthetic_status = ComputerStatusDto {
+            platform: "macos".to_string(),
+            helper_available: true,
+            helper_path: Some(
+                "/Users/SYNTHETIC_ACCOUNT_TOKEN/SYNTHETIC_CHAT_BODY/sk-synthetic-secret"
+                    .to_string(),
+            ),
+            permissions_verified: Some(true),
+            accessibility_state: PermissionProbeState::Granted,
+            screen_recording_state: PermissionProbeState::Denied,
+            ..Default::default()
+        };
+        let preview =
+            build_redacted_diagnostics_preview("0.7.15", Some(&synthetic_status), true, 2, false);
         for synthetic_marker in [
             "SYNTHETIC_ACCOUNT_TOKEN",
             "SYNTHETIC_CHAT_BODY",
@@ -779,7 +792,8 @@ mod tests {
             assert!(!preview.contains(synthetic_marker));
         }
         let val: Value = serde_json::from_str(&preview).expect("valid json");
-        assert_eq!(val["serverVersion"], Value::Null);
+        assert_eq!(val["serverVersion"], json!("0.7.15"));
+        assert_eq!(val["connectedDeviceCount"], json!(2));
         assert_eq!(val["autoSent"], json!(false));
         assert_eq!(val["redacted"], json!(true));
     }

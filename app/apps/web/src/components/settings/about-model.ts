@@ -41,6 +41,7 @@ export interface ResolveAboutVersionsInput {
   readonly activeHostId: string;
   readonly snapshotHostId?: string | null;
   readonly snapshotServerVersion?: string | null;
+  readonly snapshotCheckedAt?: string | null;
   readonly online: boolean;
   readonly connectionLost: boolean;
   readonly hostOriginExpired: boolean;
@@ -94,48 +95,48 @@ function resolveCliLabel(
 export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVersionsViewModel {
   const { isKo, webBundleVersion, activeHostId } = input;
   const offline = !input.online || input.connectionLost || input.hostOriginExpired;
+  const activeHostIsNamed = activeHostId !== "local";
   const snapshotHostMatched =
-    input.snapshotHostId === undefined ||
-    input.snapshotHostId === null ||
-    activeHostId === "local" ||
-    input.snapshotHostId === activeHostId;
+    input.snapshotHostId === activeHostId ||
+    (!activeHostIsNamed && (input.snapshotHostId === undefined || input.snapshotHostId === null));
   const hostReplaced = !offline && !snapshotHostMatched;
 
   const envMatched =
     !offline &&
     !hostReplaced &&
     input.environmentInfo != null &&
-    (input.environmentHostId ?? activeHostId) === activeHostId &&
-    (!input.environmentInfo.instanceId ||
-      activeHostId === "local" ||
-      input.environmentInfo.instanceId === activeHostId);
+    input.environmentHostId === activeHostId &&
+    (!activeHostIsNamed || input.environmentInfo.instanceId === activeHostId);
 
   const updateMatched =
     !offline &&
     !hostReplaced &&
     input.updateStatus != null &&
-    (input.updateHostId ?? activeHostId) === activeHostId;
+    input.updateHostId === activeHostId;
 
   const setupMatched =
-    !offline &&
-    !hostReplaced &&
-    input.setupStatus != null &&
-    (input.setupHostId ?? activeHostId) === activeHostId;
+    !offline && !hostReplaced && input.setupStatus != null && input.setupHostId === activeHostId;
 
-  const serverVersion =
-    offline || hostReplaced
-      ? null
-      : (cleanVersion(envMatched ? input.environmentInfo?.serverVersion : null) ??
-        cleanVersion(updateMatched ? input.updateStatus?.current : null) ??
-        cleanVersion(snapshotHostMatched ? input.snapshotServerVersion : null));
+  const envServerVersion = cleanVersion(envMatched ? input.environmentInfo?.serverVersion : null);
+  const updateServerVersion = cleanVersion(updateMatched ? input.updateStatus?.current : null);
+  const snapshotServerVersion = cleanVersion(
+    snapshotHostMatched ? input.snapshotServerVersion : null,
+  );
 
-  const serverCheckedAt =
-    offline || hostReplaced
-      ? null
-      : ((envMatched ? input.environmentInfo?.checkedAt : null) ??
-        (updateMatched ? input.updateStatus?.checkedAt : null) ??
-        (setupMatched ? input.setupStatus?.checkedAt : null) ??
-        null);
+  let serverVersion: string | null = null;
+  let serverCheckedAt: string | null = null;
+  if (!offline && !hostReplaced) {
+    if (envServerVersion) {
+      serverVersion = envServerVersion;
+      serverCheckedAt = input.environmentInfo?.checkedAt ?? null;
+    } else if (updateServerVersion) {
+      serverVersion = updateServerVersion;
+      serverCheckedAt = input.updateStatus?.checkedAt ?? null;
+    } else if (snapshotServerVersion) {
+      serverVersion = snapshotServerVersion;
+      serverCheckedAt = input.snapshotCheckedAt ?? null;
+    }
+  }
 
   const versionSplit = serverVersion !== null && serverVersion !== webBundleVersion;
 
@@ -158,14 +159,6 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
         ? "이전 서버의 버전과 명령줄 도구 결과는 버렸어요. 새 서버 응답이 올 때까지 최신으로 표시하지 않아요."
         : "Results from the previous server were discarded and are not shown as current.",
     };
-  } else if (input.readOnly) {
-    banner = {
-      kind: "info",
-      title: isKo ? "읽기 전용 기기로 보고 있어요" : "Viewing in read-only mode",
-      sub: isKo
-        ? "버전·고지·진단 미리보기는 열 수 있어요. 휴대폰 연결 발급·업데이트 변경·기기 승인은 잠겨 있어요."
-        : "Versions, notices, and diagnostics preview are readable. Pairing, update edits, and approvals are locked.",
-    };
   } else if (versionSplit) {
     banner = {
       kind: "warn",
@@ -175,6 +168,14 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
       sub: isKo
         ? "브라우저에 로드된 웹 번들과 연결된 서버 버전을 따로 표시해요. 확인하지 못한 도구는 최신으로 표시하지 않아요."
         : "The loaded web bundle and connected server versions are shown separately. Unverified tools are never marked up to date.",
+    };
+  } else if (input.readOnly) {
+    banner = {
+      kind: "info",
+      title: isKo ? "읽기 전용 기기로 보고 있어요" : "Viewing in read-only mode",
+      sub: isKo
+        ? "버전·고지·진단 미리보기는 열 수 있어요. 휴대폰 연결 발급·업데이트 변경·기기 승인은 잠겨 있어요."
+        : "Versions, notices, and diagnostics preview are readable. Pairing, update edits, and approvals are locked.",
     };
   }
 
@@ -308,12 +309,14 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
   }
 
   const providersById = new Map<string, AboutProviderRef>();
-  for (const provider of input.registeredProviders ?? []) {
-    providersById.set(provider.id.toLowerCase(), provider);
-  }
-  for (const provider of input.runnerProviders ?? []) {
-    const key = provider.id.toLowerCase();
-    if (!providersById.has(key)) providersById.set(key, provider);
+  if (snapshotHostMatched) {
+    for (const provider of input.registeredProviders ?? []) {
+      providersById.set(provider.id.toLowerCase(), provider);
+    }
+    for (const provider of input.runnerProviders ?? []) {
+      const key = provider.id.toLowerCase();
+      if (!providersById.has(key)) providersById.set(key, provider);
+    }
   }
 
   const summaryById = new Map(
@@ -458,7 +461,55 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
               ? `${check?.executablePath ? `실행 경로: ${check.executablePath} · ` : ""}새 버전 ${formatVersionPrefix(hasUpdate)} 확인됨`
               : `${check?.executablePath ? `Path: ${check.executablePath} · ` : ""}New version ${formatVersionPrefix(hasUpdate)} available`,
           });
-        } else if (check?.state === "ok" || (!check && summary)) {
+        } else if (summary?.displayState === "unavailable") {
+          items.push({
+            id: `cli-${key}`,
+            label,
+            version: formatVersionPrefix(detectedVersion),
+            checkedAt:
+              setupCheckedAt ?? (updateMatched ? (input.updateStatus?.checkedAt ?? null) : null),
+            state: "bad",
+            badge: isKo ? "확인 실패" : "Check failed",
+            detail:
+              check?.message?.trim() ||
+              (isKo
+                ? "업데이트 확인에 실패했어요. 최신 여부를 단정하지 않아요."
+                : "Update check failed; up-to-date status unverified."),
+          });
+        } else if (
+          summary?.displayState === "unknown" ||
+          summary?.displayState === "unsupported_install_method"
+        ) {
+          items.push({
+            id: `cli-${key}`,
+            label,
+            version: formatVersionPrefix(detectedVersion),
+            checkedAt:
+              setupCheckedAt ?? (updateMatched ? (input.updateStatus?.checkedAt ?? null) : null),
+            state: "neutral",
+            badge: isKo ? "미확인" : "Unverified",
+            detail:
+              check?.message?.trim() ||
+              (isKo
+                ? "버전은 읽었지만 업데이트 상태는 확인하지 못했어요."
+                : "Version read, but update status is unverified."),
+          });
+        } else if (summary?.displayState === "updating") {
+          items.push({
+            id: `cli-${key}`,
+            label,
+            version: formatVersionPrefix(detectedVersion),
+            checkedAt:
+              setupCheckedAt ?? (updateMatched ? (input.updateStatus?.checkedAt ?? null) : null),
+            state: "neutral",
+            badge: isKo ? "업데이트 중" : "Updating",
+            detail:
+              check?.message?.trim() ||
+              (isKo
+                ? "업데이트가 진행 중이라 최신 여부를 단정하지 않아요."
+                : "Update is in progress; up-to-date status is unverified."),
+          });
+        } else if (check?.state === "ok" || (!check && summary?.displayState === "up_to_date")) {
           items.push({
             id: `cli-${key}`,
             label,
@@ -684,7 +735,7 @@ export type WebNoticeFetchOutcome =
   | { readonly kind: "missing"; readonly reason: string }
   | { readonly kind: "error"; readonly reason: string };
 
-export type WebNoticeResolutionState = "ok" | "missing" | "unsupported" | "mismatch";
+export type WebNoticeResolutionState = "ok" | "missing" | "unsupported" | "mismatch" | "error";
 
 export type WebNoticeSourceKind = "deployed" | "offline-bundled" | "bundled" | "none";
 
@@ -734,6 +785,20 @@ export function resolveWebNoticeStatus(input: {
       summary: isKo
         ? `배포 경로(${NOTICE_PUBLIC_PATH})에서 고지 파일을 찾지 못했어요. 이전 버전이나 외부 문서로 대신하지 않아요.`
         : `Notice file was not found at ${NOTICE_PUBLIC_PATH}. Previous versions or external docs are not substituted.`,
+      serverMatchVerified: false,
+    };
+  }
+
+  if (online && fetched?.kind === "error") {
+    return {
+      state: "error",
+      sourceKind: "none",
+      parsed: null,
+      pathLabel: `${NOTICE_PUBLIC_PATH} (${fetched.reason})`,
+      badgeLabel: isKo ? "확인 실패" : "Check failed",
+      summary: isKo
+        ? `배포 경로(${NOTICE_PUBLIC_PATH}) 고지 파일을 읽지 못했어요(${fetched.reason}). 온라인 오류 상태에서 번들 고지로 대신하지 않아요.`
+        : `Failed to fetch notices from ${NOTICE_PUBLIC_PATH} (${fetched.reason}). Bundled text is not substituted while online.`,
       serverMatchVerified: false,
     };
   }

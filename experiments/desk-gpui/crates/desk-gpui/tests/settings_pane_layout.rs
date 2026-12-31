@@ -3534,6 +3534,73 @@ fn verify_live_language_layout_and_switching(
                     }
                 }
             }
+            for width in [360.0_f32, 900.0_f32] {
+                let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+                let long_url = format!("https://example.com/{}", "segment/".repeat(24));
+                let mut raw_lines = Vec::with_capacity(225);
+                raw_lines.push("Nara Third-Party Notices".to_string());
+                raw_lines.push("==================================".to_string());
+                raw_lines.push(format!("Distribution version: {}", "0.0.0"));
+                raw_lines.push(format!("Long reference: {long_url}"));
+                for idx in 0..220 {
+                    raw_lines.push(format!("line-{idx:03}: license notice detail"));
+                }
+                let raw_text = raw_lines.join("\n");
+                let content = pane.update(cx, |p, cx| {
+                    let installed = p.app_update.installed.clone();
+                    p.theme_mode = mode;
+                    p.active_tab = SettingsTab::About;
+                    p.about_state.subview = crate::settings_pane::settings_about::AboutSubview::Notices;
+                    p.about_state.notices_mode =
+                        crate::settings_pane::settings_about::AboutNoticesMode::Raw;
+                    p.about_state.set_notices_state_for_test(
+                        &installed,
+                        crate::settings_pane::settings_about::BundledNoticesLoadState::Loaded {
+                            path_display: "Contents/Resources/THIRD_PARTY_NOTICES.txt".to_string(),
+                            full_text: raw_text,
+                            version_status:
+                                crate::settings_pane::settings_about::NoticesVersionStatus::UnstampedInBundle,
+                            entries: Vec::new(),
+                        },
+                    );
+                    p.layout_probe = Some(Rc::clone(&probe));
+                    p.render_pane_content(palette, true, true, cx)
+                });
+                let mut root = div().w(px(width)).child(content).into_any_element();
+                root.prepaint_as_root(
+                    point(px(0.0), px(0.0)),
+                    size(
+                        AvailableSpace::Definite(px(width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                pane.update(cx, |p, _| {
+                    p.layout_probe = None;
+                    p.active_tab = SettingsTab::General;
+                    p.about_state.subview = crate::settings_pane::settings_about::AboutSubview::Main;
+                    p.about_state.notices_mode =
+                        crate::settings_pane::settings_about::AboutNoticesMode::List;
+                });
+                let probes = probe.borrow();
+                if probes.is_empty() {
+                    return Err(format!(
+                        "about notices raw probe was empty in {lang:?}/{mode:?}@{width}"
+                    ));
+                }
+                for (tag, b) in probes.iter() {
+                    if f32::from(b.size.width) <= 0.0
+                        || f32::from(b.size.height) <= 0.0
+                        || f32::from(b.left()) < -0.5
+                        || f32::from(b.right()) > width + 0.5
+                    {
+                        return Err(format!(
+                            "about notices overflow in {lang:?}/{mode:?}@{width} tag={tag}: {b:?}"
+                        ));
+                    }
+                }
+            }
             for width in [640.0_f32, 900.0_f32, 1280.0_f32] {
                 let header_probe = Rc::new(RefCell::new(ProjectHeaderLayoutProbe::default()));
                 let bar = render_project_header_tab_bar(

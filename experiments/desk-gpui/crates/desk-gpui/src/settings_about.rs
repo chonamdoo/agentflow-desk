@@ -95,6 +95,7 @@ pub(crate) struct AboutSettingsState {
     pub(crate) notices_state: BundledNoticesLoadState,
     pub(crate) notices_loaded_for_version: Option<String>,
     pub(crate) notices_search_input: ComposerBuffer,
+    pub(crate) notices_raw_limit: usize,
 }
 
 impl Default for AboutSettingsState {
@@ -107,6 +108,7 @@ impl Default for AboutSettingsState {
             },
             notices_loaded_for_version: None,
             notices_search_input: ComposerBuffer::new(),
+            notices_raw_limit: MAX_RENDERED_RAW_LINES,
         }
     }
 }
@@ -120,6 +122,7 @@ impl AboutSettingsState {
         let exe = std::env::current_exe().ok();
         self.notices_state = load_bundled_notices_from_exe(exe.as_deref(), installed);
         self.notices_loaded_for_version = Some(key);
+        self.notices_raw_limit = MAX_RENDERED_RAW_LINES;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -131,6 +134,7 @@ impl AboutSettingsState {
         let key = format!("{:?}:{}", installed.source, installed.display_label());
         self.notices_state = state;
         self.notices_loaded_for_version = Some(key);
+        self.notices_raw_limit = MAX_RENDERED_RAW_LINES;
     }
 }
 
@@ -217,10 +221,15 @@ pub fn extract_declared_notices_version(text: &str) -> Option<String> {
     None
 }
 
+fn is_notice_package_section(section: &str) -> bool {
+    section.starts_with("JavaScript / Node Packages") || section.starts_with("Rust Crates")
+}
+
 pub fn parse_notice_entries(text: &str) -> Vec<NoticeEntry> {
     let mut entries = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut current_section = String::from("General");
+    let mut in_package_section = false;
     let mut ix = 0usize;
 
     while ix < lines.len() {
@@ -232,11 +241,12 @@ pub fn parse_notice_entries(text: &str) -> Vec<NoticeEntry> {
                     || next_trimmed.bytes().all(|b| b == b'='));
             if is_rule && !trimmed.is_empty() {
                 current_section = trimmed.to_string();
+                in_package_section = is_notice_package_section(&current_section);
                 ix += 2;
                 continue;
             }
         }
-        if let Some(rest) = trimmed.strip_prefix("- ") {
+        if in_package_section && let Some(rest) = trimmed.strip_prefix("- ") {
             if let Some(entry) = parse_package_bullet_line(&current_section, rest) {
                 entries.push(entry);
             }
@@ -375,10 +385,15 @@ pub fn filter_notice_entries<'a>(entries: &'a [NoticeEntry], query: &str) -> Vec
         .iter()
         .filter(|entry| {
             entry.name.to_lowercase().contains(&needle)
-                || entry
-                    .version
-                    .as_deref()
-                    .is_some_and(|v| v.to_lowercase().contains(&needle))
+                || entry.version.as_deref().is_some_and(|v| {
+                    v.to_lowercase().contains(&needle)
+                        || format!("{}@{v}", entry.name)
+                            .to_lowercase()
+                            .contains(&needle)
+                        || format!("{} @{v}", entry.name)
+                            .to_lowercase()
+                            .contains(&needle)
+                })
                 || entry
                     .license
                     .as_deref()
@@ -389,11 +404,11 @@ pub fn filter_notice_entries<'a>(entries: &'a [NoticeEntry], query: &str) -> Vec
         .collect()
 }
 
-pub fn filter_notice_raw_excerpt(
+pub fn filter_notice_raw_window(
     full_text: &str,
     query: &str,
     max_lines: usize,
-) -> (String, usize, usize) {
+) -> (String, usize, usize, usize) {
     let needle = query.trim().to_lowercase();
     let total_lines = full_text.lines().count();
     let mut matched = 0usize;
@@ -411,7 +426,18 @@ pub fn filter_notice_raw_excerpt(
             }
         }
     }
-    (shown.join("\n"), matched, total_lines)
+    let shown_count = shown.len();
+    (shown.join("\n"), shown_count, matched, total_lines)
+}
+
+pub fn filter_notice_raw_excerpt(
+    full_text: &str,
+    query: &str,
+    max_lines: usize,
+) -> (String, usize, usize) {
+    let (excerpt, _shown, matched, total_lines) =
+        filter_notice_raw_window(full_text, query, max_lines);
+    (excerpt, matched, total_lines)
 }
 
 fn format_checked_label(raw: Option<&str>, fallback: &str) -> String {
@@ -652,12 +678,13 @@ pub fn build_about_version_snapshot(
     server_version: &str,
     server_checked_at: Option<&str>,
     setup_status: Option<&SetupStatusResponse>,
+    setup_status_error: Option<&str>,
     updates: Option<&UpdateStatusResponse>,
     lang: NaraDisplayLang,
 ) -> AboutVersionSnapshot {
     let trimmed_server = server_version.trim();
-    let server_verified =
-        server_connected && !server_switched_unverified && !trimmed_server.is_empty();
+    let can_show_cli = server_connected && !server_switched_unverified;
+    let server_verified = can_show_cli && !trimmed_server.is_empty();
 
     let app_detail = match installed.source {
         InstalledBuildSource::MacAppBundle => lang
@@ -690,7 +717,7 @@ pub fn build_about_version_snapshot(
             )
             .to_string(),
         ));
-    } else if server_switched_unverified || trimmed_server.is_empty() {
+    } else if server_switched_unverified {
         banner = Some((
             AboutVersionTone::Warn,
             lang.text(
@@ -701,6 +728,20 @@ pub fn build_about_version_snapshot(
             lang.text(
                 "서버가 교체되어 이전 서버 결과는 비웠습니다. 새 서버 응답 전까지 최신으로 표시하지 않습니다.",
                 "Previous server results were cleared after switching servers. Nothing is marked up to date until verified.",
+            )
+            .to_string(),
+        ));
+    } else if trimmed_server.is_empty() {
+        banner = Some((
+            AboutVersionTone::Warn,
+            lang.text(
+                "연결된 서버 버전을 확인하지 못했습니다",
+                "Connected server version is unavailable",
+            )
+            .to_string(),
+            lang.text(
+                "서버가 버전 정보를 보내지 않았습니다. 최신으로 표시하지 않으며 명령줄 도구 상태는 따로 표시합니다.",
+                "The server did not report a version. It is not marked up to date; CLI tool status is shown separately.",
             )
             .to_string(),
         ));
@@ -761,10 +802,16 @@ pub fn build_about_version_snapshot(
                     "Offline. Previous server results are not displayed.",
                 )
                 .to_string()
-            } else {
+            } else if server_switched_unverified {
                 lang.text(
                     "현재 연결된 서버의 버전 응답을 기다리고 있습니다.",
                     "Waiting for a verified version from the connected server.",
+                )
+                .to_string()
+            } else {
+                lang.text(
+                    "연결된 서버가 버전 정보를 내려주지 않았습니다.",
+                    "Connected server did not report a version.",
                 )
                 .to_string()
             },
@@ -792,8 +839,8 @@ pub fn build_about_version_snapshot(
                 )
                 .to_string(),
             checked_at: format_checked_label(
-                server_checked_at.or_else(|| updates.and_then(|u| u.checked_at.as_deref())),
-                lang.text("연결 시 확인", "Verified on connect"),
+                server_checked_at,
+                lang.text("확인 시각 없음", "No check timestamp"),
             ),
             badge: lang.text("연결됨", "Connected").to_string(),
             tone: AboutVersionTone::Ok,
@@ -801,7 +848,7 @@ pub fn build_about_version_snapshot(
     };
 
     let mut cli_rows = Vec::new();
-    if !server_verified {
+    if !can_show_cli {
         cli_rows.push(AboutVersionRow {
             id: "cli-offline".to_string(),
             label: lang.text("명령줄 도구", "CLI tools").to_string(),
@@ -840,6 +887,19 @@ pub fn build_about_version_snapshot(
                     lang,
                 ));
             }
+        } else if let Some(err) = setup_status_error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cli_rows.push(AboutVersionRow {
+                id: "cli-check-failed".to_string(),
+                label: lang.text("명령줄 도구", "CLI tools").to_string(),
+                version: lang.text("확인 불가", "Unavailable").to_string(),
+                detail: err.to_string(),
+                checked_at: lang.text("확인 실패", "Check failed").to_string(),
+                badge: lang.text("확인 실패", "Check failed").to_string(),
+                tone: AboutVersionTone::Bad,
+            });
         }
 
         for item in summary_items {
@@ -970,6 +1030,7 @@ impl SettingsPane {
             &self.server_version,
             self.server_version_checked_at.as_deref(),
             self.setup_status.as_ref(),
+            self.setup_status_error.as_deref(),
             self.updates.as_ref(),
             lang,
         );
@@ -1358,6 +1419,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.about_state.subview = AboutSubview::Main;
+                            this.about_state.notices_raw_limit = MAX_RENDERED_RAW_LINES;
                             this.end_field_editing(cx);
                             cx.notify();
                         },
@@ -1484,6 +1546,7 @@ impl SettingsPane {
                             palette,
                             |this, _, cx| {
                                 this.about_state.notices_search_input = ComposerBuffer::new();
+                                this.about_state.notices_raw_limit = MAX_RENDERED_RAW_LINES;
                                 cx.notify();
                             },
                             cx,
@@ -1593,15 +1656,31 @@ impl SettingsPane {
                         }
                     }
                     AboutNoticesMode::Raw => {
-                        let (excerpt, matched_lines, total_lines) =
-                            filter_notice_raw_excerpt(&full_text, &query, MAX_RENDERED_RAW_LINES);
-                        let summary = lang_format!(
-                            lang,
-                            "원문 일치 줄 {} / {}줄",
-                            "Matched {} of {} lines",
-                            matched_lines,
-                            total_lines
-                        );
+                        let raw_limit = self
+                            .about_state
+                            .notices_raw_limit
+                            .max(MAX_RENDERED_RAW_LINES);
+                        let (excerpt, shown_lines, matched_lines, total_lines) =
+                            filter_notice_raw_window(&full_text, &query, raw_limit);
+                        let truncated = shown_lines < matched_lines;
+                        let summary = if truncated {
+                            lang_format!(
+                                lang,
+                                "원문 일치 줄 {} / {}줄 중 {}줄 표시 (잘림)",
+                                "Showing {} of {} matched lines ({} total, truncated)",
+                                shown_lines,
+                                matched_lines,
+                                total_lines
+                            )
+                        } else {
+                            lang_format!(
+                                lang,
+                                "원문 일치 줄 {} / {}줄",
+                                "Matched {} of {} lines",
+                                matched_lines,
+                                total_lines
+                            )
+                        };
                         notices_card = notices_card
                             .child(
                                 div()
@@ -1613,6 +1692,8 @@ impl SettingsPane {
                             .child(
                                 well_surface(palette)
                                     .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
                                     .p(px(space::S3U))
                                     .rounded(px(radius::MD))
                                     .border(px(border::HAIRLINE))
@@ -1628,10 +1709,42 @@ impl SettingsPane {
                                         excerpt
                                     }),
                             );
+                        if truncated {
+                            notices_card = notices_card.child(
+                                render_wrap_row()
+                                    .child(Self::render_action_button(
+                                        "settings-about-notices-raw-more",
+                                        lang.text("더 보기", "Show more"),
+                                        false,
+                                        palette,
+                                        |this, _, cx| {
+                                            this.about_state.notices_raw_limit = this
+                                                .about_state
+                                                .notices_raw_limit
+                                                .max(MAX_RENDERED_RAW_LINES)
+                                                .saturating_add(MAX_RENDERED_RAW_LINES);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(Self::render_action_button(
+                                        "settings-about-notices-raw-all",
+                                        lang.text("끝까지 보기", "Show all"),
+                                        false,
+                                        palette,
+                                        move |this, _, cx| {
+                                            this.about_state.notices_raw_limit =
+                                                matched_lines.max(MAX_RENDERED_RAW_LINES);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            );
+                        }
                     }
                 }
 
-                col = col.child(notices_card);
+                col = col.child(self.probe_children("about_notices_raw_card", notices_card));
             }
         }
 
@@ -1769,6 +1882,7 @@ mod tests {
             Some("2026-12-31T04:42:00Z"),
             Some(&setup),
             None,
+            None,
             NaraDisplayLang::Ko,
         );
         assert_eq!(split.app_row.version, "0.7.14 (6)");
@@ -1785,6 +1899,59 @@ mod tests {
         let git = split.cli_rows.iter().find(|r| r.id == "git").unwrap();
         assert_eq!(git.version, "2.47.0");
 
+        let feed = UpdateStatusResponse {
+            checked_at: Some("2026-01-01T00:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let no_feed_ts = build_about_version_snapshot(
+            &installed,
+            true,
+            false,
+            "0.7.15",
+            None,
+            Some(&setup),
+            None,
+            Some(&feed),
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(no_feed_ts.server_row.checked_at, "확인 시각 없음");
+
+        let older_server = build_about_version_snapshot(
+            &installed,
+            true,
+            false,
+            "",
+            None,
+            Some(&setup),
+            None,
+            None,
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(older_server.server_row.version, "확인 불가");
+        assert_eq!(older_server.server_row.badge, "미확인");
+        assert_ne!(older_server.server_row.badge, "오프라인");
+        assert!(older_server.cli_rows.iter().any(|r| r.id == "git"));
+
+        let setup_failed = build_about_version_snapshot(
+            &installed,
+            true,
+            false,
+            "0.7.15",
+            Some("2026-12-31T04:42:00Z"),
+            None,
+            Some("status endpoint failed"),
+            None,
+            NaraDisplayLang::Ko,
+        );
+        let cli_err = setup_failed
+            .cli_rows
+            .iter()
+            .find(|r| r.id == "cli-check-failed")
+            .unwrap();
+        assert_eq!(cli_err.tone, AboutVersionTone::Bad);
+        assert_eq!(cli_err.badge, "확인 실패");
+        assert_eq!(cli_err.detail, "status endpoint failed");
+
         let offline = build_about_version_snapshot(
             &installed,
             false,
@@ -1792,6 +1959,7 @@ mod tests {
             "0.7.14",
             Some("2026-12-31T04:40:00Z"),
             Some(&setup),
+            None,
             None,
             NaraDisplayLang::Ko,
         );
@@ -1809,6 +1977,7 @@ mod tests {
             "0.7.14",
             Some("2026-12-31T04:40:00Z"),
             Some(&setup),
+            None,
             None,
             NaraDisplayLang::Ko,
         );
@@ -1847,7 +2016,11 @@ mod tests {
             "- @tanstack/react-router@1.170.46 (MIT)\n\n",
             "Rust Crates (Mac app and bundled tools) (1)\n",
             "-------------------------------------------\n",
-            "- serde@1.0.229 (MIT OR Apache-2.0) - https://serde.rs\n",
+            "- serde@1.0.229 (MIT OR Apache-2.0) - https://serde.rs\n\n",
+            "License Texts (1)\n",
+            "-----------------\n",
+            "- crate:serde@1.0.229 (LICENSE-MIT)\n",
+            "- Permission is hereby granted, free of charge\n",
         );
         std::fs::write(&notices_file, sample).expect("write unstamped");
         let loaded = load_bundled_notices_from_exe(Some(&exe_unstamped), &installed);
@@ -1863,13 +2036,27 @@ mod tests {
                 let found_serde = filter_notice_entries(&entries, "1.0.229");
                 assert_eq!(found_serde.len(), 1);
                 assert_eq!(found_serde[0].name, "serde");
+                let found_combined = filter_notice_entries(&entries, "serde@1.0.229");
+                assert_eq!(found_combined.len(), 1);
+                assert_eq!(found_combined[0].name, "serde");
+                let found_spaced = filter_notice_entries(&entries, "serde @1.0.229");
+                assert_eq!(found_spaced.len(), 1);
+                assert_eq!(found_spaced[0].name, "serde");
                 let found_scoped = filter_notice_entries(&entries, "react-router");
                 assert_eq!(found_scoped.len(), 1);
                 assert_eq!(found_scoped[0].name, "@tanstack/react-router");
                 assert_eq!(found_scoped[0].version.as_deref(), Some("1.170.46"));
                 let (raw_hit, count, _) = filter_notice_raw_excerpt(&full_text, "serde", 50);
-                assert_eq!(count, 1);
+                assert_eq!(count, 2);
                 assert!(raw_hit.contains("serde@1.0.229"));
+                let (_part, shown_part, matched_all, total_all) =
+                    filter_notice_raw_window(&full_text, "", 3);
+                assert_eq!(shown_part, 3);
+                assert!(matched_all > shown_part);
+                assert_eq!(matched_all, total_all);
+                let (_full, shown_full, matched_full, _) =
+                    filter_notice_raw_window(&full_text, "", total_all);
+                assert_eq!(shown_full, matched_full);
             }
             other => panic!("expected Loaded, got {other:?}"),
         }

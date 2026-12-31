@@ -102,7 +102,7 @@ import {
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
-import { updatesKey } from "./updates";
+import { updatesHostKey, updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
@@ -585,9 +585,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
     clearPolicyScopeQueries();
+    void queryClient.cancelQueries({ queryKey: updatesKey });
+    void queryClient.cancelQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
+    queryClient.removeQueries({ queryKey: updatesKey });
+    queryClient.removeQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
   };
   let lastVerifiedDraftScope: DraftScope | null = conn().draftScope;
@@ -1352,7 +1356,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           );
           break;
         case "update":
-          queryClient.setQueryData(updatesKey, msg.update);
+          queryClient.setQueryData(
+            updatesHostKey(conn().hostInstanceId ?? "local"),
+            msg.update,
+          );
           break;
         case "inbox":
           applyLiveInbox(queryClient, msg);

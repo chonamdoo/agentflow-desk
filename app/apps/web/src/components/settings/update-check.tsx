@@ -1,4 +1,4 @@
-import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
+import { CODEDEN_VERSION } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, RotateCcw } from "lucide-react";
 import { useCallback, useRef } from "react";
@@ -10,7 +10,11 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
-import { updatesKey, useUpdates } from "@/lib/updates";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import { updatesHostKey, updatesKey, useUpdates } from "@/lib/updates";
 import {
   createUpdateCheckCoordinator,
   evaluateWebUpdate,
@@ -18,14 +22,31 @@ import {
   useBrowserOnline,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 
 function UpdateInstallButton({ busy }: { busy: boolean }) {
   const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const install = useMutation({
-    mutationFn: () => installSelfUpdate(client.updates),
-    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+    mutationFn: async () => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const requestPeriod = useConnectionStore.getState().connectionPeriod;
+      const status = await installSelfUpdate(client.updates);
+      return { guard, requestHostKey, requestPeriod, status };
+    },
+    onSuccess: ({ guard, requestHostKey, requestPeriod, status }) => {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod
+      ) {
+        return;
+      }
+      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
+    },
   });
   return (
     <Button size="xs" onClick={() => install.mutate()} disabled={busy}>
@@ -38,8 +59,24 @@ function UpdateRollbackAction({ busy, rollbackLabel }: { busy: boolean; rollback
   const client = useClient();
   const queryClient = useQueryClient();
   const rollback = useMutation({
-    mutationFn: () => rollbackSelfUpdate(client.updates),
-    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
+    mutationFn: async () => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const requestPeriod = useConnectionStore.getState().connectionPeriod;
+      const status = await rollbackSelfUpdate(client.updates);
+      return { guard, requestHostKey, requestPeriod, status };
+    },
+    onSuccess: ({ guard, requestHostKey, requestPeriod, status }) => {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod
+      ) {
+        return;
+      }
+      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
+    },
   });
   return (
     <>
@@ -88,25 +125,43 @@ export function UpdateCheck({
 
   const refresh = useMutation({
     mutationFn: async (token: number) => {
+      const guard = captureConnectionResponseGuard();
+      const requestHostKey = guard.hostInstanceId ?? "local";
+      const requestPeriod = useConnectionStore.getState().connectionPeriod;
       clearFailure();
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const status = await client.getUpdates({ refresh: true });
-      return { token, status };
+      return { token, guard, requestHostKey, requestPeriod, status };
     },
-    onSuccess: ({ token, status }) => {
+    onSuccess: ({ token, guard, requestHostKey, requestPeriod, status }) => {
       if (!coordinatorRef.current.finish(token)) return;
-      queryClient.setQueryData(updatesKey, status);
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod
+      ) {
+        return;
+      }
+      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
       if (!status.error && status.latest !== null && isStrictSemver(status.latest)) {
-        recordSuccess({
-          latest: status.latest,
-          checkedAt: status.checkedAt,
-          serverVersion: status.current,
-        });
+        recordSuccess(
+          {
+            latest: status.latest,
+            checkedAt: status.checkedAt,
+            serverVersion: status.current,
+          },
+          requestHostKey,
+        );
       }
     },
     onError: (err, token) => {
       if (!coordinatorRef.current.finish(token)) return;
-      recordFailure(err instanceof Error ? err.message : String(err), data?.checkedAt ?? null);
+      recordFailure(
+        err instanceof Error ? err.message : String(err),
+        data?.checkedAt ?? null,
+        useConnectionStore.getState().hostInstanceId ?? "local",
+      );
     },
   });
 

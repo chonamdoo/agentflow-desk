@@ -31,7 +31,12 @@ import { messageTimestamp } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { getSnapshotHost } from "@/lib/snapshot-inbox";
+import {
+  captureConnectionResponseGuard,
+  getSnapshotHost,
+  getSnapshotReceivedAt,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
 import { useUpdates } from "@/lib/updates";
 import { evaluateWebUpdate, useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
 import { useConnectionStore } from "@/stores/connection";
@@ -48,6 +53,7 @@ import {
   resolveAboutVersions,
   resolveWebNoticeStatus,
   type WebNoticeFetchOutcome,
+  type WebNoticeResolutionState,
 } from "./about-model";
 import { SettingsSection } from "./settings-ui";
 import { UpdateModeSummaryRow } from "./update-mode";
@@ -93,7 +99,7 @@ function badgeToneForState(state: AboutItemTone): DsStatusTone {
   }
 }
 
-function noticeBadgeTone(state: "ok" | "missing" | "unsupported" | "mismatch"): DsStatusTone {
+function noticeBadgeTone(state: WebNoticeResolutionState): DsStatusTone {
   switch (state) {
     case "ok":
       return "done";
@@ -104,8 +110,38 @@ function noticeBadgeTone(state: "ok" | "missing" | "unsupported" | "mismatch"): 
   }
 }
 
+function isExpectedResponseOrigin(responseUrl: string, expectedUrl: string): boolean {
+  if (!responseUrl) return true;
+  try {
+    const base = typeof window !== "undefined" ? window.location.href : expectedUrl;
+    return new URL(responseUrl, base).origin === new URL(expectedUrl, base).origin;
+  } catch {
+    return false;
+  }
+}
+
+function captureAboutScope() {
+  return {
+    guard: captureConnectionResponseGuard(),
+    connectionPeriod: useConnectionStore.getState().connectionPeriod,
+    origin: serverOrigin,
+  };
+}
+
+function assertAboutScopeCurrent(scope: ReturnType<typeof captureAboutScope>): void {
+  const current = useConnectionStore.getState();
+  if (
+    !isConnectionResponseGuardCurrent(scope.guard) ||
+    current.connectionPeriod !== scope.connectionPeriod ||
+    serverOrigin !== scope.origin
+  ) {
+    throw new Error("Connection scope changed during request");
+  }
+}
+
 async function fetchAboutEnvironment(signal?: AbortSignal): Promise<AboutEnvironmentInfo> {
-  const res = await fetch(`${serverOrigin}/.well-known/afdesk/environment`, {
+  const targetUrl = `${serverOrigin}/.well-known/afdesk/environment`;
+  const res = await fetch(targetUrl, {
     credentials: "include",
     cache: "no-store",
     redirect: "error",
@@ -113,6 +149,9 @@ async function fetchAboutEnvironment(signal?: AbortSignal): Promise<AboutEnviron
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
+  }
+  if (!isExpectedResponseOrigin(res.url, targetUrl)) {
+    throw new Error("Unexpected response origin");
   }
   const raw = (await res.json()) as Record<string, unknown>;
   return {
@@ -129,8 +168,9 @@ async function fetchAboutEnvironment(signal?: AbortSignal): Promise<AboutEnviron
 }
 
 async function fetchDeployedNotice(signal?: AbortSignal): Promise<WebNoticeFetchOutcome> {
+  const targetUrl = `${serverOrigin}${NOTICE_PUBLIC_PATH}`;
   try {
-    const res = await fetch(`${serverOrigin}${NOTICE_PUBLIC_PATH}`, {
+    const res = await fetch(targetUrl, {
       credentials: "include",
       cache: "no-store",
       redirect: "error",
@@ -141,6 +181,9 @@ async function fetchDeployedNotice(signal?: AbortSignal): Promise<WebNoticeFetch
     }
     if (!res.ok) {
       return { kind: "error", reason: `HTTP ${res.status}` };
+    }
+    if (!isExpectedResponseOrigin(res.url, targetUrl)) {
+      return { kind: "error", reason: "unexpected origin" };
     }
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     if (contentType.includes("text/html")) {
@@ -190,6 +233,7 @@ export function AboutSettings({
   const registeredProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const runnerProviders = useOptionalSnapshotData((s) => s.runner.providers, []);
   const snapshotHost = getSnapshotHost(queryClient);
+  const snapshotCheckedAt = getSnapshotReceivedAt(queryClient);
 
   const updatesQuery = useUpdates();
   const activeUpdateHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
@@ -199,7 +243,13 @@ export function AboutSettings({
 
   const environmentQuery = useQuery({
     queryKey: ["about", "environment", hostKey],
-    queryFn: ({ signal }) => fetchAboutEnvironment(signal),
+    queryFn: async ({ signal }) => {
+      const scope = captureAboutScope();
+      const requestHostKey = scope.guard.hostInstanceId ?? "local";
+      const data = await fetchAboutEnvironment(signal);
+      assertAboutScopeCurrent(scope);
+      return { hostKey: requestHostKey, data };
+    },
     enabled: client.kind === "http" && hostOnline,
     staleTime: 60_000,
     retry: false,
@@ -207,7 +257,13 @@ export function AboutSettings({
 
   const setupQuery = useQuery({
     queryKey: ["about", "setup", hostKey],
-    queryFn: () => client.getSetupStatus(),
+    queryFn: async () => {
+      const scope = captureAboutScope();
+      const requestHostKey = scope.guard.hostInstanceId ?? "local";
+      const data = await client.getSetupStatus();
+      assertAboutScopeCurrent(scope);
+      return { hostKey: requestHostKey, data };
+    },
     enabled: hostOnline,
     staleTime: 60_000,
     retry: false,
@@ -215,18 +271,33 @@ export function AboutSettings({
 
   const networkQuery = useQuery({
     queryKey: ["about", "network", hostKey],
-    queryFn: () => client.network.status(),
+    queryFn: async () => {
+      const scope = captureAboutScope();
+      const requestHostKey = scope.guard.hostInstanceId ?? "local";
+      const data = await client.network.status();
+      assertAboutScopeCurrent(scope);
+      return { hostKey: requestHostKey, data };
+    },
     enabled: hostOnline,
     staleTime: 30_000,
     retry: false,
   });
 
-  const remoteSession = networkQuery.data?.remote ?? false;
-  const readOnly = readOnlyOverride ?? (viewOnly || remoteSession || ownerAccess === "device");
+  const networkData = networkQuery.data?.hostKey === hostKey ? networkQuery.data.data : undefined;
+  const remoteSession = networkData?.remote ?? false;
+  const networkUnverified = hostOnline && (networkQuery.isError || !networkData);
+  const readOnly =
+    readOnlyOverride ?? (viewOnly || remoteSession || ownerAccess !== "owner" || networkUnverified);
 
   const tailscaleQuery = useQuery({
     queryKey: ["about", "tailscale", hostKey],
-    queryFn: () => client.network.tailscale.status(),
+    queryFn: async () => {
+      const scope = captureAboutScope();
+      const requestHostKey = scope.guard.hostInstanceId ?? "local";
+      const data = await client.network.tailscale.status();
+      assertAboutScopeCurrent(scope);
+      return { hostKey: requestHostKey, data };
+    },
     enabled: hostOnline && !readOnly,
     staleTime: 30_000,
     retry: false,
@@ -254,13 +325,24 @@ export function AboutSettings({
 
   const deployedNoticeQuery = useQuery({
     queryKey: ["about", "deployed-notice", hostKey, Boolean(loadDeployedNotice)],
-    queryFn: ({ signal }) => (noticeLoader ? noticeLoader(signal) : Promise.resolve(null)),
+    queryFn: async ({ signal }) => {
+      if (!noticeLoader) return null;
+      const scope = captureAboutScope();
+      const data = await noticeLoader(signal);
+      assertAboutScopeCurrent(scope);
+      return data;
+    },
     enabled: shouldFetchNotice,
     staleTime: 60_000,
     retry: false,
   });
 
-  const isSameUpdateHost = activeUpdateHostKey === null || activeUpdateHostKey === hostKey;
+  const isSameUpdateHost = activeUpdateHostKey === hostKey;
+  const environmentResult =
+    environmentQuery.data?.hostKey === hostKey ? environmentQuery.data : null;
+  const setupResult = setupQuery.data?.hostKey === hostKey ? setupQuery.data : null;
+  const tailscaleData =
+    tailscaleQuery.data?.hostKey === hostKey ? tailscaleQuery.data.data : undefined;
   const updateErrorMessage =
     updatesQuery.error instanceof Error
       ? updatesQuery.error.message
@@ -276,21 +358,22 @@ export function AboutSettings({
         activeHostId: hostKey,
         snapshotHostId: snapshotHost,
         snapshotServerVersion,
+        snapshotCheckedAt,
         online,
         connectionLost,
         hostOriginExpired,
         readOnly,
         updateStatus: isSameUpdateHost ? updatesQuery.data : undefined,
-        updateHostId: activeUpdateHostKey ?? hostKey,
-        environmentInfo: environmentQuery.data ?? null,
-        environmentHostId: hostKey,
+        updateHostId: isSameUpdateHost && updatesQuery.data ? hostKey : null,
+        environmentInfo: environmentResult?.data ?? null,
+        environmentHostId: environmentResult?.hostKey ?? null,
         environmentError: environmentQuery.isError
           ? environmentQuery.error instanceof Error
             ? environmentQuery.error.message
             : String(environmentQuery.error)
           : null,
-        setupStatus: setupQuery.data,
-        setupHostId: hostKey,
+        setupStatus: setupResult?.data,
+        setupHostId: setupResult?.hostKey ?? null,
         setupError: setupQuery.isError
           ? setupQuery.error instanceof Error
             ? setupQuery.error.message
@@ -300,11 +383,10 @@ export function AboutSettings({
         runnerProviders,
       }),
     [
-      activeUpdateHostKey,
       connectionLost,
-      environmentQuery.data,
       environmentQuery.error,
       environmentQuery.isError,
+      environmentResult,
       hostKey,
       hostOriginExpired,
       isKo,
@@ -313,9 +395,10 @@ export function AboutSettings({
       readOnly,
       registeredProviders,
       runnerProviders,
-      setupQuery.data,
       setupQuery.error,
       setupQuery.isError,
+      setupResult,
+      snapshotCheckedAt,
       snapshotHost,
       snapshotServerVersion,
       updatesQuery.data,
@@ -323,27 +406,29 @@ export function AboutSettings({
     ],
   );
 
+  const updateAllowed = hostOnline && !versions.hostReplaced && isSameUpdateHost;
+
   const updateEvaluation = useMemo(
     () =>
       evaluateWebUpdate({
         webBundleVersion,
         snapshotServerVersion: versions.serverVersion,
-        status: hostOnline && isSameUpdateHost ? updatesQuery.data : undefined,
-        lastSuccess: hostOnline && isSameUpdateHost ? lastSuccess : null,
-        checkError: hostOnline ? updateErrorMessage : null,
-        checkFailure: hostOnline && isSameUpdateHost ? checkFailure : null,
+        status: updateAllowed ? updatesQuery.data : undefined,
+        lastSuccess: updateAllowed ? lastSuccess : null,
+        checkError: updateAllowed ? updateErrorMessage : null,
+        checkFailure: updateAllowed ? checkFailure : null,
         isChecking: hostOnline && updatesQuery.fetchStatus === "fetching",
         online: hostOnline,
-        deferredVersion: isSameUpdateHost ? deferredVersion : null,
+        deferredVersion: updateAllowed ? deferredVersion : null,
         noticesEnabled: settingsUpdateMode !== "off",
       }),
     [
       checkFailure,
       deferredVersion,
       hostOnline,
-      isSameUpdateHost,
       lastSuccess,
       settingsUpdateMode,
+      updateAllowed,
       updateErrorMessage,
       updatesQuery.data,
       updatesQuery.fetchStatus,
@@ -353,8 +438,7 @@ export function AboutSettings({
   );
 
   const updateNotConfigured =
-    hostOnline &&
-    isSameUpdateHost &&
+    updateAllowed &&
     updatesQuery.data?.checkConfigured === false &&
     updateEvaluation.phase !== "checking" &&
     updateEvaluation.phase !== "offline" &&
@@ -379,20 +463,34 @@ export function AboutSettings({
                 ? t("settings.updateCheck.latest")
                 : t("settings.updateCheck.notChecked");
 
+  const fetchedNoticeOutcome = useMemo<WebNoticeFetchOutcome | null>(() => {
+    if (deployedNoticeQuery.data) return deployedNoticeQuery.data;
+    if (deployedNoticeQuery.isError) {
+      return {
+        kind: "error",
+        reason:
+          deployedNoticeQuery.error instanceof Error
+            ? deployedNoticeQuery.error.message
+            : String(deployedNoticeQuery.error),
+      };
+    }
+    return null;
+  }, [deployedNoticeQuery.data, deployedNoticeQuery.error, deployedNoticeQuery.isError]);
+
   const noticeResolution = useMemo(
     () =>
       resolveWebNoticeStatus({
         isKo,
         supported: noticeSupport === "supported",
         online: hostOnline,
-        fetched: deployedNoticeQuery.data ?? null,
+        fetched: fetchedNoticeOutcome,
         bundledText: bundledNoticesText,
         webBundleVersion,
         serverVersion: versions.serverVersion,
       }),
     [
       bundledNoticesText,
-      deployedNoticeQuery.data,
+      fetchedNoticeOutcome,
       hostOnline,
       isKo,
       noticeSupport,
@@ -418,20 +516,41 @@ export function AboutSettings({
   );
 
   const visibleRequests = useMemo(() => {
-    const activePairing = hostOnline ? (tailscaleQuery.data?.activePairing ?? null) : null;
+    const activePairing =
+      hostOnline && !versions.hostReplaced ? (tailscaleData?.activePairing ?? null) : null;
     return buildVisibleConnectionRequests({
       activePairing,
-      extraRequests: hostOnline ? extraConnectionRequests : undefined,
+      extraRequests: hostOnline && !versions.hostReplaced ? extraConnectionRequests : undefined,
       dismissedIds: dismissedSet,
       nowMs,
       isKo,
     });
-  }, [dismissedSet, extraConnectionRequests, hostOnline, isKo, nowMs, tailscaleQuery.data]);
+  }, [
+    dismissedSet,
+    extraConnectionRequests,
+    hostOnline,
+    isKo,
+    nowMs,
+    tailscaleData,
+    versions.hostReplaced,
+  ]);
+
+  const pairingOpenWithoutDetails =
+    hostOnline &&
+    !readOnly &&
+    !versions.hostReplaced &&
+    tailscaleData?.state === "pairing_open" &&
+    visibleRequests.length === 0;
+  const pairingStatusUnverified =
+    visibleRequests.length === 0 &&
+    !pairingOpenWithoutDetails &&
+    hostOnline &&
+    (versions.hostReplaced || readOnly || tailscaleQuery.isError || !tailscaleData);
 
   const pairedMobileCount = useMemo(() => {
-    if (!hostOnline || !networkQuery.data) return null;
-    return networkQuery.data.devices.filter((d) => classifyRemoteDevice(d) === "mobile").length;
-  }, [hostOnline, networkQuery.data]);
+    if (!hostOnline || versions.hostReplaced || !networkData) return null;
+    return networkData.devices.filter((d) => classifyRemoteDevice(d) === "mobile").length;
+  }, [hostOnline, networkData, versions.hostReplaced]);
 
   const openSubview = useCallback((next: AboutSubview, openerId: string) => {
     setReturnFocusId(openerId);
@@ -487,7 +606,7 @@ export function AboutSettings({
   );
 
   const handleDismissRequest = (requestId: string, deviceLabel: string) => {
-    if (readOnly) return;
+    if (readOnly || versions.offline || versions.hostReplaced) return;
     setDismissedByHost((prev) => {
       const current = prev[hostKey] ?? [];
       if (current.includes(requestId)) return prev;
@@ -547,6 +666,22 @@ export function AboutSettings({
               data-testid="about-notice-missing-empty"
               iconName="blocked"
               title={isKo ? "파일 없음" : "File missing"}
+              description={noticeResolution.pathLabel}
+            />
+          </>
+        ) : noticeResolution.state === "error" ? (
+          <>
+            <NaraNote
+              tone="failed"
+              testId="about-notice-status-banner"
+              title={isKo ? "고지 파일을 확인하지 못했어요" : "Could not verify notices"}
+              reason={noticeResolution.summary}
+            />
+            <EmptyView
+              surface="card"
+              data-testid="about-notice-error-empty"
+              iconName="blocked"
+              title={isKo ? "확인 실패" : "Check failed"}
               description={noticeResolution.pathLabel}
             />
           </>
@@ -818,9 +953,17 @@ export function AboutSettings({
 
         <SettingsSection
           title={
-            isKo
-              ? `대기 중인 연결 요청 (${visibleRequests.length})`
-              : `Pending connection requests (${visibleRequests.length})`
+            pairingOpenWithoutDetails
+              ? isKo
+                ? "대기 중인 연결 요청 (열린 요청 있음)"
+                : "Pending connection requests (open request)"
+              : pairingStatusUnverified
+                ? isKo
+                  ? "대기 중인 연결 요청 (확인 불가)"
+                  : "Pending connection requests (unverified)"
+                : isKo
+                  ? `대기 중인 연결 요청 (${visibleRequests.length})`
+                  : `Pending connection requests (${visibleRequests.length})`
           }
           description={
             isKo
@@ -830,17 +973,59 @@ export function AboutSettings({
         >
           {visibleRequests.length === 0 ? (
             <div className="p-[var(--s4u)]">
-              <EmptyView
-                surface="card"
-                data-testid="about-pairing-empty"
-                iconName="idle"
-                title={isKo ? "대기 중인 요청 없음" : "No pending requests"}
-                description={
-                  isKo
-                    ? "현재 표시할 대기 중인 연결 요청이 없어요. 실제 승인 0건입니다."
-                    : "There are no pending connection requests to display. Approvals triggered: 0."
-                }
-              />
+              {pairingOpenWithoutDetails ? (
+                <EmptyView
+                  surface="card"
+                  data-testid="about-pairing-open-unverified"
+                  iconName="blocked"
+                  title={
+                    isKo
+                      ? "열린 요청 있음 · 상세 확인 불가"
+                      : "Open request · Details unavailable"
+                  }
+                  description={
+                    isKo
+                      ? "서버가 열린 페어링 상태를 알렸지만 기기·범위·만료 상세가 없어요. 기기 · 업데이트 화면에서 확인하세요."
+                      : "The server reported an open pairing state without pairId, scope, or expiry details. Check Device & updates."
+                  }
+                />
+              ) : pairingStatusUnverified ? (
+                <EmptyView
+                  surface="card"
+                  data-testid="about-pairing-unverified"
+                  iconName="idle"
+                  title={isKo ? "요청 상태 확인 불가" : "Request status unavailable"}
+                  description={
+                    versions.hostReplaced
+                      ? isKo
+                        ? "서버가 교체되어 새 연결의 요청 상태를 확인하고 있어요."
+                        : "Server changed; waiting to verify requests for the new connection."
+                      : readOnly
+                        ? isKo
+                          ? "읽기 전용 또는 권한 미확인 상태에서는 서버의 열린 요청을 조회하지 않아요."
+                          : "Open requests are not queried while read-only or access is unverified."
+                        : tailscaleQuery.isError
+                          ? isKo
+                            ? "연결 요청 상태를 읽지 못했어요. 요청 없음으로 단정하지 않아요."
+                            : "Could not read connection request status."
+                          : isKo
+                            ? "연결 요청 상태를 확인하는 중이에요."
+                            : "Checking connection request status."
+                  }
+                />
+              ) : (
+                <EmptyView
+                  surface="card"
+                  data-testid="about-pairing-empty"
+                  iconName="idle"
+                  title={isKo ? "대기 중인 요청 없음" : "No pending requests"}
+                  description={
+                    isKo
+                      ? "현재 표시할 대기 중인 연결 요청이 없어요. 실제 승인 0건입니다."
+                      : "There are no pending connection requests to display. Approvals triggered: 0."
+                  }
+                />
+              )}
             </div>
           ) : (
             <div className="p-[var(--s3u)]" data-testid="about-pairing-requests">
@@ -868,7 +1053,7 @@ export function AboutSettings({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={readOnly}
+                          disabled={readOnly || versions.offline || versions.hostReplaced}
                           data-testid={`about-dismiss-request-${req.id}`}
                           onClick={() => handleDismissRequest(req.id, req.device)}
                         >
@@ -1142,7 +1327,9 @@ export function AboutSettings({
               }
               sub={noticeResolution.summary}
               tone={
-                noticeResolution.state === "missing" || noticeResolution.state === "mismatch"
+                noticeResolution.state === "missing" ||
+                noticeResolution.state === "mismatch" ||
+                noticeResolution.state === "error"
                   ? "failed"
                   : noticeResolution.state === "unsupported"
                     ? "warning"

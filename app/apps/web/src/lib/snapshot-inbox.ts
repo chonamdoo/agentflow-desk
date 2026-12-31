@@ -17,6 +17,7 @@ export const snapshotKey = ["snapshot"] as const;
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
 const snapshotHostByClient = new WeakMap<QueryClient, string | null>();
+const snapshotReceivedAtByClient = new WeakMap<QueryClient, string | null>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
 const snapshotInvalidateWatchers = new WeakMap<QueryClient, Set<CodeDenClient>>();
 
@@ -50,8 +51,17 @@ export function getSnapshotHost(queryClient: QueryClient): string | null | undef
   return snapshotHostByClient.get(queryClient);
 }
 
-export function setSnapshotHost(queryClient: QueryClient, hostInstanceId: string | null): void {
+export function getSnapshotReceivedAt(queryClient: QueryClient): string | null {
+  return snapshotReceivedAtByClient.get(queryClient) ?? null;
+}
+
+export function setSnapshotHost(
+  queryClient: QueryClient,
+  hostInstanceId: string | null,
+  receivedAt?: string | null,
+): void {
   snapshotHostByClient.set(queryClient, hostInstanceId);
+  snapshotReceivedAtByClient.set(queryClient, receivedAt ?? null);
 }
 
 function watchSnapshotInvalidations(client: CodeDenClient, queryClient: QueryClient): void {
@@ -217,7 +227,7 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
           : withoutPersonalReplyStyleCapability(snap);
         const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
         const merged = mergeGuardedSnapshot(prev, guarded, queryClient, read);
-        setSnapshotHost(queryClient, guard.hostInstanceId);
+        setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
         return merged;
       } finally {
         signal?.removeEventListener("abort", onAbort);
