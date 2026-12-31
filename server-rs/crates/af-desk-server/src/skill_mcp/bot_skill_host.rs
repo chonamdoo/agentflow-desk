@@ -717,7 +717,13 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static 
         return (!declines_named_skill(&text, name)).then_some(name);
     }
     let word = |s: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == s);
-    let fault = has(&["버그", "오류", "에러", "크래시", "충돌", "장애"])
+    let fault = has(&["오류", "에러", "크래시", "충돌"])
+        || text
+            .match_indices("버그")
+            .any(|(i, _)| !text[..i].ends_with('디'))
+        || text
+            .match_indices("장애")
+            .any(|(i, term)| !text[i + term.len()..].starts_with('인'))
         || ["bug", "crash", "error", "failure", "regression"]
             .iter()
             .any(|w| word(w));
@@ -731,8 +737,9 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static 
         "root cause",
         "reproduce",
     ]) || word("fix")
-        || word("diagnose");
-    ((fault && investigate || word("debug") || text.contains("디버깅"))
+        || word("diagnose")
+        || word("debug");
+    ((fault && investigate || text.contains("디버깅"))
         && !declines_named_skill(&text, "diagnosing-bugs"))
     .then_some("diagnosing-bugs")
 }

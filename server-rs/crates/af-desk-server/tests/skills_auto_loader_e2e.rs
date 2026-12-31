@@ -4413,6 +4413,17 @@ async fn current_turn_routes_work_across_project_tasks() {
         .unwrap();
     let policy =
         |session: &_, prompt| infer_session_auto_skills_policy(session, &json!({}), Some(prompt));
+    for prompt in [
+        "디버그 빌드 설정을 수정해줘",
+        "장애인 접근성 화면을 수정해줘",
+        "Add a debug build variant",
+    ] {
+        assert_ne!(
+            policy(&session, prompt).query_hint.as_deref(),
+            Some("diagnosing-bugs"),
+            "{prompt}"
+        );
+    }
     let mut worker = session.clone();
     worker.purpose = af_desk_db::WORK_SESSION_PURPOSE.to_string();
     let brief =
