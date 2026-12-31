@@ -61,6 +61,7 @@ export interface ResolveAboutVersionsInput {
 export interface AboutVersionsViewModel {
   readonly offline: boolean;
   readonly hostReplaced: boolean;
+  readonly hostChecking: boolean;
   readonly banner: AboutBanner | null;
   readonly primaryVersionLabel: string;
   readonly secondaryVersionLabel: string;
@@ -96,10 +97,11 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
   const { isKo, webBundleVersion, activeHostId } = input;
   const offline = !input.online || input.connectionLost || input.hostOriginExpired;
   const activeHostIsNamed = activeHostId !== "local";
+  const hasSnapshotHost = input.snapshotHostId !== undefined && input.snapshotHostId !== null;
   const snapshotHostMatched =
-    input.snapshotHostId === activeHostId ||
-    (!activeHostIsNamed && (input.snapshotHostId === undefined || input.snapshotHostId === null));
-  const hostReplaced = !offline && !snapshotHostMatched;
+    input.snapshotHostId === activeHostId || (!activeHostIsNamed && !hasSnapshotHost);
+  const hostReplaced = !offline && hasSnapshotHost && !snapshotHostMatched;
+  const hostChecking = !offline && !hasSnapshotHost && activeHostIsNamed;
 
   const envMatched =
     !offline &&
@@ -109,10 +111,7 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
     (!activeHostIsNamed || input.environmentInfo.instanceId === activeHostId);
 
   const updateMatched =
-    !offline &&
-    !hostReplaced &&
-    input.updateStatus != null &&
-    input.updateHostId === activeHostId;
+    !offline && !hostReplaced && input.updateStatus != null && input.updateHostId === activeHostId;
 
   const setupMatched =
     !offline && !hostReplaced && input.setupStatus != null && input.setupHostId === activeHostId;
@@ -222,10 +221,14 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
       version: isKo ? "확인 불가" : "Unavailable",
       checkedAt: null,
       state: "neutral",
-      badge: isKo ? "미확인" : "Unverified",
-      detail: isKo
-        ? "서버 버전을 아직 확인하지 못했어요. 최신으로 표시하지 않아요."
-        : "Server version has not been verified yet.",
+      badge: hostChecking ? (isKo ? "확인 중" : "Checking") : isKo ? "미확인" : "Unverified",
+      detail: hostChecking
+        ? isKo
+          ? "현재 연결된 서버의 스냅샷을 확인하고 있어요. 최신으로 표시하지 않아요."
+          : "Checking snapshot for the connected server."
+        : isKo
+          ? "서버 버전을 아직 확인하지 못했어요. 최신으로 표시하지 않아요."
+          : "Server version has not been verified yet.",
     });
   }
 
@@ -574,6 +577,7 @@ export function resolveAboutVersions(input: ResolveAboutVersionsInput): AboutVer
   return {
     offline,
     hostReplaced,
+    hostChecking,
     banner,
     primaryVersionLabel,
     secondaryVersionLabel,

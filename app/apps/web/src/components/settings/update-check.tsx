@@ -4,7 +4,7 @@ import { RefreshCw, RotateCcw } from "lucide-react";
 import { useCallback, useRef } from "react";
 import { canUpdate } from "@/components/shell/update-banner";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
 import { installSelfUpdate, rollbackSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
@@ -124,26 +124,31 @@ export function UpdateCheck({
   }, []);
 
   const refresh = useMutation({
-    mutationFn: async (token: number) => {
-      const guard = captureConnectionResponseGuard();
-      const requestHostKey = guard.hostInstanceId ?? "local";
-      const requestPeriod = useConnectionStore.getState().connectionPeriod;
+    mutationFn: async (_vars: {
+      token: number;
+      guard: ReturnType<typeof captureConnectionResponseGuard>;
+      requestHostKey: string;
+      requestPeriod: number;
+      requestOrigin: string;
+      requestCheckedAt: string | null;
+    }) => {
       clearFailure();
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const status = await client.getUpdates({ refresh: true });
-      return { token, guard, requestHostKey, requestPeriod, status };
+      return status;
     },
-    onSuccess: ({ token, guard, requestHostKey, requestPeriod, status }) => {
-      if (!coordinatorRef.current.finish(token)) return;
+    onSuccess: (status, vars) => {
+      if (!coordinatorRef.current.finish(vars.token)) return;
       const current = useConnectionStore.getState();
       if (
-        !isConnectionResponseGuardCurrent(guard) ||
-        (current.hostInstanceId ?? "local") !== requestHostKey ||
-        current.connectionPeriod !== requestPeriod
+        !isConnectionResponseGuardCurrent(vars.guard) ||
+        (current.hostInstanceId ?? "local") !== vars.requestHostKey ||
+        current.connectionPeriod !== vars.requestPeriod ||
+        serverOrigin !== vars.requestOrigin
       ) {
         return;
       }
-      queryClient.setQueryData(updatesHostKey(requestHostKey), status);
+      queryClient.setQueryData(updatesHostKey(vars.requestHostKey), status);
       if (!status.error && status.latest !== null && isStrictSemver(status.latest)) {
         recordSuccess(
           {
@@ -151,16 +156,25 @@ export function UpdateCheck({
             checkedAt: status.checkedAt,
             serverVersion: status.current,
           },
-          requestHostKey,
+          vars.requestHostKey,
         );
       }
     },
-    onError: (err, token) => {
-      if (!coordinatorRef.current.finish(token)) return;
+    onError: (err, vars) => {
+      if (!coordinatorRef.current.finish(vars.token)) return;
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(vars.guard) ||
+        (current.hostInstanceId ?? "local") !== vars.requestHostKey ||
+        current.connectionPeriod !== vars.requestPeriod ||
+        serverOrigin !== vars.requestOrigin
+      ) {
+        return;
+      }
       recordFailure(
         err instanceof Error ? err.message : String(err),
-        data?.checkedAt ?? null,
-        useConnectionStore.getState().hostInstanceId ?? "local",
+        vars.requestCheckedAt,
+        vars.requestHostKey,
       );
     },
   });
@@ -231,7 +245,15 @@ export function UpdateCheck({
     if (refresh.isPending || fetchStatus === "fetching") return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
-    refresh.mutate(token);
+    const guard = captureConnectionResponseGuard();
+    refresh.mutate({
+      token,
+      guard,
+      requestHostKey: guard.hostInstanceId ?? "local",
+      requestPeriod: useConnectionStore.getState().connectionPeriod,
+      requestOrigin: serverOrigin,
+      requestCheckedAt: data?.checkedAt ?? null,
+    });
   };
   const sourceAfter = t("settings.updateCheck.sourceUpdateAfter");
 

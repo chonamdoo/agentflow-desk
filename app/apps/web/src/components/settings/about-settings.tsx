@@ -15,7 +15,14 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { useNow } from "@/components/factory-view/hooks";
 import { NaraItem, NaraList, NaraMark, type NaraMarkState, NaraNote } from "@/components/nara";
@@ -36,6 +43,7 @@ import {
   getSnapshotHost,
   getSnapshotReceivedAt,
   isConnectionResponseGuardCurrent,
+  subscribeSnapshotHost,
 } from "@/lib/snapshot-inbox";
 import { useUpdates } from "@/lib/updates";
 import { evaluateWebUpdate, useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
@@ -224,6 +232,7 @@ export function AboutSettings({
   const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const rawHostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const hostKey = rawHostInstanceId ?? "local";
   const hostOnline = online && !connectionLost && !hostOriginExpired;
 
@@ -232,8 +241,22 @@ export function AboutSettings({
   const settingsUpdateMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const registeredProviders = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const runnerProviders = useOptionalSnapshotData((s) => s.runner.providers, []);
-  const snapshotHost = getSnapshotHost(queryClient);
-  const snapshotCheckedAt = getSnapshotReceivedAt(queryClient);
+  const subscribeSnapshot = useCallback(
+    (listener: () => void) => subscribeSnapshotHost(queryClient, listener),
+    [queryClient],
+  );
+  const snapshotHost = useSyncExternalStore(
+    subscribeSnapshot,
+    () => getSnapshotHost(queryClient),
+    () => undefined,
+  );
+  const snapshotCheckedAt = useSyncExternalStore(
+    subscribeSnapshot,
+    () => getSnapshotReceivedAt(queryClient),
+    () => null,
+  );
+  const snapshotHostReplaced =
+    hostOnline && snapshotHost !== undefined && snapshotHost !== null && snapshotHost !== hostKey;
 
   const updatesQuery = useUpdates();
   const activeUpdateHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
@@ -242,7 +265,7 @@ export function AboutSettings({
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
 
   const environmentQuery = useQuery({
-    queryKey: ["about", "environment", hostKey],
+    queryKey: ["about", "environment", hostKey, connectionPeriod],
     queryFn: async ({ signal }) => {
       const scope = captureAboutScope();
       const requestHostKey = scope.guard.hostInstanceId ?? "local";
@@ -256,7 +279,7 @@ export function AboutSettings({
   });
 
   const setupQuery = useQuery({
-    queryKey: ["about", "setup", hostKey],
+    queryKey: ["about", "setup", hostKey, connectionPeriod],
     queryFn: async () => {
       const scope = captureAboutScope();
       const requestHostKey = scope.guard.hostInstanceId ?? "local";
@@ -270,7 +293,7 @@ export function AboutSettings({
   });
 
   const networkQuery = useQuery({
-    queryKey: ["about", "network", hostKey],
+    queryKey: ["about", "network", hostKey, connectionPeriod],
     queryFn: async () => {
       const scope = captureAboutScope();
       const requestHostKey = scope.guard.hostInstanceId ?? "local";
@@ -290,7 +313,7 @@ export function AboutSettings({
     readOnlyOverride ?? (viewOnly || remoteSession || ownerAccess !== "owner" || networkUnverified);
 
   const tailscaleQuery = useQuery({
-    queryKey: ["about", "tailscale", hostKey],
+    queryKey: ["about", "tailscale", hostKey, connectionPeriod],
     queryFn: async () => {
       const scope = captureAboutScope();
       const requestHostKey = scope.guard.hostInstanceId ?? "local";
@@ -298,7 +321,7 @@ export function AboutSettings({
       assertAboutScopeCurrent(scope);
       return { hostKey: requestHostKey, data };
     },
-    enabled: hostOnline && !readOnly,
+    enabled: hostOnline && !readOnly && !snapshotHostReplaced,
     staleTime: 30_000,
     retry: false,
   });
@@ -324,7 +347,7 @@ export function AboutSettings({
     (view === "notices" || loadDeployedNotice !== undefined);
 
   const deployedNoticeQuery = useQuery({
-    queryKey: ["about", "deployed-notice", hostKey, Boolean(loadDeployedNotice)],
+    queryKey: ["about", "deployed-notice", hostKey, connectionPeriod, Boolean(loadDeployedNotice)],
     queryFn: async ({ signal }) => {
       if (!noticeLoader) return null;
       const scope = captureAboutScope();
@@ -540,12 +563,12 @@ export function AboutSettings({
     !readOnly &&
     !versions.hostReplaced &&
     tailscaleData?.state === "pairing_open" &&
+    !tailscaleData?.activePairing &&
     visibleRequests.length === 0;
   const pairingStatusUnverified =
     visibleRequests.length === 0 &&
     !pairingOpenWithoutDetails &&
-    hostOnline &&
-    (versions.hostReplaced || readOnly || tailscaleQuery.isError || !tailscaleData);
+    (!hostOnline || versions.hostReplaced || readOnly || tailscaleQuery.isError || !tailscaleData);
 
   const pairedMobileCount = useMemo(() => {
     if (!hostOnline || versions.hostReplaced || !networkData) return null;
@@ -979,9 +1002,7 @@ export function AboutSettings({
                   data-testid="about-pairing-open-unverified"
                   iconName="blocked"
                   title={
-                    isKo
-                      ? "열린 요청 있음 · 상세 확인 불가"
-                      : "Open request · Details unavailable"
+                    isKo ? "열린 요청 있음 · 상세 확인 불가" : "Open request · Details unavailable"
                   }
                   description={
                     isKo
@@ -996,21 +1017,25 @@ export function AboutSettings({
                   iconName="idle"
                   title={isKo ? "요청 상태 확인 불가" : "Request status unavailable"}
                   description={
-                    versions.hostReplaced
+                    !hostOnline
                       ? isKo
-                        ? "서버가 교체되어 새 연결의 요청 상태를 확인하고 있어요."
-                        : "Server changed; waiting to verify requests for the new connection."
-                      : readOnly
+                        ? "오프라인 상태에서는 연결 요청을 확인할 수 없어요. 요청 없음으로 단정하지 않아요."
+                        : "Cannot verify connection requests while offline. Absence is not assumed."
+                      : versions.hostReplaced
                         ? isKo
-                          ? "읽기 전용 또는 권한 미확인 상태에서는 서버의 열린 요청을 조회하지 않아요."
-                          : "Open requests are not queried while read-only or access is unverified."
-                        : tailscaleQuery.isError
+                          ? "서버가 교체되어 새 연결의 요청 상태를 확인하고 있어요."
+                          : "Server changed; waiting to verify requests for the new connection."
+                        : readOnly
                           ? isKo
-                            ? "연결 요청 상태를 읽지 못했어요. 요청 없음으로 단정하지 않아요."
-                            : "Could not read connection request status."
-                          : isKo
-                            ? "연결 요청 상태를 확인하는 중이에요."
-                            : "Checking connection request status."
+                            ? "읽기 전용 또는 권한 미확인 상태에서는 서버의 열린 요청을 조회하지 않아요."
+                            : "Open requests are not queried while read-only or access is unverified."
+                          : tailscaleQuery.isError
+                            ? isKo
+                              ? "연결 요청 상태를 읽지 못했어요. 요청 없음으로 단정하지 않아요."
+                              : "Could not read connection request status."
+                            : isKo
+                              ? "연결 요청 상태를 확인하는 중이에요."
+                              : "Checking connection request status."
                   }
                 />
               ) : (

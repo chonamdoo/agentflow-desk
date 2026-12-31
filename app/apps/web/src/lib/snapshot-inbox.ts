@@ -18,6 +18,7 @@ const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
 const snapshotHostByClient = new WeakMap<QueryClient, string | null>();
 const snapshotReceivedAtByClient = new WeakMap<QueryClient, string | null>();
+const snapshotHostListenersByClient = new WeakMap<QueryClient, Set<() => void>>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
 const snapshotInvalidateWatchers = new WeakMap<QueryClient, Set<CodeDenClient>>();
 
@@ -55,13 +56,33 @@ export function getSnapshotReceivedAt(queryClient: QueryClient): string | null {
   return snapshotReceivedAtByClient.get(queryClient) ?? null;
 }
 
+export function subscribeSnapshotHost(queryClient: QueryClient, listener: () => void): () => void {
+  let listeners = snapshotHostListenersByClient.get(queryClient);
+  if (!listeners) {
+    listeners = new Set();
+    snapshotHostListenersByClient.set(queryClient, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 export function setSnapshotHost(
   queryClient: QueryClient,
   hostInstanceId: string | null,
   receivedAt?: string | null,
 ): void {
+  const prevHost = snapshotHostByClient.get(queryClient);
+  const nextReceivedAt = receivedAt ?? null;
+  const prevReceivedAt = snapshotReceivedAtByClient.get(queryClient) ?? null;
   snapshotHostByClient.set(queryClient, hostInstanceId);
-  snapshotReceivedAtByClient.set(queryClient, receivedAt ?? null);
+  snapshotReceivedAtByClient.set(queryClient, nextReceivedAt);
+  if (prevHost !== hostInstanceId || prevReceivedAt !== nextReceivedAt) {
+    for (const listener of snapshotHostListenersByClient.get(queryClient) ?? []) {
+      listener();
+    }
+  }
 }
 
 function watchSnapshotInvalidations(client: CodeDenClient, queryClient: QueryClient): void {

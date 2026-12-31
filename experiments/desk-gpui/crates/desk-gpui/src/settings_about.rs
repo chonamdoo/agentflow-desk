@@ -1662,25 +1662,13 @@ impl SettingsPane {
                             .max(MAX_RENDERED_RAW_LINES);
                         let (excerpt, shown_lines, matched_lines, total_lines) =
                             filter_notice_raw_window(&full_text, &query, raw_limit);
+                        let summary = format_notice_raw_summary(
+                            lang,
+                            shown_lines,
+                            matched_lines,
+                            total_lines,
+                        );
                         let truncated = shown_lines < matched_lines;
-                        let summary = if truncated {
-                            lang_format!(
-                                lang,
-                                "원문 일치 줄 {} / {}줄 중 {}줄 표시 (잘림)",
-                                "Showing {} of {} matched lines ({} total, truncated)",
-                                shown_lines,
-                                matched_lines,
-                                total_lines
-                            )
-                        } else {
-                            lang_format!(
-                                lang,
-                                "원문 일치 줄 {} / {}줄",
-                                "Matched {} of {} lines",
-                                matched_lines,
-                                total_lines
-                            )
-                        };
                         notices_card = notices_card
                             .child(
                                 div()
@@ -1768,6 +1756,27 @@ impl SettingsPane {
         col = col.child(footer_links);
 
         col
+    }
+}
+
+fn format_notice_raw_summary(
+    lang: NaraDisplayLang,
+    shown_lines: usize,
+    matched_lines: usize,
+    total_lines: usize,
+) -> String {
+    if shown_lines < matched_lines {
+        lang_format!(
+            lang,
+            "원문 일치 줄 {matched_lines} / {total_lines}줄 중 {shown_lines}줄 표시 (잘림)",
+            "Showing {shown_lines} of {matched_lines} matched lines ({total_lines} total, truncated)"
+        )
+    } else {
+        lang_format!(
+            lang,
+            "원문 일치 줄 {matched_lines} / {total_lines}줄",
+            "Matched {matched_lines} of {total_lines} lines"
+        )
     }
 }
 
@@ -2057,6 +2066,18 @@ mod tests {
                 let (_full, shown_full, matched_full, _) =
                     filter_notice_raw_window(&full_text, "", total_all);
                 assert_eq!(shown_full, matched_full);
+                assert_eq!(
+                    format_notice_raw_summary(NaraDisplayLang::Ko, 200, 350, 1000),
+                    "원문 일치 줄 350 / 1000줄 중 200줄 표시 (잘림)"
+                );
+                assert_eq!(
+                    format_notice_raw_summary(NaraDisplayLang::En, 200, 350, 1000),
+                    "Showing 200 of 350 matched lines (1000 total, truncated)"
+                );
+                assert_eq!(
+                    format_notice_raw_summary(NaraDisplayLang::Ko, 10, 10, 100),
+                    "원문 일치 줄 10 / 100줄"
+                );
             }
             other => panic!("expected Loaded, got {other:?}"),
         }

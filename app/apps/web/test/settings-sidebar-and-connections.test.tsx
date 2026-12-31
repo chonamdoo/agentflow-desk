@@ -2051,4 +2051,89 @@ describe("Settings About versions, device pairing inspection, and open-source no
     expect(tailscaleSpy).not.toHaveBeenCalled();
     lockedView.unmount();
   });
+
+  it("distinguishes checking from host replacement on null snapshot host, hides open-without-details after dismissing activePairing, marks offline pairing unverified, and keeps tailscale locked until new host auth resolves", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...baseSnapshot,
+      serverVersion: "0.7.15",
+    });
+    const updatesSpy = vi
+      .spyOn(client, "getUpdates")
+      .mockImplementation(() => new Promise(() => {}));
+
+    const checkingView = renderWithClient(<AboutSettings webBundleVersion="0.7.10" />, client, {
+      withRouter: true,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+
+    act(() => {
+      setSnapshotHost(checkingView.queryClient, null);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-version-badge-server").textContent).toBe("확인 중");
+    });
+    expect(screen.queryByTestId("about-status-banner")?.textContent ?? "").not.toContain(
+      "서버가 교체되어",
+    );
+
+    act(() => {
+      setSnapshotHost(checkingView.queryClient, "host-a", "2026-12-31T05:00:00.000Z");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+    checkingView.unmount();
+    updatesSpy.mockRestore();
+
+    const activePairSpy = vi.spyOn(client.network.tailscale, "status").mockResolvedValue({
+      featureEnabled: true,
+      state: "pairing_open",
+      enabled: true,
+      magicDnsName: "desk.tail.ts.net",
+      servePort: 443,
+      baseUrl: "https://desk.tail.ts.net",
+      tsIngressPort: 443,
+      activePairing: {
+        pairId: "pair-1",
+        scope: "mobile:readonly",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+      pairedDeviceCount: 0,
+      lastError: null,
+    });
+    const dismissView = renderWithClient(<AboutSettings initialView="pairing" />, client, {
+      withRouter: true,
+    });
+    const dismissBtn = await screen.findByTestId("about-dismiss-request-pair-1");
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("about-pairing-open-unverified")).toBeNull();
+    expect(screen.getByTestId("about-pairing-empty")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    });
+    expect(await screen.findByTestId("about-pairing-unverified")).toBeTruthy();
+    expect(screen.queryByTestId("about-pairing-empty")).toBeNull();
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: false, socket: "open" });
+    });
+    const callsOnHostA = activePairSpy.mock.calls.length;
+    vi.spyOn(client.diagnostics, "getRealtimeAuthContext").mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+    act(() => {
+      setSnapshotHost(dismissView.queryClient, null);
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-pairing-unverified")).toBeTruthy();
+    });
+    expect(activePairSpy.mock.calls.length).toBe(callsOnHostA);
+    dismissView.unmount();
+  });
 });
