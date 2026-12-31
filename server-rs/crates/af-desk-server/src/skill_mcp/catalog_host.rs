@@ -71,6 +71,31 @@ pub struct ProductSkillCatalogEvent {
 pub(super) struct PendingReadReservation {
     pub(super) id: u64,
     pub(super) created_at: Instant,
+    pub(super) confirming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReservedRead {
+    pub(super) reservation_id: u64,
+    pub(super) source: String,
+    pub(super) version: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) approval_version: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PreparedDelivery {
+    pub(super) name: String,
+    pub(super) rel: String,
+    pub(super) reservation_id: u64,
+    pub(super) source: String,
+    pub(super) version: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) approval_version: Option<u64>,
+    pub(super) exposed_project:
+        Option<crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -636,24 +661,18 @@ fn handle_client_stream(
                     None,
                     "reply_send_failed",
                 );
+            } else {
+                catalog.record_list_allowed();
             }
         }
-        DispatchOutcome::DeliveredAllowed { name, rel } => {
-            if !catalog.can_send_reply_for_item(&name) {
-                catalog.record_denied_unobservable(
-                    ProductSkillCatalogOpKind::Delivered,
-                    catalog.safe_known_skill_id(&name),
-                    classify_file_kind(&rel),
-                    "revoked",
-                );
+        DispatchOutcome::DeliveredPrepared(prepared) => {
+            if !catalog.can_send_reply_for_item(&prepared.name) {
+                catalog.abort_delivered(&prepared, "revoked", false);
                 let _ = write_reply(stream, false);
             } else if !write_reply(stream, true) {
-                catalog.record_denied_unobservable(
-                    ProductSkillCatalogOpKind::Delivered,
-                    catalog.safe_known_skill_id(&name),
-                    classify_file_kind(&rel),
-                    "reply_send_failed",
-                );
+                catalog.abort_delivered(&prepared, "reply_send_failed", true);
+            } else {
+                catalog.commit_delivered(&prepared);
             }
         }
         DispatchOutcome::Denied => {
@@ -662,13 +681,13 @@ fn handle_client_stream(
         DispatchOutcome::ReadReserved {
             name,
             rel,
-            reservation_id,
+            reserved,
         } => {
             if !catalog.can_send_reply_for_item(&name) {
-                catalog.rollback_pending_read(&name, &rel, reservation_id);
+                catalog.abort_reserved_read(&name, &rel, &reserved, "revoked", false);
                 let _ = write_reply(stream, false);
             } else if !write_reply(stream, true) {
-                catalog.rollback_pending_read(&name, &rel, reservation_id);
+                catalog.abort_reserved_read(&name, &rel, &reserved, "reply_send_failed", true);
             }
         }
     }
@@ -792,14 +811,11 @@ fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, &'static str> {
 enum DispatchOutcome {
     Denied,
     ListAllowed,
-    DeliveredAllowed {
-        name: String,
-        rel: String,
-    },
+    DeliveredPrepared(PreparedDelivery),
     ReadReserved {
         name: String,
         rel: String,
-        reservation_id: u64,
+        reserved: ReservedRead,
     },
 }
 
@@ -825,19 +841,18 @@ fn dispatch_rpc_request(
         }
         ParsedRpcRequest::Read { grant, name, rel } => {
             match catalog.read_file_via_host(&grant, &name, &rel) {
-                Ok(reservation_id) => DispatchOutcome::ReadReserved {
+                Ok(reserved) => DispatchOutcome::ReadReserved {
                     name,
                     rel,
-                    reservation_id,
+                    reserved,
                 },
                 Err(_) => DispatchOutcome::Denied,
             }
         }
         ParsedRpcRequest::Delivered { grant, name, rel } => {
-            if catalog.confirm_delivered(&grant, &name, &rel).is_ok() {
-                DispatchOutcome::DeliveredAllowed { name, rel }
-            } else {
-                DispatchOutcome::Denied
+            match catalog.prepare_delivered(&grant, &name, &rel) {
+                Ok(prepared) => DispatchOutcome::DeliveredPrepared(prepared),
+                Err(_) => DispatchOutcome::Denied,
             }
         }
     }
