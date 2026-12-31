@@ -392,6 +392,7 @@ export function UsageLimitCard({
           )}
         {active && latestTurnId && own && !unconfirmed && !switched && (
           <UsageLimitReservation
+            key={JSON.stringify([sessionId, latestTurnId])}
             sessionId={sessionId}
             latestTurnId={latestTurnId}
             splitSupported={splitSupported}

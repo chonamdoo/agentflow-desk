@@ -2682,12 +2682,15 @@ pub struct ThreadPane {
     pub session_limit_notification: Option<desk_protocol::LimitNotification>,
     pub limit_resume_split_available: bool,
     pub limit_resume_connection_generation: u64,
+    limit_resume_request_seq: u64,
     pub(crate) limit_resume_action_state: LimitResumeActionState,
     limit_resume_clear_failure_on_load: bool,
-    pub on_cancel_limit_reservation: Option<Arc<dyn Fn(u64, String, String) + Send + Sync>>,
+    pub on_cancel_limit_reservation: Option<Arc<dyn Fn(u64, String, String, u64) + Send + Sync>>,
     pub on_change_limit_reservation: Option<
         Arc<
-            dyn Fn(u64, String, String, desk_protocol::LimitResumeChangeMode, String) + Send + Sync,
+            dyn Fn(u64, String, String, u64, desk_protocol::LimitResumeChangeMode, String)
+                + Send
+                + Sync,
         >,
     >,
     pub on_open_limit_settings: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -3077,6 +3080,7 @@ impl ThreadPane {
             session_limit_notification: None,
             limit_resume_split_available: false,
             limit_resume_connection_generation: 0,
+            limit_resume_request_seq: 0,
             limit_resume_action_state: LimitResumeActionState::Idle,
             limit_resume_clear_failure_on_load: false,
             on_cancel_limit_reservation: None,
@@ -8155,6 +8159,7 @@ impl ThreadPane {
         }
         self.limit_resume_split_available = available;
         if !available {
+            self.limit_resume_request_seq = self.limit_resume_request_seq.wrapping_add(1);
             self.limit_resume_action_state = LimitResumeActionState::Idle;
         }
         if connection_changed || availability_changed {
@@ -8256,6 +8261,7 @@ impl ThreadPane {
                 connection,
                 session_id,
                 failed_turn_id,
+                ..
             }
             | LimitResumeActionState::Changing {
                 connection,
@@ -8294,11 +8300,17 @@ impl ThreadPane {
     pub fn clear_limit_resume_state(&mut self) {
         self.session_limit_resume = None;
         self.session_limit_notification = None;
+        self.limit_resume_request_seq = self.limit_resume_request_seq.wrapping_add(1);
         self.limit_resume_action_state = LimitResumeActionState::Idle;
         self.limit_resume_clear_failure_on_load = false;
         self.latest_turn_id = None;
         self.latest_limit_resets_at = None;
         self.item_error_resets_at.clear();
+    }
+
+    fn next_limit_resume_request_seq(&mut self) -> u64 {
+        self.limit_resume_request_seq = self.limit_resume_request_seq.wrapping_add(1);
+        self.limit_resume_request_seq
     }
 
     pub fn request_cancel_limit_reservation(&mut self, cx: &mut Context<Self>) -> bool {
@@ -8344,6 +8356,7 @@ impl ThreadPane {
                 connection: c,
                 session_id: s,
                 failed_turn_id: t,
+                ..
             } | LimitResumeActionState::Changing {
                 connection: c,
                 session_id: s,
@@ -8356,13 +8369,15 @@ impl ThreadPane {
         let Some(cb) = self.on_cancel_limit_reservation.clone() else {
             return false;
         };
+        let request_seq = self.next_limit_resume_request_seq();
         self.limit_resume_action_state = LimitResumeActionState::Cancelling {
             connection,
             session_id: session_id.clone(),
             failed_turn_id: failed_turn_id.clone(),
+            request_seq,
         };
         cx.notify();
-        cb(connection, session_id, failed_turn_id);
+        cb(connection, session_id, failed_turn_id, request_seq);
         true
     }
 
@@ -8412,6 +8427,7 @@ impl ThreadPane {
                 connection: c,
                 session_id: s,
                 failed_turn_id: t,
+                ..
             } | LimitResumeActionState::Changing {
                 connection: c,
                 session_id: s,
@@ -8424,17 +8440,20 @@ impl ThreadPane {
         let Some(cb) = self.on_change_limit_reservation.clone() else {
             return false;
         };
+        let request_seq = self.next_limit_resume_request_seq();
         self.limit_resume_action_state = LimitResumeActionState::Changing {
             connection,
             session_id: session_id.clone(),
             failed_turn_id: failed_turn_id.clone(),
             target_mode,
+            request_seq,
         };
         cx.notify();
         cb(
             connection,
             session_id,
             failed_turn_id,
+            request_seq,
             target_mode,
             expected_revision,
         );
@@ -8446,6 +8465,7 @@ impl ThreadPane {
         connection: u64,
         session_id: &str,
         failed_turn_id: &str,
+        request_seq: u64,
         result: Result<
             desk_protocol::LimitResumeMutationResponse,
             desk_protocol::LimitResumeMutationErrorKind,
@@ -8460,6 +8480,7 @@ impl ThreadPane {
                 response_connection: connection,
                 response_session_id: session_id,
                 response_failed_turn_id: failed_turn_id,
+                response_request_seq: request_seq,
             },
             result,
             &mut self.session_limit_resume,
@@ -8477,6 +8498,7 @@ impl ThreadPane {
         connection: u64,
         session_id: &str,
         failed_turn_id: &str,
+        request_seq: u64,
         target_mode: desk_protocol::LimitResumeChangeMode,
         result: Result<
             desk_protocol::LimitResumeMutationResponse,
@@ -8492,6 +8514,7 @@ impl ThreadPane {
                 response_connection: connection,
                 response_session_id: session_id,
                 response_failed_turn_id: failed_turn_id,
+                response_request_seq: request_seq,
             },
             target_mode,
             result,
@@ -15139,6 +15162,7 @@ impl Render for ThreadPane {
                                         &it.role_kind,
                                         &pane.item_error_resets_at,
                                         pane.session_limit_resume.as_ref(),
+                                        pane.session_limit_notification.as_ref(),
                                         pane.session_archived || pane.is_turn_active(),
                                         chrono::Utc::now().timestamp(),
                                         pane.display_lang,
@@ -19160,12 +19184,14 @@ pub(crate) enum LimitResumeActionState {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
+        request_seq: u64,
     },
     Changing {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
         target_mode: desk_protocol::LimitResumeChangeMode,
+        request_seq: u64,
     },
     Failed {
         connection: u64,
@@ -19238,6 +19264,7 @@ pub(crate) struct LimitResumeCancelTarget<'a> {
     pub response_connection: u64,
     pub response_session_id: &'a str,
     pub response_failed_turn_id: &'a str,
+    pub response_request_seq: u64,
 }
 
 pub(crate) fn apply_limit_resume_cancel_outcome(
@@ -19297,6 +19324,42 @@ fn apply_limit_resume_mutation_outcome(
     {
         return false;
     }
+    let matches_in_flight = match (&*action_state, action) {
+        (
+            LimitResumeActionState::Cancelling {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+            },
+            LimitResumeActionKind::Cancel,
+        ) => {
+            *connection == target.response_connection
+                && session_id == target.response_session_id
+                && failed_turn_id == target.response_failed_turn_id
+                && *request_seq == target.response_request_seq
+        }
+        (
+            LimitResumeActionState::Changing {
+                connection,
+                session_id,
+                failed_turn_id,
+                target_mode: pending_mode,
+                request_seq,
+            },
+            LimitResumeActionKind::Change(target_mode),
+        ) => {
+            *connection == target.response_connection
+                && session_id == target.response_session_id
+                && failed_turn_id == target.response_failed_turn_id
+                && *pending_mode == target_mode
+                && *request_seq == target.response_request_seq
+        }
+        _ => false,
+    };
+    if !matches_in_flight {
+        return false;
+    }
     let turn_matches = target.current_turn_id == Some(target.response_failed_turn_id);
     match result {
         Ok(receipt) => {
@@ -19304,7 +19367,16 @@ fn apply_limit_resume_mutation_outcome(
                 return false;
             }
             let matched_target = match action {
-                LimitResumeActionKind::Cancel => true,
+                LimitResumeActionKind::Cancel => {
+                    !receipt
+                        .limit_resume
+                        .as_ref()
+                        .is_some_and(desk_protocol::LimitResume::is_scheduled)
+                        && !receipt
+                            .limit_notification
+                            .as_ref()
+                            .is_some_and(desk_protocol::LimitNotification::is_scheduled)
+                }
                 LimitResumeActionKind::Change(desk_protocol::LimitResumeChangeMode::Notify) => {
                     receipt
                         .limit_notification
@@ -19462,11 +19534,25 @@ pub(crate) fn format_resets_at_note(
     }
 }
 
+fn resolve_limit_resume_wire_reason<'a>(
+    active_resume: Option<&'a desk_protocol::LimitResume>,
+    active_notification: Option<&'a desk_protocol::LimitNotification>,
+) -> Option<&'a str> {
+    let resume_reason = active_resume.and_then(|r| r.reason_code());
+    let notification_reason = active_notification.and_then(|n| n.reason_code());
+    match (resume_reason, notification_reason) {
+        (Some("notify_only"), Some(notif_reason)) => Some(notif_reason),
+        (Some(reason), _) => Some(reason),
+        (None, notif_reason) => notif_reason,
+    }
+}
+
 pub(crate) fn format_error_row_reset_note(
     item_id: &str,
     item_role: &ThreadRoleKind,
     item_error_resets_at: &HashMap<String, String>,
     session_limit_resume: Option<&desk_protocol::LimitResume>,
+    session_limit_notification: Option<&desk_protocol::LimitNotification>,
     hidden: bool,
     now_secs: i64,
     lang: crate::ui_components::nara::NaraDisplayLang,
@@ -19474,7 +19560,11 @@ pub(crate) fn format_error_row_reset_note(
     if *item_role != ThreadRoleKind::Error || hidden {
         return None;
     }
-    if session_limit_resume.is_some_and(|resume| resume.reason_code() == Some("account_changed")) {
+    let wire_reason =
+        resolve_limit_resume_wire_reason(session_limit_resume, session_limit_notification);
+    if crate::ui_components::nara::NaraLimitResumeReason::from_wire(wire_reason)
+        == crate::ui_components::nara::NaraLimitResumeReason::AccountChanged
+    {
         return None;
     }
     let raw = item_error_resets_at.get(item_id)?;
@@ -19798,12 +19888,18 @@ pub(crate) fn format_limit_resume_card(
             show_recheck: !input.turn_active,
             tone: LimitResumeBannerTone::Info,
             badge: lang.text("이미 실행 중", "Already running"),
-            message: lang
-                .text(
+            message: if input.turn_active {
+                lang.text(
                     "예약이 이미 시작되어 '이번 예약만 취소'로 되돌릴 수 없습니다. 멈추려면 아래 실행 중단을 사용하세요.",
                     "The resumed turn has already started and can no longer be cancelled as a reservation. Use Stop run below to stop it.",
                 )
-                .to_string(),
+            } else {
+                lang.text(
+                    "예약이 이미 시작되어 '이번 예약만 취소'로 되돌릴 수 없습니다. 현재 실행 상태를 아래 상태 다시 확인으로 확인하세요.",
+                    "The resumed turn has already started and can no longer be cancelled as a reservation. Use Recheck status below to check the current run state.",
+                )
+            }
+            .to_string(),
             details,
             inline_notice: None,
             failed_turn_id: Some(conflict_turn_id.to_string()),
@@ -19831,6 +19927,7 @@ pub(crate) fn format_limit_resume_card(
             connection,
             session_id,
             failed_turn_id: action_tid,
+            ..
         } if *connection == input.connection
             && input.session_id.is_some_and(|sid| sid == session_id.as_str())
             && failed_turn_id.as_deref() == Some(action_tid.as_str())
@@ -20215,13 +20312,7 @@ pub(crate) fn format_limit_resume_card(
         });
     }
 
-    let resume_reason = active_resume.and_then(|r| r.reason_code());
-    let notification_reason = active_notification.and_then(|n| n.reason_code());
-    let wire_reason = match (resume_reason, notification_reason) {
-        (Some("notify_only"), Some(notif_reason)) => Some(notif_reason),
-        (Some(reason), _) => Some(reason),
-        (None, notif_reason) => notif_reason,
-    };
+    let wire_reason = resolve_limit_resume_wire_reason(active_resume, active_notification);
     let reason = crate::ui_components::nara::NaraLimitResumeReason::from_wire(wire_reason);
     let reason_text = reason.message(lang);
     let usable_prefix = if !matches!(
@@ -29140,6 +29231,7 @@ mod tests {
                 &ThreadRoleKind::Error,
                 &error_resets,
                 Some(&scheduled),
+                None,
                 false,
                 now,
                 NaraDisplayLang::Ko,
@@ -29152,6 +29244,7 @@ mod tests {
                 &ThreadRoleKind::Error,
                 &error_resets,
                 Some(&account_changed),
+                None,
                 false,
                 now,
                 NaraDisplayLang::Ko,
@@ -29164,11 +29257,57 @@ mod tests {
                 &ThreadRoleKind::Error,
                 &error_resets,
                 Some(&scheduled),
+                None,
                 true,
                 now,
                 NaraDisplayLang::Ko,
             ),
             None
+        );
+        let notify_only_for_error = LimitResume {
+            state: LimitResumeState::NotScheduled,
+            failed_turn_id: "turn-1".to_string(),
+            resume_at: None,
+            reason: Some("notify_only".to_string()),
+            revision: None,
+        };
+        let notif_account_changed = desk_protocol::LimitNotification {
+            state: desk_protocol::LimitNotificationState::NotScheduled,
+            failed_turn_id: "turn-1".to_string(),
+            notify_at: None,
+            notified_at: None,
+            reason: Some("account_changed".to_string()),
+            revision: None,
+        };
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&notify_only_for_error),
+                Some(&notif_account_changed),
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
+        let notif_setting_off = desk_protocol::LimitNotification {
+            reason: Some("setting_off".to_string()),
+            ..notif_account_changed.clone()
+        };
+        assert!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&notify_only_for_error),
+                Some(&notif_setting_off),
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_some()
         );
 
         let setting_off = LimitResume {
@@ -29365,6 +29504,7 @@ mod tests {
             connection: 2,
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-1".to_string(),
+            request_seq: 1,
         };
         let cancelled_receipt = LimitResumeMutationResponse {
             ok: true,
@@ -29387,6 +29527,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 1,
             },
             Ok(cancelled_receipt.clone()),
             &mut lr,
@@ -29401,6 +29542,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 1,
             },
             Ok(cancelled_receipt.clone()),
             &mut lr,
@@ -29417,6 +29559,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 1,
             },
             Err(LimitResumeMutationErrorKind::DisconnectedOrFailed),
             &mut lr,
@@ -29445,6 +29588,12 @@ mod tests {
         assert!(failed_card.show_recheck);
         assert_eq!(failed_card.badge, "취소 미확인");
 
+        action = LimitResumeActionState::Cancelling {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+            request_seq: 2,
+        };
         assert!(apply_limit_resume_cancel_outcome(
             LimitResumeCancelTarget {
                 current_connection: 2,
@@ -29453,6 +29602,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 2,
             },
             Err(LimitResumeMutationErrorKind::AlreadyStarted),
             &mut lr,
@@ -29480,6 +29630,19 @@ mod tests {
         assert!(running_card.show_stop_turn);
         assert!(!running_card.can_cancel_reservation);
 
+        action = LimitResumeActionState::Cancelling {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+            request_seq: 3,
+        };
+        let still_scheduled_cancel_receipt = LimitResumeMutationResponse {
+            ok: true,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+            limit_resume: Some(scheduled.clone()),
+            limit_notification: None,
+        };
         assert!(apply_limit_resume_cancel_outcome(
             LimitResumeCancelTarget {
                 current_connection: 2,
@@ -29488,8 +29651,56 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 3,
+            },
+            Ok(still_scheduled_cancel_receipt),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert!(matches!(
+            action,
+            LimitResumeActionState::Failed {
+                action: LimitResumeActionKind::Cancel,
+                kind: LimitResumeMutationErrorKind::DisconnectedOrFailed,
+                ..
+            }
+        ));
+
+        action = LimitResumeActionState::Cancelling {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-1".to_string(),
+            request_seq: 4,
+        };
+        assert!(apply_limit_resume_cancel_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+                response_request_seq: 4,
             },
             Ok(cancelled_receipt),
+            &mut lr,
+            &mut ln,
+            &mut action,
+        ));
+        assert_eq!(action, LimitResumeActionState::Idle);
+        assert!(!apply_limit_resume_change_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-1"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-1",
+                response_request_seq: 1,
+            },
+            desk_protocol::LimitResumeChangeMode::Notify,
+            Err(LimitResumeMutationErrorKind::DisconnectedOrFailed),
             &mut lr,
             &mut ln,
             &mut action,
@@ -29664,6 +29875,7 @@ mod tests {
             session_id: "sess-1".to_string(),
             failed_turn_id: "turn-3".to_string(),
             target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
+            request_seq: 1,
         };
         assert!(apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
@@ -29673,6 +29885,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-3",
+                response_request_seq: 1,
             },
             desk_protocol::LimitResumeChangeMode::AutoResume,
             Err(LimitResumeMutationErrorKind::OwnerRequired),
@@ -29712,6 +29925,13 @@ mod tests {
             limit_resume: Some(notify_only_resume),
             limit_notification: change_ln.clone(),
         };
+        change_action = LimitResumeActionState::Changing {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-3".to_string(),
+            target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
+            request_seq: 2,
+        };
         assert!(apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
                 current_connection: 2,
@@ -29720,6 +29940,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-3",
+                response_request_seq: 2,
             },
             desk_protocol::LimitResumeChangeMode::AutoResume,
             Ok(mismatched_change_receipt),
@@ -29751,6 +29972,29 @@ mod tests {
             }),
             limit_notification: None,
         };
+        change_action = LimitResumeActionState::Changing {
+            connection: 2,
+            session_id: "sess-1".to_string(),
+            failed_turn_id: "turn-3".to_string(),
+            target_mode: desk_protocol::LimitResumeChangeMode::AutoResume,
+            request_seq: 3,
+        };
+        assert!(!apply_limit_resume_change_outcome(
+            LimitResumeCancelTarget {
+                current_connection: 2,
+                current_session_id: Some("sess-1"),
+                current_turn_id: Some("turn-3"),
+                response_connection: 2,
+                response_session_id: "sess-1",
+                response_failed_turn_id: "turn-3",
+                response_request_seq: 2,
+            },
+            desk_protocol::LimitResumeChangeMode::AutoResume,
+            Err(LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            &mut change_lr,
+            &mut change_ln,
+            &mut change_action,
+        ));
         assert!(apply_limit_resume_change_outcome(
             LimitResumeCancelTarget {
                 current_connection: 2,
@@ -29759,6 +30003,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-3",
+                response_request_seq: 3,
             },
             desk_protocol::LimitResumeChangeMode::AutoResume,
             Ok(auto_changed_receipt),
@@ -29778,6 +30023,7 @@ mod tests {
                 response_connection: 2,
                 response_session_id: "sess-1",
                 response_failed_turn_id: "turn-1",
+                response_request_seq: 1,
             },
             Err(LimitResumeMutationErrorKind::AlreadyStarted),
             &mut change_lr,
@@ -29811,6 +30057,8 @@ mod tests {
         assert!(inactive_conflict_card.running_conflict);
         assert!(!inactive_conflict_card.show_stop_turn);
         assert!(inactive_conflict_card.show_recheck);
+        assert!(inactive_conflict_card.message.contains("상태 다시 확인"));
+        assert!(!inactive_conflict_card.message.contains("실행 중단"));
     }
 
     #[test]

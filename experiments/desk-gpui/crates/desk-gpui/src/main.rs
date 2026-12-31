@@ -5421,21 +5421,29 @@ impl DeskApp {
                 });
             }));
             let backend_for_limit_cancel = backend.clone();
-            pane.on_cancel_limit_reservation =
-                Some(Arc::new(move |connection, session_id, failed_turn_id| {
+            pane.on_cancel_limit_reservation = Some(Arc::new(
+                move |connection, session_id, failed_turn_id, request_seq| {
                     backend_for_limit_cancel.cancel_session_limit_resume(
                         connection,
                         session_id,
                         failed_turn_id,
+                        request_seq,
                     );
-                }));
+                },
+            ));
             let backend_for_limit_change = backend.clone();
             pane.on_change_limit_reservation = Some(Arc::new(
-                move |connection, session_id, failed_turn_id, mode, expected_revision| {
+                move |connection,
+                      session_id,
+                      failed_turn_id,
+                      request_seq,
+                      mode,
+                      expected_revision| {
                     backend_for_limit_change.change_session_limit_resume(
                         connection,
                         session_id,
                         failed_turn_id,
+                        request_seq,
                         mode,
                         expected_revision,
                     );
@@ -22350,6 +22358,7 @@ impl DeskApp {
                 connection,
                 session_id,
                 failed_turn_id,
+                request_seq,
                 result,
             } => {
                 if connection != self.quota_connection_generation.load(Ordering::Acquire) {
@@ -22367,6 +22376,7 @@ impl DeskApp {
                         connection,
                         &session_id,
                         &failed_turn_id,
+                        request_seq,
                         result,
                         cx,
                     );
@@ -22380,6 +22390,7 @@ impl DeskApp {
                 connection,
                 session_id,
                 failed_turn_id,
+                request_seq,
                 target_mode,
                 result,
             } => {
@@ -22398,6 +22409,7 @@ impl DeskApp {
                         connection,
                         &session_id,
                         &failed_turn_id,
+                        request_seq,
                         target_mode,
                         result,
                         cx,

@@ -1435,4 +1435,180 @@ describe("usage limit card", () => {
       useConnectionStore.setState({ socket: "connecting" });
     }
   });
+
+  it("ignores stale change response after session A->B->A remount and newer cancel succeeds", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    const notifyAt = inHours(3.2);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.getState().setHostMode("normal", "host-a");
+    setTurns(
+      ["t1"],
+      "대화 1",
+      {
+        state: "scheduled",
+        failedTurnId: "t1",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-1",
+      },
+      null,
+      "s1",
+    );
+    setTurns(
+      ["t2"],
+      "대화 2",
+      {
+        state: "scheduled",
+        failedTurnId: "t2",
+        resumeAt: execAt,
+        reason: null,
+        revision: "rev-2",
+      },
+      null,
+      "s2",
+    );
+    const changeDeferred = Promise.withResolvers<unknown>();
+    live.changeLimitResume.mockReturnValueOnce(changeDeferred.promise);
+    live.cancelLimitResume.mockResolvedValueOnce({
+      ok: true,
+      sessionId: "s1",
+      failedTurnId: "t1",
+      limitResume: {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        resumeAt: null,
+        reason: "cancelled",
+      },
+      limitNotification: null,
+    });
+
+    const view = show(true, { ...item, error: { ...item.error, resetsAt: resetAt } }, "s1");
+    queries.setQueryData(sessionRecordKey("s1"), {
+      id: "s1",
+      limitResume: useTranscriptsStore.getState().byId.s1?.limitResume,
+      limitNotification: null,
+    });
+    const invalidateSpy = vi.spyOn(queries, "invalidateQueries");
+
+    fireEvent.click(screen.getByTestId("usage-limit-change-reservation"));
+    await waitFor(() => expect(live.changeLimitResume).toHaveBeenCalledTimes(1));
+
+    view.rerender(
+      <QueryClientProvider client={queries}>
+        <ErrorCard
+          item={{ ...item, error: { ...item.error, resetsAt: resetAt } }}
+          sessionId="s2"
+          retryTurnId="t2"
+        />
+      </QueryClientProvider>,
+    );
+    view.rerender(
+      <QueryClientProvider client={queries}>
+        <ErrorCard
+          item={{ ...item, error: { ...item.error, resetsAt: resetAt } }}
+          sessionId="s1"
+          retryTurnId="t1"
+        />
+      </QueryClientProvider>,
+    );
+
+    const cancelButton = await waitFor(() => {
+      const btn = screen.getByTestId("usage-limit-cancel-reservation");
+      expect(btn.hasAttribute("disabled")).toBe(false);
+      return btn;
+    });
+    fireEvent.click(cancelButton);
+    await waitFor(() =>
+      expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+        state: "not_scheduled",
+        reason: "cancelled",
+      }),
+    );
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    invalidateSpy.mockClear();
+
+    await act(async () => {
+      changeDeferred.resolve({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "notify_only",
+        },
+        limitNotification: {
+          state: "scheduled",
+          failedTurnId: "t1",
+          notifyAt,
+          notifiedAt: null,
+          reason: null,
+          revision: "nrev-stale",
+        },
+      });
+    });
+
+    expect(useTranscriptsStore.getState().byId.s1?.limitResume).toMatchObject({
+      state: "not_scheduled",
+      reason: "cancelled",
+    });
+    expect(useTranscriptsStore.getState().byId.s1?.limitNotification).toBeNull();
+    expect(queries.getQueryData(sessionRecordKey("s1"))).toMatchObject({
+      limitResume: { state: "not_scheduled", reason: "cancelled" },
+      limitNotification: null,
+    });
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", "s1"] });
+  });
+
+  it("keeps cancel error when hostInstanceId fills during initial connection period and drops it after period change", async () => {
+    const resetAt = inHours(2);
+    const execAt = inHours(3);
+    live.limitResumePolicy = true;
+    live.limitResetNotify = true;
+    live.limitResumeMode = "auto_resume";
+    useConnectionStore.setState({ hostInstanceId: null, accountScope: null, connectionPeriod: 0 });
+    setTurns(["t1"], "안내문을 써 주세요", {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: execAt,
+      reason: null,
+      revision: "rev-init",
+    });
+
+    const firstDeferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(firstDeferred.promise);
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-a" });
+    });
+    await act(async () => {
+      firstDeferred.reject(new Error("network lost"));
+    });
+    await waitFor(() => expect(screen.getByTestId("usage-limit-action-error")).toBeTruthy());
+    cleanup();
+
+    useConnectionStore.setState({ hostInstanceId: null, accountScope: null, connectionPeriod: 0 });
+    const droppedDeferred = Promise.withResolvers<unknown>();
+    live.cancelLimitResume.mockReturnValueOnce(droppedDeferred.promise);
+    show(true, { ...item, error: { ...item.error, resetsAt: resetAt } });
+    fireEvent.click(screen.getByTestId("usage-limit-cancel-reservation"));
+    await waitFor(() => expect(live.cancelLimitResume).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-b", connectionPeriod: 1 });
+    });
+    await act(async () => {
+      droppedDeferred.reject(new Error("network lost"));
+    });
+    await Promise.resolve();
+    expect(screen.queryByTestId("usage-limit-action-error")).toBeNull();
+  });
 });

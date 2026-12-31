@@ -14,6 +14,7 @@ import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import {
+  type ArchiveConnectionGuard,
   captureArchiveConnectionGuard,
   hasArchiveServerSwitched,
   isWorktreeSaveAborted,
@@ -24,6 +25,7 @@ import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
@@ -71,6 +73,17 @@ function nextSettingsMutationSeq(queryClient: QueryClient): number {
   const next = (settingsMutationSeqByClient.get(queryClient) ?? 0) + 1;
   settingsMutationSeqByClient.set(queryClient, next);
   return next;
+}
+
+export function hasSettingsServerSwitched(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (guard.hostInstanceId === null) {
+    if (conn.connectionPeriod !== guard.connectionPeriod) return true;
+    const comparableGuard =
+      conn.hostInstanceId !== null ? { ...guard, hostInstanceId: conn.hostInstanceId } : guard;
+    return hasArchiveServerSwitched(comparableGuard);
+  }
+  return hasArchiveServerSwitched(guard);
 }
 
 function isLatestSettingsMutationSeq(queryClient: QueryClient, seq: number): boolean {
@@ -156,7 +169,7 @@ export function useSettings(): {
       { patch, worktreeScope, serverGuard },
     ) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
-      if (hasArchiveServerSwitched(serverGuard)) return;
+      if (hasSettingsServerSwitched(serverGuard)) return;
       const change = languageMutationByClient.get(queryClient);
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
@@ -231,7 +244,7 @@ export function useSettings(): {
     },
     onError: async (e, { patch, seq, worktreeScope, serverGuard }) => {
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
-      if (hasArchiveServerSwitched(serverGuard)) return;
+      if (hasSettingsServerSwitched(serverGuard)) return;
       if (patch.appearance?.language !== undefined) {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;

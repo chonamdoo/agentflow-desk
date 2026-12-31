@@ -4,15 +4,15 @@ import { useState } from "react";
 import { Switch } from "@/components/ui/switch";
 import { ApiRequestError } from "@/lib/api/http";
 import {
+  type ArchiveConnectionGuard,
   captureArchiveConnectionGuard,
-  hasArchiveServerSwitched,
 } from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
-import { SettingRow, useSettings } from "./settings-ui";
+import { hasSettingsServerSwitched, SettingRow, useSettings } from "./settings-ui";
 
 const LIMIT_MODE_CHOICES: readonly {
   readonly mode: LimitResumeMode;
@@ -53,32 +53,40 @@ export function LimitResumeSettings() {
   const offline = useConnectionStore((s) => s.disconnected);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const accountScope = useConnectionStore((s) => s.accountScope);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
   const { t } = useI18n();
-  const scopeKey = `${hostInstanceId ?? ""}\0${accountScope ?? ""}`;
-  const [saveError, setSaveError] = useState<{ scopeKey: string; message: string } | null>(null);
-  const activeError = saveError?.scopeKey === scopeKey ? saveError.message : null;
+  const [saveError, setSaveError] = useState<{
+    serverGuard: ArchiveConnectionGuard;
+    message: string;
+  } | null>(null);
+  const activeError =
+    saveError &&
+    (saveError.serverGuard.hostInstanceId !== null
+      ? saveError.serverGuard.hostInstanceId === hostInstanceId
+      : saveError.serverGuard.connectionPeriod === connectionPeriod) &&
+    saveError.serverGuard.accountScope === accountScope &&
+    !hasSettingsServerSwitched(saveError.serverGuard)
+      ? saveError.message
+      : null;
   const splitSupported = supportsLimitResumeSplit(capabilities, settings);
   const limitResumeMode = settings.sessions.limitResumeMode;
   const disabled = isPending || offline;
 
   const commit = async (patch: Parameters<typeof updateAsync>[0]) => {
     if (disabled) return;
-    const captured = {
-      serverGuard: captureArchiveConnectionGuard(),
-      scopeKey,
-    };
+    const serverGuard = captureArchiveConnectionGuard();
     setSaveError(null);
     try {
       await updateAsync(patch);
     } catch (error) {
-      if (hasArchiveServerSwitched(captured.serverGuard)) return;
+      if (hasSettingsServerSwitched(serverGuard)) return;
       const message =
         error instanceof ApiRequestError && error.code === "owner_required"
           ? t("settings.sessions.ownerRequiredError")
           : error instanceof ApiRequestError && error.code === "settings_unreadable"
             ? t("settings.sessions.unreadableError")
             : t("settings.sessions.saveFailedInline");
-      setSaveError({ scopeKey: captured.scopeKey, message });
+      setSaveError({ serverGuard, message });
     }
   };
 

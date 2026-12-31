@@ -9,7 +9,7 @@ import {
   type ProviderInfo,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfReviewPanel, AfRunReviewersView } from "@/components/af/af-review-panel";
@@ -26,6 +26,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useOptionalSnapshotData, useSnapshot } from "@/lib/queries";
 import { SettingsPage } from "@/routes/settings";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -1225,9 +1226,9 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     await supported.waitLoaded();
     expect(await screen.findByTestId("limit-policy-supported")).toBeTruthy();
     expect(screen.queryByTestId("limit-policy-legacy")).toBeNull();
-    expect(
-      screen.getByTestId("limit-policy-choice-notify").getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(screen.getByTestId("limit-policy-choice-notify").getAttribute("aria-pressed")).toBe(
+      "true",
+    );
     expect(screen.getByTestId("limit-policy-notif-note")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("limit-policy-choice-auto_resume"));
@@ -1248,17 +1249,88 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     );
 
     const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
-    splitUpdate.mockRejectedValueOnce(
-      new ApiRequestError(403, "owner_required", "owner required"),
-    );
+    splitUpdate.mockRejectedValueOnce(new ApiRequestError(403, "owner_required", "owner required"));
     const manualChoice = screen.getByTestId<HTMLButtonElement>("limit-policy-choice-manual");
     await waitFor(() => expect(manualChoice.disabled).toBe(false));
     fireEvent.click(manualChoice);
     await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
-    expect(
-      screen.getByTestId("limit-policy-choice-auto_resume").getAttribute("aria-pressed"),
-    ).toBe("true");
+    expect(screen.getByTestId("limit-policy-choice-auto_resume").getAttribute("aria-pressed")).toBe(
+      "true",
+    );
     toastErrorSpy.mockRestore();
     supportedView.unmount();
+  });
+
+  it("keeps settings save error when hostInstanceId fills during initial connection period and drops it after period change", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    try {
+      useConnectionStore.setState({
+        hostInstanceId: null,
+        accountScope: null,
+        connectionPeriod: 0,
+      });
+      const samePeriod = makeClientWithPr9Capabilities(true, {
+        overrides: {
+          "sessions.limit_resume_policy": { state: "available" },
+          "sessions.limit_reset_notify": { state: "available" },
+        },
+      });
+      const deferredSame = Promise.withResolvers<never>();
+      const sameUpdate = vi
+        .spyOn(samePeriod.client, "updateSettings")
+        .mockReturnValueOnce(deferredSame.promise);
+      const sameView = renderWithClient(<GeneralSettings />, samePeriod.client, {
+        withRouter: true,
+      });
+      await samePeriod.waitLoaded();
+      fireEvent.click(await screen.findByTestId("limit-policy-choice-auto_resume"));
+      await waitFor(() => expect(sameUpdate).toHaveBeenCalledTimes(1));
+      act(() => {
+        useConnectionStore.setState({ hostInstanceId: "host-a" });
+      });
+      await act(async () => {
+        deferredSame.reject(new ApiRequestError(403, "owner_required", "owner required"));
+      });
+      await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1);
+      sameView.unmount();
+
+      toastErrorSpy.mockClear();
+      useConnectionStore.setState({
+        hostInstanceId: null,
+        accountScope: null,
+        connectionPeriod: 0,
+      });
+      const nextPeriod = makeClientWithPr9Capabilities(true, {
+        overrides: {
+          "sessions.limit_resume_policy": { state: "available" },
+          "sessions.limit_reset_notify": { state: "available" },
+        },
+      });
+      const deferredNext = Promise.withResolvers<never>();
+      const nextUpdate = vi
+        .spyOn(nextPeriod.client, "updateSettings")
+        .mockReturnValueOnce(deferredNext.promise);
+      const nextView = renderWithClient(<GeneralSettings />, nextPeriod.client, {
+        withRouter: true,
+      });
+      await nextPeriod.waitLoaded();
+      fireEvent.click(await screen.findByTestId("limit-policy-choice-auto_resume"));
+      await waitFor(() => expect(nextUpdate).toHaveBeenCalledTimes(1));
+      act(() => {
+        useConnectionStore.setState({ hostInstanceId: "host-b", connectionPeriod: 1 });
+      });
+      await act(async () => {
+        deferredNext.reject(new ApiRequestError(403, "owner_required", "owner required"));
+      });
+      await Promise.resolve();
+      expect(screen.queryByTestId("limit-policy-save-error")).toBeNull();
+      expect(toastErrorSpy).not.toHaveBeenCalled();
+      nextView.unmount();
+    } finally {
+      toastErrorSpy.mockRestore();
+      useConnectionStore.getState().resetHostConnection();
+    }
   });
 });

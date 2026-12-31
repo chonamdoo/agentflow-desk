@@ -33,22 +33,69 @@ type ReservationFeedbackKind =
   | "action_failed";
 
 interface ReservationFeedback {
-  readonly scopeKey: string;
+  readonly sessionId: string;
+  readonly latestTurnId: string;
+  readonly serverGuard: ArchiveConnectionGuard;
   readonly kind: ReservationFeedbackKind;
   readonly detail?: string;
 }
 
 interface CapturedRequestScope {
   readonly sessionId: string;
+  readonly latestTurnId: string;
   readonly failedTurnId: string;
   readonly serverGuard: ArchiveConnectionGuard;
-  readonly scopeKey: string;
+  readonly mutationSeq: number;
+}
+
+const reservationMutationSeqByClient = new WeakMap<QueryClient, Map<string, number>>();
+
+function nextReservationMutationSeq(queryClient: QueryClient, sessionId: string): number {
+  let bySession = reservationMutationSeqByClient.get(queryClient);
+  if (!bySession) {
+    bySession = new Map();
+    reservationMutationSeqByClient.set(queryClient, bySession);
+  }
+  const next = (bySession.get(sessionId) ?? 0) + 1;
+  bySession.set(sessionId, next);
+  return next;
+}
+
+function isLatestReservationMutation(
+  queryClient: QueryClient,
+  sessionId: string,
+  seq: number,
+): boolean {
+  return reservationMutationSeqByClient.get(queryClient)?.get(sessionId) === seq;
+}
+
+function hasReservationServerSwitched(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (guard.hostInstanceId === null) {
+    if (conn.connectionPeriod !== guard.connectionPeriod) return true;
+    const comparableGuard =
+      conn.hostInstanceId !== null ? { ...guard, hostInstanceId: conn.hostInstanceId } : guard;
+    return hasArchiveServerSwitched(comparableGuard);
+  }
+  return hasArchiveServerSwitched(guard);
+}
+
+function isCapturedScopeActive(
+  view: { sessionId: string; latestTurnId: string } | null,
+  captured: CapturedRequestScope,
+): boolean {
+  if (!view) return false;
+  if (view.sessionId !== captured.sessionId || view.latestTurnId !== captured.latestTurnId) {
+    return false;
+  }
+  return !hasReservationServerSwitched(captured.serverGuard);
 }
 
 function applyLimitReservationResponse(
   queryClient: QueryClient,
   response: LimitResumeMutationResponse,
   captured: CapturedRequestScope,
+  allowCacheWrite: boolean,
 ): boolean {
   if (
     !response.ok ||
@@ -57,18 +104,24 @@ function applyLimitReservationResponse(
   ) {
     return false;
   }
-  if (hasArchiveServerSwitched(captured.serverGuard)) {
+  if (hasReservationServerSwitched(captured.serverGuard)) {
+    return false;
+  }
+  if (!allowCacheWrite) {
+    void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
     return false;
   }
   const nextNotification =
     response.limitNotification !== undefined ? response.limitNotification : null;
+  const expectedHostInstanceId =
+    captured.serverGuard.hostInstanceId ?? useConnectionStore.getState().hostInstanceId;
   useTranscriptsStore
     .getState()
     .setSessionLimitViews(
       captured.sessionId,
       response.limitResume,
       nextNotification,
-      captured.serverGuard.hostInstanceId,
+      expectedHostInstanceId,
     );
   queryClient.setQueriesData({ queryKey: ["session", captured.sessionId] }, (old: unknown) => {
     if (!old || typeof old !== "object" || !("session" in old)) return old;
@@ -133,17 +186,27 @@ export function UsageLimitReservation({
   const { t, lang } = useI18n();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const accountScope = useConnectionStore((s) => s.accountScope);
-  const scopeKey = `${hostInstanceId ?? ""}\0${accountScope ?? ""}\0${sessionId}\0${latestTurnId}`;
-  const currentScope = useRef<string | null>(null);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const currentView = useRef<{ sessionId: string; latestTurnId: string } | null>(null);
   const bindScope = useCallback(
     (node: HTMLDivElement | null) => {
-      currentScope.current = node ? scopeKey : null;
+      currentView.current = node ? { sessionId, latestTurnId } : null;
     },
-    [scopeKey],
+    [sessionId, latestTurnId],
   );
 
   const [feedback, setFeedback] = useState<ReservationFeedback | null>(null);
-  const activeFeedback = feedback?.scopeKey === scopeKey ? feedback : null;
+  const activeFeedback =
+    feedback &&
+    feedback.sessionId === sessionId &&
+    feedback.latestTurnId === latestTurnId &&
+    (feedback.serverGuard.hostInstanceId !== null
+      ? feedback.serverGuard.hostInstanceId === hostInstanceId
+      : feedback.serverGuard.connectionPeriod === connectionPeriod) &&
+    feedback.serverGuard.accountScope === accountScope &&
+    !hasReservationServerSwitched(feedback.serverGuard)
+      ? feedback
+      : null;
   const notifDenied = splitSupported && platform.notificationPermission() === "denied";
 
   const canCancelApi = splitSupported && typeof client.cancelLimitResume === "function";
@@ -171,12 +234,13 @@ export function UsageLimitReservation({
         matchedNotification.reason === "reset_unknown") ||
       (matchedResume === null && matchedNotification === null && resetsAt === null));
 
-  const captureScope = (failedTurnId: string): CapturedRequestScope => {
+  const captureScope = (failedTurnId: string, bumpSeq = true): CapturedRequestScope => {
     return {
       sessionId,
+      latestTurnId,
       failedTurnId,
       serverGuard: captureArchiveConnectionGuard(),
-      scopeKey,
+      mutationSeq: bumpSeq ? nextReservationMutationSeq(queryClient, sessionId) : 0,
     };
   };
 
@@ -193,29 +257,52 @@ export function UsageLimitReservation({
       });
     },
     onSuccess: (response, { captured }) => {
-      const applied = applyLimitReservationResponse(queryClient, response, captured);
+      const allowCacheWrite =
+        isCapturedScopeActive(currentView.current, captured) &&
+        isLatestReservationMutation(queryClient, captured.sessionId, captured.mutationSeq);
+      const applied = applyLimitReservationResponse(
+        queryClient,
+        response,
+        captured,
+        allowCacheWrite,
+      );
       if (!applied) return;
-      if (currentScope.current !== captured.scopeKey) return;
+      if (!isCapturedScopeActive(currentView.current, captured)) return;
       const stillScheduled =
         response.limitResume?.state === "scheduled" ||
         response.limitNotification?.state === "scheduled";
       if (stillScheduled) {
-        setFeedback({ scopeKey: captured.scopeKey, kind: "action_failed" });
+        setFeedback({
+          sessionId: captured.sessionId,
+          latestTurnId: captured.latestTurnId,
+          serverGuard: captured.serverGuard,
+          kind: "action_failed",
+        });
         return;
       }
       setFeedback(null);
       toast.success(t("limit.reservation.cancelledToast"));
     },
     onError: (error, { captured }) => {
-      if (hasArchiveServerSwitched(captured.serverGuard)) return;
+      if (hasReservationServerSwitched(captured.serverGuard)) return;
+      const isLatest = isLatestReservationMutation(
+        queryClient,
+        captured.sessionId,
+        captured.mutationSeq,
+      );
       const kind = classifyReservationError(error);
-      if (kind === "already_started" || kind === "already_notified" || kind === "not_pending") {
+      if (
+        isLatest &&
+        (kind === "already_started" || kind === "already_notified" || kind === "not_pending")
+      ) {
         void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
       }
-      if (currentScope.current !== captured.scopeKey) return;
+      if (!isLatest || !isCapturedScopeActive(currentView.current, captured)) return;
       setFeedback({
-        scopeKey: captured.scopeKey,
+        sessionId: captured.sessionId,
+        latestTurnId: captured.latestTurnId,
+        serverGuard: captured.serverGuard,
         kind,
         detail: error instanceof Error ? error.message : String(error),
       });
@@ -242,16 +329,29 @@ export function UsageLimitReservation({
       });
     },
     onSuccess: (response, { mode, captured }) => {
-      const applied = applyLimitReservationResponse(queryClient, response, captured);
+      const allowCacheWrite =
+        isCapturedScopeActive(currentView.current, captured) &&
+        isLatestReservationMutation(queryClient, captured.sessionId, captured.mutationSeq);
+      const applied = applyLimitReservationResponse(
+        queryClient,
+        response,
+        captured,
+        allowCacheWrite,
+      );
       if (!applied) return;
-      if (currentScope.current !== captured.scopeKey) return;
+      if (!isCapturedScopeActive(currentView.current, captured)) return;
       const matchedTarget =
         mode === "notify"
           ? response.limitNotification?.state === "scheduled" &&
             response.limitResume?.state !== "scheduled"
           : response.limitResume?.state === "scheduled";
       if (!matchedTarget) {
-        setFeedback({ scopeKey: captured.scopeKey, kind: "action_failed" });
+        setFeedback({
+          sessionId: captured.sessionId,
+          latestTurnId: captured.latestTurnId,
+          serverGuard: captured.serverGuard,
+          kind: "action_failed",
+        });
         return;
       }
       setFeedback(null);
@@ -264,15 +364,25 @@ export function UsageLimitReservation({
       );
     },
     onError: (error, { captured }) => {
-      if (hasArchiveServerSwitched(captured.serverGuard)) return;
+      if (hasReservationServerSwitched(captured.serverGuard)) return;
+      const isLatest = isLatestReservationMutation(
+        queryClient,
+        captured.sessionId,
+        captured.mutationSeq,
+      );
       const kind = classifyReservationError(error);
-      if (kind === "already_started" || kind === "already_notified" || kind === "not_pending") {
+      if (
+        isLatest &&
+        (kind === "already_started" || kind === "already_notified" || kind === "not_pending")
+      ) {
         void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
         void queryClient.invalidateQueries({ queryKey: snapshotKey });
       }
-      if (currentScope.current !== captured.scopeKey) return;
+      if (!isLatest || !isCapturedScopeActive(currentView.current, captured)) return;
       setFeedback({
-        scopeKey: captured.scopeKey,
+        sessionId: captured.sessionId,
+        latestTurnId: captured.latestTurnId,
+        serverGuard: captured.serverGuard,
         kind,
         detail: error instanceof Error ? error.message : String(error),
       });
@@ -287,13 +397,13 @@ export function UsageLimitReservation({
       await client.interrupt(captured.sessionId);
     },
     onSuccess: (_data, captured) => {
-      if (hasArchiveServerSwitched(captured.serverGuard)) return;
+      if (hasReservationServerSwitched(captured.serverGuard)) return;
       void queryClient.invalidateQueries({ queryKey: ["session", captured.sessionId] });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
     },
     onError: (error, captured) => {
-      if (hasArchiveServerSwitched(captured.serverGuard)) return;
-      if (currentScope.current !== captured.scopeKey) return;
+      if (hasReservationServerSwitched(captured.serverGuard)) return;
+      if (!isCapturedScopeActive(currentView.current, captured)) return;
       toast.error(t("limit.reservation.stopTurnError"), {
         description: error instanceof Error ? error.message : String(error),
       });
@@ -499,7 +609,7 @@ export function UsageLimitReservation({
             size="sm"
             data-testid="usage-limit-stop-turn"
             disabled={offline || stopMutation.isPending}
-            onClick={() => stopMutation.mutate(captureScope(latestTurnId))}
+            onClick={() => stopMutation.mutate(captureScope(latestTurnId, false))}
           >
             <Square className="size-3.5" /> {t("limit.reservation.stopTurn")}
           </Button>

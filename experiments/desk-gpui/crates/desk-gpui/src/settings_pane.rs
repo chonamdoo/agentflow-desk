@@ -1499,6 +1499,11 @@ impl LanguagePatchTracker {
         }
     }
 
+    fn clear_pending(&mut self) {
+        self.pending_language_patches.clear();
+        self.pending_patch_is_language.clear();
+    }
+
     fn apply_error(
         &mut self,
         current: &mut SettingsDocument,
@@ -2794,13 +2799,18 @@ impl SettingsPane {
         let had_any = self.capabilities.is_some();
         let had_block = self.personal.is_capability_blocked();
         let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
-        let had_pending =
-            self.settings_sync.pending_patches > 0 || !self.pending_patch_kinds.items.is_empty();
+        let had_pending = self.settings_sync.pending_patches > 0
+            || !self.pending_patch_kinds.items.is_empty()
+            || !self.language_sync.pending_language_patches.is_empty()
+            || !self.language_sync.pending_patch_is_language.is_empty()
+            || self.response_style_ui.pending_patch;
         self.capabilities = None;
         self.settings.sessions.limit_resume_mode = None;
         self.settings_sync.confirmed.sessions.limit_resume_mode = None;
         self.settings_sync.pending_patches = 0;
         self.pending_patch_kinds.items.clear();
+        self.language_sync.clear_pending();
+        self.response_style_ui.pending_patch = false;
         self.updates = None;
         self.update_notes = None;
         self.pending_updates_recheck = false;
@@ -11188,6 +11198,35 @@ mod tests {
         assert_eq!(lang_sync.committed_lang, NaraDisplayLang::En);
         assert_eq!(display_lang, NaraDisplayLang::En);
         assert_eq!(current.effective_language(), "en");
+    }
+
+    #[test]
+    fn language_patch_clear_pending_allows_next_snapshot_to_sync_display_lang() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang = NaraDisplayLang::En;
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let _ = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+        assert!(!lang_sync.pending_language_patches.is_empty());
+        assert!(!lang_sync.pending_patch_is_language.is_empty());
+
+        sync.pending_patches = 0;
+        lang_sync.clear_pending();
+        assert!(lang_sync.pending_language_patches.is_empty());
+        assert!(lang_sync.pending_patch_is_language.is_empty());
+
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            (false, true, None),
+        );
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
     }
 
     #[test]

@@ -457,6 +457,7 @@ pub enum BackendMsg {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
+        request_seq: u64,
         result: Result<
             desk_protocol::LimitResumeMutationResponse,
             desk_protocol::LimitResumeMutationErrorKind,
@@ -466,6 +467,7 @@ pub enum BackendMsg {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
+        request_seq: u64,
         target_mode: desk_protocol::LimitResumeChangeMode,
         result: Result<
             desk_protocol::LimitResumeMutationResponse,
@@ -5168,12 +5170,14 @@ impl BackendController {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
+        request_seq: u64,
     ) {
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::LimitResumeCancelFinished {
                 connection,
                 session_id,
                 failed_turn_id,
+                request_seq,
                 result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
             });
             return;
@@ -5203,6 +5207,7 @@ impl BackendController {
                     connection,
                     session_id,
                     failed_turn_id,
+                    request_seq,
                     result,
                 })
                 .await;
@@ -5214,6 +5219,7 @@ impl BackendController {
         connection: u64,
         session_id: String,
         failed_turn_id: String,
+        request_seq: u64,
         mode: desk_protocol::LimitResumeChangeMode,
         expected_revision: String,
     ) {
@@ -5222,6 +5228,7 @@ impl BackendController {
                 connection,
                 session_id,
                 failed_turn_id,
+                request_seq,
                 target_mode: mode,
                 result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
             });
@@ -5252,6 +5259,7 @@ impl BackendController {
                     connection,
                     session_id,
                     failed_turn_id,
+                    request_seq,
                     target_mode: mode,
                     result,
                 })
