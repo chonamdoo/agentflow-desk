@@ -1,17 +1,40 @@
-import type { InboxNotify } from "@codeden/contracts";
-import { BellRing, Volume2 } from "lucide-react";
+import type { Settings } from "@codeden/contracts";
+import { AlertTriangle, BellRing, Volume2 } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+} from "@/lib/api/http-orchestration";
 import { chime } from "@/lib/attention/chime";
 import { deliverNotificationChannel } from "@/lib/attention/delivery";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
-import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { useOptionalSnapshotData } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
+import {
+  hasSettingsServerSwitched,
+  Segmented,
+  SettingRow,
+  SettingsSection,
+  useSettings,
+} from "./settings-ui";
 
-/** The inbox categories (`InboxItem.notify`) and what each covers. */
-const CATEGORIES: { id: InboxNotify; labelKey: MessageKey; helpKey: MessageKey }[] = [
+type NotificationCategories = Settings["notifications"]["categories"];
+type NotificationCategoryKey = keyof NotificationCategories;
+type NotificationCategoriesPatch = Partial<Record<NotificationCategoryKey, boolean>>;
+type NotificationSummaryPreset = "all" | "needs_you" | "custom";
+
+interface CategoryMeta {
+  id: NotificationCategoryKey;
+  labelKey: MessageKey;
+  helpKey: MessageKey;
+}
+
+const CATEGORIES: readonly CategoryMeta[] = [
   {
     id: "needs_you",
     labelKey: "settings.notifications.catNeedsYou",
@@ -21,6 +44,11 @@ const CATEGORIES: { id: InboxNotify; labelKey: MessageKey; helpKey: MessageKey }
     id: "failure",
     labelKey: "settings.notifications.catFailure",
     helpKey: "settings.notifications.catFailureHelp",
+  },
+  {
+    id: "turn_completed",
+    labelKey: "settings.notifications.catTurnCompleted",
+    helpKey: "settings.notifications.catTurnCompletedHelp",
   },
   {
     id: "factory",
@@ -34,18 +62,109 @@ const CATEGORIES: { id: InboxNotify; labelKey: MessageKey; helpKey: MessageKey }
   },
 ];
 
-function categoryPatch(id: InboxNotify, on: boolean): Partial<Record<InboxNotify, boolean>> {
+function getVisibleCategories(supportsTurnCompleted: boolean): readonly CategoryMeta[] {
+  return supportsTurnCompleted ? CATEGORIES : CATEGORIES.filter((c) => c.id !== "turn_completed");
+}
+
+function readCategory(categories: NotificationCategories, id: NotificationCategoryKey): boolean {
+  if (id === "turn_completed") {
+    return categories.turn_completed ?? categories.needs_you;
+  }
+  return categories[id];
+}
+
+function deriveSummaryPreset(
+  categories: NotificationCategories,
+  visible: readonly CategoryMeta[],
+): NotificationSummaryPreset {
+  if (visible.every((c) => readCategory(categories, c.id))) {
+    return "all";
+  }
+  const needsOnly =
+    readCategory(categories, "needs_you") &&
+    readCategory(categories, "failure") &&
+    visible.every(
+      (c) => c.id === "needs_you" || c.id === "failure" || !readCategory(categories, c.id),
+    );
+  return needsOnly ? "needs_you" : "custom";
+}
+
+function presetTarget(
+  preset: Exclude<NotificationSummaryPreset, "custom">,
+  id: NotificationCategoryKey,
+): boolean {
+  if (preset === "all") return true;
+  return id === "needs_you" || id === "failure";
+}
+
+function buildPresetPatch(
+  categories: NotificationCategories,
+  supportsTurnCompleted: boolean,
+  preset: Exclude<NotificationSummaryPreset, "custom">,
+): { patch: NotificationCategoriesPatch; keys: NotificationCategoryKey[] } {
+  const patch: NotificationCategoriesPatch = {};
+  const keys: NotificationCategoryKey[] = [];
+  for (const c of getVisibleCategories(supportsTurnCompleted)) {
+    const nextVal = presetTarget(preset, c.id);
+    if (readCategory(categories, c.id) !== nextVal) {
+      patch[c.id] = nextVal;
+      keys.push(c.id);
+    }
+  }
+  if (supportsTurnCompleted && patch.needs_you !== undefined) {
+    const turnTarget = presetTarget(preset, "turn_completed");
+    if (patch.needs_you !== turnTarget && patch.turn_completed === undefined) {
+      patch.turn_completed = turnTarget;
+      keys.push("turn_completed");
+    }
+  }
+  return { patch, keys };
+}
+
+function categoryPatch(id: NotificationCategoryKey, on: boolean): NotificationCategoriesPatch {
   switch (id) {
     case "needs_you":
       return { needs_you: on };
     case "failure":
       return { failure: on };
+    case "turn_completed":
+      return { turn_completed: on };
     case "factory":
       return { factory: on };
     case "automation":
       return { automation: on };
   }
 }
+
+interface PendingCategoryRequest {
+  id: number;
+  serverGuard: ArchiveConnectionGuard;
+  keys: readonly NotificationCategoryKey[];
+}
+
+interface CategoryNotice {
+  serverGuard: ArchiveConnectionGuard;
+  messageKey: MessageKey;
+  isError: boolean;
+  retryPatch: NotificationCategoriesPatch | null;
+  retryKeys: readonly NotificationCategoryKey[];
+  retrySuccessKey: MessageKey | null;
+}
+
+function matchesConnectionGuard(
+  guard: ArchiveConnectionGuard,
+  hostInstanceId: string | null,
+  connectionPeriod: number,
+  accountScope: string | null,
+): boolean {
+  const hostMatches =
+    guard.hostInstanceId !== null
+      ? guard.hostInstanceId === hostInstanceId
+      : guard.connectionPeriod === connectionPeriod;
+  return hostMatches && guard.accountScope === accountScope && !hasSettingsServerSwitched(guard);
+}
+
+let nextCategoryReqId = 1;
 
 function subscribePermission(refresh: () => void) {
   window.addEventListener("focus", refresh);
@@ -57,11 +176,126 @@ function subscribePermission(refresh: () => void) {
 }
 
 export function NotificationSettings() {
-  const { settings, update } = useSettings();
+  const { settings, update, updateAsync } = useSettings();
+  const snapshotLoaded = useOptionalSnapshotData(() => true, false);
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const offline = useConnectionStore((s) => s.disconnected);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const accountScope = useConnectionStore((s) => s.accountScope);
   const { t } = useI18n();
   const permission = useSyncExternalStore(subscribePermission, platform.notificationPermission);
   const [requestingPermission, setRequestingPermission] = useState(false);
+  const [pendingRequests, setPendingRequests] = useState<readonly PendingCategoryRequest[]>([]);
+  const [categoryNotice, setCategoryNotice] = useState<CategoryNotice | null>(null);
+
+  const serverConfirmed = snapshotLoaded && !offline;
+  const supportsTurnCompleted = isCapabilityAvailable(
+    capabilities,
+    "notifications.turn_completed_category",
+  );
+  const visibleCategories = getVisibleCategories(supportsTurnCompleted);
   const categories = settings.notifications.categories;
+  const summaryPreset = deriveSummaryPreset(categories, visibleCategories);
+  const allChannelsOff =
+    !settings.notifications.toasts &&
+    !settings.notifications.browser &&
+    !settings.notifications.sound;
+  const allCategoriesOff = visibleCategories.every((c) => !readCategory(categories, c.id));
+
+  const activePending = pendingRequests.filter((req) =>
+    matchesConnectionGuard(req.serverGuard, hostInstanceId, connectionPeriod, accountScope),
+  );
+  const activeSavingKeys = new Set<NotificationCategoryKey>(
+    activePending.flatMap((req) => req.keys),
+  );
+  const activeNotice =
+    categoryNotice &&
+    matchesConnectionGuard(
+      categoryNotice.serverGuard,
+      hostInstanceId,
+      connectionPeriod,
+      accountScope,
+    )
+      ? categoryNotice
+      : null;
+
+  const commitCategories = async (
+    patch: NotificationCategoriesPatch,
+    keys: readonly NotificationCategoryKey[],
+    successKey: MessageKey | null,
+  ) => {
+    if (!serverConfirmed || keys.length === 0) return;
+    if (!supportsTurnCompleted && keys.includes("turn_completed")) {
+      setCategoryNotice(null);
+      return;
+    }
+    const serverGuard = captureArchiveConnectionGuard();
+    const reqId = nextCategoryReqId++;
+    setCategoryNotice(null);
+    setPendingRequests((prev) => [...prev, { id: reqId, serverGuard, keys }]);
+    try {
+      await updateAsync({ notifications: { categories: patch } });
+      if (hasSettingsServerSwitched(serverGuard)) return;
+      if (successKey) {
+        setCategoryNotice({
+          serverGuard,
+          messageKey: successKey,
+          isError: false,
+          retryPatch: null,
+          retryKeys: [],
+          retrySuccessKey: null,
+        });
+      }
+    } catch {
+      if (hasSettingsServerSwitched(serverGuard)) return;
+      setCategoryNotice({
+        serverGuard,
+        messageKey: "settings.notifications.saveFailedRevert",
+        isError: true,
+        retryPatch: patch,
+        retryKeys: keys,
+        retrySuccessKey: successKey,
+      });
+    } finally {
+      setPendingRequests((prev) => prev.filter((req) => req.id !== reqId));
+    }
+  };
+
+  const applySummaryPreset = (next: NotificationSummaryPreset) => {
+    if (!serverConfirmed || activeSavingKeys.size > 0) return;
+    if (next === "custom") {
+      setCategoryNotice({
+        serverGuard: captureArchiveConnectionGuard(),
+        messageKey: "settings.notifications.summaryCustomHint",
+        isError: false,
+        retryPatch: null,
+        retryKeys: [],
+        retrySuccessKey: null,
+      });
+      return;
+    }
+    const { patch, keys } = buildPresetPatch(categories, supportsTurnCompleted, next);
+    if (keys.length === 0) {
+      setCategoryNotice({
+        serverGuard: captureArchiveConnectionGuard(),
+        messageKey: "settings.notifications.summaryAlreadySame",
+        isError: false,
+        retryPatch: null,
+        retryKeys: [],
+        retrySuccessKey: null,
+      });
+      return;
+    }
+    const successKey: MessageKey =
+      next === "all"
+        ? "settings.notifications.summarySavedAll"
+        : supportsTurnCompleted
+          ? "settings.notifications.summarySavedNeedsYou5"
+          : "settings.notifications.summarySavedNeedsYou4";
+    void commitCategories(patch, keys, successKey);
+  };
+
   return (
     <>
       <SettingsSection
@@ -164,22 +398,149 @@ export function NotificationSettings() {
           </Button>
         </SettingRow>
       </SettingsSection>
-      <SettingsSection
-        title={t("settings.notifications.notifyAbout")}
-        description={t("settings.notifications.notifyAboutHelp")}
-      >
-        {CATEGORIES.map((c) => (
-          <SettingRow key={c.id} label={t(c.labelKey)} help={t(c.helpKey)}>
-            <Switch
-              aria-label={t(c.labelKey)}
-              checked={categories[c.id]}
-              onCheckedChange={(on) =>
-                update({ notifications: { categories: categoryPatch(c.id, on) } })
-              }
+      {snapshotLoaded ? (
+        <>
+          <SettingsSection
+            title={t("settings.notifications.notifyAbout")}
+            description={t("settings.notifications.notifyAboutHelp")}
+          >
+            {activeNotice?.isError && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="notifications-save-error"
+                className="flex flex-wrap items-center justify-between gap-[var(--s2u)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-failed"
+              >
+                <span>{t(activeNotice.messageKey)}</span>
+                {activeNotice.retryPatch && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid="notifications-retry-btn"
+                    disabled={!serverConfirmed || activeSavingKeys.size > 0}
+                    onClick={() => {
+                      if (!activeNotice.retryPatch) return;
+                      void commitCategories(
+                        activeNotice.retryPatch,
+                        activeNotice.retryKeys,
+                        activeNotice.retrySuccessKey,
+                      );
+                    }}
+                  >
+                    {t("settings.notifications.retry")}
+                  </Button>
+                )}
+              </div>
+            )}
+            {(allChannelsOff || allCategoriesOff) && (
+              <SettingRow
+                label={t("settings.notifications.alwaysPendingTitle")}
+                help={
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    data-testid="notifications-always-pending-note"
+                    className="flex items-start gap-[var(--s1_5u)] text-[var(--warn)]"
+                  >
+                    <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{t("settings.notifications.alwaysPendingHelp")}</span>
+                  </span>
+                }
+              />
+            )}
+            <SettingRow
+              label={t("settings.notifications.summaryLabel")}
+              help={t("settings.notifications.summaryHelp")}
+            >
+              <Segmented<NotificationSummaryPreset>
+                testId="notifications-summary-segmented"
+                value={summaryPreset}
+                wrap
+                options={[
+                  {
+                    value: "all",
+                    label: t("settings.notifications.summaryAll"),
+                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                  },
+                  {
+                    value: "needs_you",
+                    label: t("settings.notifications.summaryNeedsYou"),
+                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                  },
+                  {
+                    value: "custom",
+                    label: t("settings.notifications.summaryCustom"),
+                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                  },
+                ]}
+                onChange={applySummaryPreset}
+              />
+            </SettingRow>
+            {visibleCategories.map((c) => (
+              <SettingRow key={c.id} label={t(c.labelKey)} help={t(c.helpKey)}>
+                <Switch
+                  aria-label={t(c.labelKey)}
+                  data-testid={`notifications-cat-${c.id}`}
+                  checked={readCategory(categories, c.id)}
+                  disabled={!serverConfirmed || activeSavingKeys.has(c.id)}
+                  onCheckedChange={(on) =>
+                    void commitCategories(categoryPatch(c.id, on), [c.id], null)
+                  }
+                />
+              </SettingRow>
+            ))}
+            {activeNotice && !activeNotice.isError && (
+              <p
+                role="status"
+                aria-live="polite"
+                data-testid="notifications-summary-status"
+                className="px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
+              >
+                {t(activeNotice.messageKey)}
+              </p>
+            )}
+          </SettingsSection>
+          <SettingsSection
+            testId="notifications-summary-ref"
+            title={t("settings.notifications.summaryRefTitle")}
+          >
+            <SettingRow
+              label={t("settings.notifications.summaryAll")}
+              help={t(
+                supportsTurnCompleted
+                  ? "settings.notifications.summaryRefAll5"
+                  : "settings.notifications.summaryRefAll4",
+              )}
             />
-          </SettingRow>
-        ))}
-      </SettingsSection>
+            <SettingRow
+              label={t("settings.notifications.summaryNeedsYou")}
+              help={t(
+                supportsTurnCompleted
+                  ? "settings.notifications.summaryRefNeedsYou5"
+                  : "settings.notifications.summaryRefNeedsYou4",
+              )}
+            />
+            <SettingRow
+              label={t("settings.notifications.summaryCustom")}
+              help={t("settings.notifications.summaryRefCustom")}
+            />
+            <SettingRow
+              label={t("settings.notifications.summaryRefAutomationTitle")}
+              help={t("settings.notifications.summaryRefAutomationHelp")}
+            />
+          </SettingsSection>
+        </>
+      ) : (
+        <SettingsSection title={t("settings.notifications.notifyAbout")}>
+          <p role="status" className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+            {t(
+              offline
+                ? "settings.notifications.waitingConnection"
+                : "settings.notifications.loading",
+            )}
+          </p>
+        </SettingsSection>
+      )}
     </>
   );
 }

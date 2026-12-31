@@ -906,6 +906,8 @@ pub struct NotificationCategories {
     pub needs_you: bool,
     #[serde(default = "default_true")]
     pub failure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_completed: Option<bool>,
     #[serde(default)]
     pub factory: bool,
     #[serde(default = "default_true")]
@@ -917,6 +919,7 @@ impl Default for NotificationCategories {
         Self {
             needs_you: true,
             failure: true,
+            turn_completed: None,
             factory: false,
             automation: true,
         }
