@@ -497,12 +497,20 @@ impl LiveSurfaceViewState {
                         .map(|r| format!("{r:?}").to_ascii_lowercase())
                 });
                 self.reason_code = next_reason;
-                if self.is_blocked_display() || ev.state == LiveSurfaceState::Ended {
+                if self.is_blocked_display()
+                    || matches!(
+                        ev.state,
+                        LiveSurfaceState::Reconnecting | LiveSurfaceState::Ended
+                    )
+                {
                     self.dropped_frames = 0;
                     self.text_notice = None;
                     effect.discard_frame = true;
                 }
-                if ev.state == LiveSurfaceState::Paused {
+                if matches!(
+                    ev.state,
+                    LiveSurfaceState::Paused | LiveSurfaceState::Reconnecting
+                ) {
                     self.pending_claim_request = false;
                 }
                 if ev.state == LiveSurfaceState::Ended {
