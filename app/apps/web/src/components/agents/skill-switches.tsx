@@ -2,16 +2,31 @@ import { type AgentConfigFile, agentConfigFeatures } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useClient } from "@/lib/api";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { fileKey, type RowAddon } from "./config-files-view";
 import { skillStateLabel, skillStateTitle } from "./skill-state";
 
 export function useSkillSwitches(projectId: string | null) {
   const client = useClient();
   const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
-  const queryKey = ["agent-config-skills", projectId];
-  const list = useQuery({ queryKey, queryFn: () => client.agentConfig.listSkills(projectId) });
+  const epoch = useComposerDraftAuthEpoch();
+  const auth = useConnectionStore((s) => s.auth);
+  const accountScope = useConnectionStore(
+    (s) => s.draftScope?.accountScope ?? s.accountScope ?? null,
+  );
+  const unauthorized = auth === "unauthorized";
+  const authScope = `${epoch}\0${accountScope ?? ""}`;
+  const queryKey = ["agent-config-skills", projectId, authScope];
+  const list = useQuery({
+    queryKey,
+    queryFn: () => client.agentConfig.listSkills(projectId),
+    enabled: !unauthorized,
+  });
 
-  const byFile = new Map((list.data?.skills ?? []).map((s) => [fileKey(s.file), s]));
+  const byFile = new Map(
+    (unauthorized ? [] : (list.data?.skills ?? [])).map((s) => [fileKey(s.file), s]),
+  );
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
     const skill = byFile.get(fileKey(f));
@@ -35,5 +50,13 @@ export function useSkillSwitches(projectId: string | null) {
     };
   };
 
-  return { addon, dialog: null, isPending: list.isPending, refetch: () => list.refetch() };
+  return {
+    addon,
+    dialog: null,
+    isPending: list.isPending,
+    refetch: async () => {
+      if (useConnectionStore.getState().auth === "unauthorized") return undefined;
+      return list.refetch();
+    },
+  };
 }
