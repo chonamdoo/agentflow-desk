@@ -28,7 +28,7 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
   --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
 bash experiments/desk-gpui/scripts/test-codesign-identity.sh
 swift test --package-path native/computer-use-macos --filter CodeSigningTests
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui \
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features test-support \
   --test agent_config_scroll_layout --test pane_layout_audit --test project_header_layout --test settings_pane_layout --test ux_reliability_layout
 ```
 

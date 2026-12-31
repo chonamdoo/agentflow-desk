@@ -1,6 +1,6 @@
 use std::fmt;
 
-use af_arch_lint::glob::normalize_posix_path;
+use af_diff_text::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
 use crate::sha256_hex;

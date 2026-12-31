@@ -5,8 +5,8 @@ Native Apple Silicon macOS Rust + GPUI client for Nara (`experiments/desk-gpui`)
 ## Build & Test
 
 ```bash
-cargo test --manifest-path experiments/desk-gpui/Cargo.toml
-cargo clippy --manifest-path experiments/desk-gpui/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support
+cargo clippy --manifest-path experiments/desk-gpui/Cargo.toml --all-targets --features desk-gpui/test-support -- -D warnings
 cargo build --release --manifest-path experiments/desk-gpui/Cargo.toml
 ```
 

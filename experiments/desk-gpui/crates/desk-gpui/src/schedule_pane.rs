@@ -1992,13 +1992,38 @@ impl SchedulePane {
                         &routine.bot_id,
                         palette.agents.len(),
                     );
-                    let subtitle = if is_paused {
-                        lang_format!(lang, "일시정지 · {}", "Paused · {}", routine.bot_name)
-                    } else if routine.schedule_summary.trim().is_empty() {
-                        routine.bot_name.clone()
+                    let is_timed = !matches!(routine.schedule_mode.as_str(), "off" | "first_chat");
+                    let is_legacy = is_timed
+                        && !routine
+                            .timezone_rule
+                            .as_deref()
+                            .is_some_and(|r| r.eq_ignore_ascii_case("local"));
+                    let tz_suffix = if is_timed && !routine.timezone.trim().is_empty() {
+                        Some(match lang {
+                            NaraDisplayLang::Ko => {
+                                crate::routine_modal::timezone_label_ko(&routine.timezone)
+                            }
+                            NaraDisplayLang::En => {
+                                crate::routine_modal::timezone_label_en(&routine.timezone)
+                            }
+                        })
                     } else {
-                        format!("{} · {}", routine.schedule_summary, routine.bot_name)
+                        None
                     };
+                    let mut subtitle_parts = Vec::new();
+                    if is_paused {
+                        subtitle_parts.push(lang.text("일시정지", "Paused").to_string());
+                    } else if !routine.schedule_summary.trim().is_empty() {
+                        subtitle_parts.push(routine.schedule_summary.clone());
+                    }
+                    if let Some(tz_label) = tz_suffix {
+                        subtitle_parts.push(tz_label);
+                    }
+                    if is_legacy {
+                        subtitle_parts.push(lang.text("기존 규칙", "Legacy rule").to_string());
+                    }
+                    subtitle_parts.push(routine.bot_name.clone());
+                    let subtitle = subtitle_parts.join(" · ");
                     paused_col = paused_col.child(
                         div()
                             .id(("schedule-routine-fallback", ix))

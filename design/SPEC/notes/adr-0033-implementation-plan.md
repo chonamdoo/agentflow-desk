@@ -74,7 +74,7 @@ G1·G2가 덮지 못해 이 계획이 맡는 틈:
 |---|---|---|---|---|---|---|
 | 1 | WP-1 봇 쓰기 범위 계약(`af-protocol`) | `af-protocol/src/bots.rs`, `ts_contracts.rs` 등록, 생성 파일 | Class A(G2의 일부) | 없음 | `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts --out app/apps/web/src/generated/contracts --check` | 없음 |
 | 2 | WP-2 권한 단일 입구와 응답 필드(동작 불변) | `providers/mod.rs`, 호출처 여덟, `bots_platform.rs`, `DP/src/bots.rs` | Class A | 새 모델 없음. 드리프트 점검 넷 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolve_bot_turn_permission` | WP-1 |
-| 3 | WP-3 유효 권한 표시(GPUI) | `bots_pane.rs`, `main.rs`, 갤러리 픽스처, 여정 시험 | Class A 변경의 표시 쪽 | 없음 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --test bot_write_scope_real_server_journey` | WP-2 |
+| 3 | WP-3 유효 권한 표시(GPUI) | `bots_pane.rs`, `main.rs`, 갤러리 픽스처, 여정 시험 | Class A 변경의 표시 쪽 | 없음 | `cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features desk-gpui/test-support --test bot_write_scope_real_server_journey` | WP-2 |
 | 3과 나란히 | WP-4 유효 권한 표시(Web) | `bots-api.ts`, `bot-workspace.tsx`, Playwright 명세 | 같음 | 없음 | `pnpm --dir app run e2e -- bot-write-scope.spec.ts` | WP-2 |
 | 4 | WP-5 CI 단계 배선(#578 병합 뒤) | `tools/check-adr-ci.sh`, `tools/test-check-adr-ci-ssot.sh` | 영구(결정적 강제) | 없음 | `sh tools/test-check-adr-ci-ssot.sh` | PR #578 병합, WP-2 |
 | 5 | WP-6 H4·H5·D5 집행 | `workspace_isolation.rs`, `providers/mod.rs`, 호출처 여덟, `agy_acp.rs`, 시험 | Class A | 새 모델 없음(예외 사유 기록). 드리프트 점검 넷 | `cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --lib -- resolved_permission_for_bot_turn` | WP-3, WP-4, WP-5 |
@@ -169,8 +169,8 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 - **수락 명령.**
 
 ```sh
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --test bot_write_scope_real_server_journey
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --test composer_real_server_journey --test bot_genui_skills_g66_g67_real_server
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features desk-gpui/test-support --test bot_write_scope_real_server_journey
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features desk-gpui/test-support --test composer_real_server_journey --test bot_genui_skills_g66_g67_real_server
 sh tools/gallery-gate.sh
 ```
 

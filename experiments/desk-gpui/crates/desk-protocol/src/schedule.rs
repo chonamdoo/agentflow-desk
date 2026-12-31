@@ -34,6 +34,8 @@ pub struct ScheduleRoutineItem {
     pub schedule_summary: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub timezone: String,
+    #[serde(default)]
+    pub timezone_rule: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub paused: bool,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -108,7 +110,96 @@ pub struct ScheduleCalendarResponse {
     pub upcoming: Vec<ScheduleUpcomingItem>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePreviewRequest {
+    pub timezone_rule: String,
+    pub timezone: String,
+    pub schedule_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_of_week: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day_of_month: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePreviewResponse {
+    pub timezone_rule: String,
+    pub timezone: String,
+    pub next_runs_ms: Vec<i64>,
+}
+
+fn validate_schedule_preview_request(req: &SchedulePreviewRequest) -> Result<(), DeskError> {
+    if req.timezone_rule != "local" {
+        return Err(DeskError::InvalidConfig(
+            "schedule preview requires timezoneRule='local'".to_string(),
+        ));
+    }
+    if req.timezone.trim().is_empty() {
+        return Err(DeskError::InvalidConfig(
+            "schedule preview requires timezone".to_string(),
+        ));
+    }
+    if !matches!(
+        req.schedule_mode.as_str(),
+        "daily" | "weekdays" | "weekly" | "monthly" | "interval" | "custom"
+    ) {
+        return Err(DeskError::InvalidConfig(
+            "unsupported schedule preview mode".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_schedule_preview_response(
+    req: &SchedulePreviewRequest,
+    resp: &SchedulePreviewResponse,
+) -> Result<(), DeskError> {
+    if resp.timezone_rule != "local" {
+        return Err(DeskError::Protocol(
+            "schedule preview response timezoneRule mismatch".to_string(),
+        ));
+    }
+    if resp.timezone != req.timezone {
+        return Err(DeskError::Protocol(
+            "schedule preview response timezone mismatch".to_string(),
+        ));
+    }
+    if resp.next_runs_ms.len() > 3 {
+        return Err(DeskError::Protocol(
+            "schedule preview response exceeded 3 runs".to_string(),
+        ));
+    }
+    if !resp.next_runs_ms.windows(2).all(|w| w[0] < w[1]) {
+        return Err(DeskError::Protocol(
+            "schedule preview response nextRunsMs is not strictly ascending".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl DeskClient {
+    pub async fn preview_schedule(
+        &self,
+        req: &SchedulePreviewRequest,
+    ) -> Result<SchedulePreviewResponse, DeskError> {
+        validate_schedule_preview_request(req)?;
+        let url = self.config().http_url("api/schedules/preview")?;
+        let resp: SchedulePreviewResponse =
+            self.bots_send_json(Method::POST, url, Some(req)).await?;
+        validate_schedule_preview_response(req, &resp)?;
+        Ok(resp)
+    }
+
     /// Calls `GET /api/schedules/calendar` for the specified UTC millisecond window and local timezone offset.
     pub async fn get_schedule_calendar(
         &self,
@@ -322,6 +413,130 @@ mod tests {
         ));
         let created = client.run_bot_routine("bot-1", "rt-9").await.unwrap();
         assert_eq!(created["runId"], "run-live-1");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preview_schedule_posts_minimal_json_and_validates_response() {
+        let req = SchedulePreviewRequest {
+            timezone_rule: "local".to_string(),
+            timezone: "Asia/Seoul".to_string(),
+            schedule_mode: "daily".to_string(),
+            time_of_day: Some("09:00".to_string()),
+            days_of_week: None,
+            day_of_month: None,
+            interval_minutes: None,
+            interval_hours: None,
+            cron: None,
+        };
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "timezoneRule": "local",
+                "timezone": "Asia/Seoul",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00"
+            })
+        );
+
+        let ok_resp = SchedulePreviewResponse {
+            timezone_rule: "local".to_string(),
+            timezone: "Asia/Seoul".to_string(),
+            next_runs_ms: vec![1_798_502_400_000, 1_798_588_800_000, 1_798_675_200_000],
+        };
+        assert!(validate_schedule_preview_response(&req, &ok_resp).is_ok());
+
+        let empty_resp = SchedulePreviewResponse {
+            timezone_rule: "local".to_string(),
+            timezone: "Asia/Seoul".to_string(),
+            next_runs_ms: vec![],
+        };
+        assert!(validate_schedule_preview_response(&req, &empty_resp).is_ok());
+
+        let wrong_rule = SchedulePreviewResponse {
+            timezone_rule: "legacy".to_string(),
+            ..ok_resp.clone()
+        };
+        assert!(matches!(
+            validate_schedule_preview_response(&req, &wrong_rule),
+            Err(DeskError::Protocol(_))
+        ));
+
+        let wrong_tz = SchedulePreviewResponse {
+            timezone: "UTC".to_string(),
+            ..ok_resp.clone()
+        };
+        assert!(matches!(
+            validate_schedule_preview_response(&req, &wrong_tz),
+            Err(DeskError::Protocol(_))
+        ));
+
+        let too_many = SchedulePreviewResponse {
+            next_runs_ms: vec![1, 2, 3, 4],
+            ..ok_resp.clone()
+        };
+        assert!(matches!(
+            validate_schedule_preview_response(&req, &too_many),
+            Err(DeskError::Protocol(_))
+        ));
+
+        let non_ascending = SchedulePreviewResponse {
+            next_runs_ms: vec![10, 10, 20],
+            ..ok_resp
+        };
+        assert!(matches!(
+            validate_schedule_preview_response(&req, &non_ascending),
+            Err(DeskError::Protocol(_))
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                raw.starts_with("POST /api/schedules/preview HTTP/1.1"),
+                "unexpected request: {raw}"
+            );
+            let (_, body) = raw.split_once("\r\n\r\n").expect("http body");
+            let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+            assert_eq!(
+                parsed,
+                json!({
+                    "timezoneRule": "local",
+                    "timezone": "Asia/Seoul",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00"
+                })
+            );
+            let resp_body = json!({
+                "timezoneRule": "local",
+                "timezone": "Asia/Seoul",
+                "nextRunsMs": [1_798_502_400_000_i64, 1_798_588_800_000_i64]
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            tokio::io::AsyncWriteExt::write_all(&mut stream, http_resp.as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(cfg).unwrap();
+        let resp = client.preview_schedule(&req).await.unwrap();
+        assert_eq!(
+            resp.next_runs_ms,
+            vec![1_798_502_400_000_i64, 1_798_588_800_000_i64]
+        );
         server.await.unwrap();
     }
 }

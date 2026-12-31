@@ -30,6 +30,9 @@ pub(crate) struct Words {
 struct Reading {
     request: Arc<()>,
     typed: (SchedulePresetMode, [String; 4]),
+    bot_id: String,
+    timezone: String,
+    timezone_rule: TimezoneRule,
 }
 
 pub(super) fn not_connected() -> ReadWordsHandler {
@@ -102,7 +105,14 @@ impl RoutineModalState {
         Reading {
             request,
             typed: self.typed(),
+            bot_id: self.bot_id.clone(),
+            timezone: self.timezone().to_string(),
+            timezone_rule: self.timezone_rule,
         }
+    }
+
+    pub(super) fn cancel_words_reading(&mut self) {
+        self.words.reading = None;
     }
 
     fn finish_reading(&mut self, asked: Reading, read: WordsRead) {
@@ -111,17 +121,25 @@ impl RoutineModalState {
             return;
         }
         self.words.reading = None;
-        self.words.note = Some(if self.submitting || self.typed() != asked.typed {
-            Err(EDITED.to_string())
-        } else {
-            read.and_then(|read| self.fill(read))
-        });
+        self.words.note = Some(
+            if self.submitting
+                || self.typed() != asked.typed
+                || self.bot_id != asked.bot_id
+                || self.timezone() != asked.timezone
+                || self.timezone_rule != asked.timezone_rule
+            {
+                Err(EDITED.to_string())
+            } else {
+                read.and_then(|read| self.fill(read))
+            },
+        );
     }
 
     fn fill(&mut self, read: ScheduleWords) -> Result<String, String> {
         if read.relative_minutes.is_some() {
             return Err(ONLY_ONCE.to_string());
         }
+        let is_weekdays = read.schedule_mode == "weekdays";
         let (mode, arg) = match (
             read.schedule_mode.as_str(),
             read.time_of_day,
@@ -135,6 +153,7 @@ impl RoutineModalState {
             _ => (SchedulePresetMode::Custom, read.cron.ok_or(NOT_READ)?),
         };
         self.mode = mode;
+        self.draft_weekdays = is_weekdays;
         for (composer, text) in [
             (&mut self.schedule_arg_composer, arg.as_str()),
             (&mut self.title_composer, read.title.trim()),
@@ -178,6 +197,7 @@ impl RoutineModal {
                 .unwrap_or_else(|_| Err(NOT_CONNECTED.to_string()));
             let _ = this.update(cx, |modal, cx| {
                 modal.state.finish_reading(reading, read);
+                modal.sync_preview(cx);
                 cx.notify();
             });
         })

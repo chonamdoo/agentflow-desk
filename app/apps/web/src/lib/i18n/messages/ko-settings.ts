@@ -211,15 +211,21 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.followupsAutoHelp":
     "준비 필요: 보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요. 자동은 외부 보조 호출이 0건이고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsOffBothHelp":
-    "꺼짐: 후속 칩 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+    "꺼짐: 후속 칩 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
   "settings.general.followupsOffShowHelp":
-    "꺼짐: 후속 칩 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+    "꺼짐: 후속 칩 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
   "settings.general.followupsOffJobHelp":
-    "꺼짐: 유틸리티 모델의 후속 제안이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+    "꺼짐: 유틸리티 모델의 후속 제안이 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+  "settings.general.followupsOffProviderHelp":
+    "꺼짐: 보조 모델이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffDisabledProviderHelp":
+    "꺼짐: 선택한 제공자가 비활성화되어 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsReadyHelp":
-    "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 제안 수로 요청 수나 요금은 알 수 없어요.",
+    "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
   "settings.general.followupsUnsupportedHelp":
-    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않거나 쓸 수 없어요. 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+  "settings.general.followupsUnconfirmedHelp":
+    "준비 필요: 이 목록에서 선택한 제공자를 확인할 수 없어 지원 여부를 단정할 수 없어요. 서버가 허용한 단발 글 호출 제공자·모델이면 추가 요청으로 답변을 보낼 수 있고, 아니면 호출하지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsAutoLink": "유틸리티 모델 설정",
   "settings.general.followupsSend": "클릭 시 바로 전송",
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",
@@ -1232,9 +1238,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.utility.oneShotUnavailableError":
     "선택한 프로바이더는 단발 글 호출을 지원하지 않아 보조 모델로 저장할 수 없습니다. 다른 프로바이더나 자동(모델 없음)을 선택하세요.",
   "settings.utility.job.followups.label": "후속 제안",
-  "settings.utility.job.followups.help": "에이전트가 직접 제안하지 않았을 때 후속 질문을 만듭니다.",
+  "settings.utility.job.followups.help":
+    "이미 제안이 있는지 여부는 저장할 때만 확인해요. 아래 조건이 맞으면 답이 끝날 때마다 추가 요청이 생길 수 있어요.",
   "settings.utility.job.sessionTitles.label": "세션 제목",
-  "settings.utility.job.sessionTitles.help": "제목이 없는 세션의 첫 답변에서 짧은 제목을 만듭니다.",
+  "settings.utility.job.sessionTitles.help":
+    "첫 답변 뒤 제목이 비어 있거나 첫 질문에서 자동으로 만든 제목이면 짧게 바꿔요. 직접 고친 제목은 덮어쓰지 않으며 본문에 지침을 섞지 않아요. auto에서는 외부 보조 호출이 없어요.",
   "settings.utility.job.noticeSummaries.label": "알림 요약",
   "settings.utility.job.noticeSummaries.help": "긴 확인 항목에 짧은 요약을 붙입니다.",
   "settings.utility.job.handoffSummaries.label": "인수인계 요약",

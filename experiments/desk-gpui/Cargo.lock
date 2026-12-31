@@ -1477,11 +1477,11 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
- "desk-gpui",
  "desk-pane-bots",
  "desk-pane-chat",
  "desk-pane-ops",
  "desk-protocol",
+ "desk-test-support-guard",
  "desk-ui-kit",
  "gpui",
  "image",
@@ -1544,6 +1544,10 @@ dependencies = [
  "tokio-tungstenite",
  "url",
 ]
+
+[[package]]
+name = "desk-test-support-guard"
+version = "0.1.0"
 
 [[package]]
 name = "desk-ui-kit"

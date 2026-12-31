@@ -6865,10 +6865,13 @@ impl DeskApp {
             )
         });
         let words_backend = backend.clone();
+        let preview_backend = backend.clone();
         let workflows_backend = backend.clone();
         routine_modal.update(cx, |modal, _| {
             modal.read_words =
                 Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+            modal.preview_schedule =
+                Arc::new(move |req, done| preview_backend.preview_schedule(req, done));
             modal.load_workflows = Arc::new(move |bot_id, done| {
                 let conn_gen = workflows_backend.connection_generation();
                 let (Some(client), _) = workflows_backend.scoped_client() else {
@@ -13099,7 +13102,7 @@ impl DeskApp {
                 cx.notify();
             });
             self.routine_modal.update(cx, |modal, cx| {
-                modal.state.submitting = false;
+                modal.invalidate_in_flight(cx);
                 cx.notify();
             });
             self.workflow_modal.update(cx, |modal, cx| {
@@ -20383,6 +20386,7 @@ impl DeskApp {
                         estop_active,
                     );
                     modal.ensure_initial_workflows_loaded(cx);
+                    modal.sync_preview(cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -20390,7 +20394,7 @@ impl DeskApp {
             BackendMsg::CloseRoutineModal => {
                 self.show_routine_modal = false;
                 self.routine_modal.update(cx, |modal, cx| {
-                    modal.state.submitting = false;
+                    modal.invalidate_in_flight(cx);
                     modal.state.error_message = None;
                     cx.notify();
                 });
@@ -20401,7 +20405,7 @@ impl DeskApp {
                 Ok(_) => {
                     self.show_routine_modal = false;
                     self.routine_modal.update(cx, |modal, cx| {
-                        modal.state.submitting = false;
+                        modal.invalidate_in_flight(cx);
                         modal.state.error_message = None;
                         cx.notify();
                     });

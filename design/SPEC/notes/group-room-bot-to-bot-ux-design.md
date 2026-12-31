@@ -244,7 +244,7 @@ flowchart LR
   - 단위/통합 테스트(네트워크·유료 모델 호출 없음): (1) 봇 제안만으로는 `af start`/프로젝트 생성/파일 쓰기 0건, (2) 동일 `cardId` 이중 POST 시 `409 card_already_settled`, (3) 만료 카드 클릭 시 `410 card_expired`, (4) `agy` 응답 텍스트에 가짜 `<action_proposal>`·A2UI JSON을 넣어도 카드가 생성되지 않음(가드 해제 시 실패하는 부정 자가 테스트 포함).
   - UI 상태 실측(다크/라이트): 영속 4상태(`pending`, `committed`, `dismissed`, `expired`) + 로컬 전송 중(`submitting`) 렌더링 및 중복 클릭 차단 확인.
   - `cd server-rs && cargo test -p af-desk-db -p af-desk-server`
-  - `cd experiments/desk-gpui && cargo test --workspace`
+  - `cd experiments/desk-gpui && cargo test --workspace --features desk-gpui/test-support`
 
 ### 개선안 2 [P0 · 스크린샷 2·4 & 프로바이더 격차 직결]: 리서치·감시 봇용 읽기 전용 외부 조회 MCP 레인
 - **현재 문제 (`file:line`):** 현재 `HEAD`(`fc528820` 반영 후)에서 Claude `ReadOnlyExplorer`는 `WebSearch,WebFetch`를 허용하지만([claude.rs:116-124](../../../server-rs/crates/af-desk-server/src/providers/claude.rs#L116-L124)) `Bash`가 빠져 `gh` CLI 지시에서 실패한다. Codex는 `--sandbox read-only`([codex.rs:98](../../../server-rs/crates/af-desk-server/src/providers/codex.rs#L98))와 `IsolationScope::Bot`([codex.rs:269](../../../server-rs/crates/af-desk-server/src/providers/codex.rs#L269), `mcp_servers={}`)로 외부 웹·GitHub 조회가 전면 차단돼 프로바이더 간 격차가 크다(`fc528820` 이전 실 DB `market-research` 5턴 실패도 같은 권한 공백을 드러냈다).
@@ -265,7 +265,7 @@ flowchart LR
 - **계약 점검:** `ADR-0008` SSOT(기능 패널 raw hex 0건), `ADR-0001`(`no-comments`, CoreText/Taffy 실측 `|top_padding - bottom_padding| <= 1.5px`, 세로 찌그러짐 `width < 28px && height > 44px` 0건).
 - **완료 판정 & 수락 명령:**
   - 중첩 볼드+링크, GFM 표(정렬·이스케이프·셀 내 코드), 코드 블록 내 가짜 표/링크 미파싱, 악성 스킴 무력화 단위 테스트(가드 해제 시 실패하는 부정 테스트 포함) + 다크/라이트 시각 실측.
-  - `cd experiments/desk-gpui && cargo test --workspace`
+  - `cd experiments/desk-gpui && cargo test --workspace --features desk-gpui/test-support`
 
 ### 개선안 4 [P0 · 1·4축 정합]: `agy` 조정자 프롬프트-스키마 모순 & `pipeline` 조기 `Complete` 역전 수정
 - **현재 문제 (`file:line`):** [room_runner.rs:283-302](../../../server-rs/crates/af-desk-server/src/room_runner.rs#L283-L302)(`allow_complete: false`) vs [room_runner.rs:463-476](../../../server-rs/crates/af-desk-server/src/room_runner.rs#L463-L476)(`room_mode_contract("coordinator", false, true)`가 `agy`에 `complete` 안내) → [agy_routing.rs:316-326](../../../server-rs/crates/af-desk-server/src/agy_routing.rs#L316-L326) 거절. [room_runner.rs:1535-1538](../../../server-rs/crates/af-desk-server/src/room_runner.rs#L1535-L1538)의 `decide_next_transition`은 반대로 `pipeline`에서 전원 1회 실행 전 조기 `Complete`를 무시한다.
@@ -287,7 +287,7 @@ flowchart LR
 - **완료 판정 & 수락 명령:**
   - `steer`·`stop_and_send`·`resume: true`·`botId` 개별 중단(`409 bot_not_turn_owner` 포함) 통합 테스트, Web/Rust 상태 enum 5값 스냅샷 테스트.
   - `cd server-rs && cargo test -p af-desk-db -p af-desk-server`
-  - `cd experiments/desk-gpui && cargo test --workspace`
+  - `cd experiments/desk-gpui && cargo test --workspace --features desk-gpui/test-support`
   - `cd app && pnpm --filter @codeden/web test`
 
 ### 개선안 6 [P1 · 2축 핵심]: 비신뢰 룸 히스토리 프레이밍·화자 스푸핑 방어 + 토큰 예산 실집행 + AST 안전 멘션 마스킹
@@ -309,7 +309,7 @@ flowchart LR
 - **계약 점검:** `ADR-0003`(평이한 한국어 문구·내부 식별자 비노출), `ADR-0008`(공용 컴포넌트·토큰 준수); 기존 `p4_room_handoffs`와 `room.progress` 이벤트 활용.
 - **완료 판정 & 수락 명령:**
   - 3단계 체인 + `ask_owner` + 발언 생략 1건 시나리오 다크/라이트 시각 검증 및 웹/모바일 패리티 테스트.
-  - `cd experiments/desk-gpui && cargo test --workspace`
+  - `cd experiments/desk-gpui && cargo test --workspace --features desk-gpui/test-support`
   - `cd app && pnpm --filter @codeden/web test && pnpm --filter @codeden/web typecheck`
   - `cd mobile/ios/Packages/AgentFlowKit && swift test`
   - `cd mobile/android && ./gradlew testDebugUnitTest :domain:test :core:model:test :core:agui:test`
@@ -340,5 +340,5 @@ flowchart LR
 |---|---|---|---|
 | **Epic [#196](https://github.com/chonamdoo/agentflow-desk/issues/196)** | 전체 추적 (최상위 `#1` 하위) | 개선안 1~7 | 하위 이슈 `#197`, `#198`, `#199` 완료 및 수락 출력 첨부 |
 | **[#197](https://github.com/chonamdoo/agentflow-desk/issues/197)** `[P0][Rust][Server]` | `server-rs/` (`af-desk-db`, `af-desk-server`) · 선행 분리 패키지 `app/apps/server/` (`schema-p4.ts` + `drizzle/` 정본 마이그레이션) + `ADR-0011` 개정 | 개선안 1(서버), 2, 4, 5(서버), 6 (PR 분할 권고: `197a`/`197b`/`197c-schema`/`197c`) | `cd server-rs && cargo test -p af-desk-db -p af-desk-server && cargo clippy -p af-desk-db -p af-desk-server --all-targets -- -D warnings` + `sh tools/lint-diff.sh --staged` |
-| **[#198](https://github.com/chonamdoo/agentflow-desk/issues/198)** `[P0][Rust][GPUI]` | `experiments/desk-gpui/` (`desk-protocol`, `desk-gpui`) | 개선안 1(GPUI), 3, 5(GPUI), 7(1차) | `cd experiments/desk-gpui && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings` + `sh tools/lint-diff.sh --staged` |
+| **[#198](https://github.com/chonamdoo/agentflow-desk/issues/198)** `[P0][Rust][GPUI]` | `experiments/desk-gpui/` (`desk-protocol`, `desk-gpui`) | 개선안 1(GPUI), 3, 5(GPUI), 7(1차) | `cd experiments/desk-gpui && cargo test --workspace --features desk-gpui/test-support && cargo clippy --workspace --features desk-gpui/test-support --all-targets -- -D warnings` + `sh tools/lint-diff.sh --staged` |
 | **[#199](https://github.com/chonamdoo/agentflow-desk/issues/199)** `[P1][Web/Mobile]` | `app/apps/web/`, `mobile/ios/`, `mobile/android/` 및 P2 후속 | 개선안 5(Web `ROOM_CHAIN_META` 5값 일치·Mobile 계약), 7(P2 완결) | `cd app && pnpm --filter @codeden/web test && pnpm --filter @codeden/web typecheck` + `cd mobile/ios/Packages/AgentFlowKit && swift test` + `cd mobile/android && ./gradlew testDebugUnitTest :domain:test :core:model:test :core:agui:test` + `sh tools/lint-diff.sh --staged` |

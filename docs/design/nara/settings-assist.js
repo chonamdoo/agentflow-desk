@@ -276,7 +276,7 @@
             <div class="nsa-fr">
               <div class="nsa-fr-txt">
                 <b>다음 질문 만들기 허용</b>
-                <small>에이전트가 직접 제안하지 않았을 때만 보조 모델을 한 번 더 부릅니다.</small>
+                <small>이미 제안이 있는지는 저장할 때만 확인합니다. 조건이 맞으면 답이 끝날 때마다 추가 요청이 생길 수 있습니다.</small>
               </div>
               <div class="nsa-fv">
                 <span class="nsa-pill ${state.utilityJobFollowups ? "ok" : "off"}">${state.utilityJobFollowups ? "켜짐" : "꺼짐"}</span>
@@ -286,7 +286,7 @@
             <div class="nsa-fr">
               <div class="nsa-fr-txt">
                 <b>대화 제목 자동 만들기 허용</b>
-                <small>제목이 비어 있을 때만 만듭니다. 직접 고친 제목은 늦게 도착한 결과가 덮지 않습니다.</small>
+                <small>첫 답변 뒤 제목이 비어 있거나 첫 질문 자동 제목이면 짧게 바꿉니다. 직접 고친 제목은 덮지 않으며 자동에서는 외부 호출이 없습니다.</small>
               </div>
               <div class="nsa-fv">
                 <span class="nsa-pill ${state.utilityJobTitles ? "ok" : "off"}">${state.utilityJobTitles ? "켜짐" : "꺼짐"}</span>

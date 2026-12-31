@@ -91,7 +91,8 @@ VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "
                 "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
                 "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
                 "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
-                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
+                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT",
+                "SCCACHE_BASEDIRS", "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "T3_", "T3CODE_", "OTEL_", "VSCODE_", "ITERM_", "XPC_")
 GIT_SHIM = "/usr/bin/git"
 XCRUN_BIN = "/usr/bin/xcrun"
@@ -99,6 +100,10 @@ _DIRECT_GIT_UNSET = object()
 _DIRECT_GIT = _DIRECT_GIT_UNSET
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
+RUSTC_THREADS = 8
+MAX_BUILD_JOBS = 12
+UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
 LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
@@ -108,7 +113,7 @@ NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
 CLASS_B_ENV = "AFDESK_B_OFF"
 CLASS_B_ALT_ENV = "AF_B_OFF"
 UNSHIP_TRIGGER = (
-    "Remove sccache wrapper, leaf incremental config, and nightly -Zthreads opt-in "
+    "Remove sccache wrapper, leaf incremental config, tools/rustc-wrapper, and nightly -Zthreads opt-in "
     "when Cargo natively shares non-incremental external crate artifacts across worktrees "
     "and stabilizes parallel frontend threads."
 )
@@ -130,7 +135,7 @@ CACHE_FOLDERS = ("incremental", "deps")
 SWEEP_EVERY = 1800
 CACHE_IDLE = 12 * 3600
 CACHE_GRACE = 3600
-CACHE_BUDGET = 100 * 2**30
+CACHE_BUDGET = 60 * 2**30
 
 
 def rust_slots(cpus, memory):
@@ -336,6 +341,27 @@ def cargo_build_jobs(parallel, cpus=None, slots=None):
     return str(min(6, max(2, total_cpus // max(1, slot_count))))
 
 
+def claim_job_slot(stack, folder):
+    others = 0
+    claimed = False
+    for number in range(1, LANE_SLOTS.get("rust", 1) + 1):
+        handle = stack.enter_context(lock_file(folder / f"af-desk-{os.getuid()}-rust-jobs-{number}.lock"))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            others += 1
+            continue
+        if claimed:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        claimed = True
+    return others + 1
+
+
+def idle_build_jobs(running, cpus=None):
+    total = (os.cpu_count() or 1) if cpus is None else cpus
+    return str(max(int(cargo_build_jobs(True, cpus=total)), min(MAX_BUILD_JOBS, total // running)))
+
+
 def has_glob(value):
     return any(ch in value for ch in "*?[")
 
@@ -471,6 +497,30 @@ def configure_sccache(task, env):
     env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
     env.setdefault("CARGO_PROFILE_TEST_CODEGEN_UNITS", "256")
     return True
+
+
+def configure_rustc_threads(task, args, env):
+    script = ROOT / RUSTC_WRAPPER_SCRIPT
+    if (task not in NIGHTLY_TASKS or env.get("AF_RUST_NIGHTLY") == "1" or release_profile_requested(args)
+            or class_b_disabled(env, "AF_RUSTC_THREADS_OFF") or not script.is_file()):
+        return False
+    env["AF_SCCACHE_BIN"] = env["RUSTC_WRAPPER"]
+    env["AF_RUSTC_WORKSPACE"] = os.path.realpath(ROOT)
+    env["AF_RUSTC_THREADS"] = str(RUSTC_THREADS)
+    env["RUSTC_WRAPPER"] = str(script)
+    return True
+
+
+def unoptimized_lint_args(task, args):
+    if task not in ("server", "server-check") or release_profile_requested(args):
+        return []
+    return [part for name in UNOPTIMIZED_LINTS
+            for part in ("--config", f'profile.dev.package."{name}".opt-level=0')]
+
+
+def share_external_crates(target, env):
+    env.setdefault("SCCACHE_BASEDIRS", str(target))
+    env.setdefault("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH")
 
 
 def extract_leaf_packages(args):
@@ -647,7 +697,8 @@ def cache_profiles(root):
 
 
 def caches(profile):
-    names = (*CACHE_FOLDERS, "build") if profile.parent.name == ".af-dev-check" else CACHE_FOLDERS
+    split_layout = profile.parent.name == ".af-dev-check" or (profile / ".cargo-build-lock").is_file()
+    names = (*CACHE_FOLDERS, "build") if split_layout else CACHE_FOLDERS
     return [profile / name for name in names if (profile / name).is_dir() and not (profile / name).is_symlink()]
 
 
@@ -1288,12 +1339,14 @@ def select_server_steps(files):
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
     root_to_crate = {}
     file_to_owner = {}
+    sharing_crates = {}
     for name, info in sorted(crates.items(), key=lambda item: (not item[1]["is_custom_lib"], item[0])):
         root_rel = info.get("lib_root_rel")
         if root_rel and info["is_custom_lib"]:
             root_to_crate[root_rel] = name
         for owned_rel, (parts, req_feats) in info.get("owned_files", {}).items():
             file_to_owner.setdefault(owned_rel, (name, parts, req_feats))
+            sharing_crates.setdefault(owned_rel, set()).add(name)
     direct = set()
     check_all = False
     full_reasons = []
@@ -1304,6 +1357,7 @@ def select_server_steps(files):
     standalone = set()
     src_stems = []
     for path in server_files:
+        direct |= sharing_crates.get(path, set())
         if path in root_to_crate:
             direct.add(root_to_crate[path])
             full_reasons.append(path)
@@ -1670,6 +1724,12 @@ def server_test_features(task, args):
     if task not in ("server", "server-check") or not selects_package("af-desk-server", args, TASKS[task][1]):
         return []
     return ["--features", "af-desk-server/test-support"]
+
+
+def gpui_test_features(task, args):
+    if task != "gpui" or not selects_package("desk-gpui", args, TASKS[task][1]):
+        return []
+    return ["--features", "desk-gpui/test-support"]
 
 
 def gpui_observe_required(task, args):
@@ -2505,10 +2565,14 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     sccache_enabled = False
     leaf_args = []
     if lane == "rust":
+        auto_jobs = parallel and "CARGO_BUILD_JOBS" not in env
         env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
         sccache_enabled = configure_sccache(task, env)
-        leaf_args = leaf_incremental_args(task, args, env)
+        first_build = sccache_enabled and configure_rustc_threads(task, args, env)
+        if first_build:
+            leaf_args = unoptimized_lint_args(task, args)
+        leaf_args += leaf_incremental_args(task, args, env)
         command = configure_nightly(task, command, args, env)
     prev_scope = _CURRENT_SCOPE
     _CURRENT_SCOPE = _infer_scope(task, args) if _ACTIVE_CALL is None else _ACTIVE_CALL["scope"]
@@ -2550,8 +2614,15 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             if task in NIGHTLY_TASKS:
                 check_target_owner(task, scope)
                 env["CARGO_BUILD_BUILD_DIR"] = str(Path(scope[0]) / ".af-dev-check")
+                if first_build:
+                    share_external_crates(scope[0], env)
+            if lane == "rust" and parallel:
+                running = claim_job_slot(stack, folder)
+                if auto_jobs and level == 1:
+                    env["CARGO_BUILD_JOBS"] = idle_build_jobs(running)
             count_tests = task in ("server", "gpui") and "--no-run" not in args and "--list" not in args
             extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
+            extra += gpui_test_features(task, args)
             code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
                                           capture_stdout=require_passed or count_tests)
             if require_passed and code == 0:
