@@ -37,6 +37,7 @@ import {
   McpServerTestResult,
   McpServerWriteResponse,
   SecretsStatus,
+  SttQuery,
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
@@ -230,15 +231,17 @@ export function httpImagesApi(http: Fetcher): ImagesApi {
 export function httpVoiceApi(http: Fetcher): VoiceApi {
   return {
     voices: () => http.get("/voice/voices", (v) => VoiceListResponse.parse(v)),
-    async tts(req) {
+    async tts(req, signal) {
       const res = await http.raw("POST", "/tts", {
         body: JSON.stringify(req),
+        signal,
         contentType: "application/json",
       });
       return res.blob();
     },
     async stt(audio, query, signal) {
-      const res = await http.raw("POST", `/stt${qs(query)}`, {
+      const parsedQuery = SttQuery.parse(query);
+      const res = await http.raw("POST", `/stt${qs(parsedQuery)}`, {
         body: audio,
         signal,
         contentType: audio.type || "audio/webm",

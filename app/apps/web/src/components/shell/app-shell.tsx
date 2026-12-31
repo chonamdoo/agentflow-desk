@@ -33,11 +33,13 @@ import {
   SessionRightStack,
   useRightPanelAutoOpen,
 } from "@/components/workbench/right-panel";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import { resolvePmWorkTasksParentId } from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
-import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
+import { isNarrowSingleScreenDock, resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
@@ -53,6 +55,7 @@ import {
   useVirtualViewport,
   useWindowWidth,
 } from "@/lib/viewport";
+import { stopManualReadAloud } from "@/lib/voice/manual-read-aloud";
 import { RIGHT, useLayoutStore } from "@/stores/layout";
 import {
   canFitThreePaneWithMirrorCollapsed,
@@ -146,6 +149,7 @@ function Workspace() {
   const viewportWidth = useWindowWidth();
   const prevResponsiveRef = useRef(responsive);
   const prevPreserveInlineRightRef = useRef(false);
+  const prevMirrorPreserveKeyRef = useRef<string | null>(null);
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { t } = useI18n();
@@ -233,11 +237,12 @@ function Workspace() {
   const projectChat = useRoleSession("pm", projectChatId ?? null);
   const isOrchestratorNewRoute = pathname === "/" || pathname === "/new" || pathname === "/new/";
   const orchestratorSession = useRoleSession("orchestrator", null);
-  const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const activeOrchestratorSession = isOrchestratorNewRoute ? orchestratorSession : undefined;
+  const sideChatParentId =
+    sessionId ?? (projectChatId ? projectChat?.id : undefined) ?? activeOrchestratorSession?.id;
   const sideChatParentIdRef = useRef(sideChatParentId);
   sideChatParentIdRef.current = sideChatParentId;
-  const liveSurfaceSessionId =
-    sideChatParentId ?? (isOrchestratorNewRoute ? orchestratorSession?.id : undefined);
+  const liveSurfaceSessionId = sideChatParentId;
   const liveSurfaceSessionIdRef = useRef(liveSurfaceSessionId);
   liveSurfaceSessionIdRef.current = liveSurfaceSessionId;
   const hasSideChat = Boolean(
@@ -245,13 +250,20 @@ function Workspace() {
   );
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
+  const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
+  const prevPathnameRef = useRef(normalizedPathname);
   useEffect(() => {
+    if (prevPathnameRef.current !== normalizedPathname) {
+      prevPathnameRef.current = normalizedPathname;
+      stopManualReadAloud("conversation_switch");
+    }
     layout.setActiveRightSessionId(sideChatParentId ?? null);
     layout.setShellSessionId(sideChatParentId ?? null);
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
   }, [
+    normalizedPathname,
     sideChatParentId,
     pathname,
     tab,
@@ -283,12 +295,15 @@ function Workspace() {
             liveState.sessionId === liveSurfaceSessionIdRef.current,
         );
         const preserveInlineRight =
-          liveMirrorActiveNow &&
           !next.isPhone &&
-          canFitThreePaneWithMirrorCollapsed({
-            viewportWidth: window.innerWidth,
-            inlineSidebar: !next.drawerNav,
-          });
+          (liveMirrorActiveNow
+            ? canFitThreePaneWithMirrorCollapsed({
+                viewportWidth: window.innerWidth,
+                inlineSidebar: !next.drawerNav,
+              })
+            : liveState.keepRightInlineAfterMirror &&
+              window.innerWidth >= 860 &&
+              window.innerWidth < 1180);
         const preserveChanged = prevPreserveInlineRightRef.current !== preserveInlineRight;
         if (
           !preserveChanged &&
@@ -384,10 +399,20 @@ function Workspace() {
   const hasSessionDock =
     hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
   const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
+  const panelSession = currentSession ?? projectChat ?? activeOrchestratorSession;
   const panel =
-    sideChatParentId && (hasDockPanel || hasOverviewPanel(currentSession ?? projectChat))
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(panelSession))
       ? sideChatParentId
       : null;
+  const mirrorPreserveKey = `${liveMirrorActive ? 1 : 0}:${keepRightInlineAfterMirror ? 1 : 0}`;
+  if (prevMirrorPreserveKeyRef.current !== mirrorPreserveKey) {
+    prevMirrorPreserveKeyRef.current = mirrorPreserveKey;
+    prevPreserveInlineRightRef.current =
+      !viewport.phone &&
+      (liveMirrorActive
+        ? canFitThreePaneWithMirrorCollapsed({ viewportWidth, inlineSidebar })
+        : keepRightInlineAfterMirror && viewportWidth >= 860 && viewportWidth < 1180);
+  }
   const {
     sidebarWidth,
     autoCollapseSidebarForMirror,
@@ -411,6 +436,7 @@ function Workspace() {
     keepRightInlineAfterMirror,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
+  const narrowFullScreenDock = isNarrowSingleScreenDock(viewportWidth, viewport.phone);
   const sideChatFallback =
     panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
       ? panel
@@ -428,9 +454,7 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const inlineDockOpen = Boolean(
-    hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen,
-  );
+  const inlineDockOpen = rightPanelLayout.mode === "inline" && Boolean(panel && layout.rightOpen);
   const canExpandLiveMirror = liveMirrorLayout.mode === "docked";
   const desktopExpandedLiveMirror = liveMirrorActive && canExpandLiveMirror && liveMirrorExpanded;
   const mirrorFrame = useRef<HTMLDivElement>(null);
@@ -456,10 +480,15 @@ function Workspace() {
   }, [desktopExpandedLiveMirror, hasUnifiedThreadHeader, liveSurfaceSessionId]);
   const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
   const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
-  const showRightStack = Boolean(
-    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || layout.rightOpen),
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const hasPmWorkTasksContext = Boolean(
+    pmWorkTasksAvailable && resolvePmWorkTasksParentId(currentSession ?? projectChat),
   );
-  const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
+  const showRightStack = Boolean(
+    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || hasPmWorkTasksContext),
+  );
+  const showRightOverview = responsive.showRightOverview && !liveMirrorActive;
+  const rightOverviewVisible = Boolean(showRightStack && showRightOverview);
   const syncAutoCollapsedRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
@@ -592,6 +621,7 @@ function Workspace() {
               <HostResourcesBar
                 rightOverviewVisible={rightOverviewVisible}
                 inlineDockOpen={inlineDockOpen}
+                liveMirrorActive={liveMirrorActive}
                 sessionId={panel}
                 currentProjectId={activeHostProjectId}
                 hasWorkbench={hasWorkbench}
@@ -621,10 +651,7 @@ function Workspace() {
                   }
                   inert={desktopExpandedLiveMirror || undefined}
                 >
-                  <SessionRightStack
-                    sessionId={panel}
-                    showOverview={responsive.showRightOverview}
-                  />
+                  <SessionRightStack sessionId={panel} showOverview={showRightOverview} />
                 </div>
               ) : null}
             </div>
@@ -670,7 +697,7 @@ function Workspace() {
               onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className={cn(
                 "gap-0 p-0 data-[side=right]:sm:max-w-none",
-                viewport.phone
+                narrowFullScreenDock
                   ? "data-[side=right]:w-full"
                   : "data-[side=right]:w-[min(400px,85vw)]",
               )}
@@ -684,7 +711,7 @@ function Workspace() {
                   sessionId={panel}
                   width="100%"
                   fill
-                  mobileFullScreen={viewport.phone}
+                  mobileFullScreen={narrowFullScreenDock}
                   allowCloseButton
                   allowSessionTabs={hasSessionDock}
                 />
@@ -724,7 +751,7 @@ function Workspace() {
               : undefined
           }
         />
-        {hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {inlineDockOpen && panel && (
           <>
             {!desktopExpandedLiveMirror && (
               <ResizeHandle

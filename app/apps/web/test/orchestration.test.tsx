@@ -3,11 +3,21 @@ import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { ThreadHeader } from "@/components/thread/thread-header";
-import { createFetcher } from "@/lib/api/http";
-import { httpOrchestrationApi, httpSessionConflictApi } from "@/lib/api/http-orchestration";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
+import {
+  captureArchiveConnectionGuard,
+  hasArchiveAuthContextChanged,
+  hasArchiveServerSwitched,
+  httpOrchestrationApi,
+  httpSessionConflictApi,
+  isArchiveServerIdentityCertain,
+} from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
+import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { foldDigest, useProjectStatus } from "@/lib/orchestration";
 import { activeSessions, isWorkSession } from "@/lib/session-filter";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -79,6 +89,334 @@ describe("http orchestration api", () => {
       whenBusy: "steer",
       clientMessageId: expect.any(String),
     });
+  });
+
+  it("normalizes unsupported archive worktree status only when server and session identity match, without exposing Zod JSON", async () => {
+    const baseSession = fixtureSessions[0];
+    if (!baseSession) throw new Error("expected fixture session");
+    const archivedSession: Session = {
+      ...baseSession,
+      archivedAt: "2026-12-31T01:00:00.000Z",
+    };
+    const prevConnection = useConnectionStore.getState();
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: archivedSession,
+                worktree: { status: "deferred_gc", message: "Cleanup queued" },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      const http = createFetcher("http://127.0.0.1:1", () => {});
+      const normalized = await httpSessionConflictApi(http).archiveSession(archivedSession.id);
+      expect(normalized.session.id).toBe(archivedSession.id);
+      expect(normalized.worktree).toEqual({
+        status: "unknown",
+        reason: null,
+        message: "Cleanup queued",
+        unpushed: null,
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: { ...archivedSession, id: "different-session" },
+                worktree: { status: "deferred_gc", message: null },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_response_invalid",
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                session: { ...archivedSession, archivedAt: null },
+                worktree: { status: "deferred_gc", message: null },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      let unconfirmedErr: unknown;
+      try {
+        await httpSessionConflictApi(http).archiveSession(archivedSession.id);
+      } catch (err) {
+        unconfirmedErr = err;
+      }
+      expect(unconfirmedErr).toBeInstanceOf(ApiRequestError);
+      expect((unconfirmedErr as ApiRequestError).code).toBe("archive_response_invalid");
+      expect((unconfirmedErr as ApiRequestError).message).not.toContain("invalid_value");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({ hostInstanceId: "host-b" });
+          return new Response(
+            JSON.stringify({
+              session: archivedSession,
+              worktree: { status: "deferred_gc", message: null },
+            }),
+            { status: 200 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_server_switched",
+      });
+
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ error: { code: "unauthorized", message: "Sign in required" } }),
+              { status: 401 },
+            ),
+        ),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        hostOriginExpired: false,
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("{truncated", { status: 200 })),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_response_interrupted",
+      });
+    } finally {
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        draftScope: prevConnection.draftScope,
+        checkingDrafts: prevConnection.checkingDrafts,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        viewOnly: prevConnection.viewOnly,
+        viewOnlyPeriod: prevConnection.viewOnlyPeriod,
+        connectionPeriod: prevConnection.connectionPeriod,
+      });
+    }
+  });
+
+  it("distinguishes same-server draft verification from real server switches during archive responses", async () => {
+    const baseSession = fixtureSessions[0];
+    if (!baseSession) throw new Error("expected fixture session");
+    const archivedSession: Session = {
+      ...baseSession,
+      archivedAt: "2026-12-31T01:00:00.000Z",
+    };
+    const sameScope = {
+      origin: "http://127.0.0.1:1",
+      hostEnvironmentId: "env-a",
+      accountScope: "acct-a",
+      deviceId: "dev-a",
+    };
+    const prevConnection = useConnectionStore.getState();
+    const prevEpoch = useComposerDraftAuthEpoch.getState();
+    const resetSameServer = () => {
+      useComposerDraftAuthEpoch.setState(prevEpoch);
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        draftScope: sameScope,
+        checkingDrafts: false,
+        hostOriginExpired: false,
+        viewOnly: false,
+        viewOnlyPeriod: 0,
+        connectionPeriod: 0,
+      });
+    };
+    try {
+      const http = createFetcher("http://127.0.0.1:1", () => {});
+
+      resetSameServer();
+      const guard = captureArchiveConnectionGuard();
+      expect(hasArchiveServerSwitched(guard)).toBe(false);
+      expect(isArchiveServerIdentityCertain(guard)).toBe(true);
+
+      useConnectionStore.setState({
+        draftScope: null,
+        checkingDrafts: true,
+        connectionPeriod: 1,
+      });
+      expect(hasArchiveServerSwitched(guard)).toBe(false);
+      expect(isArchiveServerIdentityCertain(guard)).toBe(false);
+      expect(hasArchiveAuthContextChanged(guard, 403)).toBe(false);
+
+      useConnectionStore.setState({
+        draftScope: sameScope,
+        checkingDrafts: false,
+      });
+      expect(hasArchiveServerSwitched(guard)).toBe(false);
+      expect(isArchiveServerIdentityCertain(guard)).toBe(true);
+
+      useConnectionStore.setState({
+        draftScope: { ...sameScope, origin: "http://127.0.0.1:2" },
+        checkingDrafts: false,
+      });
+      expect(hasArchiveServerSwitched(guard)).toBe(true);
+      expect(isArchiveServerIdentityCertain(guard)).toBe(false);
+
+      resetSameServer();
+      const accountGuard = captureArchiveConnectionGuard();
+      useConnectionStore.setState({ accountScope: "acct-b" });
+      expect(hasArchiveServerSwitched(accountGuard)).toBe(true);
+      expect(isArchiveServerIdentityCertain(accountGuard)).toBe(false);
+
+      resetSameServer();
+      const epochGuard = captureArchiveConnectionGuard();
+      useComposerDraftAuthEpoch.setState(prevEpoch + 1);
+      expect(hasArchiveServerSwitched(epochGuard)).toBe(true);
+      expect(isArchiveServerIdentityCertain(epochGuard)).toBe(false);
+
+      resetSameServer();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({
+            draftScope: null,
+            checkingDrafts: true,
+            connectionPeriod: 1,
+          });
+          return new Response(
+            JSON.stringify({
+              session: archivedSession,
+              worktree: { status: "removed", message: null },
+            }),
+            { status: 200 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_response_interrupted",
+      });
+
+      resetSameServer();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({
+            draftScope: null,
+            checkingDrafts: true,
+            connectionPeriod: 1,
+          });
+          return new Response(
+            JSON.stringify({ error: { code: "unauthorized", message: "Sign in required" } }),
+            { status: 401 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+
+      resetSameServer();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({
+            draftScope: null,
+            checkingDrafts: true,
+            connectionPeriod: 1,
+          });
+          return new Response(
+            JSON.stringify({ error: { code: "readonly_forbidden", message: "View only" } }),
+            { status: 403 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "readonly_forbidden",
+      });
+
+      resetSameServer();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          useConnectionStore.setState({
+            draftScope: { ...sameScope, origin: "http://127.0.0.1:2" },
+            checkingDrafts: false,
+          });
+          return new Response(
+            JSON.stringify({ error: { code: "readonly_forbidden", message: "View only" } }),
+            { status: 403 },
+          );
+        }),
+      );
+      await expect(
+        httpSessionConflictApi(http).archiveSession(archivedSession.id),
+      ).rejects.toMatchObject({
+        code: "archive_server_switched",
+      });
+    } finally {
+      useComposerDraftAuthEpoch.setState(prevEpoch);
+      useConnectionStore.setState({
+        auth: prevConnection.auth,
+        hostInstanceId: prevConnection.hostInstanceId,
+        accountScope: prevConnection.accountScope,
+        draftScope: prevConnection.draftScope,
+        checkingDrafts: prevConnection.checkingDrafts,
+        hostOriginExpired: prevConnection.hostOriginExpired,
+        viewOnly: prevConnection.viewOnly,
+        viewOnlyPeriod: prevConnection.viewOnlyPeriod,
+        connectionPeriod: prevConnection.connectionPeriod,
+      });
+    }
   });
 });
 

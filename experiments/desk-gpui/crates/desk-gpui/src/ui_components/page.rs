@@ -512,10 +512,10 @@ pub fn render_page(
             space::S6U + space::S0_5U
         }))
         .pb(px(if compact { space::S3U } else { space::S6U }))
-        .flex()
-        .justify_center()
+        .block()
         .child(
             column()
+                .mx_auto()
                 .gap(px(if compact { space::S3U } else { space::S5U }))
                 .child(page_head(frame.title, frame.hint, compact, palette))
                 .child(frame.progress)

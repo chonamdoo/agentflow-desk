@@ -1533,9 +1533,28 @@ async fn handle_agent_config(
             proj_dir.as_deref(),
             pid_opt.as_deref(),
         );
+        let mut payload = json!({"skills":skills});
+        if let (Some(pid), Some(root)) = (pid_opt, proj_dir)
+            && crate::personal_access::is_install_owner(ctx)
+        {
+            let data_dir = ctx.data_dir.to_path_buf();
+            let trust = tokio::task::spawn_blocking(move || {
+                match af_desk_db::settings::try_read_persisted_settings_json(&data_dir) {
+                    Ok(settings) => crate::agent_instructions::project_skill_trust::catalog(
+                        &settings, &pid, &root,
+                    ),
+                    Err(_) => crate::agent_instructions::project_skill_trust::unavailable_catalog(),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                crate::agent_instructions::project_skill_trust::unavailable_catalog()
+            });
+            payload["projectTrust"] = trust;
+        }
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "skills": skills }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -3768,14 +3787,37 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
         );
     };
     let paired_count = ctx.state.mobile_session_count();
-    let has_active_pairing = ctx.state.active_pair_code_count() > 0;
-    let status = manager.status(paired_count, has_active_pairing).await;
+    let mut status = manager.status(paired_count, false).await;
     if status
         .last_error
         .as_ref()
         .is_some_and(|e| e.code == "tailscale_funnel_enabled")
     {
         ctx.state.revoke_non_loopback_pair_codes();
+    }
+    if status.enabled
+        && matches!(
+            status.state,
+            "serve_ready" | "paired_active" | "pairing_open"
+        )
+        && let Some(expected_host) = status.host.as_deref()
+    {
+        let active_list = ctx.state.active_pair_codes_for_host(expected_host);
+        if !active_list.is_empty() {
+            status.state = "pairing_open";
+        }
+        if !is_remote_network_caller(ctx) {
+            let mapped: Vec<crate::tailscale_serve::TailscaleActivePairing> = active_list
+                .into_iter()
+                .map(|active| crate::tailscale_serve::TailscaleActivePairing {
+                    pair_id: active.pair_id,
+                    scope: active.scope,
+                    expires_at: active.expires_at,
+                })
+                .collect();
+            status.active_pairing = mapped.first().cloned();
+            status.active_pairings = Some(mapped);
+        }
     }
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
 }
@@ -3956,7 +3998,7 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
             platforms: grant_platforms,
         },
     );
-    let pair_id = af_desk_db::write::new_uuid();
+    let pair_id = issued.pair_id.clone();
 
     let Ok(qr_uri) = build_afdesk_qr_uri(&snap.base_url, &issued.code, &env_id, &scope) else {
         return json_error_opts(

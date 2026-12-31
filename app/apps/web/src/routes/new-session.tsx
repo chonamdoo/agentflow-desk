@@ -505,8 +505,13 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   : t("newSession.noProvider")}
               </span>
               <span className="chip t-3xs font-mono" data-preflight="permission">
-                {t(`composer.level.${resolved.autonomy}`)}
-                {capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}
+                {client.kind === "mock"
+                  ? `${t(`composer.level.${resolved.autonomy}`)}${capNote(resolved.autonomy) ? ` · ${capNote(resolved.autonomy)}` : ""}`
+                  : policy.permissionScope.status === "confirmed"
+                    ? `${t(`composer.level.${policy.permissionScope.requestedAutonomy}`)}${policy.permissionScope.narrowed ? ` · ${t("composer.capLowers", { level: t(`composer.level.${policy.permissionScope.effectiveAutonomy}`) })}` : ""}`
+                    : policy.permissionScope.status === "denied"
+                      ? `${t(`composer.level.${policy.permissionScope.requestedAutonomy}`)} · ${t("settings.permScope.badge.denied")}`
+                      : `${t(`composer.level.${resolved.autonomy}`)} · ${t("settings.permScope.value.unconfirmed")}`}
               </span>
               <span
                 className={
@@ -661,6 +666,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             <DraftOptions
               providers={providers}
               accounts={policy.accounts}
+              projectDefaultAccounts={project?.defaultAccounts}
               choice={liveChoice}
               resolved={resolved}
               checks={checks}

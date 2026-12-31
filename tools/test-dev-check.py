@@ -2394,6 +2394,8 @@ class GpuiObserveGate(unittest.TestCase):
             ["-p", "desk-gpui", "--test", "file_read_boundary_real_server_journey", "--no-run"],
             ["-p", "desk-gpui", "--test", "work_items_real_server_journey", "--no-run"],
             ["-p", "desk-gpui", "--test", "factory_incidents_layout", "--no-run"],
+            ["-p", "desk-gpui", "--features", "gallery-observe", "--test", "usage_overlay_real_server_journey"],
+            ["-p", "desk-gpui", "--features=desk-gpui/gallery-observe", "--bin", "desk-gpui"],
             ["-p", "desk-gpui", "--test", "pane_layout_audit", "--no-run"],
             ["-p", "desk-gpui", "--tests"],
             ["-p", "desk-gpui"],
@@ -2497,6 +2499,7 @@ class GpuiObserveGate(unittest.TestCase):
         for args in [
             ["-p", "desk-gpui", "--test", "mention_bubble_layout", "--no-run"],
             ["-p", "desk-gpui", "--test=mention_bubble_layout", "--no-run"],
+            ["-p", "desk-gpui", "--lib", "--", "--features", "gallery-observe"],
             ["--workspace", "--exclude", "desk-gpui"],
             ["-p", "desk-gpui", "--lib"],
             ["--lib"],

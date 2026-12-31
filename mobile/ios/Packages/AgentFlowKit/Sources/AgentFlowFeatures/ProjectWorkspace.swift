@@ -860,7 +860,9 @@ private struct EnvironmentEditor: View {
                                 Picker("모델", selection: $model) {
                                     Text("모델 선택").tag(Optional<ComposerModel>.none)
                                     ForEach(models, id: \.self) { item in
-                                        Text("\(ComposerModelFormatters.providerDisplayName(item.provider, providerLabel: item.providerLabel, providers: providers)) · \(item.label)").tag(Optional(item))
+                                        let providerName = ComposerModelFormatters.providerDisplayName(item.provider, providerLabel: item.providerLabel, providers: providers)
+                                        let modelTitle = ComposerModelFormatters.displayModelTitle(item, provider: item.provider, providerName: providerName)
+                                        Text("\(providerName) · \(modelTitle)").tag(Optional(item))
                                     }
                                 }
                                 .onChange(of: model) { _, _ in effort = nil }

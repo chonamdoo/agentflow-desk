@@ -4256,8 +4256,6 @@ impl AddBotModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -4374,8 +4372,6 @@ impl AddBotModal {
             .gap(px(space::S2U))
             .px(px(space::S5U))
             .py(px(space::S3_5U))
-            .border_b_1()
-            .border_color(rgba(palette.line))
             .child(render_body_title_bold(palette).child("봇 고르기"))
             .child(
                 div()
@@ -4507,22 +4503,12 @@ impl AddBotModal {
                             .child("빈 봇"),
                     )
                     .child(
-                        div()
-                            .id("add-bot-close")
-                            .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::legacy::R6))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_close_header())
-                            .child("✕"),
+                        crate::ui_components::render_modal_close_button(
+                            "add-bot-close",
+                            "닫기",
+                            palette,
+                        )
+                        .on_click(move |_, _, _| on_close_header()),
                     ),
             );
 
@@ -4980,8 +4966,6 @@ impl AddBotModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .flex()
             .flex_col()
@@ -6586,8 +6570,6 @@ impl AddBotModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -6628,20 +6610,12 @@ impl AddBotModal {
                                     .child(selected_tier.short_label()),
                             )
                             .child(
-                                div()
-                                    .id("add-bot-close")
-                                    .px(px(space::S2U))
-                                    .py(px(space::S1U))
-                                    .rounded(px(radius::legacy::R6))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg3))
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| on_close_header())
-                                    .child("✕"),
+                                crate::ui_components::render_modal_close_button(
+                                    "add-bot-close",
+                                    "닫기",
+                                    palette,
+                                )
+                                .on_click(move |_, _, _| on_close_header()),
                             ),
                     ),
             )
@@ -7497,8 +7471,6 @@ impl AddBotModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -7535,22 +7507,12 @@ impl AddBotModal {
                                     .child("봇 고르기"),
                             )
                             .child(
-                                div()
-                                    .id("add-bot-import-close")
-                                    .flex_shrink_0()
-                                    .px(px(space::S2U))
-                                    .py(px(space::S1U))
-                                    .rounded(px(radius::legacy::R6))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg3))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| on_close_header())
-                                    .child("✕"),
+                                crate::ui_components::render_modal_close_button(
+                                    "add-bot-import-close",
+                                    "닫기",
+                                    palette,
+                                )
+                                .on_click(move |_, _, _| on_close_header()),
                             ),
                     ),
             )
@@ -8193,8 +8155,6 @@ impl AddBotModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -8231,22 +8191,12 @@ impl AddBotModal {
                                     .child("봇 고르기"),
                             )
                             .child(
-                                div()
-                                    .id("add-room-close")
-                                    .flex_shrink_0()
-                                    .px(px(space::S2U))
-                                    .py(px(space::S1U))
-                                    .rounded(px(radius::legacy::R6))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .text_color(rgb(palette.fg3))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| on_close_header())
-                                    .child("✕"),
+                                crate::ui_components::render_modal_close_button(
+                                    "add-room-close",
+                                    "닫기",
+                                    palette,
+                                )
+                                .on_click(move |_, _, _| on_close_header()),
                             ),
                     ),
             )

@@ -135,10 +135,17 @@ export const enShell = {
   "sidebar.archiveChat": "Archive chat",
   "sidebar.archiveChatNamed": "Archive {title}",
   "sidebar.archiveChatBody":
-    "This chat moves to the archive. A reply in progress stops, and a work folder only this chat used may be cleaned up.",
+    "This chat moves to the archive. A reply in progress stops, and a clean work folder created by the app may be removed right away even if period cleanup is off. Restoring the chat does not bring back a removed folder.",
   "sidebar.archiveChatConfirm": "Archive",
   "sidebar.archiveChatDone": "Chat archived",
   "sidebar.archiveChatFailed": "Couldn't archive the chat",
+  "sidebar.archiveChatStatusUnknown": "Couldn't confirm whether the chat was archived",
+  "sidebar.archiveChatStatusUnknownDetail":
+    "The response was interrupted. Check the latest status instead of sending the archive request again.",
+  "sidebar.archiveChatRecheck": "Check again",
+  "sidebar.archiveChatNotArchived": "This chat has not been archived yet.",
+  "sidebar.archiveChatServerSwitched":
+    "The connected server changed, so the archive result could not be confirmed.",
   "sidebar.openArchive": "Open the archive",
   "footer.more": "More actions",
   "footer.search": "Search all",
@@ -170,6 +177,9 @@ export const enShell = {
   "stopAll.title": "Global E-Stop",
   "stopAll.body": "Stops all automatic work at once. It stays stopped after the server restarts.",
   "stopAll.activeTitle": "Global E-Stop is on",
+  "stopAll.inactiveTitle": "Global E-Stop is off",
+  "stopAll.inactiveBody":
+    "Starting a new global stop is no longer available. To pause a specific bot, use that bot's menu or settings.",
   "stopAll.since": "Stopped {time}.",
   "stopAll.activeBody":
     "Until you turn it back on, bots, schedules and factories don't start, and new chat messages get no answer. Pending approvals, channel tickets and broker tokens were voided.",
@@ -192,6 +202,8 @@ export const enShell = {
   "stopAll.effectApprovals":
     "Pending approvals, channel tickets and broker tokens are voided. Turning it back on doesn't bring them back.",
   "stopAll.statusFailed": "Couldn't read whether everything is stopped",
+  "stopAll.statusFailedBody":
+    "Can't confirm whether global E-Stop is on right now. Try reading the status again.",
   "stopAll.retry": "Try again",
   "stopAll.effectDev":
     "Development work already started keeps going. Stop it under Tasks · PR in the project.",
@@ -421,7 +433,7 @@ export const enShell = {
     "Remote work status request failed or returned an invalid payload.",
   "executionComputer.laneCloudWeb": "Approved dedicated cloud web check",
   "executionComputer.laneCloudWebNote":
-    "Separated from Mac device checks. cloud_sandbox currently has no fixed executor contract.",
+    "Separated from Mac device checks. Fixed executors are identified here, and direct dispatch is unavailable in this view.",
   "executionComputer.laneMacDevice": "Mac device check",
   "executionComputer.laneMacDeviceNote":
     "Separated from cloud web checks. Runs only fixed executors approved for each role.",
@@ -431,7 +443,7 @@ export const enShell = {
   "executionComputer.executorLabel": "Fixed executor",
   "executionComputer.recommend.matched": "Recommended online device: {nodeId}",
   "executionComputer.recommend.noExecutorContract":
-    "No fixed executor contract for cloud web checks yet. No fallback is allowed.",
+    "Cloud web checks use a fixed executor contract. Direct dispatch and fallback are unavailable here.",
   "executionComputer.recommend.noWorkersInLane":
     "No registered devices in this lane. No fallback is allowed.",
   "executionComputer.recommend.noOnlineWorker":

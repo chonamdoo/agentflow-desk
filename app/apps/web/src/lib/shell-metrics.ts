@@ -4,16 +4,7 @@ import shellMetrics from "../../../../../design/tokens/web-shell.json";
 
 export { shellMetrics };
 
-export function glassDialogStyle(theme: "dark" | "light") {
-  const colors = palette[theme];
-  const { letterSpacing, shadowOffset, shadowBlur } = shellMetrics.glassDialog;
-  return {
-    backgroundColor: colors.glass,
-    letterSpacing,
-    boxShadow: `0 ${shadowOffset}px ${shadowBlur}px ${colors.shade}, inset 0 var(--border-hairline) 0 ${colors.shine}`,
-    backdropFilter: `blur(${colors.blur}) saturate(${colors.saturation})`,
-  };
-}
+export const dialogTextStyle = { letterSpacing: shellMetrics.glassDialog.letterSpacing };
 
 export const homePalette = {
   "--home-mint-light": palette.light.mintSoft,

@@ -1456,3 +1456,166 @@ fn failed_enable_transaction_rolls_back_resolutions_and_keeps_recovery_marker() 
     assert!(db.owns_personal_safety_marker("d1", "s1").unwrap());
     assert!(!dir.join("settings.json").exists());
 }
+
+#[test]
+fn personal_reply_style_settings_writes_enforce_install_origin_and_rollback_boundaries() {
+    use crate::settings::{
+        EffectiveSessionsLimitPolicy, LimitResumeMode, try_read_persisted_settings_json,
+    };
+
+    let files_unknown = Files::new();
+    let dir_unknown = files_unknown.0.clone();
+    let mut db_unknown = DeskDb::open_without_install_origin_init(
+        &dir_unknown.join("agentflow.db"),
+        Some(&crate::test_support::migrations_dir()),
+    )
+    .unwrap();
+    db_unknown.start_personal_drafts();
+    let ev_unknown = evidence("d1", 1, vec![], vec![]);
+    assert!(matches!(
+        db_unknown.enable_personal_reply_style(&dir_unknown, &ev_unknown, "s1"),
+        Err(DbError::Conflict {
+            code: "install_origin_unknown",
+            ..
+        })
+    ));
+    assert!(!dir_unknown.join("settings.json").exists());
+
+    db_unknown
+        .set_personal_feature_disabled(Some(&dir_unknown))
+        .unwrap();
+    assert!(!dir_unknown.join("settings.json").exists());
+
+    sql(
+        &db_unknown,
+        "UPDATE personal_assist_feature_state SET enabled = 1, clean_shutdown = 0 WHERE singleton = 1;",
+    );
+    assert_eq!(
+        db_unknown
+            .consume_personal_boot_state(&dir_unknown, None, "s1")
+            .unwrap(),
+        BootFeatureVerdict::Disabled
+    );
+    assert!(!dir_unknown.join("settings.json").exists());
+
+    let files_rb = Files::new();
+    let dir_rb = files_rb.0.clone();
+    let mut db_rb = files_rb.open();
+    db_rb.start_personal_drafts();
+    db_rb.execute_legacy_server_rollback(&dir_rb).unwrap();
+    let rb_snapshot = std::fs::read(dir_rb.join("settings.json")).unwrap();
+    assert!(matches!(
+        db_rb.enable_personal_reply_style(&dir_rb, &evidence("d1", 1, vec![], vec![]), "s1"),
+        Err(DbError::Conflict {
+            code: "rollback_reconciliation_required",
+            ..
+        })
+    ));
+    assert_eq!(
+        std::fs::read(dir_rb.join("settings.json")).unwrap(),
+        rb_snapshot
+    );
+    db_rb.set_personal_feature_disabled(Some(&dir_rb)).unwrap();
+    assert_eq!(
+        std::fs::read(dir_rb.join("settings.json")).unwrap(),
+        rb_snapshot
+    );
+
+    let files_new = Files::new();
+    let dir_new = files_new.0.clone();
+    let mut db_new = files_new.open();
+    db_new.start_personal_drafts();
+    db_new
+        .enable_personal_reply_style(&dir_new, &evidence("d1", 1, vec![], vec![]), "s1")
+        .unwrap();
+    let persisted_new = try_read_persisted_settings_json(&dir_new).unwrap();
+    assert_eq!(
+        persisted_new["sessions"]["limitResumeMode"],
+        serde_json::json!("notify")
+    );
+    assert_eq!(
+        persisted_new["notifications"]["toasts"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["browser"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["sound"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_new["notifications"]["categories"]["turn_completed"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        db_new.resolve_effective_sessions_limit_policy(&dir_new),
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry: true,
+            limit_resume_mode: LimitResumeMode::Notify,
+            explicit_limit_resume_mode: true,
+        }
+    );
+
+    let files_disable = Files::new();
+    let dir_disable = files_disable.0.clone();
+    let mut db_disable = files_disable.open();
+    db_disable.start_personal_drafts();
+    db_disable
+        .set_personal_feature_disabled(Some(&dir_disable))
+        .unwrap();
+    let persisted_disable = try_read_persisted_settings_json(&dir_disable).unwrap();
+    assert_eq!(
+        persisted_disable["notifications"]["toasts"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["browser"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["sound"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        persisted_disable["notifications"]["categories"]["turn_completed"],
+        serde_json::json!(false)
+    );
+
+    let files_existing = Files::new();
+    let dir_existing = files_existing.0.clone();
+    std::fs::write(
+        dir_existing.join("settings.json"),
+        serde_json::json!({
+            "version": 1,
+            "sessions": { "autoRetry": false }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut db_existing = files_existing.open();
+    db_existing.start_personal_drafts();
+    db_existing
+        .enable_personal_reply_style(&dir_existing, &evidence("d1", 1, vec![], vec![]), "s1")
+        .unwrap();
+    let persisted_existing = try_read_persisted_settings_json(&dir_existing).unwrap();
+    assert_eq!(
+        persisted_existing["sessions"]["autoRetry"],
+        serde_json::json!(false)
+    );
+    assert!(
+        persisted_existing["sessions"]
+            .get("limitResumeMode")
+            .is_none()
+    );
+    assert!(persisted_existing.get("notifications").is_none());
+    assert_eq!(
+        db_existing.resolve_effective_sessions_limit_policy(&dir_existing),
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry: false,
+            limit_resume_mode: LimitResumeMode::Manual,
+            explicit_limit_resume_mode: false,
+        }
+    );
+}

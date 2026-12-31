@@ -250,6 +250,7 @@ data class BriefingUiState(
     val currentModel: String? = null,
     val currentProvider: String? = null,
     val currentAccountId: String? = null,
+    val currentHostLoginInUse: Boolean = false,
     val selectedModel: ChatModelOption? = null,
     val selectedProjectId: String? = null,
     val projectRequestState: HomeProjectRequestUiState = HomeProjectRequestUiState.Idle,
@@ -427,11 +428,18 @@ object BriefingReducer {
 
     fun sessionResolved(state: BriefingUiState, session: ProjectSessionSummary): BriefingUiState {
         val sessionChanged = state.sessionId != null && state.sessionId != session.sessionId
+        val nextProvider = session.provider?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentProvider
+        val nextAccountId = session.accountId?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentAccountId
+        val nextHostLoginInUse = nextAccountId == null &&
+            nextProvider != null &&
+            session.hostLoginInUse &&
+            session.provider?.trim()?.equals(nextProvider.trim(), ignoreCase = true) == true
         return state.copy(
             sessionId = session.sessionId,
-            currentModel = session.model?.takeIf { it.isNotBlank() } ?: state.currentModel,
-            currentProvider = session.provider?.takeIf { it.isNotBlank() } ?: state.currentProvider,
-            currentAccountId = session.accountId?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentAccountId,
+            currentModel = session.model?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentModel,
+            currentProvider = nextProvider,
+            currentAccountId = nextAccountId,
+            currentHostLoginInUse = nextHostLoginInUse,
             selectedModel = if (sessionChanged) null else state.selectedModel,
             isAwaitingReply = state.isAwaitingReply || session.isActiveTurn,
         )
@@ -503,11 +511,15 @@ object BriefingReducer {
             mapped.lastOrNull { it.role == HomeChatRole.USER }?.text?.trim() == pending
         val nextPending = if (promptPersisted) null else pending
         val sessionChanged = state.sessionId != null && state.sessionId != detail.session.sessionId
+        val nextProvider = detail.session.provider?.takeIf { it.isNotBlank() }
+        val nextAccountId = detail.session.accountId?.takeIf { it.isNotBlank() }
+        val nextHostLoginInUse = nextAccountId == null && nextProvider != null && detail.session.hostLoginInUse
         return state.copy(
             sessionId = detail.session.sessionId,
             currentModel = detail.session.model?.takeIf { it.isNotBlank() },
-            currentProvider = detail.session.provider?.takeIf { it.isNotBlank() },
-            currentAccountId = detail.session.accountId?.takeIf { it.isNotBlank() },
+            currentProvider = nextProvider,
+            currentAccountId = nextAccountId,
+            currentHostLoginInUse = nextHostLoginInUse,
             selectedModel = if (sessionChanged) null else state.selectedModel,
             isLoading = false,
             isAwaitingReply = detail.session.isActiveTurn || nextPending != null,

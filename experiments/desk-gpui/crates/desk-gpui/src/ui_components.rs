@@ -764,16 +764,6 @@ pub(crate) fn quota_period_label(window_id: &str, lang: NaraDisplayLang) -> &str
     }
 }
 
-fn remaining_quota_percent(used_percent: Option<f64>) -> Option<u8> {
-    used_percent.filter(|used| used.is_finite()).map(|used| {
-        if used >= 100.0 {
-            0
-        } else {
-            (100.0 - used.clamp(0.0, 100.0)).round().max(1.0) as u8
-        }
-    })
-}
-
 pub(crate) fn quota_reset_passed(raw: Option<&str>, now: i64) -> bool {
     raw.and_then(|s| {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -789,6 +779,22 @@ pub(crate) fn quota_reset_passed(raw: Option<&str>, now: i64) -> bool {
     .is_some_and(|reset| reset <= now)
 }
 
+pub(crate) fn format_utc_offset(offset: chrono::FixedOffset) -> String {
+    let secs = offset.local_minus_utc();
+    if secs == 0 {
+        return "UTC+0".to_string();
+    }
+    let sign = if secs >= 0 { '+' } else { '-' };
+    let abs_secs = secs.unsigned_abs();
+    let hours = abs_secs / 3600;
+    let mins = (abs_secs % 3600) / 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}
+
 pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) -> Option<String> {
     if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         return Some(date.format("%-m/%-d").to_string());
@@ -798,7 +804,57 @@ pub(crate) fn quota_reset_label(raw: &str, offset: Option<chrono::FixedOffset>) 
         Some(offset) => instant.with_timezone(&offset),
         None => instant.with_timezone(&chrono::Local).fixed_offset(),
     };
-    Some(local.format("%-m/%-d %H:%M").to_string())
+    let tz = format_utc_offset(*local.offset());
+    Some(format!("{} {tz}", local.format("%-m/%-d %H:%M")))
+}
+
+pub(crate) fn quota_reset_label_at(
+    raw: &str,
+    now_secs: i64,
+    offset: Option<chrono::FixedOffset>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    use chrono::Datelike;
+
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Some(date.format("%-m/%-d").to_string());
+    }
+    let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let now_utc = chrono::DateTime::from_timestamp(now_secs, 0)?;
+    let (local, now_local) = match offset {
+        Some(offset) => (
+            instant.with_timezone(&offset),
+            now_utc.with_timezone(&offset),
+        ),
+        None => (
+            instant.with_timezone(&chrono::Local).fixed_offset(),
+            now_utc.with_timezone(&chrono::Local).fixed_offset(),
+        ),
+    };
+    let tz = format_utc_offset(*local.offset());
+    let diff_days = (local.date_naive() - now_local.date_naive()).num_days();
+    let date = if local.year() != now_local.year() {
+        local.format("%Y.%-m/%-d").to_string()
+    } else {
+        local.format("%-m/%-d").to_string()
+    };
+    let time = local.format("%H:%M");
+    let label = match diff_days {
+        0 => match lang {
+            NaraDisplayLang::Ko => format!("오늘 {date} {time} {tz}"),
+            NaraDisplayLang::En => format!("today {date} {time} {tz}"),
+        },
+        1 => match lang {
+            NaraDisplayLang::Ko => format!("내일 {date} {time} {tz}"),
+            NaraDisplayLang::En => format!("tomorrow {date} {time} {tz}"),
+        },
+        -1 => match lang {
+            NaraDisplayLang::Ko => format!("어제 {date} {time} {tz}"),
+            NaraDisplayLang::En => format!("yesterday {date} {time} {tz}"),
+        },
+        _ => format!("{date} {time} {tz}"),
+    };
+    Some(label)
 }
 
 pub(crate) fn quota_reset_countdown(
@@ -863,21 +919,52 @@ pub(crate) fn quota_reset_countdown(
     })
 }
 
-pub(crate) fn quota_measured_at_label(
+pub(crate) fn quota_measured_at_label_at(
     raw: &str,
+    now_secs: i64,
     offset: Option<chrono::FixedOffset>,
     lang: NaraDisplayLang,
 ) -> Option<String> {
+    use chrono::Datelike;
+
     let instant = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
-    let local = match offset {
-        Some(offset) => instant.with_timezone(&offset),
-        None => instant.with_timezone(&chrono::Local).fixed_offset(),
+    let now_utc = chrono::DateTime::from_timestamp(now_secs, 0)?;
+    let (local, now_local) = match offset {
+        Some(offset) => (
+            instant.with_timezone(&offset),
+            now_utc.with_timezone(&offset),
+        ),
+        None => (
+            instant.with_timezone(&chrono::Local).fixed_offset(),
+            now_utc.with_timezone(&chrono::Local).fixed_offset(),
+        ),
     };
+    let tz = format_utc_offset(*local.offset());
+    let diff_days = (local.date_naive() - now_local.date_naive()).num_days();
+    let time = local.format("%H:%M");
+    if diff_days == 0 {
+        return Some(lang_format!(
+            lang,
+            "잰 시각 {time} {tz}",
+            "Measured at {time} {tz}"
+        ));
+    }
+    let date = if local.year() != now_local.year() {
+        local.format("%Y.%-m/%-d").to_string()
+    } else {
+        local.format("%-m/%-d").to_string()
+    };
+    if diff_days == -1 {
+        return Some(lang_format!(
+            lang,
+            "어제 {date} {time} {tz}에 잼",
+            "Measured yesterday {date} {time} {tz}"
+        ));
+    }
     Some(lang_format!(
         lang,
-        "잰 시각 {}",
-        "Measured at {}",
-        local.format("%H:%M")
+        "{date} {time} {tz}에 잼",
+        "Measured {date} {time} {tz}"
     ))
 }
 
@@ -905,13 +992,6 @@ pub(crate) fn quota_reading(
     lang: NaraDisplayLang,
 ) -> (Option<u8>, &'static str, StatusTone) {
     let status = status.trim();
-    if status.eq_ignore_ascii_case("stale") {
-        return (
-            None,
-            lang.text("최신 한도 미확인", "Latest limit unknown"),
-            StatusTone::Idle,
-        );
-    }
     if expired || status.eq_ignore_ascii_case("expired") {
         return (
             None,
@@ -919,7 +999,14 @@ pub(crate) fn quota_reading(
             StatusTone::Idle,
         );
     }
-    let remaining = remaining_quota_percent(used);
+    if status.eq_ignore_ascii_case("stale") {
+        return (
+            None,
+            lang.text("최신 한도 미확인", "Latest limit unknown"),
+            StatusTone::Idle,
+        );
+    }
+    let remaining = nara::compute_remaining_percent(used);
     if status.eq_ignore_ascii_case("restricted")
         || (status.eq_ignore_ascii_case("limited") && remaining != Some(0))
     {
@@ -2034,7 +2121,7 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
 }
 
 pub(crate) fn render_icon_button_sm(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: IconName,
     label: &'static str,
     palette: &'static ThemePalette,
@@ -2060,6 +2147,14 @@ pub(crate) fn render_icon_button_sm(
             component_size::ICON_MD,
             Hsla::from(rgb(palette.text_primary)),
         ))
+}
+
+pub(crate) fn render_modal_close_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    render_icon_button_sm(id, IconName::Close, label, palette)
 }
 
 pub(crate) fn render_toolbar_icon_button(
@@ -3610,13 +3705,76 @@ mod tests {
 
         let kst = chrono::FixedOffset::east_opt(9 * 3600);
         assert_eq!(
-            quota_measured_at_label(
+            quota_measured_at_label_at(
                 "2026-12-27T05:23:00Z",
+                chrono::DateTime::parse_from_rfc3339("2026-12-27T06:00:00Z")
+                    .unwrap()
+                    .timestamp(),
                 kst,
                 crate::ui_components::nara::NaraDisplayLang::Ko
             )
             .as_deref(),
-            Some("잰 시각 14:23")
+            Some("잰 시각 14:23 UTC+9")
+        );
+
+        let midnight_now = chrono::DateTime::parse_from_rfc3339("2026-12-31T14:55:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            quota_reset_label_at(
+                "2026-12-31T15:00:00Z",
+                midnight_now,
+                kst,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
+            Some("내일 2027.1/1 00:00 UTC+9")
+        );
+        let utc = chrono::FixedOffset::east_opt(0);
+        assert_eq!(
+            quota_reset_label_at(
+                "2026-12-31T15:00:00Z",
+                midnight_now,
+                utc,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
+            Some("오늘 12/31 15:00 UTC+0")
+        );
+        let est = chrono::FixedOffset::west_opt(5 * 3600);
+        let edt = chrono::FixedOffset::west_opt(4 * 3600);
+        let dst_now = chrono::DateTime::parse_from_rfc3339("2026-11-01T05:30:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            quota_measured_at_label_at(
+                "2026-11-01T04:40:00Z",
+                dst_now,
+                edt,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
+            Some("잰 시각 00:40 UTC-4")
+        );
+        assert_eq!(
+            quota_reset_label_at(
+                "2026-11-01T09:40:00Z",
+                dst_now,
+                est,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
+            Some("오늘 11/1 04:40 UTC-5")
+        );
+        assert_eq!(
+            quota_measured_at_label_at(
+                "2026-12-30T09:20:00Z",
+                midnight_now,
+                kst,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .as_deref(),
+            Some("어제 12/30 18:20 UTC+9에 잼")
         );
 
         assert!(quota_is_exhausted(Some(0), false));

@@ -534,6 +534,8 @@ export function SessionComposer({
   onInterceptSend,
   interceptSending = false,
   deferClearOnIntercept = false,
+  readOnlyNotice,
+  placeholderOverride,
 }: {
   session: Session;
   running: boolean;
@@ -554,6 +556,8 @@ export function SessionComposer({
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
   deferClearOnIntercept?: boolean;
+  readOnlyNotice?: string | null;
+  placeholderOverride?: string;
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -1124,6 +1128,20 @@ export function SessionComposer({
   if (sessionArchived) {
     return <ArchivedSessionNotice session={session} compact={compact} />;
   }
+  if (readOnlyNotice) {
+    return (
+      <div className="mx-auto w-full max-w-[46rem] px-3 pb-3 sm:px-6 sm:pb-5">
+        <div
+          role="status"
+          data-testid="work-task-readonly-notice"
+          className="flex items-center gap-2 rounded-2xl bg-[var(--hov)] px-4 py-3 text-sm text-muted-foreground"
+        >
+          <Shield className="size-4 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 break-words">{readOnlyNotice}</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div ref={attachMountRef} className="contents">
@@ -1137,15 +1155,17 @@ export function SessionComposer({
           homeMentions,
         }}
         placeholder={
-          compact || questionFollowUp
-            ? t("composer.sideChatPlaceholder")
-            : running
-              ? t("composer.placeholder.running")
-              : t(
-                  session.role === "orchestrator" && projects.length === 0
-                    ? "composer.placeholder.orchestratorEmpty"
-                    : composerPlaceholderKeys[session.role],
-                )
+          placeholderOverride
+            ? placeholderOverride
+            : compact || questionFollowUp
+              ? t("composer.sideChatPlaceholder")
+              : running
+                ? t("composer.placeholder.running")
+                : t(
+                    session.role === "orchestrator" && projects.length === 0
+                      ? "composer.placeholder.orchestratorEmpty"
+                      : composerPlaceholderKeys[session.role],
+                  )
         }
         options={
           compact ? null : (

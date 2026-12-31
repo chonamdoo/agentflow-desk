@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::limit_resume::{
-    LimitFailure, LimitResumeReason, USAGE_LIMIT_CODE, clear_limit_resume_on_conn,
-    close_limit_resume_on_conn, record_limit_resume_on_conn, take_limit_resume_on_conn,
+    LimitFailure, LimitFailureAction, LimitFailurePlan, LimitResumeReason, LimitResumeTakeGuard,
+    USAGE_LIMIT_CODE, clear_limit_resume_on_conn, close_limit_resume_on_conn,
+    record_limit_failure_action_on_conn, take_limit_resume_on_conn,
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
@@ -670,6 +671,16 @@ pub struct FailSessionTurnParams<'a> {
     pub limit: LimitFailure,
 }
 
+pub struct FailSessionTurnWithLimitPlanParams<'a> {
+    pub session_id: &'a str,
+    pub thread_id: &'a str,
+    pub turn_id: &'a str,
+    pub error_code: &'a str,
+    pub error_message: &'a str,
+    pub file_evidence: Option<Value>,
+    pub limit: LimitFailurePlan,
+}
+
 /// Returns `true` when a turn failure code indicates the provider thread may be mid-loop, poisoned, or unresumable and its `resume_token` must be rotated.
 pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
     matches!(
@@ -980,7 +991,7 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd, 'e> = (
     Option<SessionTurnPublishHook<'d>>,
     Option<SessionTurnTxHook<'e>>,
     Option<InitialTurnConflict<'a>>,
-    Option<&'a str>,
+    Option<LimitResumeTakeGuard<'a>>,
     bool,
     Option<&'a str>,
 );
@@ -1214,9 +1225,17 @@ impl ChatTurnModel {
     }
 }
 
-fn session_login_key(session_id: &str, provider: &str) -> String {
+pub fn session_login_key(session_id: &str, provider: &str) -> String {
     let provider = crate::settings::normalize_provider_id(provider);
     format!("session_login:{session_id}:{provider}")
+}
+
+pub fn is_explicit_host_login_flag(raw: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    obj.get("accountId") == Some(&Value::Null)
+        && obj.get("answered").and_then(Value::as_bool).is_some()
 }
 
 const UNKNOWN_SESSION_LOGIN: &str = "null";
@@ -4729,7 +4748,7 @@ impl DeskDb {
         &self,
         session_id: &str,
         body: &Value,
-        failed_turn_id: &str,
+        guard: LimitResumeTakeGuard<'_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
@@ -4741,16 +4760,7 @@ impl DeskDb {
                 &TurnEffortPatch::Unchanged,
                 &TurnServiceTierPatch::Unchanged,
             ),
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(failed_turn_id),
-                false,
-                None,
-            ),
+            (None, None, None, None, None, Some(guard), false, None),
             ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
@@ -5336,7 +5346,7 @@ impl DeskDb {
                     .filter(|s| !s.is_empty());
 
                 match resumed_turn_id {
-                    Some(failed_turn_id) => take_limit_resume_on_conn(tx, &sid, failed_turn_id)?,
+                    Some(guard) => take_limit_resume_on_conn(tx, &sid, guard)?,
                     None => clear_limit_resume_on_conn(tx, &sid)?,
                 }
                 let turn_kind = if should_queue { "messages" } else { act.as_str() };
@@ -6266,6 +6276,36 @@ impl DeskDb {
             file_evidence,
             limit,
         } = params;
+        self.fail_session_turn_with_limit_plan(FailSessionTurnWithLimitPlanParams {
+            session_id,
+            thread_id,
+            turn_id,
+            error_code,
+            error_message,
+            file_evidence,
+            limit: LimitFailurePlan {
+                resets_at: limit.resets_at,
+                action: match limit.resume {
+                    Some(request) => LimitFailureAction::AutoResume(request),
+                    None => LimitFailureAction::None,
+                },
+            },
+        })
+    }
+
+    pub fn fail_session_turn_with_limit_plan(
+        &self,
+        params: FailSessionTurnWithLimitPlanParams<'_>,
+    ) -> Result<Value, DbError> {
+        let FailSessionTurnWithLimitPlanParams {
+            session_id,
+            thread_id,
+            turn_id,
+            error_code,
+            error_message,
+            file_evidence,
+            limit,
+        } = params;
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
         let trid = turn_id.to_string();
@@ -6366,10 +6406,8 @@ impl DeskDb {
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
-                if code == USAGE_LIMIT_CODE
-                    && let Some(request) = &limit.resume
-                {
-                    record_limit_resume_on_conn(tx, &updated, &trid, request)?;
+                if code == USAGE_LIMIT_CODE {
+                    record_limit_failure_action_on_conn(tx, &updated, &trid, &limit.action)?;
                 }
                 append_event_on_conn(
                     tx,

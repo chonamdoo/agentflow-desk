@@ -7,6 +7,9 @@ import type {
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
+  AutonomyLevel,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -38,11 +41,13 @@ import type {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  LimitResumeMutationResponse,
   LoginCommandResponse,
   LoginToolId,
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
+  PolicySurface,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -140,6 +145,19 @@ import type { UpdatesApi } from "./updates-api";
 import type { WorktreeConflictsApi } from "./worktree-conflicts-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
+
+export type ArchiveWorktreeCleanupOutcome =
+  | ArchiveSessionResponse["worktree"]
+  | {
+      readonly status: "unknown";
+      readonly reason?: null;
+      readonly message: string | null;
+      readonly unpushed?: null;
+    };
+
+export type ArchiveSessionResult = Omit<ArchiveSessionResponse, "worktree"> & {
+  readonly worktree: ArchiveWorktreeCleanupOutcome;
+};
 
 export type SessionDiffResult = DiffResult & {
   readonly commentPolicy?: CommentPolicyReport;
@@ -242,6 +260,19 @@ export type DraftIdentityResult =
   | { readonly scope: DraftScope; readonly instanceId: string }
   | UnknownDraftIdentity;
 
+export interface PolicyEvaluateInput {
+  provider?: string;
+  surface?: PolicySurface;
+  projectId?: string | null;
+  role?: string;
+  model?: string | null;
+  accountId?: string | null;
+  autonomy?: AutonomyLevel;
+  planMode?: boolean;
+  automationId?: string;
+  parentSessionId?: string;
+}
+
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
   readonly draftIdentity?: {
@@ -293,6 +324,14 @@ export interface CodeDenClient extends AfCompositionsApi {
     opts?: { materialRef?: MaterialRef; clientMessageId?: string; serviceTier?: string | null },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
+  cancelLimitResume?(
+    sessionId: string,
+    body: CancelLimitResumeRequest,
+  ): Promise<LimitResumeMutationResponse>;
+  changeLimitResume?(
+    sessionId: string,
+    body: ChangeLimitResumeRequest,
+  ): Promise<LimitResumeMutationResponse>;
   stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
    * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
@@ -303,10 +342,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
   sessionPolicy?: {
     evaluate(
-      input: Pick<
-        StartSessionRequestInit,
-        "projectId" | "role" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
-      >,
+      input: PolicyEvaluateInput,
+      opts?: { signal?: AbortSignal },
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
   };
@@ -371,7 +408,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   archiveSession(
     sessionId: string,
     opts?: { force?: boolean; workTasks?: "stop" },
-  ): Promise<ArchiveSessionResponse>;
+  ): Promise<ArchiveSessionResult>;
   getSessionWorkTasks(
     sessionId: string,
   ): Promise<import("@codeden/contracts").WorkTasksView | null>;
@@ -557,7 +594,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    */
   remoteImageUrl(url: string): Promise<string>;
   /** Compress a final message for read-aloud with the utility model (§11.3). */
-  speechSummary(text: string): Promise<SpeechSummaryResponse>;
+  speechSummary(text: string, signal?: AbortSignal): Promise<SpeechSummaryResponse>;
 
   // Agent configuration (§12.4), image generation (§12.5), cloud voice (§11.3).
   readonly agentConfig: AgentConfigApi;

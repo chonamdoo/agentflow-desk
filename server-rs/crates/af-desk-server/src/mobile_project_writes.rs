@@ -86,6 +86,16 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
         MobileWriteScopePolicy::ProjectScopedGuard,
     ),
     write_policy(
+        "/api/sessions/*/limit-resume/cancel",
+        "/api/sessions/sess-alpha/limit-resume/cancel",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/sessions/*/limit-resume/change",
+        "/api/sessions/sess-alpha/limit-resume/change",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
         "/api/sessions/**",
         "/api/sessions/sess-alpha/messages",
         MobileWriteScopePolicy::ProjectScopedGuard,

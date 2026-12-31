@@ -1,13 +1,14 @@
 import type { Snapshot } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
+import { useConnectionStore } from "@/stores/connection";
 import {
   approvalItem,
   createMockWebSocketClass,
@@ -18,9 +19,18 @@ import {
 } from "./support/realtime";
 
 let stop: (() => void) | undefined;
-afterEach(() => stop?.());
 
 describe("snapshot inbox refetch", () => {
+  beforeEach(() => {
+    const initialConnection = useConnectionStore.getState();
+    initialConnection.setHostMode("normal", "boot");
+    return () => {
+      stop?.();
+      stop = undefined;
+      useConnectionStore.setState(initialConnection, true);
+    };
+  });
+
   it.each([
     { scenario: "creation", resolvesBeforeSnapshot: false },
     { scenario: "newer resolution", resolvesBeforeSnapshot: true },

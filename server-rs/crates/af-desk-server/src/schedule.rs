@@ -9,7 +9,7 @@ use af_desk_db::migrate::DbError;
 use af_desk_db::worktree_claims::WorktreeRetireState;
 use af_desk_db::write::{now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::RoutinePrecheckConfig;
-use af_desk_db::{read_automations_enabled, read_settings_json, read_worktrees_settings};
+use af_desk_db::{read_automations_enabled, read_settings_json};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use http::{Method, StatusCode};
@@ -38,7 +38,7 @@ pub use crate::timezone::resolve_timezone_offset;
 use crate::timezone::{CronTimezone, named_timezone_offset_minutes, parse_utc_offset_minutes};
 use crate::worktree_identity::WorktreeIdentity;
 use crate::worktree_retirement::{
-    SessionCleanupIntent, SessionWorktreeCleanup, WorktreeRetirement,
+    SessionCleanupIntent, SessionWorktreeCleanup, WorktreeCleanupPolicy, WorktreeRetirement,
 };
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
@@ -5299,12 +5299,11 @@ pub async fn run_worktree_cleanup_tick_with_github(
     realtime: Option<Arc<Batch4State>>,
     github: &GhCli,
 ) -> usize {
-    let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
-    if !wt_cfg.cleanup {
-        return 0;
-    }
     let _sweep_guard = worktree_sweep_lock().lock().await;
-    let cutoff_ms = now_ms.saturating_sub((wt_cfg.after_days as i64).saturating_mul(86_400_000));
+    let Some(wt_cfg) = WorktreeCleanupPolicy::load(data_dir) else {
+        return 0;
+    };
+    let cutoff_ms = now_ms.saturating_sub((wt_cfg.after_days() as i64).saturating_mul(86_400_000));
     let cutoff_iso = DateTime::<Utc>::from_timestamp_millis(cutoff_ms)
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
@@ -5367,6 +5366,9 @@ pub async fn run_worktree_cleanup_tick_with_github(
                 }
                 continue;
             };
+            if wt_cfg.recheck().is_err() {
+                return removed;
+            }
             let sid_done = sid.clone();
             let pid_done = pid.clone();
             let wt_done = wt_path.clone();
@@ -5376,6 +5378,7 @@ pub async fn run_worktree_cleanup_tick_with_github(
                 session_id: sid,
                 worktree_path: wt_path,
                 intent: SessionCleanupIntent::Ttl {
+                    policy: wt_cfg.clone(),
                     cutoff: cutoff_iso.clone(),
                 },
                 retirement: WorktreeRetirement {

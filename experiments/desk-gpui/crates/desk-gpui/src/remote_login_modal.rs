@@ -631,18 +631,35 @@ async fn run_login(
     }
     let account_id = match account {
         LoginAccount::Existing(id) => id,
-        LoginAccount::Create(request) => match client.create_provider_account(&request).await {
-            Ok(created) => {
-                let id = created.account.id;
-                let _ = updates.send(LoginUpdate::Account(id.clone())).await;
-                let _ = client.probe_provider_account_manual(&id).await;
-                id
-            }
-            Err(_) => {
+        LoginAccount::Create(request) => {
+            let candidate = request
+                .display_alias
+                .as_deref()
+                .or(request.label.as_deref())
+                .unwrap_or("");
+            if crate::provider_accounts_view::validate_new_account_name(
+                candidate,
+                &[],
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            )
+            .is_err()
+            {
                 let _ = updates.send(LoginUpdate::StartFailed).await;
                 return;
             }
-        },
+            match client.create_provider_account(&request).await {
+                Ok(created) => {
+                    let id = created.account.id;
+                    let _ = updates.send(LoginUpdate::Account(id.clone())).await;
+                    let _ = client.probe_provider_account_manual(&id).await;
+                    id
+                }
+                Err(_) => {
+                    let _ = updates.send(LoginUpdate::StartFailed).await;
+                    return;
+                }
+            }
+        }
     };
     if *stop.borrow() {
         return;
@@ -818,6 +835,10 @@ pub struct RemoteLoginRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteLoginEvent {
     TermsAccepted,
+    NameRequired {
+        origin: LoginOrigin,
+        provider_id: String,
+    },
     Connected(String),
     Closed {
         origin: LoginOrigin,
@@ -950,6 +971,34 @@ impl RemoteLoginModal {
     }
 
     fn pick(&mut self, choice: LoginChoice, cx: &mut Context<Self>) {
+        let needs_name = match &choice.account {
+            LoginAccount::Existing(_) => false,
+            LoginAccount::Create(request) => {
+                let candidate = request
+                    .display_alias
+                    .as_deref()
+                    .or(request.label.as_deref())
+                    .unwrap_or("");
+                crate::provider_accounts_view::validate_new_account_name(
+                    candidate,
+                    &[],
+                    crate::ui_components::nara::NaraDisplayLang::Ko,
+                )
+                .is_err()
+            }
+        };
+        if needs_name {
+            let Some(origin) = self.open.as_ref().map(|open| open.request.origin) else {
+                return;
+            };
+            let provider_id = choice.provider_id.clone();
+            self.discard(cx);
+            cx.emit(RemoteLoginEvent::NameRequired {
+                origin,
+                provider_id,
+            });
+            return;
+        }
         let Some(open) = &mut self.open else {
             return;
         };
@@ -1413,8 +1462,6 @@ pub(crate) fn dialog_shell(id: &'static str, palette: &'static ThemePalette) -> 
         .p(px(space::S5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
 }
 

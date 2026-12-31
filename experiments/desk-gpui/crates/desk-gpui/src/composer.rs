@@ -2,19 +2,22 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
-    AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, ExternalPaths,
-    FontWeight, Hsla, Image, ImageFormat, MouseButton, Pixels, Point, Rgba, SharedString, Stateful,
-    Task, TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Asset, AssetLogger, Bounds, ClipboardEntry, ClipboardItem, Context, Div,
+    ElementId, ExternalPaths, FontWeight, Hsla, Image, ImageAssetLoader, ImageCacheError,
+    ImageFormat, MouseButton, Pixels, Point, RenderImage, Rgba, SharedString, Stateful, Task,
+    TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
+use crate::media_preview::{INLINE_THUMB_PIXEL_SCALE, shrink_by};
 use crate::theme::{
     ThemePalette, border, component_size, composer_layout as layout, primary_action_style, radius,
     space, type_scale,
@@ -2812,6 +2815,62 @@ fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
         .child(label)
 }
 
+enum AttachmentThumbnail {}
+
+impl Asset for AttachmentThumbnail {
+    type Source = PathBuf;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(path: PathBuf, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let other_format = ImageAssetLoader::load(path.clone().into(), cx);
+        async move {
+            match load_attachment_thumbnail(&path)? {
+                Some(thumbnail) => Ok(thumbnail),
+                None => other_format.await,
+            }
+        }
+    }
+}
+
+fn load_attachment_thumbnail(path: &Path) -> Result<Option<Arc<RenderImage>>, ImageCacheError> {
+    const LONGEST_KEPT_RATIO: u32 = 2;
+    const MAX_ANIMATED_DECODE_ALLOC_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    let bytes = std::fs::read(path)?;
+    let Ok(format) = image::guess_format(&bytes) else {
+        return Ok(None);
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    if matches!(format, image::ImageFormat::Gif | image::ImageFormat::WebP) {
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MAX_ANIMATED_DECODE_ALLOC_BYTES);
+        reader.limits(limits);
+    }
+    let mut decoded = reader.decode()?;
+    let (width, height) = (decoded.width(), decoded.height());
+    let short_side = width.min(height);
+    let kept_side = |side: u32| {
+        let kept = side.min(short_side * LONGEST_KEPT_RATIO);
+        kept + (side - kept) % 2
+    };
+    let (kept_width, kept_height) = (kept_side(width), kept_side(height));
+    if (kept_width, kept_height) != (width, height) {
+        decoded = decoded.crop_imm(
+            (width - kept_width) / 2,
+            (height - kept_height) / 2,
+            kept_width,
+            kept_height,
+        );
+    }
+    let thumb_side = crate::composer_ux::ATTACHMENT_THUMB_SIZE_PX * INLINE_THUMB_PIXEL_SCALE;
+    let mut pixels = shrink_by(decoded, thumb_side / short_side as f32);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Some(Arc::new(RenderImage::new([image::Frame::new(
+        pixels,
+    )]))))
+}
+
 pub(crate) fn render_nara_attachment_strip(
     id_prefix: &'static str,
     attachments: &[ComposerAttachment],
@@ -2846,11 +2905,14 @@ pub(crate) fn render_nara_attachment_strip(
             None => format!("{} · {} · {size_label}", att.name, att.media_type),
         };
         let thumb_inner: AnyElement = if image_number.is_some() {
-            gpui::img(att.path.clone())
-                .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
-                .rounded(px(radius::SM))
-                .object_fit(gpui::ObjectFit::Cover)
-                .into_any_element()
+            let path = att.path.clone();
+            gpui::img(move |window: &mut Window, cx: &mut App| {
+                window.use_asset::<AssetLogger<AttachmentThumbnail>>(&path, cx)
+            })
+            .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
+            .rounded(px(radius::SM))
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element()
         } else {
             div()
                 .size(px(composer_ux::ATTACHMENT_THUMB_SIZE_PX))
@@ -3518,6 +3580,100 @@ mod tests {
         assert_eq!(pending[0].name, "notes.txt");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_thumbnail_shows_the_visible_center_without_enlarging() {
+        let root = std::env::temp_dir().join(format!(
+            "afdesk-composer-thumb-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let hidden = root.join(".worktree");
+        std::fs::create_dir_all(&hidden).unwrap();
+        for (width, height, thumb_width, thumb_height) in [
+            (1200, 9000, 88, 176),
+            (100, 8000, 88, 176),
+            (4000, 30, 60, 30),
+            (2880, 1800, 141, 88),
+            (20, 24, 20, 24),
+            (33, 16, 33, 16),
+        ] {
+            let path = hidden.join(format!("{width}x{height}.png"));
+            image::RgbImage::from_fn(width, height, |x, y| {
+                let from_center = (x.abs_diff(width / 2)).max(y.abs_diff(height / 2));
+                image::Rgb(if from_center <= width.min(height) {
+                    [200, 120, 40]
+                } else {
+                    [0, 0, 0]
+                })
+            })
+            .save(&path)
+            .unwrap();
+
+            let thumbnail = load_attachment_thumbnail(&path)
+                .expect("read attachment")
+                .expect("known image format");
+            let size = thumbnail.size(0);
+            assert_eq!((size.width.0, size.height.0), (thumb_width, thumb_height));
+            assert!(
+                thumbnail
+                    .as_bytes(0)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [40, 120, 200, 255])
+            );
+        }
+
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            for pixels in [
+                [200, 120, 40, 255, 0, 0, 0, 0],
+                [10, 20, 30, 255, 10, 20, 30, 255],
+            ] {
+                let frame = image::RgbaImage::from_raw(2, 1, pixels.to_vec()).unwrap();
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        gif[6..10].copy_from_slice(&[5, 0, 3, 0]);
+        let first_frame = gif
+            .windows(9)
+            .position(|bytes| *bytes == [0x2C, 0, 0, 0, 0, 2, 0, 1, 0])
+            .unwrap();
+        gif[first_frame + 1..first_frame + 5].copy_from_slice(&[2, 0, 1, 0]);
+        let gif_path = hidden.join("offset.gif");
+        std::fs::write(&gif_path, gif).unwrap();
+        let thumbnail = load_attachment_thumbnail(&gif_path)
+            .expect("read gif")
+            .expect("known gif format");
+        let size = thumbnail.size(0);
+        assert_eq!((size.width.0, size.height.0), (5, 3));
+        assert_eq!(thumbnail.frame_count(), 1);
+        for (ix, pixel) in thumbnail
+            .as_bytes(0)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if ix == 5 + 2 {
+                assert_eq!(*pixel, [40, 120, 200, 255]);
+            } else {
+                assert_eq!(pixel[3], 0);
+            }
+        }
+
+        let unknown_path = hidden.join("unknown.png");
+        std::fs::write(&unknown_path, b"no image magic bytes").unwrap();
+        assert!(matches!(load_attachment_thumbnail(&unknown_path), Ok(None)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

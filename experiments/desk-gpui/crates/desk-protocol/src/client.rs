@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
@@ -30,7 +30,7 @@ use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, ResumableSessionEntry,
     ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
-    StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
+    StartSessionOutcome, StartSessionRequest, UnarchiveSessionResponse, UpdateSessionRequest,
 };
 use crate::transcript::{
     DeleteQueuedMessageResponse, EditQueuedMessageResponse, QueuedMessageRecord,
@@ -454,6 +454,17 @@ fn is_strict_preview_param(raw: &str) -> bool {
     !raw.is_empty() && raw.trim() == raw && !raw.contains('\0')
 }
 
+pub fn is_valid_artifact_id(raw: &str) -> bool {
+    is_strict_preview_param(raw)
+        && raw != "."
+        && !raw.contains("..")
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains('?')
+        && !raw.contains('#')
+        && !raw.chars().any(char::is_control)
+}
+
 fn normalize_artifact_mime_type(raw: &str) -> String {
     raw.split(';')
         .next()
@@ -836,7 +847,7 @@ impl DeskClient {
 
     /// Creates a new client paired with an explicit [`SessionGate`] kill-switch.
     pub fn new_with_gate(config: DeskConfig, gate: SessionGate) -> Result<Self, DeskError> {
-        let http = build_loopback_http_client()?;
+        let http = build_loopback_http_client(config.is_remote_attach())?;
         let snapshot_etag_cache = SnapshotEtagCache::default();
         let weak_cache = Arc::downgrade(&snapshot_etag_cache.0);
         let invalidation_sub = gate
@@ -920,8 +931,11 @@ impl DeskClient {
             .join("api/health")
             .map_err(|err| DeskError::InvalidConfig(format!("invalid health path: {err}")))?;
         let host = host_header_for_url(&base)?;
-        let http =
-            build_loopback_http_client_with_timeout(HEALTH_PROBE_TIMEOUT, HEALTH_PROBE_TIMEOUT)?;
+        let http = build_loopback_http_client_with_timeout(
+            false,
+            HEALTH_PROBE_TIMEOUT,
+            HEALTH_PROBE_TIMEOUT,
+        )?;
         get_unauthenticated_json(&http, url, &host).await
     }
 
@@ -969,9 +983,7 @@ impl DeskClient {
         if self.gate.is_revoked() {
             return Err(DeskError::SessionRevoked);
         }
-        let stream_http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let stream_http = loopback_http_builder(false)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .build()
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -1003,7 +1015,7 @@ impl DeskClient {
         }
         let url = self.config.http_url("api/health")?;
         let host = self.config.host_header_value()?;
-        get_unauthenticated_json(&self.http, url, &host).await
+        get_unauthenticated_json(&build_loopback_http_client(false)?, url, &host).await
     }
 
     /// Calls `GET /api/host/status`.
@@ -1673,6 +1685,99 @@ impl DeskClient {
         Ok(parsed)
     }
 
+    fn build_artifact_url(
+        &self,
+        artifact_id: &str,
+        meta: bool,
+    ) -> Result<Url, crate::file_viewer::FileViewerClientError> {
+        if !is_valid_artifact_id(artifact_id) {
+            return Err(crate::file_viewer::FileViewerClientError::InvalidPath {
+                message: "invalid artifact id".to_owned(),
+            });
+        }
+        let mut url = self.config().base_url().clone();
+        {
+            let mut segs = url.path_segments_mut().map_err(|_| {
+                crate::file_viewer::FileViewerClientError::InvalidPath {
+                    message: "base url cannot accept path segments".to_owned(),
+                }
+            })?;
+            segs.pop_if_empty();
+            segs.push("api");
+            segs.push("artifacts");
+            segs.push(artifact_id);
+            if meta {
+                segs.push("meta");
+            }
+        }
+        url.set_query(None);
+        Ok(url)
+    }
+
+    pub async fn get_artifact_meta(
+        &self,
+        artifact_id: &str,
+    ) -> Result<SessionArtifactRecord, crate::file_viewer::FileViewerClientError> {
+        let url = self.build_artifact_url(artifact_id, true)?;
+        let resp = self
+            .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
+            .send()
+            .await
+            .map_err(|err| crate::file_viewer::FileViewerClientError::Transport {
+                message: err.to_string(),
+            })?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(crate::file_viewer::FileViewerClientError::RedirectBlocked);
+        }
+        if !status.is_success() {
+            return Err(crate::file_viewer::map_error_status(self, status, resp).await);
+        }
+        let body = crate::file_viewer::read_capped_bytes(
+            resp,
+            crate::file_viewer::MAX_TEXT_PREVIEW_BYTES,
+        )
+        .await?;
+        let parsed: SessionArtifactRecord = serde_json::from_slice(&body).map_err(|err| {
+            crate::file_viewer::FileViewerClientError::Protocol {
+                message: err.to_string(),
+            }
+        })?;
+        if parsed.id != artifact_id {
+            return Err(crate::file_viewer::FileViewerClientError::Protocol {
+                message: "artifact_identity_mismatch".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    pub async fn get_artifact_bytes(
+        &self,
+        artifact_id: &str,
+        max_bytes: u64,
+    ) -> Result<(Option<String>, Vec<u8>), crate::file_viewer::FileViewerClientError> {
+        let url = self.build_artifact_url(artifact_id, false)?;
+        let resp = self
+            .authorized_request(Method::GET, url)?
+            .header("Cache-Control", "no-store")
+            .send()
+            .await
+            .map_err(|err| crate::file_viewer::FileViewerClientError::Transport {
+                message: err.to_string(),
+            })?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(crate::file_viewer::FileViewerClientError::RedirectBlocked);
+        }
+        if !status.is_success() {
+            return Err(crate::file_viewer::map_error_status(self, status, resp).await);
+        }
+        let content_type = crate::file_viewer::header_str(&resp, http::header::CONTENT_TYPE);
+        let bytes = crate::file_viewer::read_capped_bytes(resp, max_bytes).await?;
+        Ok((content_type, bytes))
+    }
+
     pub async fn get_session_github(
         &self,
         session_id: &str,
@@ -2074,6 +2179,100 @@ impl DeskClient {
         Ok(receipt)
     }
 
+    pub async fn cancel_session_limit_resume(
+        &self,
+        session_id: &str,
+        failed_turn_id: &str,
+    ) -> Result<crate::types::LimitResumeMutationResponse, DeskError> {
+        let sid = session_id.trim();
+        let tid = failed_turn_id.trim();
+        if sid.is_empty() || sid != session_id || sid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "session_id must be a valid identifier".to_string(),
+            ));
+        }
+        if tid.is_empty() || tid != failed_turn_id || tid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "failed_turn_id must be a valid identifier".to_string(),
+            ));
+        }
+        let url = self.session_path_url(sid, &["limit-resume", "cancel"])?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CancelLimitResumeBody<'a> {
+            failed_turn_id: &'a str,
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&CancelLimitResumeBody {
+                failed_turn_id: tid,
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let receipt: crate::types::LimitResumeMutationResponse =
+            decode_json_response(response).await?;
+        if !receipt.ok || receipt.session_id != sid || receipt.failed_turn_id != tid {
+            return Err(DeskError::Protocol(
+                "invalid limit resume cancel receipt".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    pub async fn change_session_limit_resume(
+        &self,
+        session_id: &str,
+        failed_turn_id: &str,
+        mode: crate::types::LimitResumeChangeMode,
+        expected_revision: &str,
+    ) -> Result<crate::types::LimitResumeMutationResponse, DeskError> {
+        let sid = session_id.trim();
+        let tid = failed_turn_id.trim();
+        let rev = expected_revision.trim();
+        if sid.is_empty() || sid != session_id || sid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "session_id must be a valid identifier".to_string(),
+            ));
+        }
+        if tid.is_empty() || tid != failed_turn_id || tid.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "failed_turn_id must be a valid identifier".to_string(),
+            ));
+        }
+        if rev.is_empty() || rev != expected_revision || rev.chars().any(char::is_control) {
+            return Err(DeskError::InvalidConfig(
+                "expected_revision must be a valid identifier".to_string(),
+            ));
+        }
+        let url = self.session_path_url(sid, &["limit-resume", "change"])?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ChangeLimitResumeBody<'a> {
+            failed_turn_id: &'a str,
+            mode: &'a str,
+            expected_revision: &'a str,
+        }
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&ChangeLimitResumeBody {
+                failed_turn_id: tid,
+                mode: mode.as_str(),
+                expected_revision: rev,
+            })
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let receipt: crate::types::LimitResumeMutationResponse =
+            decode_json_response(response).await?;
+        if !receipt.ok || receipt.session_id != sid || receipt.failed_turn_id != tid {
+            return Err(DeskError::Protocol(
+                "invalid limit resume change receipt".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
     /// Calls `POST /api/inbox/:id/resolve`, preserving exact server errors (e.g. `af:` guard).
     pub async fn resolve_inbox_item(
         &self,
@@ -2375,7 +2574,7 @@ impl DeskClient {
     pub async fn unarchive_session(
         &self,
         session_id: &str,
-    ) -> Result<ArchiveSessionResponse, DeskError> {
+    ) -> Result<UnarchiveSessionResponse, DeskError> {
         let url = self.session_url(session_id, "unarchive")?;
         let response = self
             .authorized_request(Method::POST, url)?
@@ -2598,16 +2797,29 @@ impl DeskClient {
     }
 
     pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+        self.session_path_url(session_id, &[suffix])
+    }
+
+    pub(crate) fn session_path_url(
+        &self,
+        session_id: &str,
+        segments: &[&str],
+    ) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),
             ));
         }
         let mut url = self.config.http_url("api/sessions")?;
-        url.path_segments_mut()
-            .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
-            .push(session_id)
-            .push(suffix);
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?;
+            path.push(session_id);
+            for segment in segments {
+                path.push(segment);
+            }
+        }
         Ok(url)
     }
 
@@ -2978,17 +3190,23 @@ impl DeskClient {
     }
 }
 
-pub(crate) fn build_loopback_http_client() -> Result<Client, DeskError> {
-    build_loopback_http_client_with_timeout(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
-}
-
-fn build_loopback_http_client_with_timeout(
-    connect_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Client, DeskError> {
+fn loopback_http_builder(gzip: bool) -> ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .gzip(gzip)
+}
+
+pub(crate) fn build_loopback_http_client(gzip: bool) -> Result<Client, DeskError> {
+    build_loopback_http_client_with_timeout(gzip, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+}
+
+fn build_loopback_http_client_with_timeout(
+    gzip: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, DeskError> {
+    loopback_http_builder(gzip)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -3538,7 +3756,11 @@ mod tests {
             run_git(&["commit", "-m", "fix: remove hack"]);
         };
 
-        let raw_http = Client::builder().no_proxy().build().expect("raw http");
+        let raw_http = Client::builder()
+            .no_proxy()
+            .gzip(false)
+            .build()
+            .expect("raw http");
 
         let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
         let no_af_repo = no_af_root.join("git-repo");
@@ -6579,5 +6801,142 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("cache-control: no-store")
         );
+    }
+
+    const GZIPPED_ITEMS: [u8; 43] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 202, 44, 73, 205, 45, 86, 178, 138, 86, 202,
+        207, 75, 85, 210, 81, 42, 41, 207, 87, 138, 173, 5, 0, 52, 145, 20, 157, 23, 0, 0, 0,
+    ];
+    const GZIPPED_TOKEN_REVOKED: [u8; 42] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 79, 73, 85, 178, 82, 42, 201, 207, 78,
+        205, 139, 47, 74, 45, 3, 210, 41, 74, 181, 0, 235, 27, 240, 147, 24, 0, 0, 0,
+    ];
+    const GZIPPED_ZEROS_START: [u8; 25] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 245, 79, 109, 12,
+        31, 160,
+    ];
+
+    async fn serve_replies(
+        replies: Vec<(u16, bool, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, gzipped, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let encoding = if gzipped {
+                    "Content-Encoding: gzip\r\n"
+                } else {
+                    ""
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let _ = stream.write_all(&body).await;
+            }
+            requests
+        });
+        (base_url, server)
+    }
+
+    fn remote_attach_client(base_url: &str) -> DeskClient {
+        let config = DeskConfig::new_remote_attach(
+            base_url,
+            "attach=test-cookie".to_string(),
+            base_url.to_string(),
+        )
+        .unwrap();
+        DeskClient::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_remote_attach_requests_ask_for_gzip() {
+        let plain = || (200, false, br#"{"items":["one","two"]}"#.to_vec());
+        let (base_url, server) = serve_replies(vec![
+            (200, true, GZIPPED_ITEMS.to_vec()),
+            plain(),
+            plain(),
+            plain(),
+            plain(),
+            plain(),
+        ])
+        .await;
+        let expected = json!({ "items": ["one", "two"] });
+
+        let remote = remote_attach_client(&base_url);
+        let decoded: serde_json::Value = remote.get_json("api/items").await.unwrap();
+        assert_eq!(decoded, expected);
+
+        let local = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        let plain_reply: serde_json::Value = local.get_json("api/items").await.unwrap();
+        assert_eq!(plain_reply, expected);
+
+        let _ = DeskClient::probe_health(&base_url).await;
+        let _ = remote.health().await;
+        remote
+            .authorized_stream_request(Method::GET, remote.config().http_url("api/stream").unwrap())
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let exchange = crate::auth::DeviceExchangeRequest {
+            code: "one-time".to_string(),
+            device_label: "mac".to_string(),
+            instance_id: "inst-1".to_string(),
+        };
+        let _ = DeskClient::exchange_device_code(&base_url, &base_url, &exchange).await;
+
+        let requests = server.await.unwrap();
+        for (request, (line, asks)) in requests.iter().zip([
+            ("get /api/items ", true),
+            ("get /api/items ", false),
+            ("get /api/health ", false),
+            ("get /api/health ", false),
+            ("get /api/stream ", false),
+            ("post /api/auth/device/exchange ", false),
+        ]) {
+            assert!(request.starts_with(line), "{request}");
+            assert_eq!(request.contains("\r\naccept-encoding: gzip\r\n"), asks);
+            assert_eq!(request.contains("accept-encoding"), asks, "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gzipped_replies_keep_the_size_cap_and_the_auth_loss_wipe() {
+        use crate::file_viewer::{FileViewerClientError, MAX_TEXT_PREVIEW_BYTES};
+
+        let mut zeros = GZIPPED_ZEROS_START.to_vec();
+        zeros.resize(4096, 0);
+        assert!((zeros.len() as u64) < MAX_TEXT_PREVIEW_BYTES);
+        let (base_url, server) = serve_replies(vec![
+            (200, true, zeros),
+            (403, true, GZIPPED_TOKEN_REVOKED.to_vec()),
+        ])
+        .await;
+        let remote = remote_attach_client(&base_url);
+
+        assert_eq!(
+            remote.file_viewer_meta("proj-1", "a.txt").await,
+            Err(FileViewerClientError::TooLarge {
+                max_bytes: MAX_TEXT_PREVIEW_BYTES
+            })
+        );
+
+        assert!(remote.set_ws_connection_id(Some("conn-1")));
+        let revoked = remote.get_json::<serde_json::Value>("api/items").await;
+        assert!(matches!(
+            revoked,
+            Err(DeskError::HttpStatus { status: 403, message }) if message == r#"{"code":"token_revoked"}"#
+        ));
+        assert_eq!(remote.ws_connection_id(), None);
+        server.await.unwrap();
     }
 }

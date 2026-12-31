@@ -667,7 +667,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
     );
 
     expect(screen.queryByPlaceholderText(/회사/)).toBeNull();
-    expect(screen.getByPlaceholderText("계정 2")).toBeTruthy();
+    expect(screen.getByLabelText("계정 이름 (필수)")).toBeTruthy();
     const authSelect = screen.getByLabelText("인증 방식") as HTMLSelectElement;
     expect(authSelect.value).toBe("api_key");
     expect(
@@ -786,6 +786,7 @@ describe("Multi-account & session settings UI (#1989)", () => {
     );
 
     expect(screen.queryByLabelText("인증 방식")).toBeNull();
+    fireEvent.change(screen.getByLabelText("계정 이름 (필수)"), { target: { value: "업무용" } });
     const submit = screen.getByRole("button", { name: "추가" }) as HTMLButtonElement;
     expect(submit.disabled).toBe(false);
     fireEvent.click(submit);
@@ -1084,6 +1085,9 @@ describe("Multi-account & session settings UI (#1989)", () => {
     fireEvent.click(screen.getByTestId("add-account-provider-alpha"));
     const dialog = await screen.findByTestId("add-account-dialog");
     expect(within(dialog).queryByTestId("add-account-contracts-error")).toBeNull();
+    fireEvent.change(within(dialog).getByLabelText("계정 이름 (필수)"), {
+      target: { value: "업무용" },
+    });
     expect(
       (within(dialog).getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled,
     ).toBe(false);

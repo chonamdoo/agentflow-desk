@@ -527,6 +527,17 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
     let wt_stale = root.join("wt-stale");
     let wt_open_pr = root.join("wt-open-pr");
     let wt_recent = root.join("wt-recent");
+    let wt_default = root.join("wt-default");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            wt_default.to_str().unwrap(),
+            "-b",
+            "br-default",
+        ],
+    );
     run_git(
         &repo_dir,
         &[
@@ -596,6 +607,9 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
         .expect("create desk_created session")
         .0
     };
+    let s_default = create_desk_wt_session(&wt_default);
+    db.set_session_archived(&s_default.id, true)
+        .expect("archive default");
     let s_stale = create_desk_wt_session(&wt_stale);
     let s_open_pr = create_desk_wt_session(&wt_open_pr);
     let s_recent = create_desk_wt_session(&wt_recent);
@@ -606,11 +620,11 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
     db.set_session_archived(&s_recent.id, true)
         .expect("archive recent");
 
-    let stale_iso = (Utc::now() - chrono::Duration::days(5)).to_rfc3339();
+    let stale_iso = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
     db.with_conn(|conn| {
         conn.execute(
-            "UPDATE sessions SET status = 'done', updated_at = ?2 WHERE id IN (?1, ?3)",
-            af_desk_db::rusqlite::params![s_stale.id, stale_iso, s_open_pr.id],
+            "UPDATE sessions SET status = 'done', updated_at = ?2 WHERE id IN (?1, ?3, ?4)",
+            af_desk_db::rusqlite::params![s_stale.id, stale_iso, s_open_pr.id, s_default.id],
         )?;
         conn.execute(
             "UPDATE sessions SET pr = '{\"number\":7,\"state\":\"open\"}' WHERE id = ?1",
@@ -631,11 +645,51 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
     );
     assert!(wt_stale.exists());
 
-    db.patch_settings_json(
-        &data_dir,
-        &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-    )
-    .expect("enable cleanup");
+    let settings = data_dir.join("settings.json");
+    let disabled = fs::read(&settings).expect("disabled cleanup");
+    for invalid in ["{", "[]"] {
+        fs::write(&settings, invalid).expect("invalidate settings");
+        assert_eq!(
+            run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
+            0
+        );
+        assert!(wt_stale.exists() && wt_default.exists());
+        assert_eq!(fs::read_to_string(&settings).expect("settings"), invalid);
+    }
+    fs::write(&settings, disabled).expect("restore disabled cleanup");
+    assert_eq!(
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
+        0
+    );
+    db.set_session_archived(&s_stale.id, false)
+        .expect("unarchive");
+    fs::remove_file(&settings).expect("fresh defaults");
+    assert_eq!(
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
+        1
+    );
+    assert!(!wt_default.exists() && wt_stale.exists() && wt_open_pr.exists() && wt_recent.exists());
+    assert!(!settings.exists());
+    db.set_session_archived(&s_stale.id, true)
+        .expect("archive again");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![s_stale.id, stale_iso],
+        )?;
+        Ok(())
+    })
+    .expect("backdate again");
+    fs::write(&settings, "{}").expect("key missing");
+    db.patch_settings_json(&data_dir, &json!({ "worktrees": { "afterDays": 30 } }))
+        .expect("extend retention");
+    assert_eq!(
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
+        0
+    );
+    assert!(wt_stale.exists());
+    fs::write(&settings, r#"{"worktrees":{"afterDays":3}}"#)
+        .expect("shorter retention, cleanup key missing");
     assert_eq!(
         run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
         1
@@ -655,7 +709,7 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
 
 #[tokio::test]
 async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
-    let root = unique_temp_dir("auto-retry");
+    let root = unique_temp_dir("auto-retry-settings-err");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let repo_dir = root.join("repo");
@@ -669,10 +723,11 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
     fs::write(
         &fake_cli,
         format!(
-            "#!/bin/sh\necho 1 >> '{}'\nif [ ! -f '{}' ]; then\n  touch '{}'\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"result\":\"recovered-ok\"}}'\n",
+            "#!/bin/sh\necho 1 >> '{}'\nif [ ! -f '{}' ]; then\n  touch '{}'\n  if [ -f \"$0.break\" ]; then printf '{{' > '{}'; fi\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"result\":\"recovered-ok\"}}'\n",
             count_file.display(),
             state_file.display(),
-            state_file.display()
+            state_file.display(),
+            data_dir.join("settings.json").display()
         ),
     )
     .expect("write fake cli");
@@ -684,106 +739,104 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
     srv.set_test_provider_bin(Some(fake_cli));
     srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(10)]));
     let port = srv.port();
+    let settings_path = data_dir.join("settings.json");
 
-    let (st, _) = http_req(
-        port,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({ "sessions": { "autoRetry": false } })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    let run_turn_and_wait =
+        |text: &'static str, expected_status: &'static str, expected_calls: usize| {
+            let repo_dir = repo_dir.clone();
+            let state_file = state_file.clone();
+            let count_file = count_file.clone();
+            async move {
+                let _ = fs::remove_file(&state_file);
+                let _ = fs::remove_file(&count_file);
+                let (st, created) = http_req(
+                    port,
+                    Method::POST,
+                    "/api/sessions",
+                    Some(json!({
+                        "provider": SupportedProvider::Claude.id(),
+                        "cwd": repo_dir.display().to_string(),
+                        "text": text
+                    })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::CREATED, "{created}");
+                let sid = created["session"]["id"].as_str().expect("sid");
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let error = loop {
+                    let (_, detail) =
+                        http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+                    let turn_status = detail["turns"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|t| t["status"].as_str())
+                        .unwrap_or("");
+                    if turn_status == "failed" || turn_status == "completed" {
+                        assert_eq!(turn_status, expected_status, "{text}: {detail}");
+                        break detail["turns"][0]["error"]["code"].clone();
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for {text}: {detail}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                };
+                assert_eq!(
+                    fs::read_to_string(&count_file)
+                        .expect("calls")
+                        .lines()
+                        .count(),
+                    expected_calls,
+                    "{text}"
+                );
+                error
+            }
+        };
 
-    let (st, s_off) = http_req(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "provider": SupportedProvider::Claude.id(),
-            "cwd": repo_dir.display().to_string(),
-            "text": "first turn"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{s_off}");
-    let sid_off = s_off["session"]["id"].as_str().expect("sid_off");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (_, detail) =
-            http_req(port, Method::GET, &format!("/api/sessions/{sid_off}"), None).await;
-        let turn_status = detail["turns"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|t| t["status"].as_str())
-            .unwrap_or("");
-        if turn_status == "failed" || turn_status == "completed" {
-            assert_eq!(turn_status, "failed", "{detail}");
-            break;
+    let set_retry = |value: bool| async move {
+        let (status, body) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "autoRetry": value } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    set_retry(false).await;
+    let transient = run_turn_and_wait("off", "failed", 1).await;
+    assert!(transient.is_string(), "{transient}");
+    let disabled = fs::read(&settings_path).expect("disabled retry");
+    let marker = root.join("fake-claude.break");
+    fs::write(&marker, "").expect("break settings from provider");
+    let broken = run_turn_and_wait("broken during provider call", "failed", 1).await;
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), "{");
+    fs::remove_file(&marker).unwrap();
+    fs::write(&settings_path, disabled).expect("restore disabled retry");
+    set_retry(true).await;
+    fs::remove_file(&state_file).expect("start another attempt");
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(900)]));
+    let (cancelled, ()) = tokio::join!(
+        run_turn_and_wait("disable before retry", "failed", 1),
+        async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !state_file.exists() {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            set_retry(false).await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for off failure: {detail}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        fs::read_to_string(&count_file)
-            .expect("calls")
-            .lines()
-            .count(),
-        1
     );
-
-    let _ = fs::remove_file(&state_file);
-    let _ = fs::remove_file(&count_file);
-    let (st, _) = http_req(
-        port,
-        Method::PATCH,
-        "/api/settings",
-        Some(json!({ "sessions": { "autoRetry": true } })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, s_on) = http_req(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "provider": SupportedProvider::Claude.id(),
-            "cwd": repo_dir.display().to_string(),
-            "text": "second turn"
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED, "{s_on}");
-    let sid_on = s_on["session"]["id"].as_str().expect("sid_on");
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let (_, detail) =
-            http_req(port, Method::GET, &format!("/api/sessions/{sid_on}"), None).await;
-        let turn_status = detail["turns"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|t| t["status"].as_str())
-            .unwrap_or("");
-        if turn_status == "completed" || turn_status == "failed" {
-            assert_eq!(turn_status, "completed", "{detail}");
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline2,
-            "timed out waiting for auto retry: {detail}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        fs::read_to_string(&count_file)
-            .expect("calls2")
-            .lines()
-            .count(),
-        2
-    );
+    assert_eq!(cancelled, transient);
+    assert_eq!(broken, transient);
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(10)]));
+    set_retry(true).await;
+    run_turn_and_wait("on", "completed", 2).await;
+    fs::write(&settings_path, "{}").expect("missing key");
+    run_turn_and_wait("missing key", "completed", 2).await;
+    fs::remove_file(&settings_path).expect("fresh settings");
+    run_turn_and_wait("fresh", "completed", 2).await;
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1108,7 +1161,7 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
     srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(25)]));
     let port = srv.port();
 
-    let (st, _) = http_req(
+    let (st, legacy_patch) = http_req(
         port,
         Method::PATCH,
         "/api/settings",
@@ -1118,7 +1171,121 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "{legacy_patch}");
+    assert_eq!(legacy_patch["sessions"]["limitResumeMode"], "notify");
+
+    let (st, created_notify) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": repo_dir.display().to_string(),
+            "text": "notify only task"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_notify}");
+    let notify_sid = created_notify["session"]["id"]
+        .as_str()
+        .expect("notify sid");
+    let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{notify_sid}"),
+            None,
+        )
+        .await;
+        if detail["session"]["limitNotification"]["state"] == "notified" {
+            assert_eq!(detail["turns"].as_array().map(Vec::len), Some(1));
+            assert_eq!(detail["session"]["limitResume"]["reason"], "notify_only");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < notify_deadline,
+            "timed out waiting for notify-mode notification: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("notify calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    let (st, manual_patch) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "limitResumeMode": "manual" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual_patch}");
+    assert_eq!(manual_patch["sessions"]["limitResumeMode"], "manual");
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&count_file);
+    let (st, created_manual) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": SupportedProvider::Claude.id(),
+            "role": "agent",
+            "cwd": repo_dir.display().to_string(),
+            "text": "manual task"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_manual}");
+    let manual_sid = created_manual["session"]["id"]
+        .as_str()
+        .expect("manual sid");
+    let manual_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, detail) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{manual_sid}"),
+            None,
+        )
+        .await;
+        if detail["turns"][0]["status"] == "failed" {
+            assert_eq!(detail["session"]["limitResume"]["state"], "not_scheduled");
+            assert!(detail["session"].get("limitNotification").is_none());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < manual_deadline, "{detail}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        fs::read_to_string(&count_file)
+            .expect("manual calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    let (st, auto_patch) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" },
+            "providers": { "autoSwitchOnLimit": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{auto_patch}");
+    assert_eq!(auto_patch["sessions"]["autoRetry"], false);
+    assert_eq!(auto_patch["sessions"]["limitResumeMode"], "auto_resume");
+    let _ = fs::remove_file(&state_file);
+    let _ = fs::remove_file(&count_file);
 
     let (st, created) = http_req(
         port,
@@ -1142,6 +1309,7 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         if turns.len() >= 2 && turns[1]["status"] == "completed" {
             assert_eq!(turns[0]["status"], "failed", "{detail}");
             assert_eq!(turns[0]["error"]["code"], "usage_limit_reached", "{detail}");
+            assert!(detail["session"].get("limitNotification").is_none());
             break;
         }
         assert!(
@@ -1159,6 +1327,16 @@ async fn g49_sessions_auto_retry_schedules_resume_after_near_future_usage_limit(
         2
     );
     let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("db");
+    let limit_inbox_for_auto: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM inbox_items WHERE id LIKE ?1",
+                [format!("limit-reset:{sid}:%")],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("inbox count");
+    assert_eq!(limit_inbox_for_auto, 0);
     let origins: Vec<(String, Option<String>)> = db
         .list_items(sid)
         .expect("items")
@@ -2209,7 +2387,13 @@ fn app_settings() -> Vec<Value> {
         } }),
         json!({ "notifications": {
             "toasts": true, "browser": false, "sound": true,
-            "categories": { "needs_you": true, "failure": true, "factory": false, "automation": true }
+            "categories": {
+                "needs_you": true,
+                "failure": true,
+                "factory": false,
+                "automation": true,
+                "turn_completed": false
+            }
         } }),
         json!({ "voice": {
             "dictation": {
@@ -2329,6 +2513,10 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         (
             "notifications.categories.other",
             json!({ "notifications": { "categories": { "other": true } } }),
+        ),
+        (
+            "notifications.categories.turn_completed",
+            json!({ "notifications": { "categories": { "turn_completed": null } } }),
         ),
         (
             "imageGeneration.defaultSize",

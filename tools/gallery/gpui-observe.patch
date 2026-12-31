@@ -61,7 +61,7 @@ diff --git a/gpui-0.2.2/src/gpui.rs b/gpui-0.2.2/src/gpui.rs
 diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 --- /dev/null
 +++ b/gpui-0.2.2/src/observe.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,320 @@
 +use crate::color::BackgroundTag;
 +use crate::{AbsoluteLength, Bounds, ElementId, Hsla, Pixels, Rgba, Style, Window, px};
 +use std::cell::RefCell;
@@ -299,6 +299,32 @@ diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 +    with_current(|node| node.text = Some(observed));
 +}
 +
++pub(crate) fn shaped_text(text: &str, lines: &[crate::ShapedLine], line_height: Pixels) {
++    if !active() {
++        return;
++    }
++    let first = lines.first();
++    let width = lines
++        .iter()
++        .fold(px(0.), |width, line| width.max(line.width));
++    let height = line_height * lines.len() as f32;
++    let observed = ObservedText {
++        text: text.to_string(),
++        shown: text.to_string(),
++        lines: lines.len(),
++        font_size: first.map_or(px(0.), |l| l.font_size).into(),
++        line_height: line_height.into(),
++        ascent: first.map_or(px(0.), |l| l.ascent).into(),
++        descent: first.map_or(px(0.), |l| l.descent).into(),
++        color: first
++            .and_then(|l| l.decoration_runs.first())
++            .map(|run| packed(run.color)),
++        width: width.into(),
++        height: height.into(),
++    };
++    with_current(|node| node.text = Some(observed));
++}
++
 +impl Window {
 +    pub fn observe_begin(&mut self) {
 +        RECORDER.with(|r| *r.borrow_mut() = Some(Recorder::default()));
@@ -345,6 +371,15 @@ diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 +
 +    pub fn observe_dispatch_event(&mut self, event: crate::PlatformInput, cx: &mut crate::App) {
 +        self.dispatch_event(event, cx);
++    }
++
++    pub fn observe_shaped_text(
++        &self,
++        text: &str,
++        lines: &[crate::ShapedLine],
++        line_height: Pixels,
++    ) {
++        shaped_text(text, lines, line_height);
 +    }
 +}
 diff --git a/gpui-0.2.2/src/platform/mac/metal_renderer.rs b/gpui-0.2.2/src/platform/mac/metal_renderer.rs

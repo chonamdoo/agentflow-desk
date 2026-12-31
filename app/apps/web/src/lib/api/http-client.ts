@@ -6,6 +6,8 @@ import {
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   CloneProjectResponse,
   CompactSessionResponse,
   type CreateEmptyProjectRequest,
@@ -28,6 +30,7 @@ import {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  LimitResumeMutationResponse,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
   Project,
@@ -442,6 +445,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
     },
+    cancelLimitResume: (id, body) =>
+      post(
+        `/sessions/${enc(id)}/limit-resume/cancel`,
+        CancelLimitResumeRequest.parse(body),
+        (v) => LimitResumeMutationResponse.parse(v),
+      ),
+    changeLimitResume: (id, body) =>
+      post(
+        `/sessions/${enc(id)}/limit-resume/change`,
+        ChangeLimitResumeRequest.parse(body),
+        (v) => LimitResumeMutationResponse.parse(v),
+      ),
     stopSubagent(id, body) {
       const parsed = StopSubagentRequest.safeParse(body);
       if (
@@ -467,9 +482,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
     startSession: (input) => fetchStart(http, input),
     sessionPolicy: {
-      evaluate: (input) =>
-        post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
-          ExecutionDecision.parse(v),
+      evaluate: (input, callOpts) =>
+        post(
+          "/policy/evaluate",
+          { ...input, surface: input.surface ?? "session" },
+          (v) => ExecutionDecision.parse(v),
+          callOpts,
         ),
       candidates: () =>
         get(
@@ -770,8 +788,13 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const grant = await post("/remote-image", { url }, (v) => RemoteImageGrant.parse(v));
       return `${origin}${remoteImagePath(grant.id)}`;
     },
-    speechSummary: (text) =>
-      post("/utility/speech-summary", { text }, (v) => SpeechSummaryResponse.parse(v)),
+    speechSummary: (text, signal) =>
+      post(
+        "/utility/speech-summary",
+        { text },
+        (v) => SpeechSummaryResponse.parse(v),
+        signal ? { signal } : {},
+      ),
     afOp: async (op, body) => {
       const res = await post(`/af/${enc(op)}`, body ?? {}, AfOperationResult.parse);
       const reportsPartial = [

@@ -393,6 +393,7 @@ fn dry_run_has_code(resp: &Value, field: &str, code: &str) -> bool {
 
 fn make_http_client() -> Client {
     Client::builder()
+        .gzip(false)
         .no_proxy()
         .build()
         .expect("build reqwest client")

@@ -119,6 +119,7 @@ fn sample_session_meta(
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
         account_id: None,
+        host_login_in_use: None,
         autonomy: None,
         effective_autonomy: None,
         project_id: Some("proj-a".to_string()),
@@ -264,6 +265,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             effort: Some("high".to_string()),
             service_tier: Some("fast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
+            host_login_in_use: None,
         },
     );
     assert!(!stale_matched);
@@ -304,6 +306,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             effort: Some("high".to_string()),
             service_tier: Some("ultrafast".to_string()),
             account_id: Some("sub-codex-1".to_string()),
+            host_login_in_use: None,
         },
     );
     assert!(confirmed);

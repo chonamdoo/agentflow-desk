@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     DeskClient, DeskConfig, MobilePairCandidate, MobilePairResponse, MobileScope, NetworkAddress,
-    NetworkAddressKind, NetworkListeningMode, NetworkStatus, RemoteDevice, TailscalePairResponse,
-    TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
+    NetworkAddressKind, NetworkListeningMode, NetworkStatus, RemoteDevice, TailscaleActivePairing,
+    TailscalePairResponse, TailscaleServeState, TailscaleStatus, TailscaleVpnProbe,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, Pixels, Render,
@@ -46,6 +46,7 @@ enum Scenario {
     FullTailscaleGuideExpanded,
     ReadonlyTailscaleQr,
     ExpiredTailscaleQr,
+    PendingRequests,
     RemoteReadonly,
 }
 
@@ -59,6 +60,7 @@ impl Scenario {
             Self::FullTailscaleGuideExpanded => "full_tailscale_guide_expanded",
             Self::ReadonlyTailscaleQr => "readonly_tailscale_qr",
             Self::ExpiredTailscaleQr => "expired_tailscale_qr",
+            Self::PendingRequests => "pending_requests",
             Self::RemoteReadonly => "remote_readonly",
         }
     }
@@ -356,6 +358,7 @@ fn build_view_for_scenario(
                         tailscale_ips: vec!["100.101.102.103".to_string()],
                         https_serve_enabled: Some(true),
                         active_pairing: None,
+                        active_pairings: None,
                         paired_device_count: 1,
                         last_error: None,
                         error_code: None,
@@ -463,8 +466,81 @@ fn build_view_for_scenario(
                     "Tailscale QR must replace the earlier local issuance with expected SAS"
                 );
             }
+            Scenario::PendingRequests => {
+                let net = NetworkStatus {
+                    enabled: true,
+                    password_set: true,
+                    password_set_at: Some("2026-11-29T00:00:00.000Z".to_string()),
+                    listening: NetworkListeningMode::Network,
+                    port: 4317,
+                    addresses: Vec::new(),
+                    candidates: Vec::new(),
+                    devices: sample_devices(),
+                    remote: false,
+                };
+                let before_devices = net.devices.len();
+                let dismissed_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-dismissed".to_string(),
+                        scope: MobileScope::MobileReadonly,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(
+                    1,
+                    net.clone(),
+                    Some(dismissed_ts.clone()),
+                    None,
+                    None,
+                    cx,
+                );
+                assert_eq!(view.pending_requests.len(), 1);
+                assert!(view.dismiss_pending_request("req-dismissed", cx));
+                assert!(view.pending_requests.is_empty());
+                assert_eq!(view.network.devices.len(), before_devices);
+
+                view.apply_network_state_with_gen(
+                    2,
+                    net.clone(),
+                    Some(dismissed_ts.clone()),
+                    None,
+                    None,
+                    cx,
+                );
+                assert!(view.pending_requests.is_empty());
+
+                view.on_connection_generation_changed(cx);
+                let live_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-iphone".to_string(),
+                        scope: MobileScope::MobileStandard,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(3, net.clone(), Some(live_ts), None, None, cx);
+                assert_eq!(view.pending_requests.len(), 1);
+                assert_eq!(view.pending_requests[0].id, "req-iphone");
+
+                let stale_ts = TailscaleStatus {
+                    state: TailscaleServeState::PairingOpen,
+                    active_pairing: Some(TailscaleActivePairing {
+                        pair_id: "req-stale".to_string(),
+                        scope: MobileScope::MobileReadonly,
+                        expires_at: FIXED_EXPIRES_AT.to_string(),
+                    }),
+                    ..Default::default()
+                };
+                view.apply_network_state_with_gen(2, net, Some(stale_ts), None, None, cx);
+                assert_eq!(view.pending_requests.len(), 1);
+                assert_eq!(view.pending_requests[0].id, "req-iphone");
+            }
             Scenario::RemoteReadonly => {
-                view.apply_network_state(
+                view.apply_network_state_with_gen(
+                    1,
                     NetworkStatus {
                         enabled: false,
                         password_set: false,
@@ -491,11 +567,21 @@ fn build_view_for_scenario(
                         devices: sample_devices(),
                         remote: true,
                     },
-                    None,
+                    Some(TailscaleStatus {
+                        state: TailscaleServeState::PairingOpen,
+                        active_pairing: Some(TailscaleActivePairing {
+                            pair_id: "req-readonly".to_string(),
+                            scope: MobileScope::MobileReadonly,
+                            expires_at: FIXED_EXPIRES_AT.to_string(),
+                        }),
+                        ..Default::default()
+                    }),
                     None,
                     None,
                     cx,
                 );
+                assert!(!view.dismiss_pending_request("req-readonly", cx));
+                assert_eq!(view.pending_requests.len(), 1);
             }
         }
         view
@@ -778,6 +864,7 @@ fn run_viewport_checks(
         Scenario::FullTailscaleGuideExpanded,
         Scenario::ReadonlyTailscaleQr,
         Scenario::ExpiredTailscaleQr,
+        Scenario::PendingRequests,
         Scenario::RemoteReadonly,
     ];
     for mode in themes {

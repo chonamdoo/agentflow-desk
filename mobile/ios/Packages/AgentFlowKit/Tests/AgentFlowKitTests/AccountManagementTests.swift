@@ -4,6 +4,9 @@ import AgentFlowDomain
 import Factory
 import Foundation
 import XCTest
+#if os(macOS)
+import AppKit
+#endif
 
 private enum LoginStep: CaseIterable {
     case add, start, status, relay, impact, cancel
@@ -216,7 +219,7 @@ final class AccountManagementTests: XCTestCase {
                     onChanged: { changes += 1 }
                 )
                 if step == .add {
-                    await model.addAccountAndLogIn(provider: .claude, alias: "")
+                    await model.addAccountAndLogIn(provider: .claude, alias: "업무용")
                 } else {
                     await model.logIn(accountId: "acc-1")
                 }
@@ -291,6 +294,11 @@ final class AccountManagementTests: XCTestCase {
         XCTAssertTrue(screen.press("connected-account-add-claude"))
         await waitForScreen("계정 추가 시트") { screen.settle(); return screen.element("account-add-sheet") != nil }
         desk.server.reply("GET /api/snapshot", status: 500, #"{"error":{"code":"internal","message":"down"}}"#)
+        let field = try XCTUnwrap((screen.element("account-add-alias") as? NSCell)?.controlView as? NSTextField)
+        field.selectText(nil)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        editor.insertText("업무용", replacementRange: editor.selectedRange())
+        screen.settle()
         XCTAssertTrue(screen.press(label: "추가하고 로그인"))
         await waitForScreen("갱신 실패") { screen.settle(); return store.state.settingsSlice.errorMessage != nil }
         await waitForScreen("시트 닫힘") {

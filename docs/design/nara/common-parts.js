@@ -18,5 +18,18 @@ const row=(actions,end)=>`<div class="nac"${attrs({'data-end':end})}>${actions.j
 const noteBody=(title,why,kind,action='')=>`<i class="ld ${kind==='bad'||kind==='urg'?'bad':''}">${icon({urg:'bell',ok:'ok',off:'cloud',bad:'warn'}[kind]||'info',20)}</i><div><b>${title}</b><p>${why}</p></div>${action}`
 const note=({title,sub,kind='',action})=>`<div class="note0 ${kind}" role="${kind==='bad'?'alert':'status'}">${noteBody(text(title),text(sub),kind,action)}</div>`
 const page=({bar='',logo,title,sub,progress='',body,notice='',start='',end})=>`${bar?`<div class="npgb">${bar}</div>`:''}<div class="npgs"><div class="npgc"><div class="nhd">${logo?`<img alt="" src="${text(logo)}">`:''}<h1 tabindex="-1">${text(title)}</h1><p>${text(sub)}</p></div>${progress}${body}</div></div><div class="npgf">${notice}<div class="npgn">${start}<span class="grow"></span>${end}</div></div>`
-return{button,mark,check,steps,item,list,empty,command,row,note,noteBody,page}
+const overlayAbove=owner=>[...document.querySelectorAll('dialog[open],[aria-modal=true],.jumpIndex')].some(node=>!node.matches(owner)&&node.getClientRects().length)
+const consumeLongPress=()=>{
+  const controller=new AbortController()
+  const finish=()=>controller.abort()
+  const options={capture:true,signal:controller.signal}
+  for(const type of ['pointerdown','pointercancel','blur'])window.addEventListener(type,finish,type==='blur'?{signal:controller.signal}:options)
+  window.addEventListener('click',event=>{
+    finish()
+    if(!event.detail)return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+  },options)
+}
+return{button,mark,check,steps,item,list,empty,command,row,note,noteBody,page,overlayAbove,consumeLongPress}
 })()

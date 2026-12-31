@@ -167,6 +167,16 @@ import com.agentflow.mobile.ui.screens.resolveProjectSessionComposerLockReason
 import com.agentflow.mobile.ui.screens.projectSessionLockNoticeText
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.PmWorkTasksViewModel
+import com.agentflow.mobile.viewmodel.WorkTaskSessionLock
+import com.agentflow.mobile.viewmodel.canMutateWorkTask
+import com.agentflow.mobile.viewmodel.resolveWorkTaskActionDisabledReason
+import com.agentflow.mobile.viewmodel.resolveWorkTaskSessionLock
+import com.agentflow.mobile.ui.screens.PmWorkTaskDetailHeaderCard
+import com.agentflow.mobile.ui.screens.PmWorkTasksBackBar
+import com.agentflow.mobile.ui.screens.PmWorkTasksMobileTriggerLine
+import com.agentflow.mobile.ui.screens.PmWorkTasksRightRail
+import com.agentflow.mobile.ui.screens.PmWorkTasksSheet
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
@@ -264,6 +274,7 @@ fun AgentFlowAppShell(
     val secretRequestViewModel: SecretRequestViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
+    val pmWorkTasksViewModel: PmWorkTasksViewModel = hiltViewModel()
     val accountManagementViewModel: AccountManagementViewModel = hiltViewModel()
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
     val sessionOverviewViewModel: SessionOverviewViewModel = hiltViewModel()
@@ -883,6 +894,7 @@ fun AgentFlowAppShell(
                 briefingViewModel.resetConnection()
                 botLiveViewModel.resetConnection()
                 projectSessionViewModel.resetConnection()
+                pmWorkTasksViewModel.resetConnection()
                 roomThreadViewModel.resetConnection()
             } else {
                 briefingViewModel.syncSession(false, null)
@@ -895,6 +907,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
+        if (activeHost != null && !homeState.authExpired) {
+            settingsViewModel.loadAccountFailover()
+        }
     }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
         ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
@@ -1008,6 +1023,27 @@ fun AgentFlowAppShell(
         }
     }
     val activeSessionId = (currentKey as? AppDestination.ProjectSession)?.sessionId
+    val overviewHostKey = activeHost?.let(::pinHostKey)
+    var mirrorReturnOverviewTarget by remember { mutableStateOf<OverviewMirrorReturnTarget?>(null) }
+    LaunchedEffect(overviewHostKey, activeSessionId, hostResourcesOffline) {
+        val matchesCurrent = overviewHostKey != null &&
+            activeSessionId != null &&
+            mirrorReturnOverviewTarget == OverviewMirrorReturnTarget(overviewHostKey, activeSessionId)
+        if (hostResourcesOffline || !matchesCurrent) {
+            mirrorReturnOverviewTarget = null
+        }
+    }
+    val openMirrorFromOverview: () -> Unit = {
+        val reopenTarget = captureOverviewMirrorReturnTarget(
+            sheetOpen = hostResourcesState.sheetOpen,
+            hostKey = overviewHostKey,
+            sessionId = activeSessionId,
+            offline = hostResourcesOffline,
+        )
+        hostResourcesViewModel.closeSheet()
+        mirrorReturnOverviewTarget = reopenTarget
+        liveSurfaceViewModel.openOverlay()
+    }
     LaunchedEffect(
         activeHost?.id,
         activeHost?.displayName,
@@ -1070,14 +1106,14 @@ fun AgentFlowAppShell(
             sessionOverviewViewModel.openHostSwitcher()
         },
         onOpenServerUrl = { rawUrl ->
-            hostResourcesViewModel.closeSheet()
             val safeUrl = com.agentflow.mobile.core.model.SessionOverviewFormatter.safeExternalUri(rawUrl)
             when {
-                safeUrl == null -> Unit
+                safeUrl == null -> hostResourcesViewModel.closeSheet()
                 com.agentflow.mobile.core.model.SessionOverviewFormatter.isLoopbackHost(safeUrl) -> {
                     if (activeLiveSurfaceDeviceName != null) {
-                        liveSurfaceViewModel.openOverlay()
+                        openMirrorFromOverview()
                     } else {
+                        hostResourcesViewModel.closeSheet()
                         overviewScope.launch {
                             snackbarHostState.showAgentFlowSnackbar(
                                 "실행 컴퓨터 내부 주소는 휴대폰에서 바로 열 수 없어요. 원격 실행 화면으로 확인해 주세요.",
@@ -1085,7 +1121,10 @@ fun AgentFlowAppShell(
                         }
                     }
                 }
-                else -> runCatching { overviewUriHandler.openUri(safeUrl) }
+                else -> {
+                    hostResourcesViewModel.closeSheet()
+                    runCatching { overviewUriHandler.openUri(safeUrl) }
+                }
             }
         },
         onOpenFlowDetail = {
@@ -1115,13 +1154,41 @@ fun AgentFlowAppShell(
             hostResourcesViewModel.closeSheet()
             sessionOverviewViewModel.openGithubSheet()
         },
-        onOpenLiveSurface = activeLiveSurfaceDeviceName?.let {
-            {
-                hostResourcesViewModel.closeSheet()
-                liveSurfaceViewModel.openOverlay()
-            }
-        },
+        onOpenLiveSurface = activeLiveSurfaceDeviceName?.let { openMirrorFromOverview },
     )
+    LaunchedEffect(
+        activeHost?.id,
+        activeHost?.baseUrl,
+        activeHost?.pairedAtEpochMs,
+        homeState.isHostOffline,
+        homeState.connectionLost,
+        homeState.authExpired,
+    ) {
+        if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
+            updatesViewModel.load(refresh = false)
+        }
+    }
+    val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
+    val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
+        hostUpdateStatus?.checkEnabled != false
+    val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
+        hostUpdatesModeEnabled &&
+        activeHost != null &&
+        !homeState.isHostOffline &&
+        !homeState.connectionLost &&
+        !homeState.authExpired &&
+        hostUpdatesState.overview.providerCliTools.any {
+            it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
+                !it.latestVersion.isNullOrBlank()
+        }
+    val hasConfirmedAppUpdate = !homeState.isHostOffline &&
+        appReleaseUpdateState.shouldShowHomeNotice &&
+        appReleaseUpdateState.availableRelease != null
+    val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
+        "확인된 새 버전 업데이트 있음"
+    } else {
+        null
+    }
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
@@ -1166,6 +1233,7 @@ fun AgentFlowAppShell(
                     },
                     onToggleSessionPin = toggleSessionPin,
                     pinEnabled = pinAllowed,
+                    updateNoticeLabel = updateNoticeLabel,
                 )
             }
         } else {
@@ -1198,39 +1266,6 @@ fun AgentFlowAppShell(
         },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
-            LaunchedEffect(
-                activeHost?.id,
-                activeHost?.baseUrl,
-                activeHost?.pairedAtEpochMs,
-                homeState.isHostOffline,
-                homeState.connectionLost,
-                homeState.authExpired,
-            ) {
-                if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
-                    updatesViewModel.load(refresh = false)
-                }
-            }
-            val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
-            val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
-                hostUpdateStatus?.checkEnabled != false
-            val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
-                hostUpdatesModeEnabled &&
-                activeHost != null &&
-                !homeState.isHostOffline &&
-                !homeState.connectionLost &&
-                !homeState.authExpired &&
-                hostUpdatesState.overview.providerCliTools.any {
-                    it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
-                        !it.latestVersion.isNullOrBlank()
-                }
-            val hasConfirmedAppUpdate = !homeState.isHostOffline &&
-                appReleaseUpdateState.shouldShowHomeNotice &&
-                appReleaseUpdateState.availableRelease != null
-            val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
-                "확인된 새 버전 업데이트 있음"
-            } else {
-                null
-            }
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
                 LocalTurnJumpBookmarkStore provides turnJumpBookmarkStore,
@@ -1262,6 +1297,17 @@ fun AgentFlowAppShell(
                 com.agentflow.mobile.ui.components.LocalFavoriteModels provides favoriteModels,
                 com.agentflow.mobile.ui.components.LocalModelPreferences provides (snapshot?.modelPreferences ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY),
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
+                com.agentflow.mobile.ui.components.LocalProviderAccounts provides remember(accountFailoverState) {
+                    com.agentflow.mobile.core.model.ProviderAccountDirectory(
+                        accounts = accountFailoverState.slices
+                            .flatMap { it.allAccounts }
+                            .distinctBy { it.provider.wire.lowercase() to it.id }
+                            .toImmutableList(),
+                        isLoaded = !accountFailoverState.isLoading &&
+                            accountFailoverState.errorMessage == null &&
+                            accountFailoverState.slices.isNotEmpty(),
+                    )
+                },
                 LocalSpeaker provides speaker,
             ) {
             NavDisplay(
@@ -1848,6 +1894,9 @@ fun AgentFlowAppShell(
                             lifecycle.removeObserver(observer)
                             projectSessionViewModel.closeSession(key.sessionId)
                             liveSurfaceViewModel.detachSession(key.sessionId)
+                            if (mirrorReturnOverviewTarget?.sessionId == key.sessionId) {
+                                mirrorReturnOverviewTarget = null
+                            }
                         }
                     }
                     FollowNewSession(projectSessionState, key.sessionId, backStack) { homeViewModel.refresh() }
@@ -1879,6 +1928,70 @@ fun AgentFlowAppShell(
                         ?.takeIf { sessionSynced && it.role.equals("pm", ignoreCase = true) }
                         ?.projectId
                         ?.takeIf { it.isNotBlank() }
+                    val pmWorkTasksState by pmWorkTasksViewModel.state.collectAsStateWithLifecycle()
+                    val workTasksParentSessionId = when {
+                        pmSessionProjectId != null -> key.sessionId
+                        sessionSynced && projectSessionState.session?.isWorkTask == true ->
+                            projectSessionState.session?.parentSessionId?.takeIf { it.isNotBlank() }
+                        pmWorkTasksState.viewingAttemptSessionId == key.sessionId ->
+                            pmWorkTasksState.parentSessionId
+                        else -> null
+                    }
+                    val workTasksProjectId = when {
+                        pmSessionProjectId != null -> pmSessionProjectId
+                        sessionSynced && projectSessionState.session?.isWorkTask == true ->
+                            projectSessionState.session?.projectId?.takeIf { it.isNotBlank() }
+                        pmWorkTasksState.viewingAttemptSessionId == key.sessionId ->
+                            pmWorkTasksState.projectId
+                        else -> null
+                    }
+                    val workTasksOnPm = pmSessionProjectId != null && workTasksParentSessionId == key.sessionId
+                    val workTasksAvailable = snapshot?.pmWorkTasksAvailable == true
+                    var showWorkTasksSheet by remember(key.sessionId) { mutableStateOf(false) }
+                    var previewTaskId by remember(key.sessionId) { mutableStateOf<String?>(null) }
+                    LaunchedEffect(
+                        homeState.activeHost,
+                        sessionSynced,
+                        workTasksParentSessionId,
+                        workTasksProjectId,
+                        workTasksAvailable,
+                        workTasksOnPm,
+                        homeState.authExpired,
+                    ) {
+                        if (homeState.activeHost == null) {
+                            pmWorkTasksViewModel.resetConnection()
+                        } else if (homeState.authExpired) {
+                            pmWorkTasksViewModel.clear()
+                        } else if (workTasksParentSessionId != null && workTasksProjectId != null) {
+                            pmWorkTasksViewModel.bind(
+                                host = homeState.activeHost,
+                                parentSessionId = workTasksParentSessionId,
+                                projectId = workTasksProjectId,
+                                available = workTasksAvailable,
+                                onPmSession = workTasksOnPm,
+                            )
+                        } else if (sessionSynced) {
+                            pmWorkTasksViewModel.clear()
+                        }
+                    }
+                    LaunchedEffect(key.sessionId, pmWorkTasksState.tasks, pmWorkTasksState.parentSessionId) {
+                        if (pmWorkTasksState.parentSessionId != null && workTasksParentSessionId == pmWorkTasksState.parentSessionId) {
+                            pmWorkTasksViewModel.syncActiveSession(key.sessionId)
+                        }
+                    }
+                    LaunchedEffect(projectSessionState.workTasks, workTasksOnPm, workTasksParentSessionId) {
+                        val seeded = projectSessionState.workTasks
+                        if (workTasksOnPm && seeded != null && sessionSynced && workTasksAvailable) {
+                            pmWorkTasksViewModel.seedSnapshot(seeded)
+                        }
+                    }
+                    LaunchedEffect(settingsViewModel, homeState.activeHost, workTasksParentSessionId, workTasksAvailable, homeState.authExpired) {
+                        if (workTasksParentSessionId != null && workTasksAvailable && homeState.activeHost != null && !homeState.authExpired) {
+                            settingsViewModel.workTasksRefreshSignals.collect { event ->
+                                pmWorkTasksViewModel.handleRealtimeUpdate(event)
+                            }
+                        }
+                    }
                     LaunchedEffect(homeState.activeHost, key.sessionId, pmSessionProjectId, homeState.authExpired) {
                         if (pmSessionProjectId != null && homeState.activeHost != null && !homeState.authExpired) {
                             swarmPlanViewModel.bind(homeState.activeHost, pmSessionProjectId)
@@ -1971,11 +2084,74 @@ fun AgentFlowAppShell(
                         }
                         val htmlPreviewScopeKey =
                             "${sessionOverviewState.hostKey.orEmpty()}|${sessionOverviewState.htmlPreviewEpoch}|${key.sessionId}"
+                        val workTaskSessionLock = resolveWorkTaskSessionLock(
+                            session = projectSessionState.session,
+                            sessionSynced = sessionSynced,
+                            state = pmWorkTasksState,
+                            currentSessionId = key.sessionId,
+                        )
+                        val isPastAttemptView = workTaskSessionLock != WorkTaskSessionLock.NONE
+                        val isConfirmedPastAttempt = workTaskSessionLock == WorkTaskSessionLock.PAST_ATTEMPT
+                        val isUnverifiedWorkTask = workTaskSessionLock == WorkTaskSessionLock.UNVERIFIED
+                        val currentTaskForView = if (workTasksParentSessionId != null && !workTasksOnPm) {
+                            pmWorkTasksState.activeTask
+                                ?: pmWorkTasksState.tasks.firstOrNull { it.sessionId == key.sessionId }
+                        } else {
+                            null
+                        }
+                        val hasWorkTasksError = workTasksParentSessionId != null &&
+                            pmWorkTasksState.available &&
+                            pmWorkTasksState.snapshot == null &&
+                            pmWorkTasksState.loadError != null
+                        val hasWorkTasksPanel = workTasksParentSessionId != null &&
+                            pmWorkTasksState.available &&
+                            ((pmWorkTasksState.snapshot != null && pmWorkTasksState.tasks.isNotEmpty()) || hasWorkTasksError)
+                        val effectiveHostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL
+                        val estopActiveNow = snapshot?.estop?.active == true
+                        val openWorkTask: (com.agentflow.mobile.core.model.WorkTaskItem) -> Unit = { task ->
+                            val targetSession = task.sessionId?.takeIf { it.isNotBlank() }
+                            if (targetSession != null) {
+                                pmWorkTasksViewModel.openTask(task.id)
+                                if (targetSession != key.sessionId) {
+                                    openSession(targetSession, cachedMatch?.first ?: key.projectName)
+                                }
+                            } else {
+                                pmWorkTasksViewModel.openTask(task.id)
+                                previewTaskId = task.id
+                            }
+                        }
+                        val goBackToPmParent: () -> Unit = {
+                            val parentId = workTasksParentSessionId
+                            if (!parentId.isNullOrBlank()) {
+                                pmWorkTasksViewModel.clearActiveTask()
+                                val prev = backStack.getOrNull(backStack.lastIndex - 1) as? AppDestination.ProjectSession
+                                if (prev?.sessionId == parentId) {
+                                    pop()
+                                } else {
+                                    openSession(parentId, cachedMatch?.first ?: key.projectName)
+                                }
+                            }
+                        }
+                        val workTaskDisabledReason = resolveWorkTaskActionDisabledReason(
+                            writable = allowEdit && sessionSynced,
+                            offline = sessionOffline,
+                            authExpired = homeState.authExpired,
+                            estopActive = estopActiveNow,
+                            hostMode = effectiveHostMode,
+                            isPastAttempt = isPastAttemptView,
+                            isTaskArchived = sessionArchived,
+                        )
+                        val workTaskComposerPlaceholder = when {
+                            isPastAttemptView -> null
+                            currentTaskForView != null -> "${currentTaskForView.title} 담당에게 메시지"
+                            workTasksOnPm && pmWorkTasksState.tasks.isNotEmpty() -> "대표 PM에게 메시지"
+                            else -> null
+                        }
                         ProjectSessionScreen(
                             state = projectSessionState,
                             scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
-                            estopActive = snapshot?.estop?.active == true,
-                            hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                            estopActive = estopActiveNow,
+                            hostMode = effectiveHostMode,
                             authExpired = homeState.authExpired,
                             isOffline = sessionOffline,
                             sessionSynced = sessionSynced,
@@ -1988,6 +2164,149 @@ fun AgentFlowAppShell(
                             },
                             htmlPreviewScopeKey = htmlPreviewScopeKey,
                             htmlPreviewEnabled = htmlPreviewEnabled,
+                            composerPlaceholderOverride = workTaskComposerPlaceholder,
+                            isPastAttemptReadOnly = isPastAttemptView,
+                            composerLockNoticeOverride = when (workTaskSessionLock) {
+                                WorkTaskSessionLock.UNVERIFIED -> "작업 상태를 확인하는 중이거나 확인할 수 없어 읽기 전용입니다."
+                                WorkTaskSessionLock.PAST_ATTEMPT -> "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
+                                WorkTaskSessionLock.NONE -> null
+                            },
+                            initialScrollPosition = if (workTasksParentSessionId != null) {
+                                pmWorkTasksViewModel.scrollPositionFor(key.sessionId)
+                            } else {
+                                null
+                            },
+                            onScrollPositionChanged = if (workTasksParentSessionId != null) {
+                                { index, offset ->
+                                    pmWorkTasksViewModel.saveScrollPosition(key.sessionId, index, offset)
+                                }
+                            } else {
+                                null
+                            },
+                            pmWorkTasksTopBarSlot = if (workTasksParentSessionId != null && !workTasksOnPm && (currentTaskForView != null || isPastAttemptView)) {
+                                {
+                                    val task = currentTaskForView
+                                    val inFlight = task != null && task.id in pmWorkTasksState.inFlightTaskIds
+                                    PmWorkTasksBackBar(
+                                        task = task,
+                                        isPastAttempt = isConfirmedPastAttempt,
+                                        isUnverified = isUnverifiedWorkTask,
+                                        newPmAnswerCount = pmWorkTasksState.newPmAnswerCount,
+                                        canPause = task != null && canMutateWorkTask(
+                                            writable = allowEdit && sessionSynced,
+                                            offline = sessionOffline,
+                                            authExpired = homeState.authExpired,
+                                            estopActive = estopActiveNow,
+                                            hostMode = effectiveHostMode,
+                                            isPastAttempt = isPastAttemptView,
+                                            inFlight = inFlight,
+                                            taskFlag = task.canPause,
+                                        ),
+                                        canResume = task != null && canMutateWorkTask(
+                                            writable = allowEdit && sessionSynced,
+                                            offline = sessionOffline,
+                                            authExpired = homeState.authExpired,
+                                            estopActive = estopActiveNow,
+                                            hostMode = effectiveHostMode,
+                                            isPastAttempt = isPastAttemptView,
+                                            inFlight = inFlight,
+                                            taskFlag = task.canResume,
+                                        ),
+                                        isBusy = inFlight,
+                                        onBackToPm = goBackToPmParent,
+                                        onPause = {
+                                            task?.let {
+                                                pmWorkTasksViewModel.pauseTask(
+                                                    taskId = it.id,
+                                                    offline = sessionOffline,
+                                                    estopActive = estopActiveNow,
+                                                    hostMode = effectiveHostMode,
+                                                )
+                                            }
+                                        },
+                                        onResume = {
+                                            task?.let {
+                                                pmWorkTasksViewModel.resumeTask(
+                                                    taskId = it.id,
+                                                    offline = sessionOffline,
+                                                    estopActive = estopActiveNow,
+                                                    hostMode = effectiveHostMode,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            pmWorkTasksHeaderCardSlot = if (currentTaskForView != null) {
+                                {
+                                    val activeDetail = pmWorkTasksState.activeDetail?.takeIf { it.task.id == currentTaskForView.id }
+                                    val openReqId = activeDetail?.request?.id
+                                    val isBusy = currentTaskForView.id in pmWorkTasksState.inFlightTaskIds ||
+                                        (openReqId != null && openReqId in pmWorkTasksState.inFlightRequestIds)
+                                    PmWorkTaskDetailHeaderCard(
+                                        task = currentTaskForView,
+                                        detail = activeDetail,
+                                        isPastAttempt = isConfirmedPastAttempt,
+                                        isUnverified = isUnverifiedWorkTask,
+                                        disabledReason = workTaskDisabledReason ?: if (pmWorkTasksState.detailError != null || pmWorkTasksState.loadError != null) {
+                                            "최신 작업 상세를 확인하지 못해 답할 수 없습니다."
+                                        } else {
+                                            null
+                                        },
+                                        isBusy = isBusy,
+                                        actionError = pmWorkTasksState.actionError,
+                                        actionNotice = pmWorkTasksState.actionNotice,
+                                        selectedChoiceId = openReqId?.let { pmWorkTasksState.selectedChoiceByRequestId[it] },
+                                        onSelectChoice = pmWorkTasksViewModel::selectChoice,
+                                        onAnswer = { requestId, answer ->
+                                            pmWorkTasksViewModel.answerRequest(
+                                                taskSessionId = key.sessionId,
+                                                requestId = requestId,
+                                                answer = answer,
+                                                offline = sessionOffline,
+                                                estopActive = estopActiveNow,
+                                                hostMode = effectiveHostMode,
+                                                onSettled = projectSessionViewModel::refresh,
+                                            )
+                                        },
+                                        onOpenPastAttempt = { attempt ->
+                                            val attemptSid = attempt.sessionId?.takeIf { it.isNotBlank() } ?: return@PmWorkTaskDetailHeaderCard
+                                            pmWorkTasksViewModel.openPastAttempt(currentTaskForView.id, attemptSid)
+                                            openSession(attemptSid, cachedMatch?.first ?: key.projectName)
+                                        },
+                                        detailError = pmWorkTasksState.detailError,
+                                        onRetryDetail = { pmWorkTasksViewModel.loadDetail(currentTaskForView.id) },
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            pmWorkTasksRightRailSlot = if (hasWorkTasksPanel) {
+                                {
+                                    PmWorkTasksRightRail(
+                                        state = pmWorkTasksState,
+                                        activeSessionId = key.sessionId,
+                                        onSelectFilter = pmWorkTasksViewModel::selectFilter,
+                                        onOpenTask = openWorkTask,
+                                        onRetry = pmWorkTasksViewModel::refresh,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            pmWorkTasksAboveComposerSlot = if (hasWorkTasksPanel) {
+                                {
+                                    PmWorkTasksMobileTriggerLine(
+                                        taskCount = pmWorkTasksState.tasks.size,
+                                        onClick = { showWorkTasksSheet = true },
+                                        loadFailed = hasWorkTasksError,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
                             onEditInput = projectSessionViewModel::editInput,
                             onAddAttachment = projectSessionViewModel::addAttachment,
                             onRemoveAttachment = projectSessionViewModel::removeAttachment,
@@ -2188,7 +2507,10 @@ fun AgentFlowAppShell(
                             },
                             onDismissAnswerMenuNotice = sessionParityViewModel::clearAnswerMenuNotice,
                             liveSurfaceState = liveSurfaceState.takeIf { it.sessionId == key.sessionId && liveSurfaceAvailable },
-                            onOpenLiveSurface = { liveSurfaceViewModel.openOverlay() },
+                            onOpenLiveSurface = {
+                                mirrorReturnOverviewTarget = null
+                                liveSurfaceViewModel.openOverlay()
+                            },
                             liveSurfaceToolSlot = if (
                                 liveSurfaceState.sessionId == key.sessionId && liveSurfaceCapabilities.isReported
                             ) {
@@ -2200,6 +2522,7 @@ fun AgentFlowAppShell(
                                         modifier = Modifier.testTag("live-surface-tool"),
                                     ) {
                                         dismiss()
+                                        mirrorReturnOverviewTarget = null
                                         liveSurfaceViewModel.openPicker()
                                     }
                                 }
@@ -2214,7 +2537,20 @@ fun AgentFlowAppShell(
                                     com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
                                         state = liveSurfaceState,
                                         frameBytes = liveSurfaceFrame,
-                                        onClose = liveSurfaceViewModel::closeOverlay,
+                                        onClose = {
+                                            val shouldReopenOverview = shouldReopenOverviewAfterMirrorClose(
+                                                savedTarget = mirrorReturnOverviewTarget,
+                                                currentHostKey = overviewHostKey,
+                                                currentSessionId = key.sessionId,
+                                                offline = hostResourcesOffline,
+                                                hostResourcesOffline = hostResourcesState.offline,
+                                            )
+                                            mirrorReturnOverviewTarget = null
+                                            liveSurfaceViewModel.closeOverlay()
+                                            if (shouldReopenOverview) {
+                                                hostResourcesViewModel.openSheet()
+                                            }
+                                        },
                                         onSwitchSurface = liveSurfaceViewModel::switchSurface,
                                         onReconnect = liveSurfaceViewModel::reconnect,
                                         onClaimControl = liveSurfaceViewModel::claimControl,
@@ -2293,6 +2629,46 @@ fun AgentFlowAppShell(
                                 null
                             },
                         )
+                        if (showWorkTasksSheet && hasWorkTasksPanel) {
+                            PmWorkTasksSheet(
+                                state = pmWorkTasksState,
+                                activeSessionId = key.sessionId,
+                                onDismiss = { showWorkTasksSheet = false },
+                                onSelectFilter = pmWorkTasksViewModel::selectFilter,
+                                onOpenTask = openWorkTask,
+                                onRetry = pmWorkTasksViewModel::refresh,
+                            )
+                        }
+                        val previewTask = previewTaskId?.let { id ->
+                            pmWorkTasksState.tasks.firstOrNull { it.id == id }
+                        }
+                        if (previewTask != null) {
+                            val previewDetail = pmWorkTasksState.activeDetail?.takeIf { it.task.id == previewTask.id }
+                            com.agentflow.mobile.core.designsystem.components.nara.NaraSheet(
+                                title = previewTask.title,
+                                sheetId = "pm-work-task-preview:${previewTask.id}",
+                                onDismiss = { previewTaskId = null },
+                            ) {
+                                PmWorkTaskDetailHeaderCard(
+                                    task = previewTask,
+                                    detail = previewDetail,
+                                    isPastAttempt = false,
+                                    disabledReason = workTaskDisabledReason,
+                                    isBusy = previewTask.id in pmWorkTasksState.inFlightTaskIds,
+                                    actionError = pmWorkTasksState.actionError,
+                                    actionNotice = pmWorkTasksState.actionNotice,
+                                    selectedChoiceId = previewDetail?.request?.id?.let { pmWorkTasksState.selectedChoiceByRequestId[it] },
+                                    onSelectChoice = pmWorkTasksViewModel::selectChoice,
+                                    onAnswer = { _, _ -> },
+                                    onOpenPastAttempt = { attempt ->
+                                        val attemptSid = attempt.sessionId?.takeIf { it.isNotBlank() } ?: return@PmWorkTaskDetailHeaderCard
+                                        previewTaskId = null
+                                        pmWorkTasksViewModel.openPastAttempt(previewTask.id, attemptSid)
+                                        openSession(attemptSid, cachedMatch?.first ?: key.projectName)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 entry<AppDestination.Bots> {
@@ -3301,6 +3677,32 @@ private data class LiveSurfaceOverviewSummary(
     val available: Boolean = false,
     val activeDeviceName: String? = null,
 )
+
+internal data class OverviewMirrorReturnTarget(
+    val hostKey: String,
+    val sessionId: String,
+)
+
+internal fun captureOverviewMirrorReturnTarget(
+    sheetOpen: Boolean,
+    hostKey: String?,
+    sessionId: String?,
+    offline: Boolean,
+): OverviewMirrorReturnTarget? {
+    if (!sheetOpen || offline || hostKey.isNullOrBlank() || sessionId.isNullOrBlank()) return null
+    return OverviewMirrorReturnTarget(hostKey = hostKey, sessionId = sessionId)
+}
+
+internal fun shouldReopenOverviewAfterMirrorClose(
+    savedTarget: OverviewMirrorReturnTarget?,
+    currentHostKey: String?,
+    currentSessionId: String,
+    offline: Boolean,
+    hostResourcesOffline: Boolean,
+): Boolean {
+    if (savedTarget == null || offline || hostResourcesOffline || currentHostKey.isNullOrBlank()) return false
+    return savedTarget.hostKey == currentHostKey && savedTarget.sessionId == currentSessionId
+}
 
 internal fun resolvePreservedProjectMode(
     cachedMatchFound: Boolean,

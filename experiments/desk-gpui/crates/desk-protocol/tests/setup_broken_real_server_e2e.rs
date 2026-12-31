@@ -296,7 +296,10 @@ async fn real_server_setup_status_reports_broken_installs_to_desk_client() {
     assert!(agy.broken.is_empty());
     assert!(!agy.is_broken_install());
 
-    let raw: Value = reqwest::Client::new()
+    let raw: Value = reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .get(format!("{}/api/setup/status", srv.base_url))
         .bearer_auth(TEST_TOKEN)
         .send()

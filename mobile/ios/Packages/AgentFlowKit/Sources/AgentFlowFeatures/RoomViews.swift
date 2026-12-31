@@ -466,6 +466,19 @@ public struct RoomDetailView: View {
     @State private var choosingMaterial = false
     @State private var scrollToEnd = ScrollToEndTracker()
     @State private var isReconnecting = false
+    private struct PendingSentRoomQuote: Equatable {
+        let id: String
+        let quote: String
+        let combined: String
+        let originalDraft: String
+    }
+
+    @State private var composerQuotesByRoomId: [String: String] = [:]
+    @State private var pendingSentRoomQuotesByRoomId: [String: PendingSentRoomQuote] = [:]
+    @State private var activeRoomSelectionByMessageId: [String: String] = [:]
+    @State private var keyboardRoomMenuMessageId: String?
+    @State private var messageToast = NaraMessageToastState()
+    @State private var turnRailBodySize: CGSize = .zero
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -838,7 +851,11 @@ public struct RoomDetailView: View {
             .background(ChatBottomAnchor(tracker: scrollToEnd))
             #endif
         }
-            .overlay(alignment: .trailing) {
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            turnRailBodySize = size
+        }
+        #if os(macOS)
+            .overlay(alignment: .leading) {
                 let roomTurnItems = Self.turnJumpRailItems(
                     room: room,
                     roomId: roomId,
@@ -849,6 +866,8 @@ public struct RoomDetailView: View {
                     items: roomTurnItems,
                     isAuthRevoked: requiresRepair,
                     isScopeRevoked: sessionScope == nil,
+                    bodySize: turnRailBodySize,
+                    isTouchOnly: false,
                     onJump: { item in
                         if reduceMotion {
                             proxy.scrollTo(item.id, anchor: .top)
@@ -860,11 +879,61 @@ public struct RoomDetailView: View {
                     }
                 )
             }
+        #elseif os(iOS)
+        .onChange(of: sessionScope == nil ? roomId : nil, initial: true) { _, revokedRoomId in
+            guard let revokedRoomId else { return }
+            TurnJumpBookmarkStore.shared.clear(scope: .room(revokedRoomId))
+        }
+        #endif
             .scrollToEndPill(scrollToEnd)
+            .naraMessageToast(messageToast, bottomOffset: AgentFlowSpace.u2)
             .refreshable {
                 store.send(.refresh)
             }
             .scrollDismissesKeyboard(.immediately)
+            }
+        }
+        .onChange(of: roomId) { _, _ in
+            activeRoomSelectionByMessageId.removeAll()
+            keyboardRoomMenuMessageId = nil
+        }
+        .onChange(of: requiresRepair) { _, revoked in
+            guard revoked else { return }
+            composerQuotesByRoomId.removeAll()
+            pendingSentRoomQuotesByRoomId.removeAll()
+            activeRoomSelectionByMessageId.removeAll()
+            keyboardRoomMenuMessageId = nil
+        }
+        .onChange(of: store.state.sendingRoomIds) { previousIds, nextIds in
+            let finishedIds = previousIds.subtracting(nextIds)
+            for finishedRoomId in finishedIds {
+                guard let pending = pendingSentRoomQuotesByRoomId.removeValue(forKey: finishedRoomId) else {
+                    continue
+                }
+                if finishedRoomId == roomId {
+                    if store.state.pending != nil || store.state.pendingByRoomId[finishedRoomId] != nil {
+                        composerQuotesByRoomId.removeValue(forKey: pending.id)
+                    } else if store.state.errorMessage != nil {
+                        let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                            currentDraft: store.state.composerText,
+                            originalDraft: pending.originalDraft,
+                            combinedDraft: pending.combined,
+                            quote: pending.quote
+                        )
+                        if resolution.draft != store.state.composerText {
+                            store.send(.updateComposer(resolution.draft))
+                        }
+                        if resolution.shouldRestoreQuote {
+                            composerQuotesByRoomId[pending.id] = pending.quote
+                        } else {
+                            composerQuotesByRoomId.removeValue(forKey: pending.id)
+                        }
+                    } else {
+                        composerQuotesByRoomId.removeValue(forKey: pending.id)
+                    }
+                } else {
+                    composerQuotesByRoomId.removeValue(forKey: pending.id)
+                }
             }
         }
         .screenBackground(palette)
@@ -1042,6 +1111,20 @@ public struct RoomDetailView: View {
         .agentFlowCard()
     }
 
+    private func insertRoomSelectedQuote(_ phrase: String, in room: RoomSummary) {
+        guard canMutate && room.canSendMessage else { return }
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        composerQuotesByRoomId[roomId] = trimmed
+        activeRoomSelectionByMessageId.removeAll()
+        composerFocused = true
+        messageToast.show("선택한 구절을 인용했어요.")
+    }
+
+    private func copyRoomText(_ value: String) {
+        messageToast.show(NaraClipboard.copy(value))
+    }
+
     @ViewBuilder
     private func messageCard(
         _ message: RoomMessage,
@@ -1051,20 +1134,28 @@ public struct RoomDetailView: View {
         switch message.senderRole {
         case .user:
             let ageText = message.createdAt.map { RelativeAge.label(from: $0, now: Date()) }
+            let trimmedUserText = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
             HStack {
                 Spacer(minLength: AgentFlowSpace.u8)
-                Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(palette.userBubbleFg)
-                    .lineSpacing(4)
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                            .fill(palette.userBubbleBg)
-                    )
-                    .textSelection(.enabled)
-                    .frame(maxWidth: 528, alignment: .trailing)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(message.content))
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.userBubbleFg)
+                        .lineSpacing(4)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.vertical, AgentFlowSpace.u2_5)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                                .fill(palette.userBubbleBg)
+                        )
+                        .textSelection(.enabled)
+                        .frame(maxWidth: 528, alignment: .trailing)
+                    if !trimmedUserText.isEmpty {
+                        NaraSentMessageCopyButton(text: trimmedUserText) { outcome in
+                            messageToast.show(outcome)
+                        }
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityLabel(ageText.map { "나, \($0): \(message.content)" } ?? "나: \(message.content)")
@@ -1122,9 +1213,6 @@ public struct RoomDetailView: View {
                         if message.isFailed {
                             KindTag("실패")
                         }
-                        if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            CopyTextButton(text: message.content)
-                        }
                         if Self.canReplyToMessage(message, in: room, botById: botById, canMutate: canMutate),
                            let replyBotId = message.senderBotId {
                             Button {
@@ -1167,8 +1255,23 @@ public struct RoomDetailView: View {
                     }
                 }
 
-                Self.botMessageBody(message.content, palette: palette)
-                    .textSelection(.enabled)
+                NaraSelectableAnswerText(
+                    UnicodeSafeText.preserveTranscriptBlock(message.content),
+                    font: AgentFlowFont.body,
+                    color: palette.fg2,
+                    lineSpacing: 5,
+                    highlightsMentions: true,
+                    onQuoteSelection: (canMutate && room.canSendMessage) ? { phrase in
+                        insertRoomSelectedQuote(phrase, in: room)
+                    } : nil,
+                    onSelectionChanged: { selected in
+                        if let selected {
+                            activeRoomSelectionByMessageId[message.messageId] = selected
+                        } else {
+                            activeRoomSelectionByMessageId.removeValue(forKey: message.messageId)
+                        }
+                    }
+                )
 
                 if !message.toolEvents.isEmpty {
                     BotToolActivityStrip(activities: message.toolEvents)
@@ -1196,7 +1299,77 @@ public struct RoomDetailView: View {
             .padding(AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
+            .contentShape(Rectangle())
+            .contextMenu {
+                roomAnswerMenuItems(message: message, room: room, senderName: senderName)
             }
+            .accessibilityActions {
+                roomAnswerMenuItems(message: message, room: room, senderName: senderName)
+            }
+            .naraKeyboardAnswerMenu(cornerRadius: AgentFlowRadius.lg) {
+                keyboardRoomMenuMessageId = message.messageId
+            }
+            .confirmationDialog(
+                "답변 메뉴",
+                isPresented: Binding<Bool>(
+                    get: { keyboardRoomMenuMessageId == message.messageId },
+                    set: { if !$0 && keyboardRoomMenuMessageId == message.messageId { keyboardRoomMenuMessageId = nil } }
+                ),
+                titleVisibility: .hidden
+            ) {
+                roomAnswerMenuItems(message: message, room: room, senderName: senderName)
+            }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func roomAnswerMenuItems(
+        message: RoomMessage,
+        room: RoomSummary,
+        senderName: String
+    ) -> some View {
+        let trimmedAnswer = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSelection = activeRoomSelectionByMessageId[message.messageId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let phraseOrFull = (activeSelection?.isEmpty == false) ? (activeSelection ?? trimmedAnswer) : trimmedAnswer
+        let canQuote = canMutate && room.canSendMessage
+        let canReply = Self.canReplyToMessage(message, in: room, botById: botById, canMutate: canMutate)
+        if canQuote || canReply {
+            Section("이어서 하기") {
+                if canQuote {
+                    Button {
+                        insertRoomSelectedQuote(phraseOrFull, in: room)
+                    } label: {
+                        Label("이 답변으로 이어 묻기", systemImage: "text.quote")
+                    }
+                    .disabled(phraseOrFull.isEmpty)
+                }
+                if canReply, let replyBotId = message.senderBotId {
+                    Button {
+                        store.send(.selectReplyTarget(.bot(botId: replyBotId, displayName: senderName)))
+                        composerFocused = true
+                    } label: {
+                        Label("\(senderName)에게 답장", systemImage: "arrow.uturn.backward")
+                    }
+                }
+            }
+        }
+        Section("복사하기") {
+            Button {
+                if let activeSelection, !activeSelection.isEmpty {
+                    copyRoomText(activeSelection)
+                }
+            } label: {
+                Label("선택 영역 복사", systemImage: "selection.pin.in.out")
+            }
+            .disabled(activeSelection?.isEmpty != false)
+            Button {
+                copyRoomText(message.content)
+            } label: {
+                Label("답변 복사", systemImage: "doc.on.doc")
+            }
+            .disabled(trimmedAnswer.isEmpty)
         }
     }
 
@@ -1539,10 +1712,13 @@ public struct RoomDetailView: View {
             : nil
         let hasPendingAskOwner = room?.pendingAskOwnerCard(at: Date()) != nil
         let isRoomRunning = room?.isActive == true
+        let hasSelectedQuote = composerQuotesByRoomId[roomId]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
         let canSendNow = canCompose
             && room?.canSendMessage == true
             && !store.state.isSending
-            && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty)
+            && (!store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.state.attachments.isEmpty || hasSelectedQuote)
 
         let isOfflineError = Self.isOfflineConnectionError(store.state.errorMessage)
         let hasDraft = !store.state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1712,6 +1888,18 @@ public struct RoomDetailView: View {
                     .padding(.top, AgentFlowSpace.u2)
             }
 
+            if let activeQuote = composerQuotesByRoomId[roomId], !activeQuote.isEmpty {
+                NaraComposerQuoteChip(
+                    quote: activeQuote,
+                    onRemove: {
+                        composerQuotesByRoomId.removeValue(forKey: roomId)
+                        composerFocused = true
+                    }
+                )
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.top, AgentFlowSpace.u2)
+            }
+
             let isComposerDisconnected = linkPausedAt != nil || isOfflineError
             UnifiedChatComposer(
                 text: Binding(
@@ -1762,7 +1950,27 @@ public struct RoomDetailView: View {
                 onSubmit: {
                     guard canSendNow else { return }
                     composerFocused = false
-                    store.send(.sendMessage(now: Date()))
+                    if let selectedQuote = composerQuotesByRoomId[roomId], !selectedQuote.isEmpty {
+                        let originalDraft = store.state.composerText
+                        let combined = NaraMessageActionPolicy.combineQuotedDraft(
+                            quote: selectedQuote,
+                            draft: originalDraft
+                        )
+                        pendingSentRoomQuotesByRoomId[roomId] = PendingSentRoomQuote(
+                            id: roomId,
+                            quote: selectedQuote,
+                            combined: combined,
+                            originalDraft: originalDraft
+                        )
+                        store.send(.updateComposer(combined))
+                        store.send(.sendMessage(now: Date()))
+                        if !store.state.sendingRoomIds.contains(roomId) {
+                            pendingSentRoomQuotesByRoomId.removeValue(forKey: roomId)
+                            store.send(.updateComposer(originalDraft))
+                        }
+                    } else {
+                        store.send(.sendMessage(now: Date()))
+                    }
                 }
             )
             .composerMaterialPicker(isPresented: $choosingMaterial, access: materialAccess)

@@ -73,6 +73,14 @@ pub struct TailscaleProbeResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleActivePairing {
+    pub pair_id: String,
+    pub scope: String,
+    pub expires_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TailscaleStatus {
@@ -89,6 +97,9 @@ pub struct TailscaleStatus {
     pub ts_ingress_port: Option<u16>,
     pub tailscale_ips: Vec<String>,
     pub https_serve_enabled: bool,
+    pub active_pairing: Option<TailscaleActivePairing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_pairings: Option<Vec<TailscaleActivePairing>>,
     pub paired_device_count: u32,
     pub last_error: Option<TailscaleLastError>,
 }
@@ -1012,6 +1023,8 @@ impl TailscaleServeManager {
                         ts_ingress_port: Some(snap.ingress_port),
                         tailscale_ips: snap.tailscale_ips,
                         https_serve_enabled: true,
+                        active_pairing: None,
+                        active_pairings: None,
                         paired_device_count,
                         last_error,
                     };
@@ -1068,6 +1081,8 @@ impl TailscaleServeManager {
                         ts_ingress_port: Some(snap.ingress_port),
                         tailscale_ips: snap.tailscale_ips,
                         https_serve_enabled: true,
+                        active_pairing: None,
+                        active_pairings: None,
                         paired_device_count,
                         last_error,
                     };
@@ -1198,6 +1213,8 @@ impl TailscaleServeManager {
             ts_ingress_port: None,
             tailscale_ips: probe.tailscale_ips,
             https_serve_enabled: probe.https_serve_enabled,
+            active_pairing: None,
+            active_pairings: None,
             paired_device_count,
             last_error,
         }
@@ -1276,6 +1293,8 @@ impl TailscaleServeManager {
                     ts_ingress_port: Some(snap.ingress_port),
                     tailscale_ips: snap.tailscale_ips,
                     https_serve_enabled: true,
+                    active_pairing: None,
+                    active_pairings: None,
                     paired_device_count,
                     last_error: None,
                 });
@@ -1560,6 +1579,8 @@ impl TailscaleServeManager {
             ts_ingress_port: Some(ingress_port),
             tailscale_ips: probe.tailscale_ips,
             https_serve_enabled: true,
+            active_pairing: None,
+            active_pairings: None,
             paired_device_count,
             last_error: None,
         })

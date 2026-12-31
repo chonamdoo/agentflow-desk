@@ -774,6 +774,92 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(remountPreserved.attachments, [att2])
     }
 
+    func testBotsReducerReconcilesQuotedDraftOnBackgroundSuccessAndFailure() {
+        let reducer = BotsReducer()
+        var state = BotsState()
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "이유는?"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "> 원문\n\n이유는?")
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptAccepted(
+                botId: "bot-1",
+                result: BotChatSendResult(conversationId: "conv-1", linkedRunId: "run-1")
+            )
+        ).state
+        XCTAssertNil(state.draftsByBotId["bot-1"])
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "이유는?"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "> 원문\n\n이유는?")
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "새 질문"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptQueued(botId: "bot-1", runId: "run-2")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "새 질문")
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "이유는?"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "> 원문\n\n이유는?")
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptFailed(botId: "bot-1", message: "네트워크 오류")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "> 원문\n\n이유는?")
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: .empty)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "> 단독 인용")
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptFailed(botId: "bot-1", message: "실패")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "> 단독 인용")
+
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "이유는?"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sendPrompt(botId: "bot-1", prompt: "> 원문\n\n이유는?")
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .updateBotDraft(botId: "bot-1", draft: ComposerDraftSnapshot(text: "수정한 질문"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .promptFailed(botId: "bot-1", message: "실패")
+        ).state
+        XCTAssertEqual(state.draftsByBotId["bot-1"]?.text, "> 원문\n\n수정한 질문")
+    }
+
     func testA2UiRejectedCatalogComponentsEnforceSixComponentParityFailClosed() {
         let expected: Set<String> = ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"]
         XCTAssertEqual(A2UiSpec.rejectedCatalogComponents, expected)

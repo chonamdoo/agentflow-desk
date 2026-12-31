@@ -54,6 +54,7 @@ export interface ConfigFileEdit {
  * Below `md` the toolbar wraps: Back and the path, then the actions.
  */
 export function ConfigFileEditor({
+  authScope,
   file,
   edit: localEdit,
   onEdit: setLocalEdit,
@@ -63,6 +64,7 @@ export function ConfigFileEditor({
   hidden,
   onBack,
 }: {
+  authScope: string;
   file: AgentConfigFile;
   edit: ConfigFileEdit | null;
   onEdit: (next: (prev: ConfigFileEdit | null) => ConfigFileEdit | null) => void;
@@ -79,7 +81,7 @@ export function ConfigFileEditor({
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const locator = locatorOf(file);
-  const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path];
+  const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path, authScope];
   const isDynamicPath = DYNAMIC_CONFIG_KINDS.has(file.kind);
   const [deleted, setDeleted] = useState(false);
   const content = useQuery({

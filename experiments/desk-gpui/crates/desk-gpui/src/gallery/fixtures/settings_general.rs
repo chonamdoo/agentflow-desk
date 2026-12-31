@@ -70,6 +70,40 @@ pub const ENTRIES: &[GalleryEntry] = &[
     },
     GalleryEntry {
         screen: ScreenId::SettingsGeneral,
+        state: "permission-scope",
+        class: StateClass::Typical,
+        build: |fx| build_settings_view(fx, SettingsTab::Environment, super::all_available_caps()),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_permission_scope.rs"],
+        expect: Some(|| super::sv(&["선택한 권한과 실제 허용 범위"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "about",
+        class: StateClass::Typical,
+        build: |fx| build_settings_view(fx, SettingsTab::About, super::all_available_caps()),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_about.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:settings-about-hero",
+                "앱 · 서버 · 명령줄 도구 버전",
+                "id:settings-about-go-updates",
+                "id:settings-about-go-pairing",
+                "id:settings-about-go-setup",
+                "오픈소스 고지 · 개인정보 · 진단",
+                "id:settings-about-open-notices",
+                "id:settings-about-go-privacy",
+                "id:settings-about-go-safety",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
         state: "models-capability-hidden",
         class: StateClass::Typical,
         build: capability_hidden_models,
@@ -237,6 +271,7 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
             "0.9.1",
             cx,
         );
+        pane.server_version_checked_at = Some("2026-01-01T00:00:00Z".to_string());
         pane.theme_mode = theme;
         pane.active_tab = tab;
         if tab == SettingsTab::CodeReview {

@@ -656,6 +656,46 @@ impl Default for FollowupsSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeMode {
+    Manual,
+    Notify,
+    AutoResume,
+}
+
+impl LimitResumeMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "manual" => Some(Self::Manual),
+            "notify" => Some(Self::Notify),
+            "auto_resume" => Some(Self::AutoResume),
+            _ => None,
+        }
+    }
+}
+
+fn deserialize_opt_limit_resume_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<LimitResumeMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::String(raw)) = value else {
+        return Ok(None);
+    };
+    Ok(LimitResumeMode::parse(&raw))
+}
+
 /// Session recovery and PR feedback behavior under `settings.sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -664,6 +704,12 @@ pub struct SessionBehaviorSettings {
     pub pr_feedback: bool,
     #[serde(default = "default_true")]
     pub auto_retry: bool,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_limit_resume_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit_resume_mode: Option<LimitResumeMode>,
     #[serde(default)]
     pub conversation_quote: bool,
     #[serde(default)]
@@ -675,6 +721,7 @@ impl Default for SessionBehaviorSettings {
         Self {
             pr_feedback: true,
             auto_retry: true,
+            limit_resume_mode: None,
             conversation_quote: false,
             approved_recall: false,
         }
@@ -800,13 +847,35 @@ impl UpdateMode {
     }
 }
 
-/// Update preferences under `settings.updates`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawUpdateModeSettings {
+    #[serde(default)]
+    mode: Option<UpdateMode>,
+    #[serde(default)]
+    check: Option<bool>,
+}
+
+impl From<RawUpdateModeSettings> for UpdateModeSettings {
+    fn from(raw: RawUpdateModeSettings) -> Self {
+        match raw.mode {
+            Some(mode) => Self { mode, check: None },
+            None if raw.check == Some(false) => Self {
+                mode: UpdateMode::Off,
+                check: Some(false),
+            },
+            None => Self {
+                mode: UpdateMode::Notify,
+                check: raw.check,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawUpdateModeSettings")]
 pub struct UpdateModeSettings {
-    #[serde(default)]
     pub mode: UpdateMode,
-    #[serde(default)]
     pub check: Option<bool>,
 }
 
@@ -837,6 +906,8 @@ pub struct NotificationCategories {
     pub needs_you: bool,
     #[serde(default = "default_true")]
     pub failure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_completed: Option<bool>,
     #[serde(default)]
     pub factory: bool,
     #[serde(default = "default_true")]
@@ -848,6 +919,7 @@ impl Default for NotificationCategories {
         Self {
             needs_you: true,
             failure: true,
+            turn_completed: None,
             factory: false,
             automation: true,
         }
@@ -1176,8 +1248,12 @@ pub struct ProjectSettingsPatch {
     pub default_effort: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autonomy: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub autonomy: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_mode: Option<String>,
     #[serde(
@@ -2083,6 +2159,26 @@ mod tests {
         );
         assert_eq!(full_doc.worktrees.after_days, 14);
         assert_eq!(full_doc.updates.effective_mode(), UpdateMode::Auto);
+        let legacy_off = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "check": false }
+        }));
+        assert_eq!(legacy_off.updates.effective_mode(), UpdateMode::Off);
+        let explicit_auto_over_legacy = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "mode": "auto", "check": false }
+        }));
+        assert_eq!(
+            explicit_auto_over_legacy.updates.effective_mode(),
+            UpdateMode::Auto
+        );
+        let explicit_notify_over_legacy = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "mode": "notify", "check": false }
+        }));
+        assert_eq!(
+            explicit_notify_over_legacy.updates.effective_mode(),
+            UpdateMode::Notify
+        );
+        let default_mode = SettingsDocument::from_snapshot_value(&json!({}));
+        assert_eq!(default_mode.updates.effective_mode(), UpdateMode::Notify);
         assert!(full_doc.notifications.categories.factory);
         assert_eq!(full_doc.image_generation.daily_cap, 25);
         assert_eq!(full_doc.voice.dictation.local.model, "small");
@@ -2798,5 +2894,25 @@ mod tests {
         let serialized = serde_json::to_value(&unattended_only).expect("serialize");
         assert_eq!(serialized["ownerCap"], json!("full"));
         assert_eq!(serialized["unattendedCap"], json!("supervised"));
+    }
+
+    #[test]
+    fn project_settings_patch_serializes_autonomy_clear_as_null() {
+        let omitted = serde_json::to_value(ProjectSettingsPatch::default()).expect("omitted");
+        assert!(omitted.get("autonomy").is_none());
+
+        let cleared = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(None),
+            ..Default::default()
+        })
+        .expect("cleared");
+        assert_eq!(cleared.get("autonomy"), Some(&Value::Null));
+
+        let overridden = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(Some("supervised".to_string())),
+            ..Default::default()
+        })
+        .expect("overridden");
+        assert_eq!(overridden.get("autonomy"), Some(&json!("supervised")));
     }
 }

@@ -152,6 +152,7 @@ case "${1:-}" in
     fi
     if [ -f "$root/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "$root/af.log")
+    printf '%s\000' "$@" > "$root/start-$n.argv"
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"%s/wt"}\n' "$n" "$n" "$root"
     ;;
   status)
@@ -172,7 +173,7 @@ case "${1:-}" in
   abort)
     if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
       python3 - "$root" "$3" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 req_id = sys.argv[2]
 for name in ("project-board.json", "board.json"):
@@ -192,7 +193,9 @@ for name in ("project-board.json", "board.json"):
         board = proj.get("board")
         if isinstance(board, dict) and isinstance(board.get("requests"), list):
             patch(board["requests"])
-    path.write_text(json.dumps(data))
+    pending = path.with_suffix(f".{os.getpid()}.abort-part")
+    pending.write_text(json.dumps(data))
+    pending.replace(path)
 PY
     fi
     if [ -f "$root/timeout-abort-once" ]; then
@@ -930,8 +933,22 @@ fn four_slices() -> Value {
 #[tokio::test]
 async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
     let mut fx = Fx::start("journey").await;
-    fx.turn_on().await;
     fx.send_channel().await;
+    let snapshot = fx.ok(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(
+        snapshot["capabilities"]["items"]["sessions.pm_work_tasks"],
+        json!({ "state": "available" }),
+        "{snapshot}"
+    );
+    let settings_path = fx.root.join("data/settings.json");
+    if settings_path.exists() {
+        let raw: Value = serde_json::from_slice(&fs::read(&settings_path).expect("read settings"))
+            .expect("json");
+        assert!(
+            raw.pointer("/sessions/pmWorkTasks").is_none(),
+            "journey must not rely on pmWorkTasks opt-in: {raw}"
+        );
+    }
     let desk = fx.project("alpha").await;
     let mut request = format!("ws://127.0.0.1:{}/ws", fx.port())
         .into_client_request()
@@ -1212,6 +1229,14 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         )]),
     );
     let copy_session = copy["sessionId"].as_str().unwrap();
+    fx.rule("금요일", json!([]));
+    fx.say(
+        copy_session,
+        "금요일로 바꿔 줘\n게시하지 말고 검토용으로만 준비해 줘",
+    )
+    .await;
+    fx.until_status(&desk, &[("copy", "needs_review", Some("no_result"))])
+        .await;
     fx.say(copy_session, "더 짧게 써 줘").await;
     let review = fx
         .until_status(&desk, &[("copy", "needs_review", Some("result"))])
@@ -1227,8 +1252,11 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
         pm_prompt.contains("status=needs_review reason=result"),
         "{pm_prompt}"
     );
+    let earlier = pm_prompt.find("금요일로 바꿔 줘");
+    let limit = pm_prompt.find("게시하지 말고 검토용으로만 준비해 줘");
+    let latest = pm_prompt.find("owner_said_in_task=\"더 짧게 써 줘\"");
     assert!(
-        pm_prompt.contains("owner_said_in_task=\"더 짧게 써 줘\""),
+        matches!((earlier, limit, latest), (Some(a), Some(b), Some(c)) if a < b && b < c),
         "{pm_prompt}"
     );
 
@@ -1341,6 +1369,12 @@ async fn one_conversation_plans_runs_reviews_restarts_and_publishes() {
 #[tokio::test]
 async fn the_flag_off_keeps_the_plan_tool_and_reads_as_before() {
     let fx = Fx::start("off").await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
     let desk = fx.project("alpha").await;
     let refused = fx.plan(&desk, four_slices()).await;
     assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
@@ -2817,6 +2851,180 @@ impl Fx {
 }
 
 #[tokio::test]
+async fn only_the_confirmed_option_reaches_the_next_approved_development_task() {
+    let fx = Fx::start("selected-result").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let selected = "첫 화면 제목을 \"봄맞이\"로 표시\n둘째 줄에는 날짜만 표시";
+    fx.rule(
+        "# poster",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "시안을 골라 주세요",
+                "options": [
+                    { "title": "1안", "content": "UNSELECTED_ORANGE" },
+                    { "title": "2안", "content": selected }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "# notes",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "기록", "content": "다른 자료".repeat(800)
+            })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice("poster", "claude", json!({ "completion": "human_choice" })),
+                approval_task("notes", json!({}))
+            ]),
+        )
+        .await;
+    assert_eq!(fx.approve(&desk, &plan).await.0, StatusCode::OK);
+    let pending = fx
+        .until_status(
+            &desk,
+            &[
+                ("poster", "needs_review", Some("result")),
+                ("notes", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let poster = task(&pending, "poster");
+    let notes = task(&pending, "notes");
+    let lookup = |card: &Value| {
+        json!({
+            "server":"afdesk_pm","tool":"get_project_status",
+            "arguments":{"filter":"selected_result","card":card}
+        })
+    };
+    fx.rule("선택 전 조회", json!([lookup(&poster["id"])]));
+    fx.say(&desk.pm, "선택 전 조회").await;
+    let rows = |turn: &Value, index: usize| {
+        turn["results"][index]["result"]["structuredContent"]["data"]["rows"].clone()
+    };
+    assert_eq!(rows(&fx.turn("선택 전 조회").await, 0), json!([]));
+    let choice = json!({ "kind":"answer", "answers":{"choice":["option-2"]} });
+    assert_eq!(fx.answer(&poster, choice).await.0, StatusCode::OK);
+    assert_eq!(
+        fx.answer(&notes, json!({"kind":"approval","decision":"allow_once"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    fx.until_status(&desk, &[("poster", "done", None), ("notes", "done", None)])
+        .await;
+    let (status, sibling) = fx
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"projectId": desk.project_id, "role": "pm", "provider": "claude"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{sibling}");
+    let sibling = sibling["session"]["id"].as_str().expect("another PM");
+    assert_ne!(sibling, desk.pm);
+    for (pm, text) in [
+        (other.pm.as_str(), "다른 프로젝트 조회"),
+        (sibling, "다른 대화 조회"),
+    ] {
+        fx.rule(text, json!([lookup(&poster["id"])]));
+        fx.say(pm, text).await;
+        assert_eq!(rows(&fx.turn(text).await, 0), json!([]));
+    }
+    let request = "포스터에서 고른 안으로 앱 첫 화면도 바꿔 줘";
+    fx.rule(request,json!([
+        {"list":"afdesk_pm"},
+        {"server":"afdesk_pm","tool":"get_project_status","arguments":{"filter":"selected_result"}},
+        lookup(&poster["id"]), lookup(&notes["id"])
+    ]));
+    fx.say(&desk.pm, request).await;
+    let turn = fx.turn(request).await;
+    let listed = rows(&turn, 1);
+    assert_eq!(listed.as_array().map(Vec::len), Some(2), "{listed}");
+    assert!(turn["results"][0].to_string().contains("selected_result"));
+    assert!(!listed.to_string().contains("봄맞이"));
+    assert!(!turn.to_string().contains("UNSELECTED_ORANGE"));
+    assert!(!turn["prompt"].as_str().unwrap().contains("봄맞이"));
+    let detail = rows(&turn, 2);
+    assert_eq!(detail[0]["id"], poster["id"]);
+    let source = detail[0]["summary"].as_str().expect("selected result");
+    let data: Value = serde_json::from_str(source).expect("quoted evidence");
+    assert_eq!(data["content"], selected);
+    assert_eq!(data["choiceId"], "option-2");
+    assert_eq!(data["taskId"], poster["id"]);
+    assert_eq!(data["ref"], "poster");
+    assert_eq!(data["attempt"], 0);
+    let too_long = rows(&turn, 3);
+    assert_eq!(too_long[0]["state"], "needs_clarification");
+    assert!(!too_long.to_string().contains("다른 자료"));
+    assert!(fx.af_calls("start").is_empty());
+    let mut development = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "home",
+                    "claude",
+                    json!({
+                        "task":format!("첫 화면 초안 {source}"), "completion":"checks", "ownedPaths":["src/a.rs"],
+                        "acceptanceCommand":"cargo test"
+                    })
+                ),
+                approval_task("review", json!({"dependsOn":["home"]}))
+            ]),
+        )
+        .await;
+    let proposed = development["data"].clone();
+    let instruction =
+        format!("src/a.rs의 첫 화면에만 적용하고 cargo test로 확인할 확정 자료 {source}");
+    let path = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let edited = fx.ok(Method::PATCH,
+        &format!("{path}/{}", proposed["plan_id"].as_str().expect("development plan")),
+        Some(json!({"planSha": proposed["plan_sha"], "slices": [
+            {"ref":"home","task":instruction,"ownedPaths":["src/a.rs"],"acceptanceCommand":"cargo test","provider":"claude","model":"claude-sonnet-4-5"},
+            {"ref":"review","task":"review 작업을 해요","ownedPaths":[],"acceptanceCommand":"","provider":"claude","model":"claude-sonnet-4-5"}
+        ]})),
+    ).await;
+    assert_ne!(edited["planSha"], proposed["plan_sha"]);
+    let batches = fx.ok(Method::GET, &path, None).await;
+    let shown = batches["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batchId"] == development["data"]["plan_id"])
+        .unwrap();
+    assert_eq!(shown["slices"][0]["task"], instruction);
+    assert_eq!(shown["planSha"], edited["planSha"]);
+    let (status, refusal) = fx.approve(&desk, &development).await;
+    assert!(!status.is_success(), "{refusal}");
+    assert_eq!(refusal["error"]["code"], "plan_sha_mismatch");
+    assert!(fx.af_calls("start").is_empty());
+    development["data"]["plan_sha"] = shown["planSha"].clone();
+    assert_eq!(fx.approve(&desk, &development).await.0, StatusCode::OK);
+    let started = fx
+        .until(&desk, "approved run id", |view| {
+            task(view, "home")["runId"] == "run-1"
+        })
+        .await;
+    assert_eq!(task(&started, "home")["status"], "running");
+    assert_eq!(task(&started, "review")["reason"], "dependency");
+    let args = fs::read_to_string(fx.root.join("start-1.argv")).expect("af start arguments");
+    assert!(args.split('\0').any(|arg| arg == instruction), "{args:?}");
+    assert!(!args.contains("UNSELECTED_ORANGE"));
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert!(fx.outbox.bodies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
     let fx = Fx::start("noflow").await;
     fx.turn_on().await;
@@ -3002,29 +3210,39 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
-    let words: Vec<&str> = starts[0].split(' ').collect();
-    let value_of = |flag: &str| {
-        let at = words.iter().position(|word| *word == flag).expect(flag);
-        words[at + 1].to_string()
+    let value_of = |start: &str, flag: &str| {
+        start
+            .split_whitespace()
+            .skip_while(|word| *word != flag)
+            .nth(1)
+            .expect(flag)
+            .to_owned()
     };
-    let queued_req_id = value_of("--request-id");
+    let queued_req_id = value_of(&starts[0], "--request-id");
 
     write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
     fs::remove_file(fx.root.join("full")).expect("free a slot");
     let queued_board = json!({
+        "schema": "af-board/1",
         "cards": [],
         "runs": [],
+        "prs": [],
         "requests": [{
             "request_id": queued_req_id,
-            "origin": value_of("--origin"),
-            "host": value_of("--host"),
+            "origin": value_of(&starts[0], "--origin"),
+            "host": value_of(&starts[0], "--host"),
             "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
             "exec_args": [],
             "state": "queued",
             "refused": null,
         }],
     });
-    fs::write(fx.root.join("project-board.json"), queued_board.to_string()).expect("project board");
+    let board = queued_board.to_string();
+    af_desk_server::orchestration::fleet_runtime::parse_project_board(&desk.project_id, &board)
+        .expect("the queued board must also be readable by the fleet");
+    let pending = fx.root.join("project-board.part");
+    fs::write(&pending, board).expect("project board");
+    fs::rename(pending, fx.root.join("project-board.json")).expect("publish project board");
     fs::write(fx.root.join("timeout-abort-once"), "").expect("simulate abort failure once");
     fx.write_board(json!([{
         "id": desk.project_id,
@@ -3081,7 +3299,11 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     })
     .await
     .expect("the retried task calls af start once");
-    assert_eq!(fx.af_calls("start").len(), 2);
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(value_of(&starts[1], "--composition"), AD_FLOW);
+    assert_ne!(value_of(&starts[1], "--request-id"), queued_req_id);
+    assert_eq!(fx.af_calls("abort").len(), 1);
 }
 
 mod prior_attempt_readonly {
@@ -3949,8 +4171,697 @@ async fn post_approval_disabled_provider_shows_reason_and_never_loops() {
     })
     .await
     .expect("af start after re-enabling provider");
+    let launched = fx
+        .until(&desk, "app run id persisted", |view| {
+            let app = task(view, "app");
+            app["status"] == "running" && app["runId"] == "run-1"
+        })
+        .await;
     assert_eq!(fx.af_calls("start").len(), 1);
+    let running_app = task(&launched, "app");
+    fx.ok(Method::POST, &desk.action(&running_app, "pause"), None)
+        .await;
+    assert!(
+        fx.af_calls("pause")
+            .first()
+            .is_some_and(|line| line.contains("run-1 human=1")),
+        "{:?}",
+        fx.af_calls("pause")
+    );
+    fx.until_status(&desk, &[("app", "paused", Some("user"))])
+        .await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": ["codex"] } })),
+    )
+    .await;
+    let paused_app = task(&fx.tasks(&desk).await, "app");
+    assert_eq!(paused_app["status"], "paused", "{paused_app}");
+    assert_eq!(paused_app["reason"], "user", "{paused_app}");
+    assert_eq!(paused_app["canResume"], true, "{paused_app}");
+    let (status, resumed) = fx
+        .call(Method::POST, &desk.action(&paused_app, "resume"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["task"]["status"], "running", "{resumed}");
+    assert_eq!(
+        fx.af_calls("resume").len(),
+        1,
+        "{:?}",
+        fx.af_calls("resume")
+    );
+    assert!(
+        fx.af_calls("resume")[0].contains("run-1 human=1"),
+        "{:?}",
+        fx.af_calls("resume")
+    );
     fx.release("follow");
+}
+
+#[cfg(feature = "synthetic-provider")]
+#[tokio::test]
+async fn post_approval_mcp_unsupported_provider_leaves_approval_unconsumed() {
+    let unsupported = SupportedProvider::Synthetic;
+    assert!(
+        unsupported.descriptor().capabilities.af_coding_delegation,
+        "synthetic provider must stay selectable for coding delegation"
+    );
+    assert!(
+        !unsupported.supports_session_work_tools_mcp(),
+        "synthetic provider must stay unsupported for session work tools MCP"
+    );
+
+    let fx = Fx::start("mcp-unsupported-after-approve").await;
+    let synthetic_log = fx.root.join("logs/synthetic-exec.log");
+    write_exec(
+        &fx.root
+            .join("bin")
+            .join(unsupported.descriptor().binary_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+            synthetic_log.display()
+        ),
+    );
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    let count_sessions = || -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count sessions")
+    };
+
+    fx.rule(
+        "# follow",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "Independent ready", "content": "ok" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "blocked",
+                    unsupported.id(),
+                    json!({
+                        "kind": "ad",
+                        "completion": "human_approval",
+                        "model": af_desk_server::providers::synthetic::SYNTHETIC_MODEL_ID
+                    })
+                ),
+                slice(
+                    "follow",
+                    "codex",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let before_sessions = count_sessions();
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert!(fx.af_calls("start").is_empty());
+
+    let view = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let blocked = task(&view, "blocked");
+    let follow = task(&view, "follow");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+    assert!(blocked["sessionId"].is_null(), "{blocked}");
+    assert!(follow["sessionId"].is_string(), "{follow}");
+    assert_eq!(count_sessions(), before_sessions + 1);
+    assert!(!synthetic_log.exists(), "unsupported provider executed");
+
+    let blocked_id = blocked["id"].as_str().expect("blocked id");
+    let stored = db
+        .get_pm_work_task(blocked_id)
+        .expect("load blocked")
+        .expect("blocked task");
+    assert!(stored.plan_approved, "{stored:?}");
+    assert_eq!(
+        stored.slice.state,
+        af_desk_db::SliceState::Approved,
+        "{stored:?}"
+    );
+    assert!(stored.session_id.is_none(), "{stored:?}");
+    assert!(stored.started_at.is_none(), "{stored:?}");
+    assert!(stored.outbox.is_empty(), "{stored:?}");
+    assert!(stored.turn.is_none(), "{stored:?}");
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&blocked, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+
+    let (status, answered) = fx
+        .answer(
+            &follow,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let settled = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "done", None),
+            ],
+        )
+        .await;
+    assert!(
+        task(&settled, "blocked")["sessionId"].is_null(),
+        "{settled}"
+    );
+    assert_eq!(count_sessions(), before_sessions + 1);
+    assert!(!synthetic_log.exists(), "unsupported provider executed");
+    assert!(
+        fx.turns().iter().all(|turn| {
+            !turn["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("# blocked"))
+        }),
+        "blocked task started a provider turn"
+    );
+    assert!(fx.af_calls("start").is_empty());
+}
+
+#[tokio::test]
+async fn post_approval_agy_without_read_only_opt_in_leaves_approval_unconsumed() {
+    let agy = SupportedProvider::Agy;
+    assert!(!agy.descriptor().capabilities.af_coding_delegation);
+
+    let fx = Fx::start("agy-read-only-off-after-approve").await;
+    let agy_log = fx.root.join("logs/agy-exec.log");
+    write_exec(
+        &fx.root.join("bin").join(agy.descriptor().binary_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+            agy_log.display()
+        ),
+    );
+    fx.turn_on().await;
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "agyReadOnlySandbox": false } })),
+    )
+    .await;
+    assert!(
+        !read_only_supported(Some(&fx.root.join("data")), agy),
+        "agy read_only opt-in must stay off"
+    );
+
+    let desk = fx.project("alpha").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+
+    fx.rule(
+        "# follow",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "Independent ready", "content": "ok" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "blocked",
+                    agy.id(),
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+                slice(
+                    "follow",
+                    "codex",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let before_sessions = session_count(&db);
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert!(fx.af_calls("start").is_empty());
+
+    let view = fx
+        .until(&desk, "agy blocked and follow ready", |view| {
+            let blocked = task(view, "blocked");
+            let follow = task(view, "follow");
+            follow["status"] == "needs_review"
+                && follow["reason"] == "result"
+                && !matches!(blocked["status"].as_str(), Some("waiting" | "running"))
+        })
+        .await;
+    let blocked = task(&view, "blocked");
+    let follow = task(&view, "follow");
+    assert_eq!(blocked["status"], "needs_review", "{blocked}");
+    assert_eq!(blocked["reason"], "provider_mcp_unsupported", "{blocked}");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+    assert!(blocked["sessionId"].is_null(), "{blocked}");
+    assert!(follow["sessionId"].is_string(), "{follow}");
+    assert_eq!(session_count(&db), before_sessions + 1);
+    assert!(!agy_log.exists(), "agy executed without read_only opt-in");
+
+    let blocked_id = blocked["id"].as_str().expect("blocked id");
+    let stored = db
+        .get_pm_work_task(blocked_id)
+        .expect("load blocked")
+        .expect("blocked task");
+    assert!(stored.plan_approved, "{stored:?}");
+    assert_eq!(
+        stored.slice.state,
+        af_desk_db::SliceState::Approved,
+        "{stored:?}"
+    );
+    assert!(stored.session_id.is_none(), "{stored:?}");
+    assert!(stored.started_at.is_none(), "{stored:?}");
+    assert!(stored.outbox.is_empty(), "{stored:?}");
+    assert!(stored.turn.is_none(), "{stored:?}");
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&blocked, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+
+    let (status, answered) = fx
+        .answer(
+            &follow,
+            json!({ "kind": "approval", "decision": "allow_once" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let settled = fx
+        .until_status(
+            &desk,
+            &[
+                ("blocked", "needs_review", Some("provider_mcp_unsupported")),
+                ("follow", "done", None),
+            ],
+        )
+        .await;
+    assert!(
+        task(&settled, "blocked")["sessionId"].is_null(),
+        "{settled}"
+    );
+    assert_eq!(session_count(&db), before_sessions + 1);
+    assert!(!agy_log.exists(), "agy executed without read_only opt-in");
+    assert!(
+        fx.turns().iter().all(|turn| {
+            !turn["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("# blocked"))
+        }),
+        "blocked agy task started a provider turn"
+    );
+    assert!(fx.af_calls("start").is_empty());
+}
+
+#[tokio::test]
+async fn existing_session_provider_loss_refuses_resume_and_preserves_pending_delivery() {
+    let unsupported = SupportedProvider::Grok;
+    assert!(
+        !unsupported.supports_session_work_tools_mcp(),
+        "grok must stay unsupported for session work tools MCP"
+    );
+
+    let fx = Fx::start("session-provider-loss").await;
+    let grok_log = fx.root.join("logs/grok-exec.log");
+    write_exec(
+        &fx.root
+            .join("bin")
+            .join(unsupported.descriptor().binary_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+            grok_log.display()
+        ),
+    );
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    let turn_count = |session_id: &str| -> i64 {
+        db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count turns")
+    };
+
+    fx.rule_with(json!({ "when": "# failed", "fail": true }));
+    fx.rule("# interrupted", json!([{ "hold": "int-turn" }]));
+    fx.rule(
+        "# queued",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "초안", "content": "draft" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "failed",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+                slice(
+                    "interrupted",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+                slice(
+                    "queued",
+                    "claude",
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    fx.held("int-turn").await;
+    let running = fx
+        .until(&desk, "interrupted session started", |view| {
+            task(view, "interrupted")["sessionId"].is_string()
+        })
+        .await;
+    let int_sid = task(&running, "interrupted")["sessionId"]
+        .as_str()
+        .expect("interrupted session id")
+        .to_string();
+    fx.ok(
+        Method::POST,
+        &format!("/api/sessions/{int_sid}/interrupt"),
+        None,
+    )
+    .await;
+
+    let ready = fx
+        .until_status(
+            &desk,
+            &[
+                ("failed", "failed", Some("turn_failed")),
+                ("interrupted", "paused", Some("turn_interrupted")),
+                ("queued", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let failed_task = task(&ready, "failed");
+    let queued_task = task(&ready, "queued");
+    let failed_sid = failed_task["sessionId"]
+        .as_str()
+        .expect("failed session id")
+        .to_string();
+    let queued_sid = queued_task["sessionId"]
+        .as_str()
+        .expect("queued session id")
+        .to_string();
+
+    for sid in [&failed_sid, &int_sid, &queued_sid] {
+        fx.ok(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": unsupported.id(), "model": null })),
+        )
+        .await;
+        assert_eq!(
+            db.get_session(sid).expect("load session").provider,
+            unsupported.id()
+        );
+    }
+
+    let failed_turns_before = turn_count(&failed_sid);
+    let int_turns_before = turn_count(&int_sid);
+    let queued_turns_before = turn_count(&queued_sid);
+
+    let after_switch = fx.tasks(&desk).await;
+    let failed_after = task(&after_switch, "failed");
+    let int_after = task(&after_switch, "interrupted");
+    assert_eq!(failed_after["status"], "failed", "{failed_after}");
+    assert_eq!(failed_after["reason"], "turn_failed", "{failed_after}");
+    assert_eq!(failed_after["canResume"], false, "{failed_after}");
+    assert_eq!(int_after["status"], "paused", "{int_after}");
+    assert_eq!(int_after["reason"], "turn_interrupted", "{int_after}");
+    assert_eq!(int_after["canResume"], false, "{int_after}");
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&failed_after, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+    fx.refused(
+        Method::POST,
+        &desk.action(&int_after, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+
+    let failed_stored = db
+        .get_pm_work_task(failed_after["id"].as_str().expect("failed id"))
+        .expect("load failed")
+        .expect("failed task");
+    let int_stored = db
+        .get_pm_work_task(int_after["id"].as_str().expect("int id"))
+        .expect("load interrupted")
+        .expect("interrupted task");
+    assert!(failed_stored.outbox.is_empty(), "{failed_stored:?}");
+    assert!(int_stored.outbox.is_empty(), "{int_stored:?}");
+    assert_eq!(
+        failed_stored.turn.as_ref().map(|t| t.status.as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        int_stored.turn.as_ref().map(|t| t.status.as_str()),
+        Some("interrupted")
+    );
+    assert_eq!(turn_count(&failed_sid), failed_turns_before);
+    assert_eq!(turn_count(&int_sid), int_turns_before);
+    assert!(!grok_log.exists(), "unsupported provider executed");
+
+    let user_note = "이 문구는 유지해 주세요";
+    let (status, answered) = fx
+        .answer(
+            &queued_task,
+            json!({
+                "kind": "approval",
+                "decision": "deny",
+                "message": user_note
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+
+    let queued_id = queued_task["id"].as_str().expect("queued id");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < deadline {
+        let current = db
+            .get_pm_work_task(queued_id)
+            .expect("load queued")
+            .expect("queued task");
+        if grok_log.exists()
+            || turn_count(&queued_sid) != queued_turns_before
+            || current.outbox.is_empty()
+            || current.failure_code.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+
+    let queued_stored = db
+        .get_pm_work_task(queued_id)
+        .expect("load queued")
+        .expect("queued task");
+    assert!(!grok_log.exists(), "unsupported provider executed");
+    assert_eq!(turn_count(&queued_sid), queued_turns_before);
+    assert_eq!(queued_stored.outbox.len(), 1, "{queued_stored:?}");
+    assert!(
+        queued_stored.outbox[0].text.contains(user_note),
+        "{queued_stored:?}"
+    );
+    assert!(queued_stored.failure_code.is_none(), "{queued_stored:?}");
+    assert!(queued_stored.request.is_none(), "{queued_stored:?}");
+
+    let settled = fx.tasks(&desk).await;
+    let queued_after = task(&settled, "queued");
+    assert_eq!(queued_after["status"], "needs_review", "{queued_after}");
+    assert_eq!(
+        queued_after["reason"], "provider_mcp_unsupported",
+        "{queued_after}"
+    );
+    assert_eq!(queued_after["canPause"], false, "{queued_after}");
+    assert_eq!(queued_after["canResume"], false, "{queued_after}");
+    fx.refused(
+        Method::POST,
+        &desk.action(&queued_after, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+    assert!(fx.af_calls("start").is_empty());
+}
+
+#[tokio::test]
+async fn mixed_checks_and_unsupported_human_plan_starts_only_checks() {
+    let unsupported = SupportedProvider::Grok;
+    assert!(!unsupported.descriptor().capabilities.af_coding_delegation);
+    assert!(!unsupported.supports_session_work_tools_mcp());
+
+    let fx = Fx::start("mixed-checks-and-unsupported-human").await;
+    let grok_log = fx.root.join("logs/grok-exec.log");
+    write_exec(
+        &fx.root
+            .join("bin")
+            .join(unsupported.descriptor().binary_name),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+            grok_log.display()
+        ),
+    );
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "app",
+                    "claude",
+                    json!({
+                        "kind": "dev",
+                        "completion": "checks",
+                        "ownedPaths": ["src/a.rs"],
+                        "acceptanceCommand": "cargo test"
+                    })
+                ),
+                slice(
+                    "blocked",
+                    unsupported.id(),
+                    json!({ "kind": "ad", "completion": "human_approval" })
+                ),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    let before_sessions = session_count(&db);
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+
+    let view = fx
+        .until(&desk, "checks running and human blocked", |view| {
+            let app = task(view, "app");
+            let blocked = task(view, "blocked");
+            app["status"] == "running"
+                && app["runId"] == "run-1"
+                && !matches!(blocked["status"].as_str(), Some("waiting" | "running"))
+        })
+        .await;
+    let blocked = task(&view, "blocked");
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert_eq!(blocked["status"], "needs_review", "{blocked}");
+    assert_eq!(blocked["reason"], "provider_mcp_unsupported", "{blocked}");
+    assert_eq!(blocked["canPause"], false, "{blocked}");
+    assert_eq!(blocked["canResume"], false, "{blocked}");
+    assert!(blocked["sessionId"].is_null(), "{blocked}");
+    assert_eq!(session_count(&db), before_sessions);
+    assert!(!grok_log.exists(), "unsupported provider executed");
+
+    let blocked_id = blocked["id"].as_str().expect("blocked id");
+    let stored = db
+        .get_pm_work_task(blocked_id)
+        .expect("load blocked")
+        .expect("blocked task");
+    assert!(stored.plan_approved, "{stored:?}");
+    assert_eq!(
+        stored.slice.state,
+        af_desk_db::SliceState::Approved,
+        "{stored:?}"
+    );
+    assert!(stored.session_id.is_none(), "{stored:?}");
+    assert!(stored.started_at.is_none(), "{stored:?}");
+    assert!(stored.outbox.is_empty(), "{stored:?}");
+    assert!(stored.turn.is_none(), "{stored:?}");
+
+    fx.refused(
+        Method::POST,
+        &desk.action(&blocked, "resume"),
+        None,
+        (StatusCode::CONFLICT, "provider_mcp_unsupported"),
+    )
+    .await;
+    assert_eq!(fx.af_calls("start").len(), 1);
 }
 
 #[tokio::test]
@@ -4859,4 +5770,76 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
         json!([retry_id]),
         "{flag_off_dismiss}"
     );
+}
+
+#[tokio::test]
+async fn a_general_project_can_run_non_code_tasks_without_setup() {
+    let fx = Fx::start("general").await;
+    let created = fx
+        .ok(
+            Method::POST,
+            "/api/projects/empty",
+            Some(json!({
+                "name": "campaign",
+                "parentDir": fx.root.join("home"),
+                "projectMode": "general"
+            })),
+        )
+        .await;
+    assert_eq!(created["project"]["isGitRepo"], false);
+    let project_id = created["project"]["id"].as_str().unwrap();
+    let role = fx
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": project_id, "provider": "claude" })),
+        )
+        .await;
+    assert_eq!(role["session"]["role"], "pm", "{role}");
+    let desk = Desk {
+        pm: role["session"]["id"].as_str().unwrap().to_string(),
+        head: String::new(),
+        project_id: project_id.to_string(),
+        dir: created["project"]["path"].as_str().unwrap().into(),
+    };
+    for (task, content) in [("# one", "초안"), ("# two", "최종안")] {
+        fx.rule(
+            task,
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "확인해 주세요", "content": content })
+            )]),
+        );
+    }
+    let plan = fx.plan(&desk, one_then_two()).await;
+    assert_eq!(
+        plan["data"]["accepted"].as_array().map(Vec::len),
+        Some(2),
+        "{plan}"
+    );
+    fx.until_status(
+        &desk,
+        &[
+            ("one", "not_started", Some("plan_not_approved")),
+            ("two", "not_started", Some("plan_not_approved")),
+        ],
+    )
+    .await;
+    let (status, approved) = fx.approve(&desk, &plan).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    for name in ["one", "two"] {
+        let view = fx
+            .until_status(&desk, &[(name, "needs_review", Some("result"))])
+            .await;
+        let (status, answered) = fx
+            .answer(
+                &task(&view, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+    }
+    fx.until_status(&desk, &[("one", "done", None), ("two", "done", None)])
+        .await;
+    assert!(fx.af_calls("start").is_empty());
 }

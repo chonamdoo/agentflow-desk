@@ -139,10 +139,16 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "sidebar.archiveChat": "대화 보관",
   "sidebar.archiveChatNamed": "{title} 보관",
   "sidebar.archiveChatBody":
-    "이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
+    "이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
   "sidebar.archiveChatConfirm": "보관하기",
   "sidebar.archiveChatDone": "대화를 보관했어요",
   "sidebar.archiveChatFailed": "대화를 보관하지 못했어요",
+  "sidebar.archiveChatStatusUnknown": "보관 처리 여부를 확인하지 못했어요",
+  "sidebar.archiveChatStatusUnknownDetail":
+    "응답이 끊겼어요. 같은 요청을 다시 보내지 말고 최신 상태를 다시 확인해 주세요.",
+  "sidebar.archiveChatRecheck": "다시 확인",
+  "sidebar.archiveChatNotArchived": "이 대화는 아직 보관되지 않았어요.",
+  "sidebar.archiveChatServerSwitched": "연결된 서버가 바뀌어 보관 결과를 확인하지 못했어요.",
   "sidebar.openArchive": "보관함 열기",
   "footer.more": "추가 작업",
   "footer.search": "전체 검색",
@@ -174,6 +180,9 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.title": "전체 봇 멈춤",
   "stopAll.body": "모든 자동 실행을 한 번에 멈춰요. 서버를 다시 켜도 멈춘 채로 있어요.",
   "stopAll.activeTitle": "전체 봇 멈춤이 켜져 있어요",
+  "stopAll.inactiveTitle": "전체 봇 멈춤이 꺼져 있어요",
+  "stopAll.inactiveBody":
+    "새 전체 정지는 더 이상 지원하지 않아요. 특정 봇만 일시 정지하려면 해당 봇 메뉴나 설정을 여세요.",
   "stopAll.since": "{time}에 멈췄어요.",
   "stopAll.activeBody":
     "다시 켜기 전에는 봇, 예약, 팩토리가 시작하지 않고, 대화에 새로 보낸 말에도 답하지 않아요. 기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 됐어요.",
@@ -196,6 +205,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.effectApprovals":
     "기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 돼요. 다시 켜도 돌아오지 않아요.",
   "stopAll.statusFailed": "멈춤 상태를 읽지 못했어요",
+  "stopAll.statusFailedBody": "지금 전체 정지가 켜져 있는지 확인할 수 없어요. 다시 읽어 주세요.",
   "stopAll.retry": "다시 읽기",
   "stopAll.effectDev":
     "이미 시작한 개발 작업은 멈추지 않아요. 프로젝트의 작업 · PR에서 따로 멈춰요.",
@@ -425,7 +435,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "원격 작업 상태 요청이 실패했거나 응답 형식이 올바르지 않아요.",
   "executionComputer.laneCloudWeb": "승인된 전용 클라우드 웹 검사",
   "executionComputer.laneCloudWebNote":
-    "Mac 기기 검사와 분리돼요. 현재 cloud_sandbox 고정 실행기 계약은 없어요.",
+    "Mac 기기 검사와 분리돼요. 고정 실행기를 식별만 하며 이 화면에서는 직접 배정할 수 없어요.",
   "executionComputer.laneMacDevice": "Mac 기기 검사",
   "executionComputer.laneMacDeviceNote":
     "클라우드 웹 검사와 분리돼요. 역할별 허용된 고정 실행기만 실행할 수 있어요.",
@@ -435,7 +445,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.executorLabel": "고정 실행기",
   "executionComputer.recommend.matched": "추천 온라인 기기: {nodeId}",
   "executionComputer.recommend.noExecutorContract":
-    "클라우드 웹 검사 고정 실행기 계약이 없어 실행할 수 없어요. 자동 대체는 금지돼요.",
+    "클라우드 웹 검사에는 고정 실행기 계약이 적용돼요. 이 화면에서는 직접 배정하거나 다른 실행기로 대체할 수 없어요.",
   "executionComputer.recommend.noWorkersInLane":
     "이 구분에 등록된 기기가 없어요. 자동 대체는 금지돼요.",
   "executionComputer.recommend.noOnlineWorker":

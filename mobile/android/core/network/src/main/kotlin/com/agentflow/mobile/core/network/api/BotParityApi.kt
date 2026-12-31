@@ -33,6 +33,7 @@ import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SendNowQueueResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
+import com.agentflow.mobile.core.network.dto.SessionApprovalResponseRequestDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionReceiptDto
 import com.agentflow.mobile.core.network.dto.SessionQuestionResponseRequestDto
 import com.agentflow.mobile.core.network.dto.SessionToolApprovalsListDto
@@ -282,6 +283,13 @@ interface BotParityApi {
         @Tag host: HostBinding,
         @Path("sessionId") sessionId: String,
         @Body request: SessionQuestionResponseRequestDto,
+    ): Response<SessionQuestionReceiptDto>
+
+    @POST("/api/sessions/{sessionId}/respond")
+    suspend fun respondToApproval(
+        @Tag host: HostBinding,
+        @Path("sessionId") sessionId: String,
+        @Body request: SessionApprovalResponseRequestDto,
     ): Response<SessionQuestionReceiptDto>
 
     @GET("/api/af/review/status")

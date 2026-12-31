@@ -47,7 +47,7 @@ use crate::features::af_cli::cli::{
     worker_pin_from_start_body,
 };
 use crate::features::af_cli::compositions::find_project;
-use crate::features::af_cli::delegation::parse_af_start_output;
+use crate::features::af_cli::delegation::{parse_af_start_output, run_done_event_digest};
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::features::af_cli::worker_autonomy::{
     preset_to_autonomy_level, worker_preset_for_autonomy,
@@ -65,6 +65,7 @@ pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
+const DIGEST_EVENT_BUDGET: Duration = Duration::from_secs(3);
 
 fn dispatch_error_json(err: &PmToolError) -> serde_json::Value {
     let mut obj = json!({ "code": err.code, "message": err.message });
@@ -828,23 +829,57 @@ enum CardLookup<'a> {
     Missing,
 }
 
-fn card_matches(card: &BoardCard, id: &str) -> bool {
-    card.key == id || card.key.strip_prefix("card:") == Some(id) || card.run.as_deref() == Some(id)
+fn card_key(key: &str) -> &str {
+    key.strip_prefix("card:").unwrap_or(key)
 }
 
-fn run_matches(run: &BoardRun, id: &str) -> bool {
-    run.run == id || run.origin.as_deref().and_then(|o| o.strip_prefix("card:")) == Some(id)
+fn card_origin(card: &BoardCard) -> &str {
+    card_key(card.origin.as_deref().unwrap_or(&card.key))
+}
+
+fn unique_card_link(project: &BoardProject, run: &BoardRun, card: &BoardCard) -> bool {
+    let mut owners = project.cards.iter().filter(|candidate| {
+        candidate.run.as_deref() == Some(run.run.as_str())
+            && run
+                .origin
+                .as_deref()
+                .is_none_or(|origin| card_key(origin) == card_origin(candidate))
+    });
+    owners.next().is_some_and(|owner| owner.key == card.key) && owners.next().is_none()
 }
 
 fn find_in_project<'a>(
     project: &'a BoardProject,
     id: &str,
 ) -> Option<(Option<&'a BoardCard>, Option<&'a BoardRun>)> {
-    let card = project.cards.iter().find(|card| card_matches(card, id));
-    let run = card
-        .and_then(|card| card.run.as_deref())
-        .and_then(|run_id| project.runs.iter().find(|run| run.run == run_id))
-        .or_else(|| project.runs.iter().find(|run| run_matches(run, id)));
+    let mut cards = project
+        .cards
+        .iter()
+        .filter(|card| card_key(&card.key) == card_key(id) || card.run.as_deref() == Some(id));
+    let card = cards.next();
+    if cards.next().is_some() {
+        return None;
+    }
+    let mut runs = project.runs.iter().filter(|run| match card {
+        Some(card) => card.run.as_deref() == Some(run.run.as_str()),
+        None => {
+            run.run == id
+                || run.origin.as_deref().and_then(|o| o.strip_prefix("card:")) == Some(card_key(id))
+        }
+    });
+    let run = runs.next().filter(|run| {
+        runs.next().is_none()
+            && match card {
+                Some(card) => unique_card_link(project, run, card),
+                None => !project.cards.iter().any(|known| {
+                    known.run.as_deref() == Some(run.run.as_str())
+                        || run
+                            .origin
+                            .as_deref()
+                            .is_some_and(|origin| card_key(origin) == card_origin(known))
+                }),
+            }
+    });
     (card.is_some() || run.is_some()).then_some((card, run))
 }
 
@@ -900,7 +935,7 @@ pub struct DeskPmBackend {
     inbox: &'static dyn SessionInboxHost,
 }
 
-fn work_tasks_disabled() -> PmToolError {
+pub(super) fn work_tasks_disabled() -> PmToolError {
     PmToolError::new(
         af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE,
         "PM work tasks are turned off",
@@ -1313,6 +1348,12 @@ impl DeskPmBackend {
     }
 
     async fn collect_digest(&self, query: PmDigestQuery) -> Result<Vec<String>, PmToolError> {
+        if self.project_id != query.project_id {
+            return Err(PmToolError::new(
+                "cross_project_target",
+                "the card belongs to another project",
+            ));
+        }
         let project_root = self.project_root().await?;
         let board = self.read_board(&project_root).await?;
         let (card, run) = match lookup_card(&board, &query.project_id, &query.card_id) {
@@ -1327,12 +1368,37 @@ impl DeskPmBackend {
                 return Err(PmToolError::new("target_not_found", "card was not found"));
             }
         };
-        let mut lines = Vec::new();
-        if let Some(card) = card {
-            lines.push(format!(
-                "- {WORKER_DIGEST_LABEL} card {} state {}",
-                card.key, card.card_state
-            ));
+        let terminal = run.filter(|run| run.is_done() || run.is_merged());
+        let proof = match terminal {
+            Some(run) => {
+                run_done_event_digest(
+                    &self.db,
+                    &self.data_dir,
+                    &project_root,
+                    &self.project_id,
+                    &run.run,
+                    DIGEST_EVENT_BUDGET,
+                )
+                .await
+            }
+            _ => None,
+        };
+        let evidence = proof.as_ref().map_or_else(
+            || "완료 미확인".to_owned(),
+            |hash| format!("기존 실행 완료 근거 run.done sha256={hash}"),
+        );
+        let run_label = match run {
+            Some(run) => run.run.as_str(),
+            None if card.is_some_and(|card| card.run.is_some()) => "연결 미확인",
+            None => "지정 없음",
+        };
+        let mut lines = vec![format!(
+            "- {WORKER_DIGEST_LABEL} 변경 반영 미확인 · {evidence} · card {} state {} run {run_label}",
+            card.map_or("-", |card| card.key.as_str()),
+            card.map_or("-", |card| card.card_state.as_str()),
+        )];
+        if query.max_lines == 1 || run.is_none() || (terminal.is_some() && proof.is_none()) {
+            return Ok(lines);
         }
         if let Some(run) = run {
             lines.push(format!(
@@ -1421,9 +1487,16 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        if body.has_work_fields() {
+            check_dependencies(&body.slices)?;
+        }
         let settings = self.settings_json();
         for planned in &body.slices {
-            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+            super::pm_mcp::require_provider_for_slice(
+                &planned.provider,
+                planned.work.uses_checks(),
+                &settings,
+            )?;
         }
         pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
@@ -1784,7 +1857,11 @@ impl DeskPmBackend {
                     "Each slice requires a non-empty acceptanceCommand",
                 ));
             }
-            slice.provider = super::pm_mcp::require_supported_provider(&slice.provider, &settings)?;
+            slice.provider = super::pm_mcp::require_provider_for_slice(
+                &slice.provider,
+                slice.work.uses_checks(),
+                &settings,
+            )?;
             slice.model = slice.model.trim().to_string();
             if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
                 return Err(PmToolError::new(
@@ -2411,7 +2488,11 @@ impl DeskPmBackend {
         let settings = self.settings_json();
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
-            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+            super::pm_mcp::require_provider_for_slice(
+                &planned.provider,
+                planned.work.uses_checks(),
+                &settings,
+            )?;
             self.confirm_workflow(planned)
                 .await
                 .map_err(pm_workflow::after_approval)?;
@@ -2717,7 +2798,7 @@ impl DeskPmBackend {
         .await
         .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task, composition).await {
+        match self.start_pinned_slice(slice, task, composition, None).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2739,7 +2820,9 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         prompt: &str,
         composition: Option<&str>,
+        turn_closed: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<PmStartedRun, PmToolError> {
+        ensure_pm_turn_open(turn_closed)?;
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
         let mut body = json!({
@@ -2794,6 +2877,7 @@ impl DeskPmBackend {
         };
         let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
             .map(ToString::to_string);
+        ensure_pm_turn_open(turn_closed)?;
         let effective_autonomy = run_db(&self.db, move |db| {
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2829,6 +2913,7 @@ impl DeskPmBackend {
         let pin = worker_pin_from_start_body(&body, &argv);
         let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
             .map_err(|(code, message)| PmToolError::new(code, message))?;
+        ensure_pm_turn_open(turn_closed)?;
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();
@@ -2967,7 +3052,7 @@ impl DeskPmBackend {
                     }
                     CardLookup::InProject { .. } => Err(PmToolError::new(
                         "unsupported_target",
-                        "no af verb delivers a message to a card's worker; message a session instead",
+                        "미전달. 개발 카드에 직접 지시할 수 없습니다. 같은 cardId로 read_worker_digest를 조회하세요. 기존 실행이 끝나도 변경 반영은 미확인입니다. 중복으로 시작하지 마세요. 진행 중인 검토에서 확인하거나, 범위가 달라지면 변경 내용과 확인 방법을 새 계획에 담아 승인을 받으세요.",
                     )),
                 }
             }
@@ -3092,8 +3177,29 @@ impl PmMcpBackend for DeskPmBackend {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref())
+            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref(), None)
                 .await
+        })
+    }
+
+    fn start_af_run_checked(
+        &self,
+        run: PmStartRun,
+        turn_closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
+        Box::pin(async move {
+            ensure_pm_turn_open(Some(turn_closed.as_ref()))?;
+            let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&run.slice_id))
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
+            self.start_pinned_slice(
+                &slice,
+                &run.prompt,
+                run.composition.as_deref(),
+                Some(turn_closed.as_ref()),
+            )
+            .await
         })
     }
 
@@ -3305,6 +3411,9 @@ fn build_batch_detail_view(
             slice_view["title"] = json!(planned.work.title);
             slice_view["completion"] = json!(planned.work.completion);
             slice_view["dependsOn"] = json!(planned.work.depends_on);
+            if !planned.work.requires_full_results.is_empty() {
+                slice_view["requiresFullResults"] = json!(planned.work.requires_full_results);
+            }
         }
         slice_views.push(slice_view);
     }
@@ -3383,9 +3492,29 @@ impl PmTurnMcp {
 
 pub use crate::role_turn_types::PmTurnSpec;
 
+fn ensure_pm_turn_open(
+    turn_closed: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), PmToolError> {
+    if turn_closed.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(PmToolError::new(
+            "turn_ended",
+            "This turn has already ended. Tool call rejected.",
+        ));
+    }
+    Ok(())
+}
+
 impl PmTurnHandle for PmTurnMcp {
     fn pm_swarm_attachment(&self) -> PmSwarmMcpAttachment {
         self.attachment()
+    }
+
+    fn close(&self) {
+        self.handle.close();
+    }
+
+    fn closed_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.handle.closed_flag())
     }
 }
 
@@ -5064,7 +5193,7 @@ mod tests {
                 data_dir.join("settings.json"),
                 json!({
                     "providers": { "agyReadOnlySandbox": true },
-                    "sessions": { "pmWorkTasks": true },
+                    "sessions": { "pmWorkTasks": true, "limitResumeMode": "auto_resume" },
                 })
                 .to_string(),
             )
@@ -5087,6 +5216,10 @@ mod tests {
                 .expect("chmod fake cli");
 
             let (db, work) = work_desk(&vec![provider; work_sessions]);
+            db.ensure_limit_resume_install_origin(
+                af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )
+            .expect("install origin");
             let cwd = work_dir.display().to_string();
             db.with_conn(|conn| {
                 conn.execute("UPDATE projects SET path = ?1", [&cwd])?;
@@ -5178,10 +5311,12 @@ mod tests {
         }
 
         fn view(&self, session_id: &str) -> serde_json::Value {
-            self.runtime
-                .db
-                .limit_resume_view(session_id, true, crate::session_runner::next_turn_account)
-                .expect("view")
+            crate::session_extensions::limit_resume_view(
+                &self.runtime.db,
+                &self.runtime.data_dir,
+                session_id,
+            )
+            .expect("view")
         }
     }
 
@@ -5228,13 +5363,22 @@ mod tests {
                 })
                 .expect("change task");
         }
-        let cases: [(&str, Change); 4] = [
+        fn update_sessions(desk: &LimitDesk, value: serde_json::Value) {
+            std::fs::write(
+                desk.runtime.data_dir.join("settings.json"),
+                json!({ "sessions": value }).to_string(),
+            )
+            .expect("settings");
+        }
+        let cases: [(&str, Change); 6] = [
             ("setting off", |desk| {
-                std::fs::write(
-                    desk.runtime.data_dir.join("settings.json"),
-                    json!({ "sessions": { "pmWorkTasks": false } }).to_string(),
-                )
-                .expect("settings");
+                update_sessions(desk, json!({ "pmWorkTasks": false }));
+            }),
+            ("invalid task setting", |desk| {
+                update_sessions(desk, json!({ "pmWorkTasks": "true" }));
+            }),
+            ("invalid sessions", |desk| {
+                update_sessions(desk, json!("bad"))
             }),
             ("project removed", |desk| {
                 desk.runtime.db.archive_project("p1").expect("remove");
@@ -5268,9 +5412,10 @@ mod tests {
 
                 assert_eq!(desk.turns(&session), 1, "{provider} {label}");
                 let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
-                assert_eq!(next, None, "{provider} {label}");
-                let reason = desk.view(&session)["reason"].clone();
-                assert_eq!(reason, "stopped", "{provider} {label}");
+                let held = label == "invalid sessions";
+                assert_eq!(next.is_some(), held, "{provider} {label}");
+                let reason = if held { "policy_denied" } else { "stopped" };
+                assert_eq!(desk.view(&session)["reason"], reason, "{provider} {label}");
             }
         }
     }
@@ -5286,7 +5431,7 @@ mod tests {
             desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
             desk.hit_limit(&session, 1);
             let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
-            assert!(next.is_some(), "{provider}: the pause came first");
+            assert_eq!(next, None, "{provider}: the pause came first");
 
             desk.resume_once().await;
 

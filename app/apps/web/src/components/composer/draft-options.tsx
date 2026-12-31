@@ -1,5 +1,7 @@
 import type { ProjectCheck, ProviderAccountWithStatus, ProviderInfo } from "@codeden/contracts";
 import { supportsReadOnly } from "@/components/thread/autonomy";
+import { isAccountConnected, isBillingInactive } from "@/lib/account-rotation";
+import { normalizeAccountFailoverProvider } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
 import { type DraftChoice, pickModel, type ResolvedDraft } from "@/lib/new-session";
 import { ChecksToggle } from "./checks-toggle";
@@ -11,6 +13,7 @@ import { WorkspacePicker } from "./workspace-picker";
 export function DraftOptions({
   providers,
   accounts,
+  projectDefaultAccounts,
   choice,
   resolved,
   checks,
@@ -20,6 +23,7 @@ export function DraftOptions({
 }: {
   providers: ProviderInfo[];
   accounts?: readonly ProviderAccountWithStatus[];
+  projectDefaultAccounts?: Readonly<Record<string, string | null>>;
   /** The project's checks a new session would freeze. */
   checks: ProjectCheck[];
   choice: DraftChoice;
@@ -40,12 +44,30 @@ export function DraftOptions({
       </>
     );
   }
+  const normProvider = normalizeAccountFailoverProvider(provider.id);
+  const rawProjectDefault =
+    projectDefaultAccounts?.[normProvider] ?? projectDefaultAccounts?.[provider.id] ?? null;
+  const defaultAccountId =
+    rawProjectDefault &&
+    accounts?.some(
+      (entry) =>
+        entry.account.id === rawProjectDefault &&
+        normalizeAccountFailoverProvider(entry.account.providerKind) === normProvider &&
+        entry.account.enabled &&
+        entry.account.archivedAt === null &&
+        !isBillingInactive(entry) &&
+        isAccountConnected(entry),
+    )
+      ? rawProjectDefault
+      : null;
   return (
     <>
       <div className="message-settings">{workspace}</div>
       <ModelPicker
         providers={providers}
         accounts={accounts}
+        trackAccountSelection
+        defaultAccountId={defaultAccountId}
         // The resolved choice, defaults included: what the first send starts.
         value={{
           provider: provider.id,

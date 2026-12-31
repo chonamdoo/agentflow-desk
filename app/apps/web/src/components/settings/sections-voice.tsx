@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Volume2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { NaraNote } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -16,14 +17,23 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
+import { stopManualReadAloud } from "@/lib/voice/manual-read-aloud";
 import { speak, speechQueue } from "@/lib/voice/speak";
-import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
+import {
+  installedMultilingualModels,
+  isKoreanLanguage,
+  localSttCanRun,
+  localSttModelIsEnglishOnly,
+  localSttModelStatusKey,
+  localSttNeedsSetup,
+  useLocalStt,
+} from "./local-whisper";
 import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
 import { LocalWhisperRows } from "./sections-voice-local";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { QuietHoursRow, ShortcutRecorder } from "./voice-controls";
 
-const LANGUAGES = ["auto", "en-US", "en-GB", "en-ZA", "de-DE", "fr-FR", "es-ES", "nl-NL"];
+const LANGUAGES = ["auto", "ko-KR", "en-US", "en-GB", "en-ZA", "de-DE", "fr-FR", "es-ES", "nl-NL"];
 
 /** Browser voices, refreshed when the browser finishes loading them. */
 function useBrowserVoices() {
@@ -57,23 +67,57 @@ export function VoiceSettings() {
     ? (voices.data?.voices ?? []).map((vo) => ({ id: vo.id, label: vo.name }))
     : browserVoices.map((vo) => ({ id: vo.id, label: `${vo.label} (${vo.lang})` }));
   const testVoice = useMutation({
-    // Plays straight away, ahead of (and stopping) any queued read-aloud.
     mutationFn: async () =>
       speechQueue.playNow({
         key: `test-${Date.now()}`,
-        play: () =>
+        play: (signal) =>
           speak(
             client,
             settings,
             "The checkout flake is fixed and verified with fifty green runs.",
+            { signal },
           ).catch((e: Error) => {
             toast.error(t("settings.voice.playError"), { description: e.message });
           }),
       }),
   });
+  const scopeReasonKey =
+    v.readAloud.content === "summary"
+      ? cloudTts
+        ? "settings.voice.scopeSummaryExternal"
+        : "settings.voice.scopeSummaryBrowser"
+      : cloudTts
+        ? "settings.voice.scopeFullExternal"
+        : "settings.voice.scopeFullBrowser";
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
   const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
+  const localStatusLabel = t(localSttModelStatusKey(local.data, v.dictation.local.model));
+  const dictationTargetText =
+    v.dictation.engine === "browser"
+      ? t("settings.voice.targetBrowser")
+      : v.dictation.engine === "local"
+        ? t("settings.voice.targetLocal", {
+            model: v.dictation.local.model,
+            status: localStatusLabel,
+          })
+        : t("settings.voice.targetExternal", {
+            provider: v.dictation.engine === "openai" ? "OpenAI" : "ElevenLabs",
+          });
+  const koreanEnglishOnlyMismatch =
+    v.dictation.engine === "local" &&
+    isKoreanLanguage(v.dictation.language) &&
+    localSttModelIsEnglishOnly(local.data, v.dictation.local.model);
+  const multilingualInstalled = installedMultilingualModels(local.data);
+  const koreanEnglishOnlyReason = !local.data
+    ? t("settings.voice.koreanEnglishOnlyUnknown")
+    : localSttNeedsSetup(local.data)
+      ? t("settings.voice.koreanEnglishOnlySetupRequired")
+      : multilingualInstalled.length > 0
+        ? t("settings.voice.koreanEnglishOnlyInstalled", {
+            models: multilingualInstalled.map((m) => `${m.label} (${m.id})`).join(", "),
+          })
+        : t("settings.voice.koreanEnglishOnlyNone");
 
   return (
     <>
@@ -83,6 +127,28 @@ export function VoiceSettings() {
           shortcut: formatCombo(shortcut("dictate").combo),
         })}
       >
+        <div className="px-[var(--s4u)] py-[var(--s3u)]">
+          <NaraNote
+            testId="dictation-scope-note"
+            title={t("settings.voice.targetNoteTitle")}
+            reason={dictationTargetText}
+            tone="info"
+            iconAlign="start"
+          />
+        </div>
+        {koreanEnglishOnlyMismatch && (
+          <div className="px-[var(--s4u)] pb-[var(--s3u)]">
+            <NaraNote
+              testId="dictation-korean-english-only-note"
+              title={t("settings.voice.koreanEnglishOnlyTitle", {
+                model: v.dictation.local.model,
+              })}
+              reason={koreanEnglishOnlyReason}
+              tone="failed"
+              iconAlign="start"
+            />
+          </div>
+        )}
         <SettingRow
           label={t("settings.voice.engine")}
           help={
@@ -204,6 +270,15 @@ export function VoiceSettings() {
         title={t("settings.voice.readAloudTitle")}
         description={t("settings.voice.readAloudDesc")}
       >
+        <div className="px-[var(--s4u)] py-[var(--s3u)]">
+          <NaraNote
+            testId="read-aloud-scope-note"
+            title={t("settings.voice.scopeNoteTitle")}
+            reason={t(scopeReasonKey)}
+            tone="info"
+            iconAlign="start"
+          />
+        </div>
         <SettingRow
           label={t("settings.voice.readAloudEnable")}
           help={t("settings.voice.readAloudEnableHelp")}
@@ -212,8 +287,7 @@ export function VoiceSettings() {
             aria-label={t("settings.voice.readAloudEnable")}
             checked={v.readAloud.enabled}
             onCheckedChange={(enabled) => {
-              // Switching it off also stops what's playing and drops the queue.
-              if (!enabled) speechQueue.clear();
+              if (!enabled) stopManualReadAloud("user");
               update({ voice: { readAloud: { enabled } } });
             }}
           />
@@ -230,7 +304,10 @@ export function VoiceSettings() {
         >
           <Segmented
             value={v.readAloud.content}
-            onChange={(content) => update({ voice: { readAloud: { content } } })}
+            onChange={(content) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { content } } });
+            }}
             options={[
               { value: "summary", label: t("settings.voice.tldr") },
               { value: "full", label: t("settings.voice.fullMessage") },
@@ -244,16 +321,20 @@ export function VoiceSettings() {
           <Switch
             aria-label={t("settings.voice.announceSpeaker")}
             checked={v.readAloud.announceSpeaker}
-            onCheckedChange={(announceSpeaker) =>
-              update({ voice: { readAloud: { announceSpeaker } } })
-            }
+            onCheckedChange={(announceSpeaker) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { announceSpeaker } } });
+            }}
           />
         </SettingRow>
         <SettingRow label={t("settings.voice.engine")}>
           <Segmented
             value={v.readAloud.engine}
             // Voice ids differ per engine, so switching resets the voice.
-            onChange={(engine) => update({ voice: { readAloud: { engine, voice: null } } })}
+            onChange={(engine) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { engine, voice: null } } });
+            }}
             options={[
               { value: "browser", label: t("settings.voice.browserFree") },
               { value: "elevenlabs", label: "ElevenLabs" },
@@ -273,9 +354,10 @@ export function VoiceSettings() {
           <div className="flex items-center gap-2">
             <Select
               value={v.readAloud.voice ?? "default"}
-              onValueChange={(voice) =>
-                update({ voice: { readAloud: { voice: voice === "default" ? null : voice } } })
-              }
+              onValueChange={(voice) => {
+                stopManualReadAloud("user");
+                update({ voice: { readAloud: { voice: voice === "default" ? null : voice } } });
+              }}
             >
               <SelectTrigger size="sm" className="w-56" aria-label={t("settings.voice.voiceAria")}>
                 <SelectValue />
@@ -303,7 +385,10 @@ export function VoiceSettings() {
             </Button>
           </div>
         </SettingRow>
-        <SettingRow label={t("settings.voice.onlyUnfocused")}>
+        <SettingRow
+          label={t("settings.voice.onlyUnfocused")}
+          help={t("settings.voice.onlyUnfocusedHelp")}
+        >
           <Switch
             aria-label={t("settings.voice.onlyUnfocused")}
             checked={v.readAloud.onlyWhenUnfocused}

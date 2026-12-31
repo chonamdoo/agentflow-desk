@@ -2296,6 +2296,27 @@ mod cds_denied_path_tests {
             "/api/sessions/sess-1/switch-account",
             "mobile:readonly"
         ));
+        for path in [
+            "/api/sessions/sess-1/limit-resume/cancel",
+            "/api/sessions/sess-1/limit-resume/change",
+        ] {
+            assert!(
+                !is_cds_denied_path(&Method::POST, path, "mobile:standard"),
+                "expected POST {path} allowed for mobile:standard"
+            );
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "mobile:readonly"),
+                "expected POST {path} denied for mobile:readonly"
+            );
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "qa:node"),
+                "expected POST {path} denied for qa:node"
+            );
+            assert!(
+                is_cds_denied_path(&Method::POST, path, "remote_browser"),
+                "expected POST {path} denied for remote_browser"
+            );
+        }
         for (method, path) in [
             (Method::POST, "/api/provider-accounts"),
             (Method::PATCH, "/api/provider-accounts/acc-1"),

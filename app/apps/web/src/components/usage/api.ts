@@ -16,8 +16,8 @@ import {
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
-import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { setupKey } from "@/lib/queries";
+import { providerUsageLimitsKey } from "@/lib/usage-limits-key";
 import { localToday, localTzOffsetMinutes, shiftDay } from "./format";
 import { mockUsageApi } from "./mock-data";
 

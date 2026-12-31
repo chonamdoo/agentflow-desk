@@ -52,7 +52,8 @@ pub use settings_rules::{
 };
 pub use types::{
     BotConversationResumeLease, BotMessagePhase, BotResumeRotation, BotRuntimeSelection,
-    DirectApiSelection, LimitResumeReason, MATERIAL_REF_KEY, MaterialRef, UsageInitiatorKind,
+    DirectApiSelection, LimitNotificationReason, LimitPolicyAccess, LimitReservationTargetMode,
+    LimitResumeMode, LimitResumeReason, MATERIAL_REF_KEY, MaterialRef, UsageInitiatorKind,
 };
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, build_utf8_safe_snippet, clamp_page_limit,

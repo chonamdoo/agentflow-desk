@@ -8,12 +8,14 @@ use super::gallery_entries;
 use super::sv;
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
-use crate::ui_components::turn_jump_rail::{TurnJumpRail, TurnRailEntry, render_turn_jump_rail};
+use crate::ui_components::turn_jump_rail::{
+    TurnJumpRail, TurnRailEntry, render_turn_jump_rail, render_turn_jump_rail_header_bar,
+};
 
 const SOURCES: &[&str] = &["ui_components/turn_jump_rail.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(TurnJumpRail, SOURCES;
-    "typical", Typical, typical, || sv(&["id:turn-jump-rail-root", "id:turn-jump-rail-strip"]), None;
+    "typical", Typical, typical, || sv(&["id:turn-jump-rail-list-trigger", "id:turn-jump-rail-root", "id:turn-jump-rail-strip"]), None;
 );
 
 struct TurnJumpRailPreview {
@@ -29,6 +31,7 @@ impl Render for TurnJumpRailPreview {
             point(px(0.0), px(0.0)),
             size(vp.width, (vp.height - px(space::S6U)).max(px(240.0))),
         );
+        let header_bar = render_turn_jump_rail_header_bar(&self.rail, self.theme, usable, cx);
         let rail_el = render_turn_jump_rail(&self.rail, self.theme, usable, None, window, cx);
         let mut column = div()
             .w_full()
@@ -61,15 +64,24 @@ impl Render for TurnJumpRailPreview {
             );
         }
         div()
-            .relative()
             .size_full()
             .overflow_hidden()
             .bg(rgb(palette.bg))
             .flex()
-            .justify_center()
-            .pt(px(space::S4U))
-            .child(column)
-            .children(rail_el)
+            .flex_col()
+            .children(header_bar)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .pt(px(space::S4U))
+                    .child(column)
+                    .children(rail_el),
+            )
     }
 }
 

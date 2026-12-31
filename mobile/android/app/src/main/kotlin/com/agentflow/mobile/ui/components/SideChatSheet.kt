@@ -52,6 +52,8 @@ internal fun SideChatSheet(
     onNewQuestion: () -> Unit,
     onSend: () -> Unit,
     onDismiss: () -> Unit,
+    sendEnabled: Boolean = true,
+    sendBlockedReason: String? = null,
     onInsertIntoParent: ((String) -> Unit)? = null,
 ) {
     NaraSheet(
@@ -59,7 +61,7 @@ internal fun SideChatSheet(
         sheetId = "side-chat",
         onDismiss = onDismiss,
         primaryLabel = if (isSending) "보내는 중…" else "보내기",
-        primaryEnabled = draft.trim().isNotEmpty() && !isSending,
+        primaryEnabled = sendEnabled && draft.trim().isNotEmpty() && !isSending,
         onPrimary = onSend,
         modifier = Modifier.testTag("side-chat-sheet"),
     ) {
@@ -73,6 +75,8 @@ internal fun SideChatSheet(
             onEditDraft = onEditDraft,
             onSelectHistory = onSelectHistory,
             onNewQuestion = onNewQuestion,
+            sendEnabled = sendEnabled,
+            sendBlockedReason = sendBlockedReason,
             onInsertIntoParent = onInsertIntoParent,
             modifier = Modifier.weight(1f, fill = false),
         )
@@ -91,6 +95,8 @@ internal fun SideChatSheetBody(
     onSelectHistory: (String) -> Unit,
     onNewQuestion: () -> Unit,
     modifier: Modifier = Modifier,
+    sendEnabled: Boolean = true,
+    sendBlockedReason: String? = null,
     onInsertIntoParent: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -169,6 +175,14 @@ internal fun SideChatSheetBody(
                     }
                 }
             }
+        }
+        if (!sendEnabled && !sendBlockedReason.isNullOrBlank()) {
+            NaraNote(
+                title = "지금은 보낼 수 없어요",
+                reason = sendBlockedReason,
+                isError = false,
+                modifier = Modifier.testTag("side-chat-blocked-notice"),
+            )
         }
         if (!errorMessage.isNullOrBlank()) {
             NaraNote(

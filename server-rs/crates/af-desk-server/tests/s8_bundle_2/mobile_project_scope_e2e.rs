@@ -9972,6 +9972,139 @@ async fn owner_receives_item_updated_under_ambiguous_registration_and_resyncs_on
     let _ = fs::remove_dir_all(&root);
 }
 
+async fn events_through(ws: &mut PhoneSocket, last: &str) -> Vec<Value> {
+    let mut seen = Vec::new();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("no {last} in {seen:?}"))
+            .expect("open socket")
+            .expect("ws message");
+        let frame: Value =
+            serde_json::from_str(message.to_text().expect("text frame")).expect("json frame");
+        assert_ne!(frame["type"], "resync", "before {last}: {frame}");
+        seen.extend(frame["events"].as_array().into_iter().flatten().cloned());
+        if seen.iter().any(|event| event["type"] == last) {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unrestricted_phone_gets_public_ids_and_no_owner_only_events() {
+    let (port, root, data_dir, state, srv_task) = start_test_server("ws-unrestricted").await;
+    let db = state.db.as_ref().expect("db");
+    let alpha_dir = root.join("work-alpha");
+    fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+    db.create_project(
+        &json!({ "id": "proj-alpha", "name": "Alpha", "path": alpha_dir.to_string_lossy() }),
+    )
+    .expect("create alpha");
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                { "id": "pub-alpha", "path": alpha_dir.to_string_lossy(), "board": { "runs": [] } }
+            ]
+        }))
+        .expect("apply projection");
+    assert!(applied.is_complete());
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "projectId": "proj-alpha",
+                "cwd": alpha_dir.to_string_lossy()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let owner_only = "network.devices.updated";
+    let mut phone = deletion_socket(port, UNRESTRICTED_PHONE, false).await;
+    let mut owner = deletion_socket(port, TEST_TOKEN, false).await;
+
+    db.append_event(None, owner_only, &json!({}))
+        .expect("append owner event");
+    db.append_event(
+        Some(&session.id),
+        "session.updated",
+        &json!({ "sessionId": session.id, "projectId": "proj-alpha", "session": session }),
+    )
+    .expect("append session.updated");
+    af_desk_server::event_hub::sync_db_events_and_notify(db, &state.batch4_state).await;
+
+    let (phone_events, owner_events) = tokio::join!(
+        events_through(&mut phone, "session.updated"),
+        events_through(&mut owner, "session.updated"),
+    );
+    for (label, events, sees_owner_only) in [
+        ("phone", &phone_events, false),
+        ("owner", &owner_events, true),
+    ] {
+        assert_eq!(
+            events.iter().any(|event| event["type"] == owner_only),
+            sees_owner_only,
+            "{label}: {events:?}"
+        );
+        let updated = events
+            .iter()
+            .rfind(|event| event["type"] == "session.updated")
+            .expect("session.updated");
+        for field in ["/projectId", "/session/projectId"] {
+            assert_eq!(
+                updated["payload"].pointer(field),
+                Some(&json!("pub-alpha")),
+                "{label} {field}: {updated}"
+            );
+        }
+    }
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn unrestricted_phone_keeps_unmapped_events_under_ambiguous_registration() {
+    let (port, root, state, srv_task, session) =
+        setup_ambiguous_ws_server("ws-ambiguous-unrestricted").await;
+    let db = state.db.as_ref().expect("db");
+    let sid = session.id.clone();
+    let mut ws = deletion_socket(port, UNRESTRICTED_PHONE, false).await;
+
+    db.append_event(
+        Some(&sid),
+        "agent.item.updated",
+        &json!({
+            "sessionId": sid,
+            "threadId": "thread-1",
+            "item": { "id": "item-1", "kind": "message", "status": "in_progress" }
+        }),
+    )
+    .expect("append agent.item.updated");
+    af_desk_server::event_hub::sync_db_events_and_notify(db, &state.batch4_state).await;
+    events_through(&mut ws, "agent.item.updated").await;
+
+    state.batch4_state.publish_ephemeral_event(
+        "agent.turn.progress",
+        None,
+        Some(sid.clone()),
+        json!({ "sessionId": sid, "turnId": "turn-1", "label": "working" }),
+    );
+    events_through(&mut ws, "agent.turn.progress").await;
+
+    db.append_event(
+        Some(&sid),
+        "session.updated",
+        &json!({ "sessionId": sid, "projectId": "proj-alpha", "session": session }),
+    )
+    .expect("append session.updated");
+    af_desk_server::event_hub::sync_db_events_and_notify(db, &state.batch4_state).await;
+    expect_resync_then_close(&mut ws, &sid, "unrestricted phone session.updated").await;
+
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn limited_phone_receives_no_events_and_disconnects_under_ambiguous_registration() {
     let (port, root, state, srv_task, session) =

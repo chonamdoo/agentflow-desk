@@ -2825,8 +2825,22 @@ pub async fn handle(
                 "completedAt": completed_at,
             }
         });
+        let limit_resume_policy_lock = ctx
+            .server_state
+            .as_ref()
+            .map(|srv| std::sync::Arc::clone(&srv.batch3_state.env.limit_resume_policy_lock))
+            .or_else(|| ctx.state.limit_resume_policy_lock());
+        let _limit_resume_policy_guard = match limit_resume_policy_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let res = run_db(ctx.db, move |db| {
-            Ok(db.patch_settings_json(&data_dir, &patch))
+            Ok(db.patch_settings_json_for_server_with_reply_style(
+                &data_dir,
+                &patch,
+                af_desk_db::SettingsWriter::Other,
+                false,
+            ))
         })
         .await;
         return Some(match res {

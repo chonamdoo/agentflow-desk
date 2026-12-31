@@ -125,6 +125,7 @@ public final class LiveSurfaceMirrorViewModel {
     private var pendingControlClaimId: String?
     private var pendingControlClaimPrevEpoch: UInt64?
     private var pendingControlAction: PendingControlAction?
+    private var releasingTextInputId: String?
     private var localControlEpoch: UInt64?
     private var pausedForBackground = false
 
@@ -299,6 +300,9 @@ public final class LiveSurfaceMirrorViewModel {
                 return
             }
             errorMessage = "미러링을 종료하지 못했어요."
+            if contextGeneration == generation, stoppingSurfaceId == surfaceId {
+                stoppingSurfaceId = nil
+            }
             await refreshSurfaces(client: client)
             return
         }
@@ -406,6 +410,7 @@ public final class LiveSurfaceMirrorViewModel {
                 client: client
             )
         } else {
+            loadGeneration &+= 1
             rotatedSurfaceIds.remove(surfaceId)
             surfaces.removeAll { $0.surfaceId == surfaceId }
             if activeSurfaceId == surfaceId {
@@ -423,6 +428,7 @@ public final class LiveSurfaceMirrorViewModel {
         client: any LiveSurfaceClientProtocol
     ) {
         guard contextGeneration == expectedGeneration else { return }
+        loadGeneration &+= 1
         if pendingPowerOffSurface?.surfaceId == surfaceId {
             pendingPowerOffSurface = nil
         }
@@ -504,15 +510,21 @@ public final class LiveSurfaceMirrorViewModel {
         pendingControlAction = nil
     }
 
-    private func clearLocalControlLease() {
+    private func clearLocalControlLease(preservePendingTextInput: Bool = false) {
         holdsLocalControlLease = false
         clearPendingControlClaim()
         localControlEpoch = nil
+        if !preservePendingTextInput {
+            pendingTextInputId = nil
+            releasingTextInputId = nil
+        }
+        isShowingTextInput = false
     }
 
     private func clearFrameAndPendingState() {
         latestFrameData = nil
         pendingTextInputId = nil
+        releasingTextInputId = nil
         clearLocalControlLease()
     }
 
@@ -736,8 +748,17 @@ public final class LiveSurfaceMirrorViewModel {
     private func applyRefreshedList(_ incoming: [LiveSurfaceSummary]) {
         let previousActiveId = activeSurfaceId
         let streaming = hasLiveFeed ? activeSurface : nil
-        surfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
-        let keepsActive = incoming.contains { $0.surfaceId == previousActiveId }
+        var nextSurfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
+        let inFlightRemovalId = (poweringOffSurfaceId == previousActiveId || stoppingSurfaceId == previousActiveId)
+            ? previousActiveId
+            : nil
+        if let inFlightRemovalId,
+           !nextSurfaces.contains(where: { $0.surfaceId == inFlightRemovalId }),
+           let existing = surfaces.first(where: { $0.surfaceId == inFlightRemovalId }) {
+            nextSurfaces.append(existing)
+        }
+        surfaces = nextSurfaces
+        let keepsActive = nextSurfaces.contains { $0.surfaceId == previousActiveId }
         if let pendingId = pendingPowerOffSurface?.surfaceId,
            !incoming.contains(where: { $0.surfaceId == pendingId && !$0.state.isTerminal }) {
             pendingPowerOffSurface = nil
@@ -1295,6 +1316,13 @@ public final class LiveSurfaceMirrorViewModel {
             latestFrameData = nil
             return
         }
+        if activeSurface?.state == .reconnecting {
+            latestFrameData = nil
+            if case .success(let frame) = LiveSurfaceFrameDecoder.decodeFrame(from: data) {
+                sendFrameAck(generation: frame.header.generation, seq: frame.header.frameSeq)
+            }
+            return
+        }
         guard case .success(let frame) = LiveSurfaceFrameDecoder.decodeFrame(from: data) else {
             return
         }
@@ -1411,6 +1439,15 @@ public final class LiveSurfaceMirrorViewModel {
                     errorMessage = LiveSurfaceOpenCopy.reasonMessage(code: resolvedReason)
                         ?? Self.koreanMessage(message, fallback: "연결이 끊겼어요.")
                 }
+            } else if state == .reconnecting {
+                if surfaceId == activeSurfaceId {
+                    latestFrameData = nil
+                    pendingTextInputId = nil
+                    releasingTextInputId = nil
+                    clearPendingControlClaim()
+                    isShowingTextInput = false
+                    textInputDraft = ""
+                }
             } else if state == .paused {
                 holdForPause()
             }
@@ -1448,8 +1485,14 @@ public final class LiveSurfaceMirrorViewModel {
             guard let index = surfaces.firstIndex(where: { $0.surfaceId == surfaceId }) else { return }
             let current = surfaces[index]
             var grantedAction: PendingControlAction?
+            let preservePending = surfaceId == activeSurfaceId
+                && pendingTextInputId != nil
+                && pendingTextInputId == releasingTextInputId
             if !canControl || owner != .user {
-                clearLocalControlLease()
+                if preservePending {
+                    releasingTextInputId = nil
+                }
+                clearLocalControlLease(preservePendingTextInput: preservePending)
             } else if surfaceId == activeSurfaceId {
                 let claimMatched = pendingControlClaimId != nil
                     && (previousEpoch == nil || pendingControlClaimPrevEpoch == nil || previousEpoch == pendingControlClaimPrevEpoch)
@@ -1458,8 +1501,10 @@ public final class LiveSurfaceMirrorViewModel {
                     localControlEpoch = epoch
                     grantedAction = pendingControlAction
                 } else {
-                    holdsLocalControlLease = false
-                    localControlEpoch = nil
+                    if preservePending {
+                        releasingTextInputId = nil
+                    }
+                    clearLocalControlLease(preservePendingTextInput: preservePending)
                 }
                 pendingControlClaimId = nil
                 pendingControlClaimPrevEpoch = nil
@@ -1499,6 +1544,7 @@ public final class LiveSurfaceMirrorViewModel {
         case .inputAck(let inputId, _, let accepted):
             guard inputId == pendingTextInputId else { break }
             pendingTextInputId = nil
+            releasingTextInputId = nil
             if accepted {
                 textInputDraft = ""
                 statusToast = "글자를 넣었어요"
@@ -1508,8 +1554,9 @@ public final class LiveSurfaceMirrorViewModel {
         case .error(let code, let message, _, _, let inputId):
             if let inputId, inputId == pendingTextInputId {
                 pendingTextInputId = nil
+                releasingTextInputId = nil
             }
-            if code == LiveSurfaceContract.errorStaleControlEpoch {
+            if code == LiveSurfaceContract.errorStaleControlEpoch || code == LiveSurfaceContract.errorControlNotHeld {
                 clearLocalControlLease()
                 statusToast = "다른 곳에서 제어권이 바뀌었어요. 다시 넘겨받아 주세요."
             } else if code == LiveSurfaceContract.errorSensitiveScreen {
@@ -1552,6 +1599,7 @@ public final class LiveSurfaceMirrorViewModel {
     private func holdForPause() {
         latestFrameData = nil
         pendingTextInputId = nil
+        releasingTextInputId = nil
         clearPendingControlClaim()
         needsResumeOnLive = true
     }
@@ -1578,7 +1626,9 @@ public final class LiveSurfaceMirrorViewModel {
         inputCounter &+= 1
         if isControllingLocally {
             let epoch = localControlEpoch ?? surface.controlEpoch
-            clearLocalControlLease()
+            let preservePending = pendingTextInputId != nil
+            releasingTextInputId = pendingTextInputId
+            clearLocalControlLease(preservePendingTextInput: preservePending)
             if let text = LiveSurfaceClientMessageEncoder.controlRelease(controlEpoch: epoch) {
                 sendTextFrame(text)
             }
@@ -1774,6 +1824,7 @@ public final class LiveSurfaceMirrorViewModel {
         } catch {
             if pendingTextInputId == inputId {
                 pendingTextInputId = nil
+                releasingTextInputId = nil
             }
             statusToast = "글자를 넣지 못했어요"
             return false
@@ -2383,6 +2434,7 @@ public struct LiveSurfaceMirrorView: View {
                 )
 
             if surface.state != .paused,
+               surface.state != .reconnecting,
                !viewModel.isAuthRevoked,
                let data = viewModel.latestFrameData,
                let image = platformImage(from: data) {

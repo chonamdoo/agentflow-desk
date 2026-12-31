@@ -38,6 +38,20 @@ function isOutOfQuota(item: ProviderAccountWithStatus, nowMs: number): boolean {
   );
 }
 
+export function isAccountConnected(
+  { status }: ProviderAccountWithStatus,
+  nowMs = Date.now(),
+): boolean {
+  return (
+    !SIGNED_OUT_STATES.has(status.authState) &&
+    status.verificationState !== "needs_login" &&
+    status.verificationState !== "unsupported" &&
+    status.isolationStatus !== "unsupported" &&
+    !BLOCKING_FAILURES.has(status.failureClass ?? "") &&
+    (!status.loginExpiresAt || Date.parse(status.loginExpiresAt) > nowMs)
+  );
+}
+
 export function isAccountUsable(item: ProviderAccountWithStatus, nowMs = Date.now()): boolean {
   const { account, status } = item;
   return (

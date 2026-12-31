@@ -1,7 +1,7 @@
 import { isActiveSession, type Project, type Session } from "@codeden/contracts";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
-import { useState } from "react";
+import { type RefObject, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,6 +23,7 @@ import {
   fetchOpenWorkTasksForSession,
   filterUnstoppedWorkTasks,
   type OpenWorkTaskItem,
+  useArchiveDialogFocus,
 } from "./archive-open-work-list";
 
 const MAX_ARCHIVED_PM_PAGES = 10;
@@ -53,12 +54,14 @@ export function ArchiveProjectDialog({
   isAfProject = false,
   open,
   onOpenChange,
+  returnFocusTo,
 }: {
   project: Project;
   sessions: Session[];
   isAfProject?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  returnFocusTo?: RefObject<HTMLElement | null>;
 }) {
   const client = useClient();
   const capabilities = useCapabilities();
@@ -66,6 +69,8 @@ export function ArchiveProjectDialog({
   const actions = useProjectActions();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { onOpenAutoFocus, onCloseAutoFocus, skipNextReturnFocus } =
+    useArchiveDialogFocus(returnFocusTo);
   const [busy, setBusy] = useState(false);
   const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
   const snapshotSessions = useSnapshotData((s) => s.sessions, []);
@@ -133,6 +138,7 @@ export function ArchiveProjectDialog({
     }
     setBusy(false);
     if (!done) return;
+    skipNextReturnFocus();
     setNotStoppedCount(null);
     onOpenChange(false);
     if (onProject) void navigate({ to: "/" });
@@ -151,6 +157,8 @@ export function ArchiveProjectDialog({
       <AlertDialogContent
         className="sm:max-w-lg"
         data-testid={`archive-project-dialog-${project.id}`}
+        onOpenAutoFocus={onOpenAutoFocus}
+        onCloseAutoFocus={onCloseAutoFocus}
       >
         <AlertDialogHeader>
           <AlertDialogTitle>프로젝트 제거</AlertDialogTitle>

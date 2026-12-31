@@ -563,6 +563,7 @@ fn unresolved_session_meta() -> SessionModelMeta {
         effort: None,
         service_tier: None,
         account_id: None,
+        host_login_in_use: None,
         autonomy: None,
         effective_autonomy: None,
         project_id: None,
@@ -587,9 +588,11 @@ fn resolved_thread_loaded(
             title: "Resolved Auto Session".to_string(),
             status: "idle".to_string(),
             provider: provider.to_string(),
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             limit_resume: None,
+            limit_notification: None,
             latest_turn_id: None,
             latest_limit_resets_at: None,
             item_error_resets_at: HashMap::new(),
@@ -2082,7 +2085,7 @@ async fn run_connected_journey(
         .block_on(client.patch_project_settings(
             &project_id,
             &desk_protocol::ProjectSettingsPatch {
-                autonomy: Some("read_only".to_string()),
+                autonomy: Some(Some("read_only".to_string())),
                 ..Default::default()
             },
         ))
@@ -2125,9 +2128,11 @@ async fn run_connected_journey(
                     title: "Project Autonomy Thread".to_string(),
                     status: "idle".to_string(),
                     provider: "claude".to_string(),
+                    host_login_in_use: None,
                     autonomy: None,
                     effective_autonomy: None,
                     limit_resume: None,
+                    limit_notification: None,
                     latest_turn_id: None,
                     latest_limit_resets_at: None,
                     item_error_resets_at: HashMap::new(),
@@ -2212,9 +2217,11 @@ async fn run_connected_journey(
                     title: "Projectless Autonomy Thread".to_string(),
                     status: "idle".to_string(),
                     provider: "claude".to_string(),
+                    host_login_in_use: None,
                     autonomy: None,
                     effective_autonomy: None,
                     limit_resume: None,
+                    limit_notification: None,
                     latest_turn_id: None,
                     latest_limit_resets_at: None,
                     item_error_resets_at: HashMap::new(),
@@ -3049,7 +3056,7 @@ async fn run_connected_journey(
 
     rt.block_on(realtime.shutdown());
     println!(
-        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard, real-server usage/limits/schedule/automations/factory + diff_pane tab switching + #2764 limitResume scheduled->setting_off->scheduled->stopped)"
+        "auth_required_real_server_journey: PASSED (connected BackendController, ambiguous 401 auth_check_delayed retryable=true non-expiry, explicit auth_required -> account/provider isolation, stale epoch ignored, real ProbeAccount+ProviderAccountsLoaded recovery, historical ThreadLoaded non-replay, auto-session deferred resolution, real SetupStatusLoaded recovery, probe & setup recovery scoped per provider/account, inbox GET /api/inbox?status=resolved survives GET /api/snapshot, stale gen/seq rejected, sift eligibility/revalidation/defer, live-vs-deleted session verify gating, Sift true -> Sent false question keyboard, real-server usage/limits/schedule/automations/factory + diff_pane tab switching + #2764 limitResume scheduled->setting_off->setting_off->setting_off after stop)"
     );
     Ok(())
 }
@@ -3079,8 +3086,10 @@ fn verify_issue_2764_limit_resume_real_server(
         stages,
     } = ctx;
     stages.mark("issue_2764_limit_resume");
-    rt.block_on(client.patch_settings_document(&json!({ "sessions": { "autoRetry": true } })))
-        .map_err(|e| format!("PATCH /api/settings autoRetry=true: {e}"))?;
+    rt.block_on(client.patch_settings_document(&json!({
+        "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" }
+    })))
+    .map_err(|e| format!("PATCH /api/settings auto_resume: {e}"))?;
 
     let reset_dt = chrono::Utc::now() + chrono::Duration::hours(1);
     let reset_at = reset_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -3210,6 +3219,7 @@ fn verify_issue_2764_limit_resume_real_server(
                     &thread_pane::ThreadRoleKind::Error,
                     &pane.item_error_resets_at,
                     pane.session_limit_resume.as_ref(),
+                    pane.session_limit_notification.as_ref(),
                     false,
                     now_secs,
                     lang,
@@ -3264,21 +3274,21 @@ fn verify_issue_2764_limit_resume_real_server(
 
     rt.block_on(client.patch_settings_document(&json!({ "sessions": { "autoRetry": true } })))
         .map_err(|e| format!("PATCH /api/settings autoRetry=true (restore): {e}"))?;
-    let snap_rescheduled = rt
+    let snap_retry_only = rt
         .block_on(client.get_session_snapshot(&sid, None))
-        .map_err(|e| format!("get #2764 rescheduled snapshot: {e}"))?;
-    let rescheduled_lr = snap_rescheduled
+        .map_err(|e| format!("get #2764 retry-only snapshot: {e}"))?;
+    let retry_only_lr = snap_retry_only
         .session
         .limit_resume
         .as_ref()
-        .ok_or_else(|| "expected rescheduled limitResume".to_string())?;
-    if !rescheduled_lr.is_scheduled() {
+        .ok_or_else(|| "expected unchanged setting_off limitResume".to_string())?;
+    if retry_only_lr != off_lr {
         return Err(format!(
-            "expected rescheduled limitResume, got {rescheduled_lr:?}"
+            "expected unchanged setting_off limitResume, got {retry_only_lr:?}"
         ));
     }
-    let rescheduled_banner = thread_pane::format_limit_resume_banner(
-        Some(rescheduled_lr),
+    let retry_only_banner = thread_pane::format_limit_resume_banner(
+        Some(retry_only_lr),
         latest_turn_id.as_deref(),
         latest_limit_resets_at.as_deref(),
         false,
@@ -3286,28 +3296,28 @@ fn verify_issue_2764_limit_resume_real_server(
         now_secs,
         lang,
     )
-    .ok_or_else(|| "expected rescheduled banner".to_string())?;
-    if !rescheduled_banner.scheduled || !rescheduled_banner.message.contains("저절로 이어서 해요")
-    {
+    .ok_or_else(|| "expected retry-only banner".to_string())?;
+    if retry_only_banner != off_banner {
         return Err(format!(
-            "unexpected rescheduled banner: {rescheduled_banner:?}"
+            "unexpected retry-only banner: {retry_only_banner:?}"
         ));
     }
-    let rescheduled_err_note = thread_pane::format_error_row_reset_note(
+    let retry_only_err_note = thread_pane::format_error_row_reset_note(
         &err_item_id,
         &thread_pane::ThreadRoleKind::Error,
         &item_resets,
-        Some(rescheduled_lr),
+        Some(retry_only_lr),
+        None,
         false,
         now_secs,
         lang,
     );
-    if !rescheduled_err_note
+    if !retry_only_err_note
         .as_deref()
         .is_some_and(|n| n.contains("초기화 시각:"))
     {
         return Err(format!(
-            "unexpected rescheduled error row reset note: {rescheduled_err_note:?}"
+            "unexpected retry-only error row reset note: {retry_only_err_note:?}"
         ));
     }
 
@@ -3320,9 +3330,11 @@ fn verify_issue_2764_limit_resume_real_server(
         .session
         .limit_resume
         .as_ref()
-        .ok_or_else(|| "expected stopped limitResume".to_string())?;
-    if stopped_lr.is_scheduled() || stopped_lr.reason_code() != Some("stopped") {
-        return Err(format!("expected stopped limitResume, got {stopped_lr:?}"));
+        .ok_or_else(|| "expected unchanged setting_off limitResume after stop".to_string())?;
+    if stopped_lr != off_lr {
+        return Err(format!(
+            "expected unchanged setting_off limitResume after stop, got {stopped_lr:?}"
+        ));
     }
     let stopped_banner = thread_pane::format_limit_resume_banner(
         Some(stopped_lr),
@@ -3334,12 +3346,7 @@ fn verify_issue_2764_limit_resume_real_server(
         lang,
     )
     .ok_or_else(|| "expected stopped banner".to_string())?;
-    if stopped_banner.scheduled
-        || stopped_banner.badge != "자동 이어 하기 예약 안 됨"
-        || !stopped_banner
-            .message
-            .contains("대화가 멈추거나 보관돼서 이어 하지 않아요")
-    {
+    if stopped_banner != off_banner {
         return Err(format!("unexpected stopped banner: {stopped_banner:?}"));
     }
 

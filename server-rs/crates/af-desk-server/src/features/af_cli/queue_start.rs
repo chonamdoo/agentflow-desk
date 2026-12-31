@@ -589,6 +589,7 @@ fn pm_slice_permission(db: &DeskDb, origin: Option<&str>) -> StartPermission {
         Ok(None) => StartPermission::Open,
         Ok(Some(slice))
             if slice.state != SliceState::Withdrawn
+                && slice.af_run_id.is_none()
                 && db.recheck_estop_epoch(slice.authorized_estop_epoch).is_ok()
                 && !is_retried(db, &slice) =>
         {
