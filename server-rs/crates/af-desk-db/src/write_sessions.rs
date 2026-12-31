@@ -2155,6 +2155,7 @@ fn interrupt_running_turn_on_tx(
          WHERE session_id = ?1 AND status IN ('running', 'starting')",
         params![sid, now, stop_reason],
     )?;
+    af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(tx, sid)?;
     finalize_aborted_subagents_on_conn(tx, Some(sid), now)?;
     if let Some((turn_id, thread_id)) = &running {
         append_event_on_conn(
@@ -4978,6 +4979,9 @@ impl DeskDb {
                            AND (status <> 'queued' OR held_state IS NULL)",
                         params![sid, now, interrupt_error_json, stop_reason],
                     )?;
+                    af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                        tx, &sid,
+                    )?;
                     finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     crate::completion_checks::record_stop_for_session_on_conn(
                         tx,
@@ -5332,6 +5336,9 @@ impl DeskDb {
                     {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
+                    af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                        tx, &sid,
+                    )?;
                 }
 
                 let turn_id = new_uuid();
@@ -7339,6 +7346,12 @@ impl DeskDb {
                         source_turn_id,
                     )?;
                 }
+                af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                    tx, &sid,
+                )?;
+                af_desk_db_sessions::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                    tx, &sid,
+                )?;
                 tx.execute(
                     "UPDATE sessions SET status = 'queued', updated_at = ?2 WHERE id = ?1",
                     params![sid, now],

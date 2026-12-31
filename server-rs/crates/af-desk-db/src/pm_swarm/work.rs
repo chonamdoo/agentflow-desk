@@ -144,6 +144,20 @@ impl DeskDb {
         )
     }
 
+    pub fn open_pm_work_request_with_token_hash(
+        &self,
+        session_id: &str,
+        token_hash: &str,
+        input: &NewWorkRequest,
+    ) -> Result<WorkRequest, DbError> {
+        SessionsDb(&self.handle).open_pm_work_request_with_token_hash(
+            session_id,
+            token_hash,
+            input,
+            crate::read::get_inbox_item_on_conn,
+        )
+    }
+
     pub fn begin_pm_work_send(&self, task_id: &str) -> Result<Option<WorkRequest>, DbError> {
         SessionsDb(&self.handle).begin_pm_work_send(task_id, crate::read::get_inbox_item_on_conn)
     }

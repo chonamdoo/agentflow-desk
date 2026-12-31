@@ -892,6 +892,7 @@ pub(crate) async fn deliver_user_message_to_session(
         data_dir,
         (session_id, "messages"),
         body,
+        true,
     )
     .await
 }
@@ -916,6 +917,7 @@ pub(crate) async fn deliver_work_message_to_session(
         data_dir,
         (session_id, "messages"),
         body,
+        false,
     )
     .await
 }
@@ -928,7 +930,16 @@ pub(crate) async fn interrupt_work_session(
     session_id: &str,
 ) -> Result<Value, (String, String)> {
     let action = (session_id, "interrupt");
-    deliver_host_turn(db, &state.session, realtime, data_dir, action, json!({})).await
+    deliver_host_turn(
+        db,
+        &state.session,
+        realtime,
+        data_dir,
+        action,
+        json!({}),
+        false,
+    )
+    .await
 }
 
 const SIDE_CHAT_DELIVER_MAX_CHARS: usize = SIDE_CHAT_QUESTION_MAX_CHARS;
@@ -1225,6 +1236,7 @@ async fn deliver_host_turn(
     data_dir: &Path,
     (session_id, action): (&str, &str),
     body: Value,
+    clear_auto_pause: bool,
 ) -> Result<Value, (String, String)> {
     let env = TurnDispatchEnv {
         db,
@@ -1258,10 +1270,10 @@ async fn deliver_host_turn(
     }
     let lock = state.session_lock(&sid);
     let _guard = lock.lock().await;
-    dispatch_session_turn_action_locked(
+    dispatch_session_turn_action_locked_inner(
         &env,
         sid,
-        action.to_string(),
+        (action.to_string(), None),
         body,
         (
             None,
@@ -1270,8 +1282,10 @@ async fn deliver_host_turn(
         ),
         PendingUploads::default(),
         (None, false, TurnOrigin::Host),
+        clear_auto_pause,
     )
     .await
+    .map(|(val, _)| val)
     .map_err(dispatch_error_pair)
 }
 
@@ -1333,6 +1347,7 @@ async fn dispatch_session_turn_action_locked(
         models,
         pending,
         flags,
+        false,
     )
     .await
     .map(|(val, _)| val)
@@ -1350,6 +1365,7 @@ async fn dispatch_session_turn_action_locked_inner(
     ),
     mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
+    clear_auto_pause: bool,
 ) -> Result<(Value, Option<QueuedMessageClaim>), SessionTurnDispatchError> {
     let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
@@ -1811,6 +1827,14 @@ async fn dispatch_session_turn_action_locked_inner(
             };
             let mut register_on_tx =
                 |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                    if !is_control
+                        && resp.get("status").and_then(Value::as_str) == Some("running")
+                        && (clear_auto_pause || origin == TurnOrigin::Owner)
+                    {
+                        af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                            tx, &sid_c,
+                        )?;
+                    }
                     if is_control || prepared_artifacts.is_empty() {
                         return Ok(());
                     }
@@ -1870,6 +1894,14 @@ async fn dispatch_session_turn_action_locked_inner(
             } else {
                 let mut register_on_tx =
                     |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                        if !is_control
+                            && resp.get("status").and_then(Value::as_str) == Some("running")
+                            && (clear_auto_pause || origin == TurnOrigin::Owner)
+                        {
+                            af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                                tx, &sid_c,
+                            )?;
+                        }
                         if prepared_artifacts.is_empty() {
                             return Ok(());
                         }
@@ -5077,6 +5109,15 @@ pub async fn handle(
                             code: err.code,
                             message: err.message,
                         })?;
+                        db.with_write_tx(|tx| {
+                            af_desk_db::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                                tx, &sid_c,
+                            )?;
+                            af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                                tx, &sid_c,
+                            )?;
+                            Ok(())
+                        })?;
                         Ok((
                             val,
                             Some((session, thread_id, turn_id, prompt, attachments, eff_prov)),
@@ -8187,6 +8228,7 @@ async fn handle_queue(
             (None, effort_patch, service_tier_patch),
             saved_attachments,
             (None, rights.attended, TurnOrigin::Owner),
+            false,
         )
         .await
         {

@@ -308,6 +308,18 @@ impl DeskDb {
         BaseDb(&self.handle).issue_mcp_token(raw_token, role, session_id, project_id)
     }
 
+    pub fn issue_mcp_token_if_turn_active(
+        &self,
+        raw_token: &str,
+        role: &str,
+        session_id: &str,
+        project_id: Option<&str>,
+        turn_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        BaseDb(&self.handle)
+            .issue_mcp_token_if_turn_active(raw_token, role, session_id, project_id, turn_id)
+    }
+
     pub fn verify_mcp_token(&self, raw_token: &str) -> Result<Option<(String, String)>, DbError> {
         BaseDb(&self.handle).verify_mcp_token(raw_token)
     }
