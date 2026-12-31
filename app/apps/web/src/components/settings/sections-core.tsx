@@ -37,7 +37,7 @@ import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { SkillAutoLoadSetting } from "./skill-auto-load-setting";
 import { TokenSaverSettingsSection } from "./token-saver";
-import { UpdateModeSetting } from "./update-mode";
+import { UpdateModeSummaryRow } from "./update-mode";
 
 function GlobalStopSettingRow() {
   const { data: state } = useGlobalStopSetting();
@@ -213,7 +213,7 @@ export function GeneralSettings() {
         </SettingRow>
         <GlobalStopSettingRow />
         <StopAllSettingRow />
-        <UpdateModeSetting />
+        <UpdateModeSummaryRow />
       </SettingsSection>
       <SettingsSection
         title={t("settings.general.worktreesTitle")}

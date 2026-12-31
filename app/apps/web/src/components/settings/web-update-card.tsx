@@ -10,9 +10,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
-import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
@@ -29,6 +27,7 @@ import {
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
 import { useConnectionStore } from "@/stores/connection";
+import { UpdateModeSetting } from "./update-mode";
 import { WebRefreshGuideDialog } from "./web-refresh-guide-dialog";
 
 export function WebUpdateCard({
@@ -449,20 +448,7 @@ export function WebUpdateCard({
 }
 
 export function WebUpdateSection() {
-  const { settings, updateAsync, isPending: savingSettings } = useSettings();
-  const queryClient = useQueryClient();
-  const online = useBrowserOnline();
-  const connectionLost = useLiveConnectionLost();
-  const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const hostOnline = online && !connectionLost;
   const { t } = useI18n();
-  const noticesOn = settings.updates.mode !== "off";
-
-  const handleNoticeToggle = (checked: boolean) => {
-    void updateAsync({ updates: { mode: checked ? "notify" : "off" } })
-      .then(() => queryClient.invalidateQueries({ queryKey: updatesKey }))
-      .catch(() => {});
-  };
 
   return (
     <div data-testid="web-update-section" className="pb-[var(--s5u)]">
@@ -470,23 +456,7 @@ export function WebUpdateSection() {
         {t("settings.updates.sectionHeading")}
       </h4>
       <WebUpdateCard />
-      <div className="flex min-h-[var(--s9u)] items-center justify-between gap-[var(--s4u)] border-b border-[var(--line-2,var(--border))] py-[var(--s4u)]">
-        <div className="min-w-0 flex-1">
-          <b className="block text-[length:var(--t-title)] font-semibold text-[var(--fg,var(--foreground))]">
-            {t("settings.updates.noticeToggleLabel")}
-          </b>
-          <small className="mt-[var(--s1u)] block text-[length:var(--t-ui)] leading-[var(--lh-ui)] text-[var(--fg3,var(--muted-foreground))]">
-            {t("settings.updates.noticeToggleHelp")}
-          </small>
-        </div>
-        <Switch
-          aria-label={t("settings.updates.noticeToggleLabel")}
-          data-testid="web-update-notice-toggle"
-          checked={noticesOn}
-          disabled={savingSettings || viewOnly || !hostOnline}
-          onCheckedChange={handleNoticeToggle}
-        />
-      </div>
+      <UpdateModeSetting />
     </div>
   );
 }

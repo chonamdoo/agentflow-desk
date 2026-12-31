@@ -182,7 +182,7 @@ export const enSettings = {
   "settings.about.mockBanner": "Running against the built-in mock server.",
   "settings.updateCheck.updateNow": "Update now",
   "settings.updateCheck.checkNow": "Check now",
-  "settings.updateCheck.checksOff": "Update checks are off (Settings > General).",
+  "settings.updateCheck.checksOff": "Update checks are off (Settings > Device & updates).",
   "settings.updateCheck.installing": "Installing {version}...",
   "settings.updateCheck.restarting": "Restarting into {version}...",
   "settings.updateCheck.installedVersion": "Version {version} is installed.",
@@ -421,13 +421,18 @@ export const enSettings = {
   "settings.deployment.reason.recordUnreadable": "The deploy record could not be read.",
   "settings.deployment.reason.dataVolumeChanged": "The data disk changed.",
   "settings.deployment.reason.other": "Reason code: {code}",
-  "settings.updates.label": "Updates",
+  "settings.updates.modeLabel": "Update check mode",
   "settings.updates.off": "Off",
   "settings.updates.notify": "Notify me",
   "settings.updates.auto": "Check for updates",
-  "settings.updates.offHelp": "Turns off update checks.",
-  "settings.updates.checkHelp":
-    "Use Check now to look for a new version in the configured update feed.",
+  "settings.updates.offHelp":
+    "Does not check for new versions automatically. Choose Notify me or Check for updates to check again.",
+  "settings.updates.notifyHelp":
+    "Shows a single dot next to Settings when a new version is confirmed. Does not install automatically.",
+  "settings.updates.autoHelp":
+    "Checks for new versions periodically. You still start installation yourself.",
+  "settings.updates.editOnlyInUpdatesHelp": "You can only change this on the Updates screen.",
+  "settings.updates.openUpdatesAction": "Change in Updates",
   "settings.updates.sectionHeading": "App updates",
   "settings.updates.cardAria": "Update information",
   "settings.updates.productWeb": "Nara",
@@ -453,7 +458,8 @@ export const enSettings = {
     "Review what changed, save your work, and refresh this tab when ready.",
   "settings.updates.copyError":
     "You can keep using the current version. Review the details below and try again if needed.",
-  "settings.updates.copyDisabled": "Turn on new version notices below to check for updates.",
+  "settings.updates.copyDisabled":
+    "Choose Notify me or Check for updates below to check for updates.",
   "settings.updates.lastSuccessHint": "Last verified release: {version}",
   "settings.updates.notesSummary": "What's changed",
   "settings.updates.notesLoading": "Loading release notes...",
@@ -466,9 +472,6 @@ export const enSettings = {
   "settings.updates.retryBtn": "Try again",
   "settings.updates.checkingLabel": "Checking...",
   "settings.updates.deferredCopy": "The update notice is hidden during this session.",
-  "settings.updates.noticeToggleLabel": "New version notice",
-  "settings.updates.noticeToggleHelp":
-    "Shows a single dot next to Settings when a new version is confirmed.",
   "settings.updates.guideTitle": "Web update",
   "settings.updates.guideChannel": "Web browser · {version}",
   "settings.updates.guideStep1": "Save any in-progress edits and check running tasks.",

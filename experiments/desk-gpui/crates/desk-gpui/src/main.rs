@@ -12054,8 +12054,14 @@ impl DeskApp {
                             let _ = tx.try_send(BackendMsg::NavigateSettingsModels);
                         }
                     }),
-                    on_open_cli_updates: Arc::new(move || {
-                        let _ = b_cr_accounts.try_send(BackendMsg::OpenProviderCliUpdatesTab);
+                    on_open_cli_updates: Arc::new({
+                        let tx = b_cr_accounts.clone();
+                        move || {
+                            let _ = tx.try_send(BackendMsg::OpenProviderCliUpdatesTab);
+                        }
+                    }),
+                    on_open_updates: Arc::new(move || {
+                        let _ = b_cr_accounts.try_send(BackendMsg::NavigateSettingsUpdates);
                     }),
                 },
             );

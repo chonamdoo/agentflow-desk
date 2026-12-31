@@ -800,13 +800,35 @@ impl UpdateMode {
     }
 }
 
-/// Update preferences under `settings.updates`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawUpdateModeSettings {
+    #[serde(default)]
+    mode: Option<UpdateMode>,
+    #[serde(default)]
+    check: Option<bool>,
+}
+
+impl From<RawUpdateModeSettings> for UpdateModeSettings {
+    fn from(raw: RawUpdateModeSettings) -> Self {
+        match raw.mode {
+            Some(mode) => Self { mode, check: None },
+            None if raw.check == Some(false) => Self {
+                mode: UpdateMode::Off,
+                check: Some(false),
+            },
+            None => Self {
+                mode: UpdateMode::Notify,
+                check: raw.check,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawUpdateModeSettings")]
 pub struct UpdateModeSettings {
-    #[serde(default)]
     pub mode: UpdateMode,
-    #[serde(default)]
     pub check: Option<bool>,
 }
 
@@ -2083,6 +2105,26 @@ mod tests {
         );
         assert_eq!(full_doc.worktrees.after_days, 14);
         assert_eq!(full_doc.updates.effective_mode(), UpdateMode::Auto);
+        let legacy_off = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "check": false }
+        }));
+        assert_eq!(legacy_off.updates.effective_mode(), UpdateMode::Off);
+        let explicit_auto_over_legacy = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "mode": "auto", "check": false }
+        }));
+        assert_eq!(
+            explicit_auto_over_legacy.updates.effective_mode(),
+            UpdateMode::Auto
+        );
+        let explicit_notify_over_legacy = SettingsDocument::from_snapshot_value(&json!({
+            "updates": { "mode": "notify", "check": false }
+        }));
+        assert_eq!(
+            explicit_notify_over_legacy.updates.effective_mode(),
+            UpdateMode::Notify
+        );
+        let default_mode = SettingsDocument::from_snapshot_value(&json!({}));
+        assert_eq!(default_mode.updates.effective_mode(), UpdateMode::Notify);
         assert!(full_doc.notifications.categories.factory);
         assert_eq!(full_doc.image_generation.daily_cap, 25);
         assert_eq!(full_doc.voice.dictation.local.model, "small");
