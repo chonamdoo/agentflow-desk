@@ -13,7 +13,7 @@
     <string name="privacy_permission_not_granted_or_prompt">Not granted or not yet requested</string>
     <string name="privacy_permission_not_granted_or_prompt_detail">Checked read-only on this device. This status cannot distinguish between not yet requested and denied.</string>
     <string name="bot_delete_confirm_title">Delete bot?</string>
-    <string name="bot_delete_confirm_body">Archives %1$s and hides it from the list. Chat history and memory are kept. Pending requests are denied. Pending and granted approvals are voided. Open document drafts are cancelled. Only group chats where this bot has the current turn stop.</string>
+    <string name="bot_delete_confirm_body">Archives %1$s and hides it from the list. Chat history and memory are kept. Pending requests are denied. Pending and granted approvals are voided. Open document drafts are cancelled. Scheduled tasks for this bot stop running. A group chat stops only if it is this bot\'s turn.</string>
     <string name="bot_delete_confirm_action">Delete</string>
     <string name="bot_delete_cancel_action">Cancel</string>
     <string name="bot_subject_fallback">this bot</string>
