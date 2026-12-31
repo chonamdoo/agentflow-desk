@@ -1,4 +1,9 @@
 export const enPages = {
+  "skills.loadError": "Couldn’t load skill settings",
+  "skills.trustError": "Couldn’t verify project skill approvals",
+  "skills.lastKnown": "Showing the last known settings. Try again to see recent changes.",
+  "skills.checkAgain": "Try again to check the current settings.",
+  "skills.retry": "Try again",
   "account.unavailable":
     "The account this chat used isn't available. Pick an account and send again.",
   "account.pick": "Pick account",

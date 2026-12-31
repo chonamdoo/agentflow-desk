@@ -1,6 +1,11 @@
 import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
+  "skills.loadError": "스킬 설정을 불러오지 못했어요",
+  "skills.trustError": "프로젝트 스킬 승인을 확인하지 못했어요",
+  "skills.lastKnown": "이전에 확인한 설정을 표시해요. 최신 상태를 보려면 다시 시도해 주세요.",
+  "skills.checkAgain": "다시 시도해 현재 설정을 확인해 주세요.",
+  "skills.retry": "다시 시도",
   "account.unavailable": "이 대화에서 쓰던 계정을 사용할 수 없어요. 계정을 골라 다시 보내 주세요.",
   "account.pick": "계정 고르기",
   "account.manage": "계정 관리",

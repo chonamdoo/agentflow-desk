@@ -1,5 +1,6 @@
 import { type AgentConfigFile, agentConfigFeatures } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
+import { listQueryFailed } from "@/components/common/query-error-alert";
 import { useClient } from "@/lib/api";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
@@ -27,6 +28,13 @@ export function useSkillSwitches(projectId: string | null) {
   const byFile = new Map(
     (unauthorized ? [] : (list.data?.skills ?? [])).map((s) => [fileKey(s.file), s]),
   );
+  const failed = !unauthorized && listQueryFailed(list);
+  const hasData = !unauthorized && list.data !== undefined;
+  const isFetching = !unauthorized && list.isFetching;
+  const trustUnavailable =
+    !unauthorized &&
+    projectId !== null &&
+    Boolean(list.data?.projectTrust?.issues?.some((issue) => issue.code === "unavailable"));
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
     const skill = byFile.get(fileKey(f));
@@ -53,7 +61,11 @@ export function useSkillSwitches(projectId: string | null) {
   return {
     addon,
     dialog: null,
+    failed,
+    hasData,
+    isFetching,
     isPending: list.isPending,
+    trustUnavailable,
     refetch: async () => {
       if (useConnectionStore.getState().auth === "unauthorized") return undefined;
       return list.refetch();

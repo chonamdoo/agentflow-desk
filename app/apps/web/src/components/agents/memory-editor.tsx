@@ -1,5 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { QueryErrorAlert } from "@/components/common/query-error-alert";
 import { Chip } from "@/components/ui/design-system";
+import { useI18n } from "@/lib/i18n";
 import { ConfigFilesView } from "./config-files-view";
 import { useSkillSwitches } from "./skill-switches";
 import { SkillSyncPanel } from "./skill-sync-panel";
@@ -24,6 +26,8 @@ const SKILL_SWITCH_STAGES = [
 export function SkillsView({ projectId }: { projectId: string | null }) {
   const queryClient = useQueryClient();
   const switches = useSkillSwitches(projectId);
+  const { t } = useI18n();
+  const failed = switches.failed || switches.trustUnavailable;
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-(--s3u)">
       <SkillSyncPanel
@@ -33,12 +37,22 @@ export function SkillsView({ projectId }: { projectId: string | null }) {
           void queryClient.invalidateQueries({ queryKey: ["agent-config-file"] });
         }}
       />
+      {failed && (
+        <QueryErrorAlert
+          testId="project-skills-query-error"
+          title={t(switches.failed ? "skills.loadError" : "skills.trustError")}
+          hint={t(switches.failed && switches.hasData ? "skills.lastKnown" : "skills.checkAgain")}
+          retryLabel={t("skills.retry")}
+          retrying={switches.isFetching}
+          onRetry={() => void switches.refetch()}
+        />
+      )}
       <ConfigFilesView
         projectId={projectId}
         kinds={["skill"]}
         create="skill"
         placeholder="Describe when the skill applies and the steps to follow…"
-        emptyText="No skills yet. Create one to teach agents a repeatable workflow."
+        emptyText={failed ? "" : "No skills yet. Create one to teach agents a repeatable workflow."}
         selectOnClickOnly
         selectPrompt="목록에서 스킬을 선택하면 본문을 불러옵니다."
         addonsPending={switches.isPending}
