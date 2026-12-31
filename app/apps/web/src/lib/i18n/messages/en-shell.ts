@@ -433,7 +433,7 @@ export const enShell = {
     "Remote work status request failed or returned an invalid payload.",
   "executionComputer.laneCloudWeb": "Approved dedicated cloud web check",
   "executionComputer.laneCloudWebNote":
-    "Separated from Mac device checks. cloud_sandbox currently has no fixed executor contract.",
+    "Separated from Mac device checks. Fixed executors are identified here, and direct dispatch is unavailable in this view.",
   "executionComputer.laneMacDevice": "Mac device check",
   "executionComputer.laneMacDeviceNote":
     "Separated from cloud web checks. Runs only fixed executors approved for each role.",
@@ -443,7 +443,7 @@ export const enShell = {
   "executionComputer.executorLabel": "Fixed executor",
   "executionComputer.recommend.matched": "Recommended online device: {nodeId}",
   "executionComputer.recommend.noExecutorContract":
-    "No fixed executor contract for cloud web checks yet. No fallback is allowed.",
+    "Cloud web checks use a fixed executor contract. Direct dispatch and fallback are unavailable here.",
   "executionComputer.recommend.noWorkersInLane":
     "No registered devices in this lane. No fallback is allowed.",
   "executionComputer.recommend.noOnlineWorker":
