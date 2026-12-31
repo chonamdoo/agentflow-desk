@@ -384,13 +384,13 @@ export function MediaLightbox({
               "relative flex flex-col overflow-hidden bg-[var(--sunk)] text-[var(--fg)] shadow-[var(--lift-3)]",
               isCompact
                 ? "h-full w-full rounded-none"
-                : "h-full max-h-full w-full max-w-full rounded-[var(--r-lg)] border border-[var(--line)]",
+                : "h-full max-h-full w-full max-w-full rounded-[var(--r-lg)]",
             )}
           >
             <header
               data-testid="media-lightbox-header"
               className={cn(
-                "flex shrink-0 items-center gap-2 border-b border-[var(--line)] bg-[var(--s1)] px-3",
+                "flex shrink-0 items-center gap-2 px-3",
                 isCompact ? "min-h-[var(--sz-control-lg)] py-1" : "min-h-[var(--sz-control-lg)] py-2",
               )}
             >

@@ -55,6 +55,7 @@ export function sessionMenuEntries(
       ? { label: t("sessionMenu.unarchive"), onSelect: actions.unarchive }
       : {
           label: t("sessionMenu.archive"),
+          keepFocus: Boolean(onRequestArchive),
           onSelect: onRequestArchive ?? actions.archive,
         },
   );

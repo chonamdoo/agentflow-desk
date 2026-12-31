@@ -9,7 +9,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { type ChangeEvent, useEffect, useRef, useState } from "react";
+import { type ChangeEvent, useEffect, useId, useRef, useState } from "react";
+import { useDialogBehavior } from "@/components/nara/nara-sheet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -170,6 +171,8 @@ export function ConnectWizardModal({
   onClose,
   onConnected,
 }: ConnectWizardModalProps) {
+  const dialogId = useId();
+  const dialogRef = useDialogBehavior(dialogId, onClose);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [kind, setKind] = useState<ExternalConnectorKind>(initialKind);
   const [label, setLabel] = useState(() => initialLabel ?? "");
@@ -566,8 +569,13 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] bg-popover p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
-        style={{ boxShadow: "inset 0 1px 0 var(--hl-2), var(--lift-3)" }}
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="외부 채널 연결"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] bg-popover p-5 pb-[var(--s7u)] outline-none scroll-pb-[var(--s7u)] scroll-thin"
+        style={{ boxShadow: "var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
           <div>

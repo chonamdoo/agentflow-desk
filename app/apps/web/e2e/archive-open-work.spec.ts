@@ -23,6 +23,47 @@ async function expectNoHorizontalOverflow(page: Page, dialogTestId: string, labe
   expect(result.dialogOverflow, `${label} dialog overflow`).toBeLessThanOrEqual(1);
 }
 
+async function expectDialogSurface(
+  page: Page,
+  dialogTestId: string,
+  theme: "light" | "dark",
+  label: string,
+) {
+  const result = await page.evaluate((id) => {
+    const dialog = document.querySelector(`[data-testid="${id}"]`);
+    if (!dialog) return null;
+    const read = (el: Element | null) => {
+      if (!el) return null;
+      const s = getComputedStyle(el);
+      return {
+        bg: s.backgroundColor,
+        borders: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth],
+        shadow: s.boxShadow,
+      };
+    };
+    return {
+      outer: read(dialog),
+      header: read(dialog.querySelector('[data-slot="alert-dialog-header"]')),
+      body: read(dialog.querySelector('[data-slot="alert-dialog-description"]')),
+      footer: read(dialog.querySelector('[data-slot="alert-dialog-footer"]')),
+    };
+  }, dialogTestId);
+  expect(result, `${label} dialog missing`).not.toBeNull();
+  const expectedBg = theme === "light" ? "rgb(255, 255, 255)" : "rgb(24, 24, 26)";
+  expect(result?.outer?.bg, `${label} outer bg`).toBe(expectedBg);
+  expect(result?.outer?.borders, `${label} outer border`).toEqual(["0px", "0px", "0px", "0px"]);
+  expect(result?.outer?.shadow, `${label} outer shadow`).not.toContain("inset");
+  for (const [part, style] of [
+    ["header", result?.header],
+    ["body", result?.body],
+    ["footer", result?.footer],
+  ] as const) {
+    expect(style, `${label} ${part} missing`).not.toBeNull();
+    expect(style?.bg, `${label} ${part} bg`).toBe("rgba(0, 0, 0, 0)");
+    expect(style?.borders, `${label} ${part} border`).toEqual(["0px", "0px", "0px", "0px"]);
+  }
+}
+
 async function apiJson<T>(
   baseUrl: string,
   method: string,
@@ -186,7 +227,10 @@ test("archive and project removal dialogs show open PM work tasks against real s
     expect(viewRes.json.schema).toBe("desk-work-tasks/1");
     expect(viewRes.json.tasks.some((t) => t.id === sliceId)).toBe(true);
 
-    const mobileCtx = await browser.newContext({ hasTouch: true, viewport: { width: 320, height: 740 } });
+    const mobileCtx = await browser.newContext({
+      hasTouch: true,
+      viewport: { width: 320, height: 740 },
+    });
     const mobilePage = await mobileCtx.newPage();
     await openProjectInSidebar(mobilePage, server, projectId, false);
     const mobileNav = mobilePage.getByTestId("mobile-nav");
@@ -204,11 +248,23 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `archive-project-dialog-${projectId}`,
       "proj light 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "light",
+      "proj light 320",
+    );
     await captureIfRequested(mobilePage, "project-remove-light-320.png");
     await setTheme(mobilePage, "dark");
     await expectNoHorizontalOverflow(
       mobilePage,
       `archive-project-dialog-${projectId}`,
+      "proj dark 320",
+    );
+    await expectDialogSurface(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "dark",
       "proj dark 320",
     );
     await captureIfRequested(mobilePage, "project-remove-dark-320.png");
@@ -232,11 +288,23 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session light 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "light",
+      "session light 320",
+    );
     await captureIfRequested(mobilePage, "session-archive-light-320.png");
     await setTheme(mobilePage, "dark");
     await expectNoHorizontalOverflow(
       mobilePage,
       `delete-task-dialog-${wtSessionId}`,
+      "session dark 320",
+    );
+    await expectDialogSurface(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "dark",
       "session dark 320",
     );
     await captureIfRequested(mobilePage, "session-archive-dark-320.png");
@@ -270,11 +338,23 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session-3btn light 1440",
     );
+    await expectDialogSurface(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "light",
+      "session-3btn light 1440",
+    );
     await captureIfRequested(page, "session-archive-light-1440.png");
     await setTheme(page, "dark");
     await expectNoHorizontalOverflow(
       page,
       `delete-task-dialog-${wtSessionId}`,
+      "session-3btn dark 1440",
+    );
+    await expectDialogSurface(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "dark",
       "session-3btn dark 1440",
     );
     await captureIfRequested(page, "session-archive-dark-1440.png");
@@ -335,8 +415,9 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     await openProjectInSidebar(page, server, projectId);
 
+    const deleteBtn = group.getByTestId(`sidebar-project-delete-${projectId}`);
     await group.locator("a").first().hover();
-    await group.getByTestId(`sidebar-project-delete-${projectId}`).click();
+    await deleteBtn.click();
 
     const dialog = page.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(dialog).toBeVisible();
@@ -351,10 +432,29 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `archive-project-dialog-${projectId}`,
       "proj light 1440",
     );
+    await expectDialogSurface(
+      page,
+      `archive-project-dialog-${projectId}`,
+      "light",
+      "proj light 1440",
+    );
     await captureIfRequested(page, "project-remove-light-1440.png");
     await setTheme(page, "dark");
     await expectNoHorizontalOverflow(page, `archive-project-dialog-${projectId}`, "proj dark 1440");
+    await expectDialogSurface(
+      page,
+      `archive-project-dialog-${projectId}`,
+      "dark",
+      "proj dark 1440",
+    );
     await captureIfRequested(page, "project-remove-dark-1440.png");
+
+    await dialog.getByRole("button", { name: "취소" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(deleteBtn).toBeFocused();
+    await group.locator("a").first().hover();
+    await deleteBtn.click();
+    await expect(dialog).toBeVisible();
 
     const removeResPromise = page.waitForResponse(
       (res) =>

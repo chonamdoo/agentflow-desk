@@ -4891,6 +4891,8 @@
   .nara-sheet[data-kind="alert"] {
     width: min(var(--nara-alert-w, 320px), calc(100% - var(--s8u)));
     padding: var(--s5u) var(--s4u) var(--s4u);
+    background: var(--popover);
+    overflow-y: auto;
   }
 
   @media (max-width: 700px) {

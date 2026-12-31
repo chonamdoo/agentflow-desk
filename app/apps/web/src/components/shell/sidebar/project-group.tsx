@@ -235,7 +235,7 @@ function SessionTaskMenuRow({
   rowClassName: string;
   active: boolean;
   settled: boolean;
-  onRequestArchive: () => void;
+  onRequestArchive: (opener?: HTMLElement | null) => void;
 }) {
   const { t } = useI18n();
   const actions = useSessionActions(session);
@@ -260,7 +260,7 @@ function SessionTaskMenuRow({
       setRenaming(true);
     },
     () => setDeleteOpen(true),
-    onRequestArchive,
+    () => onRequestArchive(menu.openerRef.current),
   );
 
   const finishRename = (next: string | null, byKey: boolean) => {
@@ -406,7 +406,7 @@ function SessionTaskMenuRow({
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  onRequestArchive();
+                  onRequestArchive(e.currentTarget);
                 }}
                 className={cn(
                   "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100",
@@ -454,7 +454,12 @@ function SessionChildTaskRow({
 }) {
   const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
+  const archiveOpenerRef = useRef<HTMLElement | null>(null);
   const { sessionId, projectId } = task;
+  const openArchive = useCallback((opener?: HTMLElement | null) => {
+    archiveOpenerRef.current = opener ?? null;
+    setConfirming(true);
+  }, []);
   return (
     <>
       {resolvedSession ? (
@@ -465,7 +470,7 @@ function SessionChildTaskRow({
           rowClassName={rowClassName}
           active={active}
           settled={settled}
-          onRequestArchive={() => setConfirming(true)}
+          onRequestArchive={openArchive}
         />
       ) : (
         <div
@@ -498,7 +503,7 @@ function SessionChildTaskRow({
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              setConfirming(true);
+              openArchive(e.currentTarget);
             }}
             className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100"
           >
@@ -515,6 +520,7 @@ function SessionChildTaskRow({
           active={active}
           open={confirming}
           onOpenChange={setConfirming}
+          returnFocusTo={archiveOpenerRef}
         />
       ) : null}
     </>
@@ -672,6 +678,7 @@ export const ProjectGroup = memo(function ProjectGroup({
   const active = useIsActive(`/projects/${project.id}`, false);
   const menu = useRowMenu();
   const [archiving, setArchiving] = useState(false);
+  const archiveOpenerRef = useRef<HTMLElement | null>(null);
   const scrollTop = useRef(0);
   const restoreScroll = useCallback((list: HTMLDivElement | null) => {
     if (list) list.scrollTop = scrollTop.current;
@@ -699,9 +706,17 @@ export const ProjectGroup = memo(function ProjectGroup({
     card_state: resolveAuthoritativeCardState(card, card.run ? runs.get(card.run) : undefined)
       .displayState,
   }));
-  const entries = useProjectMenu(project, position, () => setArchiving(true), {
-    fixedOrder: !drag,
-  });
+  const entries = useProjectMenu(
+    project,
+    position,
+    () => {
+      archiveOpenerRef.current = menu.openerRef.current;
+      setArchiving(true);
+    },
+    {
+      fixedOrder: !drag,
+    },
+  );
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
@@ -866,6 +881,7 @@ export const ProjectGroup = memo(function ProjectGroup({
           onClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
+            archiveOpenerRef.current = e.currentTarget;
             setArchiving(true);
           }}
           className="text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
@@ -929,6 +945,7 @@ export const ProjectGroup = memo(function ProjectGroup({
         isAfProject={Boolean(afProject)}
         open={archiving}
         onOpenChange={setArchiving}
+        returnFocusTo={archiveOpenerRef}
       />
     </div>
   );
