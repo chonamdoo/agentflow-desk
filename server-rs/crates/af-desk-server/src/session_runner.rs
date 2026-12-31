@@ -4468,7 +4468,7 @@ async fn resolve_session_project_metadata(
             project_name: None,
             project_path: None,
             instructions_dir: cwd_fallback,
-            skill_scan_dir: explicit_cwd_dir,
+            skill_scan_dir: None,
             no_comment_policy: false,
         };
     };
@@ -4502,7 +4502,7 @@ async fn resolve_session_project_metadata(
     } else {
         proj_path.clone()
     };
-    let skill_scan_dir = bounded_cwd_dir.or(proj_path);
+    let skill_scan_dir = project_path.as_ref().and(bounded_cwd_dir.or(proj_path));
     SessionProjectMetadata {
         project_name: Some(project.name),
         project_path,
@@ -5967,14 +5967,24 @@ async fn prepare_session_turn_context_with_options(
     } else {
         None
     };
+    let has_project_id = session
+        .project_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty());
+    let skill_workspace = project_meta
+        .skill_scan_dir
+        .clone()
+        .or_else(|| project_meta.project_path.clone())
+        .or_else(|| {
+            (!has_project_id && role_lower == "orchestrator" && !is_placeholder_session_cwd(cwd))
+                .then(|| normalize_non_traversing_path(cwd))
+                .flatten()
+                .filter(|dir| verify_dir_no_symlinks_from_root(dir))
+        });
     let slash_command_section = if !options.auto_skills_class_b_off
         && let Some(cmd_name) = explicit_slash_command
     {
-        let ws = project_meta
-            .skill_scan_dir
-            .clone()
-            .or_else(|| project_meta.project_path.clone())
-            .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)));
+        let ws = skill_workspace.clone();
         let home_for_cmd = options.home_dir.clone();
         let cmd_owned = cmd_name.to_string();
         tokio::task::spawn_blocking(move || {
@@ -5997,14 +6007,8 @@ async fn prepare_session_turn_context_with_options(
     } else {
         None
     };
-    let skill_scan_dir = project_meta.skill_scan_dir.clone().or_else(|| {
-        explicit_slash_skill.map(|_| {
-            project_meta
-                .project_path
-                .clone()
-                .or_else(|| (!is_placeholder_session_cwd(cwd)).then(|| PathBuf::from(cwd)))
-                .unwrap_or_else(|| data_dir.to_path_buf())
-        })
+    let skill_scan_dir = skill_workspace.or_else(|| {
+        (!has_project_id && explicit_slash_skill.is_some()).then(|| data_dir.to_path_buf())
     });
     let catalog_attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
     let catalog_turn_scope = match options
