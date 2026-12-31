@@ -12,7 +12,8 @@ const TERMINAL_FONT_FAMILY = '"Geist Mono Variable", ui-monospace, monospace';
 const TERMINAL_FALLBACK_FONT_FAMILY = "ui-monospace, monospace";
 const TERMINAL_FONT_SIZE = 12;
 const TERMINAL_FONT_SPEC = `${TERMINAL_FONT_SIZE}px "Geist Mono Variable"`;
-const TERMINAL_FONT_SAMPLE = "M─│┌┐";
+const TERMINAL_FONT_METRIC_SAMPLE = "W";
+const TERMINAL_FONT_SYMBOL_SAMPLE = "─│┌┐";
 
 /**
  * xterm.js wired to a `TerminalChannel` from the client (§12.1). Session terminals live in the
@@ -37,10 +38,13 @@ export function TerminalView({
 }) {
   const client = useClient();
   const host = useRef<HTMLDivElement>(null);
+  const restoreFocusRef = useRef(false);
 
   useEffect(() => {
     const container = host.current;
     if (!container) return;
+    const shouldRestoreFocus = restoreFocusRef.current;
+    restoreFocusRef.current = false;
     const term = new Terminal({
       fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: TERMINAL_FONT_SIZE,
@@ -53,15 +57,23 @@ export function TerminalView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
-    const fontReadyAtOpen =
-      !fonts ||
-      typeof fonts.load !== "function" ||
-      (typeof fonts.check === "function" && fonts.check(TERMINAL_FONT_SPEC, TERMINAL_FONT_SAMPLE));
+    const loadableFonts =
+      typeof document !== "undefined" && typeof document.fonts?.load === "function"
+        ? document.fonts
+        : undefined;
+    const metricReadyAtOpen =
+      !loadableFonts ||
+      (typeof loadableFonts.check === "function" &&
+        loadableFonts.check(TERMINAL_FONT_SPEC, TERMINAL_FONT_METRIC_SAMPLE));
+    const symbolsReadyAtOpen =
+      !loadableFonts ||
+      (typeof loadableFonts.check === "function" &&
+        loadableFonts.check(TERMINAL_FONT_SPEC, TERMINAL_FONT_SYMBOL_SAMPLE));
     term.open(container);
+    const dialog = container.closest('[role="dialog"]');
     if (
       focusInDialog &&
-      container.closest('[role="dialog"]') === container.ownerDocument.activeElement
+      (shouldRestoreFocus || (dialog !== null && dialog === container.ownerDocument.activeElement))
     ) {
       term.focus();
     }
@@ -86,6 +98,7 @@ export function TerminalView({
     const offInput = term.onData((d) => channel.write(d));
     let disposed = false;
     let needsRemeasure = false;
+    let needsRefresh = false;
     let lastCols = 0;
     let lastRows = 0;
     const remeasureFont = () => {
@@ -97,7 +110,11 @@ export function TerminalView({
       if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
       if (needsRemeasure) {
         needsRemeasure = false;
+        needsRefresh = false;
         remeasureFont();
+      } else if (needsRefresh) {
+        needsRefresh = false;
+        if (term.rows > 0) term.refresh(0, term.rows - 1);
       }
       fit.fit();
       if (term.cols === lastCols && term.rows === lastRows) return;
@@ -105,19 +122,46 @@ export function TerminalView({
       lastRows = term.rows;
       channel.resize(term.cols, term.rows);
     };
+    const scheduleRemeasure = () => {
+      if (disposed) return;
+      needsRemeasure = true;
+      resize();
+    };
     const observer = new ResizeObserver(resize);
     observer.observe(container);
     resize();
-    if (!fontReadyAtOpen && fonts) {
-      void fonts.load(TERMINAL_FONT_SPEC, TERMINAL_FONT_SAMPLE).then(
-        (faces) => {
-          if (disposed) return;
-          if (!faces.some((face) => face.status === "loaded")) return;
-          needsRemeasure = true;
-          resize();
-        },
-        () => {},
-      );
+    if (loadableFonts) {
+      if (!metricReadyAtOpen) {
+        void loadableFonts.load(TERMINAL_FONT_SPEC, TERMINAL_FONT_METRIC_SAMPLE).then(
+          (faces) => {
+            if (disposed || !faces.some((face) => face.status === "loaded")) return;
+            scheduleRemeasure();
+          },
+          () => {
+            if (
+              disposed ||
+              typeof loadableFonts.check !== "function" ||
+              !loadableFonts.check(TERMINAL_FONT_SPEC, TERMINAL_FONT_METRIC_SAMPLE)
+            ) {
+              return;
+            }
+            scheduleRemeasure();
+          },
+        );
+      }
+      if (!symbolsReadyAtOpen) {
+        void loadableFonts.load(TERMINAL_FONT_SPEC, TERMINAL_FONT_SYMBOL_SAMPLE).then(
+          (faces) => {
+            if (disposed || !faces.some((face) => face.status === "loaded")) return;
+            if (container.clientWidth === 0 || container.clientHeight === 0) {
+              needsRefresh = true;
+              return;
+            }
+            if (term.rows > 0) term.refresh(0, term.rows - 1);
+          },
+          () => {},
+        );
+      }
     }
     return () => {
       disposed = true;
@@ -128,6 +172,8 @@ export function TerminalView({
       offInput.dispose();
       if (ephemeral) channel.kill();
       else channel.close();
+      restoreFocusRef.current =
+        focusInDialog && container.contains(container.ownerDocument.activeElement);
       term.dispose();
     };
   }, [client, sessionId, command, slot, ephemeral, focusInDialog]);

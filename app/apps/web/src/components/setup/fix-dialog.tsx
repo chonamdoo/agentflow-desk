@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { isSafelyFocusable } from "@/lib/focus-safety";
+import { isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useRecheckSetup } from "@/lib/queries";
@@ -61,17 +61,17 @@ export function SetupFixDialog({
           event.preventDefault();
           const terminalTarget = findTerminalFocusTarget(terminalContainerRef.current);
           if (terminalTarget) {
-            terminalTarget.focus();
+            terminalTarget.focus({ preventScroll: true });
             return;
           }
-          dialog?.focus();
+          dialog?.focus({ preventScroll: true });
         }}
         onCloseAutoFocus={(event) => {
           const opener = openerRef.current;
           openerRef.current = null;
           if (!opener) return;
           event.preventDefault();
-          if (isSafelyFocusable(opener)) {
+          if (isFocusLostToDocument() && isSafelyFocusable(opener)) {
             opener.focus({ preventScroll: true });
           }
         }}
