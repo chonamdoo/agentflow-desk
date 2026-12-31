@@ -984,6 +984,7 @@ pub enum BackendMsg {
     FileViewerPageCode(usize),
     FileViewerRetry,
     FileViewerOpenActiveLightbox,
+    FileViewerToggleExpand,
     FileViewerClose,
     FileViewerMetaLoaded {
         project_id: String,

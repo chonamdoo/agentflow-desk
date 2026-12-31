@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use desk_protocol::file_viewer::{
     FileMetaResponse, FileViewerClientError, GalleryItem, GalleryResponse,
@@ -11,10 +11,14 @@ use desk_protocol::file_viewer::{
     MAX_RAW_SERVE_BYTES, MAX_SVG_PREVIEW_BYTES, MAX_TEXT_PREVIEW_BYTES, ViewerKind,
     etags_match_strict, is_executable_meta, is_strong_etag, validate_executable_source_bytes,
 };
+use desk_protocol::{
+    InlineGenUiBlock, ParsedInlineReportEntry, compile_inline_report_json,
+    extract_inline_report_entries,
+};
 use gpui::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, RenderImage, ScrollHandle, SharedString, Styled, StyledImage, div, img, px, rgb,
-    rgba,
+    ParentElement, RenderImage, ScrollHandle, SharedString, Styled, StyledImage, div, img, px,
+    relative, rgb, rgba,
 };
 use serde_json::Value;
 
@@ -36,6 +40,16 @@ pub const MAX_EXPORT_BYTES: u64 = MAX_RAW_SERVE_BYTES;
 pub const MAX_CONFLICT_AUTO_RETRIES: u8 = 1;
 pub const VISIBLE_TABLE_ROWS_PER_PAGE: usize = 200;
 pub const VISIBLE_CODE_LINES_PER_PAGE: usize = 500;
+pub const MAX_NOTEBOOK_CELLS: usize = 200;
+pub const MAX_NOTEBOOK_OUTPUTS_PER_CELL: usize = 20;
+pub const MAX_CHART_KPIS: usize = 12;
+pub const MAX_CHART_GROUPS: usize = 8;
+pub const MAX_CHART_BARS_PER_GROUP: usize = 50;
+pub const MAX_SVG_RENDER_EDGE_PX: f32 = 1024.0;
+pub const MAX_SVG_RENDER_PIXELS: u64 = 1024 * 1024;
+pub const MAX_SVG_ASPECT_RATIO: f32 = 8.0;
+pub const MAX_SVG_RENDER_NODES: usize = 2_000;
+pub const MAX_SVG_RENDER_SCALE: f32 = 2.0;
 
 static NEXT_VIEWER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -771,6 +785,7 @@ pub struct FileViewerState {
     pub gallery_conflict_retry_count: u8,
     pub load_state: FileViewerLoadState,
     pub active_tab: FileViewerTab,
+    pub expanded: bool,
     pub table_page: usize,
     pub code_page: usize,
     pub raw_bytes: Option<Vec<u8>>,
@@ -778,6 +793,8 @@ pub struct FileViewerState {
     pub text_content: Option<String>,
     pub sanitized_preview: Option<String>,
     pub decoded_image: Option<Arc<RenderImage>>,
+    pub svg_decode_attempted: bool,
+    pub svg_block_reason: Option<String>,
     pub gallery: Option<GalleryResponse>,
     pub allow_export: bool,
     pub pending_action: Option<PendingFileAction>,
@@ -807,6 +824,7 @@ impl FileViewerState {
             gallery_conflict_retry_count: 0,
             load_state: FileViewerLoadState::Idle,
             active_tab: FileViewerTab::Preview,
+            expanded: false,
             table_page: 0,
             code_page: 0,
             raw_bytes: None,
@@ -814,6 +832,8 @@ impl FileViewerState {
             text_content: None,
             sanitized_preview: None,
             decoded_image: None,
+            svg_decode_attempted: false,
+            svg_block_reason: None,
             gallery: None,
             allow_export,
             pending_action: None,
@@ -861,6 +881,8 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
         self.pending_action = None;
         self.status_message = None;
         self.error_message = None;
@@ -868,6 +890,7 @@ impl FileViewerState {
         self.code_page = 0;
         self.load_state = FileViewerLoadState::LoadingMeta;
         self.active_tab = FileViewerTab::Preview;
+        self.expanded = false;
         self.request_generation
     }
 
@@ -1127,6 +1150,8 @@ impl FileViewerState {
                 self.text_content = None;
                 self.sanitized_preview = None;
                 self.decoded_image = None;
+                self.svg_decode_attempted = false;
+                self.svg_block_reason = None;
                 self.source_raw_in_flight = false;
                 if meta.viewer_kind != ViewerKind::Image {
                     self.gallery = None;
@@ -1352,6 +1377,17 @@ impl FileViewerState {
                         return (RevocationAction::None, VersionConflictAction::None);
                     }
                     if let Ok(text) = String::from_utf8(bytes.clone()) {
+                        if meta.viewer_kind == ViewerKind::Svg {
+                            self.decoded_image = None;
+                            self.svg_decode_attempted = false;
+                            self.svg_block_reason = None;
+                        }
+                        if meta.viewer_kind == ViewerKind::Json
+                            && (is_notebook_meta_and_text(&meta, &text)
+                                || parse_chart_preview(&text).is_some())
+                        {
+                            self.active_tab = FileViewerTab::Preview;
+                        }
                         self.text_content = Some(text);
                         if !matches!(meta.viewer_kind, ViewerKind::Html | ViewerKind::Svg) {
                             self.raw_bytes_is_complete = complete;
@@ -1429,6 +1465,9 @@ impl FileViewerState {
                     return (RevocationAction::None, action);
                 }
                 self.sanitized_preview = Some(sanitized);
+                self.decoded_image = None;
+                self.svg_decode_attempted = false;
+                self.svg_block_reason = None;
                 self.conflict_retry_count = 0;
                 self.load_state = FileViewerLoadState::Ready;
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1499,9 +1538,12 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
         self.source_raw_in_flight = false;
         self.pending_action = None;
         self.temp_files.cleanup_all();
+        self.expanded = false;
         self.load_state = FileViewerLoadState::Conflict;
         if self.conflict_retry_count < MAX_CONFLICT_AUTO_RETRIES
             && let (Some(project_id), Some(path)) = (self.project_id.clone(), self.path.clone())
@@ -1532,11 +1574,14 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.expanded = false;
         self.load_state = FileViewerLoadState::Revoked;
         self.error_message = Some("이 파일을 볼 권한이 없어요".to_string());
     }
@@ -1557,11 +1602,14 @@ impl FileViewerState {
         self.text_content = None;
         self.sanitized_preview = None;
         self.decoded_image = None;
+        self.svg_decode_attempted = false;
+        self.svg_block_reason = None;
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
         self.table_page = 0;
         self.code_page = 0;
+        self.expanded = false;
         self.error_message = None;
         self.load_state = FileViewerLoadState::Idle;
     }
@@ -1594,22 +1642,27 @@ impl FileViewerState {
         if !can_export_file(meta, self.allow_export) {
             return None;
         }
-        match self.active_tab {
-            FileViewerTab::Source => self
+        match meta.viewer_kind {
+            ViewerKind::Image | ViewerKind::Pdf | ViewerKind::Audio | ViewerKind::Video => None,
+            ViewerKind::Binary => (self.active_tab == FileViewerTab::Hex)
+                .then(|| {
+                    self.raw_bytes
+                        .as_deref()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| format_hex_dump(b, MAX_HEX_PREVIEW_BYTES))
+                })
+                .flatten(),
+            ViewerKind::Html
+            | ViewerKind::Svg
+            | ViewerKind::Markdown
+            | ViewerKind::Csv
+            | ViewerKind::Json
+            | ViewerKind::Code
+            | ViewerKind::Executable => self
                 .text_content
                 .clone()
                 .or_else(|| self.sanitized_preview.clone()),
-            FileViewerTab::Hex => self
-                .raw_bytes
-                .as_deref()
-                .filter(|b| !b.is_empty())
-                .map(|b| format_hex_dump(b, MAX_HEX_PREVIEW_BYTES)),
-            _ => self
-                .sanitized_preview
-                .clone()
-                .or_else(|| self.text_content.clone()),
         }
-        .or_else(|| Some(meta.path.clone()))
     }
 
     pub fn gallery_items(&self) -> &[GalleryItem] {
@@ -1624,6 +1677,7 @@ pub struct FileViewerCallbacks {
     pub on_select_tab: Arc<dyn Fn(FileViewerTab) + Send + Sync>,
     pub on_approve_executable: Arc<dyn Fn(String, String, String) + Send + Sync>,
     pub on_open_lightbox: Arc<dyn Fn() + Send + Sync>,
+    pub on_toggle_expand: Arc<dyn Fn() + Send + Sync>,
     pub on_copy: Arc<dyn Fn() + Send + Sync>,
     pub on_export: Arc<dyn Fn() + Send + Sync>,
     pub on_quicklook: Arc<dyn Fn() + Send + Sync>,
@@ -1639,6 +1693,7 @@ impl Default for FileViewerCallbacks {
             on_select_tab: Arc::new(|_| {}),
             on_approve_executable: Arc::new(|_, _, _| {}),
             on_open_lightbox: Arc::new(|| {}),
+            on_toggle_expand: Arc::new(|| {}),
             on_copy: Arc::new(|| {}),
             on_export: Arc::new(|| {}),
             on_quicklook: Arc::new(|| {}),
@@ -1831,11 +1886,24 @@ fn render_toolbar(
     callbacks: &FileViewerCallbacks,
 ) -> Div {
     let mut tabs = render_sunk_toggle_group(palette);
-    let show_table_tab = matches!(meta.viewer_kind, ViewerKind::Csv | ViewerKind::Json);
+    let is_notebook = meta.viewer_kind == ViewerKind::Json
+        && state
+            .text_content
+            .as_deref()
+            .is_some_and(|text| is_notebook_meta_and_text(meta, text));
+    let is_chart = !is_notebook
+        && meta.viewer_kind == ViewerKind::Json
+        && state
+            .text_content
+            .as_deref()
+            .is_some_and(|text| parse_chart_preview(text).is_some());
+    let show_table_tab = meta.viewer_kind == ViewerKind::Csv
+        || (meta.viewer_kind == ViewerKind::Json && !is_notebook);
     let show_preview_tab = matches!(
         meta.viewer_kind,
         ViewerKind::Html | ViewerKind::Svg | ViewerKind::Markdown | ViewerKind::Image
-    );
+    ) || is_notebook
+        || is_chart;
     if show_preview_tab {
         let on_sel = Arc::clone(&callbacks.on_select_tab);
         tabs = tabs.child(render_tab_chip(
@@ -1901,6 +1969,28 @@ fn render_toolbar(
             lang.text("크게 보기", "Expand"),
             palette,
             move || on_open(),
+        ));
+    } else if !is_exec
+        && state.load_state == FileViewerLoadState::Ready
+        && matches!(
+            meta.viewer_kind,
+            ViewerKind::Html
+                | ViewerKind::Svg
+                | ViewerKind::Markdown
+                | ViewerKind::Csv
+                | ViewerKind::Json
+        )
+    {
+        let on_expand = Arc::clone(&callbacks.on_toggle_expand);
+        actions = actions.child(render_action_button(
+            "fv-toggle-expand",
+            if state.expanded {
+                lang.text("복귀", "Restore")
+            } else {
+                lang.text("확대", "Expand")
+            },
+            palette,
+            move || on_expand(),
         ));
     }
     if can_export && state.copyable_text().is_some() {
@@ -2236,19 +2326,43 @@ fn render_ready_body(
                     ','
                 };
                 let table = parse_delimited_table(text, delimiter);
-                render_table_view(
-                    &table,
-                    state.table_page,
-                    palette,
-                    lang,
-                    scroll,
-                    &callbacks.on_page_table,
-                )
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_safety_banner(
+                        lang.text(
+                            "수식은 실행하지 않고 문자로만 표시해요",
+                            "Formulas are shown as text and never executed",
+                        ),
+                        false,
+                        palette,
+                    ))
+                    .child(render_table_view(
+                        &table,
+                        state.table_page,
+                        palette,
+                        lang,
+                        scroll,
+                        &callbacks.on_page_table,
+                    ))
+                    .into_any_element()
             }
         }
         ViewerKind::Json => {
             let text = state.text_content.as_deref().unwrap_or("");
+            if state.active_tab == FileViewerTab::Preview {
+                if is_notebook_meta_and_text(meta, text)
+                    && let Some(nb) = parse_notebook_preview(text)
+                {
+                    return render_notebook_preview(&nb, palette, lang, scroll).into_any_element();
+                }
+                if let Some(chart) = parse_chart_preview(text) {
+                    return render_chart_preview(&chart, palette, lang, scroll).into_any_element();
+                }
+            }
             if state.active_tab == FileViewerTab::Table
                 && let Some(table) = parse_json_table(text)
             {
@@ -2302,38 +2416,80 @@ fn render_ready_body(
                     }
                 }
             };
-            div()
+            let mut wrap = div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(space::S3U))
-                        .py(px(space::S2U))
-                        .bg(palette.tint_bg(palette.needs))
-                        .border_b_1()
-                        .border_color(palette.tint_border(palette.needs))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.needs))
-                        .child(banner_text),
-                )
-                .child(render_code_lines(
-                    content,
-                    state.code_page,
+                .child(render_safety_banner(banner_text, true, palette));
+            if meta.viewer_kind == ViewerKind::Svg && state.active_tab == FileViewerTab::Preview {
+                let summary = parse_svg_static_summary(
+                    state
+                        .text_content
+                        .as_deref()
+                        .or(state.sanitized_preview.as_deref())
+                        .unwrap_or(""),
+                );
+                wrap = wrap.child(render_svg_static_summary_bar(
+                    &summary,
+                    state.svg_block_reason.as_deref(),
                     palette,
                     lang,
-                    scroll,
-                    &callbacks.on_page_code,
-                ))
-                .into_any_element()
+                ));
+                if let Some(decoded) = state.decoded_image.as_ref() {
+                    return wrap
+                        .child(
+                            div()
+                                .id("fv-svg-stage")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .w_full()
+                                .p(px(space::S4U))
+                                .bg(rgb(palette.sunk))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(gpui::ImageSource::Render(decoded.clone()))
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element();
+                }
+            }
+            wrap.child(render_code_lines(
+                content,
+                state.code_page,
+                palette,
+                lang,
+                scroll,
+                &callbacks.on_page_code,
+            ))
+            .into_any_element()
         }
         ViewerKind::Markdown => {
             let text = state.text_content.as_deref().unwrap_or("");
             if state.active_tab == FileViewerTab::Preview {
-                render_markdown_preview(text, palette, scroll)
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_safety_banner(
+                        lang.text(
+                            "원시 HTML과 외부 이미지 자동 로드를 껐어요",
+                            "Raw HTML and automatic external image loading are disabled",
+                        ),
+                        false,
+                        palette,
+                    ))
+                    .child(render_markdown_preview(text, palette, scroll))
+                    .into_any_element()
             } else {
                 render_code_lines(
                     text,
@@ -2400,6 +2556,1546 @@ fn render_ready_body(
             .into_any_element()
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotebookCellKind {
+    Markdown,
+    Code,
+    Raw,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookOutput {
+    pub label: String,
+    pub text: String,
+    pub has_static_image: bool,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotebookCell {
+    pub kind: NotebookCellKind,
+    pub execution_count: Option<u64>,
+    pub source: String,
+    pub outputs: Vec<NotebookOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedNotebook {
+    pub cells: Vec<NotebookCell>,
+    pub language: Option<String>,
+    pub truncated: bool,
+}
+
+fn json_string_or_lines(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect::<String>(),
+        _ => String::new(),
+    }
+}
+
+pub fn is_notebook_meta_and_text(meta: &FileMetaResponse, text: &str) -> bool {
+    meta.viewer_kind == ViewerKind::Json && parse_notebook_preview(text).is_some()
+}
+
+pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
+    let value: Value = serde_json::from_str(input).ok()?;
+    if json_depth(&value, 0) > MAX_JSON_DEPTH {
+        return None;
+    }
+    let obj = value.as_object()?;
+    if !obj.get("nbformat").is_some_and(Value::is_number) {
+        return None;
+    }
+    let raw_cells = obj.get("cells")?.as_array()?;
+    let language = obj
+        .get("metadata")
+        .and_then(|m| m.get("language_info"))
+        .and_then(|l| l.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut truncated = raw_cells.len() > MAX_NOTEBOOK_CELLS;
+    let mut cells = Vec::with_capacity(raw_cells.len().min(MAX_NOTEBOOK_CELLS));
+    for raw in raw_cells.iter().take(MAX_NOTEBOOK_CELLS) {
+        let Some(cell_obj) = raw.as_object() else {
+            continue;
+        };
+        let kind = match cell_obj.get("cell_type").and_then(Value::as_str) {
+            Some("markdown") => NotebookCellKind::Markdown,
+            Some("code") => NotebookCellKind::Code,
+            _ => NotebookCellKind::Raw,
+        };
+        let execution_count = cell_obj.get("execution_count").and_then(Value::as_u64);
+        let source = json_string_or_lines(cell_obj.get("source"));
+        let mut outputs = Vec::new();
+        if let Some(raw_outputs) = cell_obj.get("outputs").and_then(Value::as_array) {
+            if raw_outputs.len() > MAX_NOTEBOOK_OUTPUTS_PER_CELL {
+                truncated = true;
+            }
+            for out in raw_outputs.iter().take(MAX_NOTEBOOK_OUTPUTS_PER_CELL) {
+                let Some(out_obj) = out.as_object() else {
+                    continue;
+                };
+                let output_type = out_obj
+                    .get("output_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("output");
+                match output_type {
+                    "stream" => {
+                        let name = out_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("stdout");
+                        outputs.push(NotebookOutput {
+                            label: format!("stream ({name})"),
+                            text: json_string_or_lines(out_obj.get("text")),
+                            has_static_image: false,
+                            is_error: name == "stderr",
+                        });
+                    }
+                    "execute_result" | "display_data" => {
+                        let data = out_obj.get("data").and_then(Value::as_object);
+                        let text = data
+                            .and_then(|d| d.get("text/plain"))
+                            .map(|v| json_string_or_lines(Some(v)))
+                            .unwrap_or_default();
+                        let has_static_image = data.is_some_and(|d| {
+                            d.contains_key("image/png")
+                                || d.contains_key("image/jpeg")
+                                || d.contains_key("image/svg+xml")
+                        });
+                        outputs.push(NotebookOutput {
+                            label: output_type.to_string(),
+                            text,
+                            has_static_image,
+                            is_error: false,
+                        });
+                    }
+                    "error" => {
+                        let ename = out_obj
+                            .get("ename")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Error");
+                        let evalue = out_obj.get("evalue").and_then(Value::as_str).unwrap_or("");
+                        outputs.push(NotebookOutput {
+                            label: "error".to_string(),
+                            text: if evalue.is_empty() {
+                                ename.to_string()
+                            } else {
+                                format!("{ename}: {evalue}")
+                            },
+                            has_static_image: false,
+                            is_error: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cells.push(NotebookCell {
+            kind,
+            execution_count,
+            source,
+            outputs,
+        });
+    }
+    Some(ParsedNotebook {
+        cells,
+        language,
+        truncated,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartKpiItem {
+    pub label: String,
+    pub value: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartBarItem {
+    pub label: String,
+    pub value_label: String,
+    pub ratio: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartBarGroup {
+    pub key: String,
+    pub items: Vec<ChartBarItem>,
+}
+
+pub enum ParsedChart {
+    InlineReport(Vec<ParsedInlineReportEntry>),
+    Summary {
+        title: Option<String>,
+        as_of: Option<String>,
+        kpis: Vec<ChartKpiItem>,
+        groups: Vec<ChartBarGroup>,
+        truncated: bool,
+    },
+}
+
+fn format_chart_number(val: f64) -> String {
+    if (val - val.round()).abs() < f64::EPSILON {
+        format!("{:.0}", val)
+    } else {
+        format!("{:.1}", val)
+    }
+}
+
+pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
+    if let Ok(compiled) = compile_inline_report_json(input, "fv-chart")
+        && let Ok(wire_blocks) = compiled.to_genui_blocks_value()
+    {
+        let blocks =
+            InlineGenUiBlock::list_from_item(&serde_json::json!({ "genuiBlocks": wire_blocks }));
+        let entries = extract_inline_report_entries(&blocks);
+        if !entries.is_empty() {
+            return Some(ParsedChart::InlineReport(entries));
+        }
+    }
+    let value: Value = serde_json::from_str(input).ok()?;
+    if json_depth(&value, 0) > MAX_JSON_DEPTH {
+        return None;
+    }
+    let obj = value.as_object()?;
+    let schema = obj.get("schema").and_then(Value::as_str)?;
+    if !matches!(schema, "nara.report.v1" | "nara.chart.v1") {
+        return None;
+    }
+    let title = obj.get("title").and_then(Value::as_str).map(str::to_string);
+    let as_of = obj.get("asOf").and_then(Value::as_str).map(str::to_string);
+    let mut truncated = false;
+    let mut kpis = Vec::new();
+    if let Some(raw_kpis) = obj.get("kpis").and_then(Value::as_array) {
+        if raw_kpis.len() > MAX_CHART_KPIS {
+            truncated = true;
+        }
+        for raw in raw_kpis.iter().take(MAX_CHART_KPIS) {
+            let Some(kobj) = raw.as_object() else {
+                continue;
+            };
+            let Some(label) = kobj.get("label").and_then(Value::as_str) else {
+                continue;
+            };
+            let val_str = match kobj.get("value") {
+                Some(Value::Number(n)) => n
+                    .as_f64()
+                    .map(format_chart_number)
+                    .unwrap_or_else(|| n.to_string()),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            let unit = kobj.get("unit").and_then(Value::as_str).unwrap_or("");
+            let detail = kobj
+                .get("delta")
+                .or_else(|| kobj.get("baseline"))
+                .or_else(|| kobj.get("note"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            kpis.push(ChartKpiItem {
+                label: label.to_string(),
+                value: format!("{val_str}{unit}"),
+                detail,
+            });
+        }
+    }
+    let mut groups = Vec::new();
+    for (key, val) in obj {
+        if key == "kpis" {
+            continue;
+        }
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        if arr.is_empty() || !arr.iter().all(Value::is_object) {
+            continue;
+        }
+        if groups.len() >= MAX_CHART_GROUPS {
+            truncated = true;
+            break;
+        }
+        let mut raw_items: Vec<(String, f64, Option<f64>)> = Vec::new();
+        if arr.len() > MAX_CHART_BARS_PER_GROUP {
+            truncated = true;
+        }
+        for entry in arr.iter().take(MAX_CHART_BARS_PER_GROUP) {
+            let Some(eobj) = entry.as_object() else {
+                continue;
+            };
+            let Some(label) = eobj
+                .get("name")
+                .or_else(|| eobj.get("label"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(metric) = eobj
+                .get("value")
+                .or_else(|| eobj.get("count"))
+                .or_else(|| eobj.get("applications"))
+                .or_else(|| eobj.get("copies"))
+                .and_then(Value::as_f64)
+            else {
+                continue;
+            };
+            if !metric.is_finite() || metric < 0.0 {
+                continue;
+            }
+            let pct = eobj
+                .get("sharePct")
+                .or_else(|| eobj.get("pct"))
+                .or_else(|| eobj.get("percent"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            raw_items.push((label.to_string(), metric, pct));
+        }
+        if raw_items.is_empty() {
+            continue;
+        }
+        let max_val = raw_items
+            .iter()
+            .map(|(_, m, _)| *m)
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        let items = raw_items
+            .into_iter()
+            .map(|(label, metric, pct)| {
+                let ratio = (metric / max_val).clamp(0.0, 1.0) as f32;
+                let value_label = match pct {
+                    Some(p) => format!("{} ({:.1}%)", format_chart_number(metric), p),
+                    None => format_chart_number(metric),
+                };
+                ChartBarItem {
+                    label,
+                    value_label,
+                    ratio,
+                }
+            })
+            .collect();
+        groups.push(ChartBarGroup {
+            key: key.clone(),
+            items,
+        });
+    }
+    if kpis.is_empty() && groups.is_empty() {
+        return None;
+    }
+    Some(ParsedChart::Summary {
+        title,
+        as_of,
+        kpis,
+        groups,
+        truncated,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvgStaticSummary {
+    pub view_box: Option<String>,
+    pub width: Option<String>,
+    pub height: Option<String>,
+    pub blocked_script_marker: bool,
+    pub blocked_external_ref: bool,
+}
+
+fn extract_xml_attr_value(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=");
+    let pos = tag.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after = &rest[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    let value = after[..end].trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+pub fn parse_svg_static_summary(input: &str) -> SvgStaticSummary {
+    let lower = input.to_ascii_lowercase();
+    let svg_tag = lower.find("<svg").and_then(|start| {
+        let end = input[start..].find('>')?;
+        Some(&input[start..start + end + 1])
+    });
+    let view_box = svg_tag.and_then(|t| extract_xml_attr_value(t, "viewBox"));
+    let width = svg_tag.and_then(|t| extract_xml_attr_value(t, "width"));
+    let height = svg_tag.and_then(|t| extract_xml_attr_value(t, "height"));
+    let blocked_script_marker = lower.contains("<script")
+        || lower.contains("javascript:")
+        || lower.contains("onload=")
+        || lower.contains("onerror=");
+    let without_svg_ns = lower.replace("http://www.w3.org/2000/svg", "");
+    let blocked_external_ref =
+        without_svg_ns.contains("http://") || without_svg_ns.contains("https://");
+    SvgStaticSummary {
+        view_box,
+        width,
+        height,
+        blocked_script_marker,
+        blocked_external_ref,
+    }
+}
+
+fn render_safety_banner(text: &'static str, warn: bool, palette: &'static ThemePalette) -> Div {
+    let (bg, border_color, fg) = if warn {
+        (
+            palette.tint_bg(palette.needs),
+            palette.tint_border(palette.needs),
+            rgb(palette.needs),
+        )
+    } else {
+        (rgb(palette.s2), rgba(palette.line), rgb(palette.fg2))
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .bg(bg)
+        .border_b_1()
+        .border_color(border_color)
+        .text_size(px(type_scale::XS2))
+        .text_color(fg)
+        .child(text)
+}
+
+const SAFE_SVG_RENDER_TAGS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "title",
+    "desc",
+    "path",
+    "circle",
+    "ellipse",
+    "rect",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "clipPath",
+];
+
+const BLOCKED_SVG_RENDER_TAGS: &[&str] = &[
+    "script",
+    "foreignobject",
+    "iframe",
+    "object",
+    "embed",
+    "style",
+    "animate",
+    "animatetransform",
+    "animatemotion",
+    "set",
+    "feimage",
+    "handler",
+    "listener",
+    "use",
+    "image",
+    "a",
+    "filter",
+    "mask",
+    "pattern",
+];
+
+const SAFE_SVG_RENDER_ATTRS: &[&str] = &[
+    "xmlns",
+    "viewBox",
+    "width",
+    "height",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "opacity",
+    "transform",
+    "clip-rule",
+    "clip-path",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "gradientUnits",
+    "gradientTransform",
+    "spreadMethod",
+    "textLength",
+    "lengthAdjust",
+    "id",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "letter-spacing",
+    "text-anchor",
+    "dominant-baseline",
+    "dx",
+    "dy",
+    "preserveAspectRatio",
+    "version",
+    "fx",
+    "fy",
+    "fr",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedSvgRenderInput {
+    pub clean_svg: String,
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub expected_width: u32,
+    pub expected_height: u32,
+}
+
+fn parse_svg_px_length(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let num_str = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .or_else(|| trimmed.strip_suffix("Px"))
+        .or_else(|| trimmed.strip_suffix("pX"))
+        .unwrap_or(trimmed)
+        .trim();
+    if num_str.is_empty() {
+        return None;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in num_str.bytes() {
+        match b {
+            b'0'..=b'9' => saw_digit = true,
+            b'.' if !saw_dot => saw_dot = true,
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let val = num_str.parse::<f32>().ok()?;
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    (val.is_finite() && val > 0.0 && val <= max_dim).then_some(val)
+}
+
+fn parse_svg_view_box(raw: &str) -> Option<(f32, f32)> {
+    let parts: Vec<&str> = raw
+        .split(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let min_x = parts[0].parse::<f32>().ok()?;
+    let min_y = parts[1].parse::<f32>().ok()?;
+    let vb_w = parts[2].parse::<f32>().ok()?;
+    let vb_h = parts[3].parse::<f32>().ok()?;
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !vb_w.is_finite()
+        || !vb_h.is_finite()
+        || vb_w <= 0.0
+        || vb_h <= 0.0
+        || vb_w > max_dim
+        || vb_h > max_dim
+    {
+        return None;
+    }
+    Some((vb_w, vb_h))
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn decode_strict_xml_entities(input: &str) -> Result<String, String> {
+    if !input.contains('&') {
+        return Ok(input.to_string());
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err("비정상 XML 엔티티가 있어 SVG 그림을 차단했어요".to_string());
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if let Some(hex) = entity.strip_prefix("#x") => {
+                let code = u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "비정상 문자 참조가 있어 SVG 그림을 차단했어요".to_string())?;
+                out.push(code);
+            }
+            _ if let Some(dec) = entity.strip_prefix('#') => {
+                let code = dec
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| "비정상 문자 참조가 있어 SVG 그림을 차단했어요".to_string())?;
+                out.push(code);
+            }
+            _ => return Err("허용되지 않은 XML 엔티티가 있어 SVG 그림을 차단했어요".to_string()),
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn is_safe_svg_fragment_ref(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed == "none" {
+        return true;
+    }
+    let Some(inner) = trimmed
+        .strip_prefix("url(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let Some(id) = inner.trim().strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn svg_has_forbidden_value_marker(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let without_ns = lower.replace("http://www.w3.org/2000/svg", "");
+    lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("data:")
+        || lower.contains("file://")
+        || lower.contains("expression(")
+        || lower.contains("@import")
+        || without_ns.contains("http://")
+        || without_ns.contains("https://")
+}
+
+fn parse_svg_tag_attrs(raw: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let bytes = raw.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = raw[name_start..i].to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("비정상 SVG 속성 구문이 있어 그림을 차단했어요".to_string());
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err("닫히지 않은 SVG 속성값이 있어 그림을 차단했어요".to_string());
+                }
+                let v = raw[vstart..i].to_string();
+                i += 1;
+                Some(v)
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(raw[vstart..i].to_string())
+            }
+        } else {
+            None
+        };
+        attrs.push((name, val));
+    }
+    Ok(attrs)
+}
+
+fn find_svg_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn validate_svg_paint_attr(name: &str, decoded: &str) -> Result<(), String> {
+    let lower = decoded.to_ascii_lowercase();
+    if svg_has_forbidden_value_marker(&lower) {
+        return Err("외부 또는 활성 참조가 포함되어 SVG 그림을 차단했어요".to_string());
+    }
+    if name == "clip-path" {
+        if !is_safe_svg_fragment_ref(decoded) {
+            return Err("허용되지 않은 clip-path 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        return Ok(());
+    }
+    if lower.contains("url(") {
+        let first_token = decoded.split_whitespace().next().unwrap_or("");
+        if !is_safe_svg_fragment_ref(first_token) {
+            return Err("허용되지 않은 url() 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        let rest_lower = decoded[first_token.len()..].to_ascii_lowercase();
+        if rest_lower.contains("url(") {
+            return Err("복수 url() 참조가 있어 SVG 그림을 차단했어요".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_and_sanitize_svg_for_render(
+    input: &str,
+) -> Result<ValidatedSvgRenderInput, String> {
+    if input.len() as u64 > MAX_SVG_PREVIEW_BYTES {
+        return Err("SVG 파일 크기가 2 MiB 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input).trim();
+    if trimmed.is_empty() {
+        return Err("비어 있는 SVG 파일이에요".to_string());
+    }
+    let mut clean = String::with_capacity(trimmed.len());
+    let mut open_stack: Vec<&'static str> = Vec::new();
+    let mut nodes = 0usize;
+    let mut saw_root_svg = false;
+    let mut root_width: Option<f32> = None;
+    let mut root_height: Option<f32> = None;
+    let mut root_view_box: Option<(f32, f32)> = None;
+    let mut i = 0usize;
+
+    while i < trimmed.len() {
+        let Some(rel_lt) = trimmed[i..].find('<') else {
+            let text = decode_strict_xml_entities(&trimmed[i..])?;
+            if !text.trim().is_empty() && open_stack.is_empty() {
+                return Err("SVG 루트 바깥 텍스트가 있어 그림을 차단했어요".to_string());
+            }
+            clean.push_str(&escape_xml_text(&text));
+            break;
+        };
+        let lt = i + rel_lt;
+        if lt > i {
+            let text = decode_strict_xml_entities(&trimmed[i..lt])?;
+            if !text.trim().is_empty() && open_stack.is_empty() {
+                return Err("SVG 루트 바깥 텍스트가 있어 그림을 차단했어요".to_string());
+            }
+            clean.push_str(&escape_xml_text(&text));
+        }
+        if trimmed[lt..].starts_with("<!--") {
+            let after = lt + 4;
+            let Some(end_rel) = trimmed[after..].find("-->") else {
+                return Err("닫히지 않은 SVG 주석이 있어 그림을 차단했어요".to_string());
+            };
+            i = after + end_rel + 3;
+            continue;
+        }
+        if trimmed[lt..].starts_with("<!")
+            || trimmed[lt..].starts_with("<?")
+            || trimmed[lt..].starts_with("<![CDATA[")
+        {
+            return Err("XML 선언·DOCTYPE·ENTITY가 있어 SVG 그림을 차단했어요".to_string());
+        }
+        nodes += 1;
+        if nodes > MAX_SVG_RENDER_NODES {
+            return Err("SVG 요소 개수가 제한을 넘어 그림을 차단했어요".to_string());
+        }
+        let Some(gt) = find_svg_tag_end(trimmed, lt + 1) else {
+            return Err("닫히지 않은 SVG 태그가 있어 그림을 차단했어요".to_string());
+        };
+        let inner = trimmed[lt + 1..gt].trim();
+        i = gt + 1;
+        if let Some(close_raw) = inner.strip_prefix('/') {
+            let close_name = close_raw
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some(top) = open_stack.pop() else {
+                return Err("비정상 SVG 닫기 태그가 있어 그림을 차단했어요".to_string());
+            };
+            if !top.eq_ignore_ascii_case(&close_name) {
+                return Err("SVG 태그 짝이 맞지 않아 그림을 차단했어요".to_string());
+            }
+            clean.push_str("</");
+            clean.push_str(top);
+            clean.push('>');
+            continue;
+        }
+        let self_closing = inner.ends_with('/');
+        let body = inner.strip_suffix('/').map(str::trim_end).unwrap_or(inner);
+        let split_at = body
+            .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+            .unwrap_or(body.len());
+        let raw_name = &body[..split_at];
+        let raw_attrs = &body[split_at..];
+        let tag_lower = raw_name.to_ascii_lowercase();
+        if tag_lower.is_empty()
+            || !tag_lower
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_')
+        {
+            return Err("비정상 SVG 태그 이름이 있어 그림을 차단했어요".to_string());
+        }
+        if BLOCKED_SVG_RENDER_TAGS.contains(&tag_lower.as_str()) || tag_lower.starts_with("fe") {
+            return Err(format!(
+                "보안상 차단된 SVG 요소(<{tag_lower}>)가 있어 그림을 표시하지 않았어요"
+            ));
+        }
+        let Some(&canonical_tag) = SAFE_SVG_RENDER_TAGS
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(&tag_lower))
+        else {
+            return Err(format!(
+                "지원되지 않는 SVG 요소(<{tag_lower}>)가 있어 원문으로 표시해요"
+            ));
+        };
+        if canonical_tag == "svg" {
+            if saw_root_svg || !open_stack.is_empty() {
+                return Err("중첩된 <svg> 요소는 그림으로 표시하지 않아요".to_string());
+            }
+            saw_root_svg = true;
+        } else if !saw_root_svg {
+            return Err("루트 <svg> 요소가 없어 그림을 표시하지 않아요".to_string());
+        }
+        let mut emitted_attrs = String::new();
+        let mut saw_xmlns = false;
+        for (attr_name, attr_val) in parse_svg_tag_attrs(raw_attrs)? {
+            if attr_name.starts_with("on")
+                || matches!(
+                    attr_name.as_str(),
+                    "style"
+                        | "href"
+                        | "xlink:href"
+                        | "src"
+                        | "data"
+                        | "formaction"
+                        | "filter"
+                        | "mask"
+                )
+            {
+                return Err("활성·외부 SVG 속성이 있어 그림을 차단했어요".to_string());
+            }
+            let Some(&canonical_attr) = SAFE_SVG_RENDER_ATTRS
+                .iter()
+                .find(|a| a.eq_ignore_ascii_case(&attr_name))
+            else {
+                continue;
+            };
+            let Some(raw_val) = attr_val else {
+                continue;
+            };
+            let decoded = decode_strict_xml_entities(&raw_val)?;
+            if canonical_attr == "xmlns" {
+                if canonical_tag == "svg" && decoded.trim() == "http://www.w3.org/2000/svg" {
+                    saw_xmlns = true;
+                    emitted_attrs.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                } else {
+                    return Err("허용되지 않은 SVG xmlns가 있어 그림을 차단했어요".to_string());
+                }
+                continue;
+            }
+            if matches!(canonical_attr, "fill" | "stroke" | "clip-path") {
+                validate_svg_paint_attr(canonical_attr, &decoded)?;
+            } else if svg_has_forbidden_value_marker(&decoded)
+                || decoded.to_ascii_lowercase().contains("url(")
+            {
+                return Err("외부 또는 활성 참조가 포함되어 SVG 그림을 차단했어요".to_string());
+            }
+            if canonical_tag == "svg" {
+                match canonical_attr {
+                    "width" => {
+                        root_width = Some(parse_svg_px_length(&decoded).ok_or_else(|| {
+                            "SVG width 단위가 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    "height" => {
+                        root_height = Some(parse_svg_px_length(&decoded).ok_or_else(|| {
+                            "SVG height 단위가 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    "viewBox" => {
+                        root_view_box = Some(parse_svg_view_box(&decoded).ok_or_else(|| {
+                            "SVG viewBox 값이 제한되거나 올바르지 않아 그림을 차단했어요"
+                                .to_string()
+                        })?);
+                    }
+                    _ => {}
+                }
+            }
+            emitted_attrs.push(' ');
+            emitted_attrs.push_str(canonical_attr);
+            emitted_attrs.push_str("=\"");
+            emitted_attrs.push_str(&escape_xml_attr(&decoded));
+            emitted_attrs.push('"');
+        }
+        if canonical_tag == "svg" && !saw_xmlns {
+            emitted_attrs.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+        }
+        clean.push('<');
+        clean.push_str(canonical_tag);
+        clean.push_str(&emitted_attrs);
+        if self_closing {
+            clean.push_str(" />");
+        } else {
+            clean.push('>');
+            open_stack.push(canonical_tag);
+        }
+    }
+
+    if !saw_root_svg {
+        return Err("루트 <svg> 요소가 없어 그림을 표시하지 않아요".to_string());
+    }
+    if !open_stack.is_empty() {
+        return Err("닫히지 않은 SVG 태그가 있어 그림을 차단했어요".to_string());
+    }
+    let (eff_w, eff_h) = match (root_width, root_height, root_view_box) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(_), None, _) | (None, Some(_), _) => {
+            return Err("SVG width와 height가 함께 지정되지 않아 그림을 차단했어요".to_string());
+        }
+        (None, None, Some((vb_w, vb_h))) => (vb_w, vb_h),
+        (None, None, None) => {
+            return Err(
+                "SVG 크기 정보(viewBox 또는 width/height)가 없어 그림을 차단했어요".to_string(),
+            );
+        }
+    };
+    let max_dim = eff_w.max(eff_h);
+    let min_dim = eff_w.min(eff_h);
+    if min_dim <= 0.0 || max_dim / min_dim > MAX_SVG_ASPECT_RATIO {
+        return Err("SVG 가로·세로 비율이 8:1 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let scale = (MAX_SVG_RENDER_EDGE_PX / eff_w)
+        .min(MAX_SVG_RENDER_EDGE_PX / eff_h)
+        .min(MAX_SVG_RENDER_SCALE);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG 축척 계산이 올바르지 않아 그림을 차단했어요".to_string());
+    }
+    let expected_width = (eff_w * scale) as u32;
+    let expected_height = (eff_h * scale) as u32;
+    if expected_width == 0
+        || expected_height == 0
+        || expected_width as f32 > MAX_SVG_RENDER_EDGE_PX
+        || expected_height as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (expected_width as u64).saturating_mul(expected_height as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 렌더 픽셀 수가 1024×1024 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    Ok(ValidatedSvgRenderInput {
+        clean_svg: clean,
+        width: eff_w,
+        height: eff_h,
+        scale,
+        expected_width,
+        expected_height,
+    })
+}
+
+fn swap_rgba_pa_to_bgra(pixel: &mut [u8]) {
+    pixel.swap(0, 2);
+    if pixel[3] > 0 {
+        let a = pixel[3] as f32 / 255.0;
+        pixel[0] = ((pixel[0] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+        pixel[1] = ((pixel[1] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+        pixel[2] = ((pixel[2] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn safe_svg_usvg_options() -> resvg::usvg::Options<'static> {
+    static SVG_FONT_DB: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+    let default_font_resolver = resvg::usvg::FontResolver::default_font_selector();
+    resvg::usvg::Options {
+        resources_dir: None,
+        image_href_resolver: resvg::usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        font_resolver: resvg::usvg::FontResolver {
+            select_font: Box::new(
+                move |font: &resvg::usvg::Font, db: &mut Arc<resvg::usvg::fontdb::Database>| {
+                    if db.is_empty() {
+                        *db = SVG_FONT_DB.clone();
+                    }
+                    default_font_resolver(font, db)
+                },
+            ),
+            select_fallback: resvg::usvg::FontResolver::default_fallback_selector(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn decode_safe_svg_preview(
+    sanitized_svg: &str,
+    raw_svg: Option<&str>,
+) -> Result<Arc<RenderImage>, String> {
+    if let Some(raw) = raw_svg {
+        let raw_summary = parse_svg_static_summary(raw);
+        if raw_summary.blocked_script_marker || raw_summary.blocked_external_ref {
+            return Err(
+                "원본 SVG에 차단된 스크립트·외부 참조가 있어 원문으로만 표시해요".to_string(),
+            );
+        }
+        let raw_lower = raw.to_ascii_lowercase();
+        if raw_lower.contains("<image")
+            || raw_lower.contains("<feimage")
+            || raw_lower.contains("<foreignobject")
+            || raw_lower.contains("<!doctype")
+            || raw_lower.contains("<!entity")
+        {
+            return Err("원본 SVG에 차단된 요소·선언이 있어 원문으로만 표시해요".to_string());
+        }
+    }
+    let validated = validate_and_sanitize_svg_for_render(sanitized_svg)?;
+    let opts = safe_svg_usvg_options();
+    let tree = resvg::usvg::Tree::from_str(&validated.clean_svg, &opts)
+        .map_err(|err| format!("SVG 그림을 해석하지 못했어요: {err}"))?;
+    let svg_size = tree.size();
+    let tree_w = svg_size.width();
+    let tree_h = svg_size.height();
+    let max_dim = crate::media_preview::MAX_IMAGE_DIMENSION as f32;
+    if !tree_w.is_finite()
+        || !tree_h.is_finite()
+        || tree_w <= 0.0
+        || tree_h <= 0.0
+        || tree_w > max_dim
+        || tree_h > max_dim
+        || tree_w.max(tree_h) / tree_w.min(tree_h) > MAX_SVG_ASPECT_RATIO
+    {
+        return Err("SVG 크기·비율이 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let scale = (MAX_SVG_RENDER_EDGE_PX / tree_w)
+        .min(MAX_SVG_RENDER_EDGE_PX / tree_h)
+        .min(MAX_SVG_RENDER_SCALE);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("SVG 축척 계산이 올바르지 않아 그림을 차단했어요".to_string());
+    }
+    let out_w = (tree_w * scale) as u32;
+    let out_h = (tree_h * scale) as u32;
+    if out_w == 0
+        || out_h == 0
+        || out_w as f32 > MAX_SVG_RENDER_EDGE_PX
+        || out_h as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (out_w as u64).saturating_mul(out_h as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 렌더 픽셀 수가 1024×1024 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(out_w, out_h)
+        .ok_or_else(|| "SVG 픽스맵을 만들지 못했어요".to_string())?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let w = pixmap.width();
+    let h = pixmap.height();
+    if w == 0
+        || h == 0
+        || w as f32 > MAX_SVG_RENDER_EDGE_PX
+        || h as f32 > MAX_SVG_RENDER_EDGE_PX
+        || (w as u64).saturating_mul(h as u64) > MAX_SVG_RENDER_PIXELS
+    {
+        return Err("SVG 출력 픽셀 크기가 제한을 넘어 그림을 차단했어요".to_string());
+    }
+    let mut buffer = image::ImageBuffer::from_raw(w, h, pixmap.take())
+        .ok_or_else(|| "SVG 픽셀 버퍼를 만들지 못했어요".to_string())?;
+    for pixel in buffer.chunks_exact_mut(4) {
+        swap_rgba_pa_to_bgra(pixel);
+    }
+    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+fn render_svg_static_summary_bar(
+    summary: &SvgStaticSummary,
+    block_reason: Option<&str>,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+) -> Div {
+    let mut meta_parts = Vec::new();
+    if let Some(vb) = &summary.view_box {
+        meta_parts.push(format!("viewBox {vb}"));
+    }
+    if let Some(w) = &summary.width {
+        meta_parts.push(format!("width {w}"));
+    }
+    if let Some(h) = &summary.height {
+        meta_parts.push(format!("height {h}"));
+    }
+    if summary.blocked_script_marker {
+        meta_parts.push(
+            lang.text("스크립트 표식 차단", "Script marker blocked")
+                .to_string(),
+        );
+    }
+    if summary.blocked_external_ref {
+        meta_parts.push(
+            lang.text("외부 참조 차단", "External reference blocked")
+                .to_string(),
+        );
+    }
+    if let Some(reason) = block_reason {
+        meta_parts.push(reason.to_string());
+    }
+    let text = if meta_parts.is_empty() {
+        lang.text("SVG 정적 원문 보기", "Static SVG source view")
+            .to_string()
+    } else {
+        meta_parts.join(" · ")
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .bg(rgb(palette.s1))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg3))
+        .child(text)
+}
+
+fn render_notebook_preview(
+    nb: &ParsedNotebook,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+) -> Div {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .p(px(space::S3U))
+        .gap(px(space::S3U));
+    if nb.truncated {
+        col = col.child(render_safety_banner(
+            lang.text(
+                "노트북이 커서 앞부분 셀과 출력만 표시해요.",
+                "Notebook exceeded limits; showing initial cells and outputs only.",
+            ),
+            false,
+            palette,
+        ));
+    }
+    let total = nb.cells.len();
+    for (idx, cell) in nb.cells.iter().enumerate() {
+        let tag = match cell.kind {
+            NotebookCellKind::Markdown => "Markdown".to_string(),
+            NotebookCellKind::Code => match cell.execution_count {
+                Some(n) => format!("In [{n}]"),
+                None => "Code".to_string(),
+            },
+            NotebookCellKind::Raw => "Raw".to_string(),
+        };
+        let meta_label = match cell.kind {
+            NotebookCellKind::Markdown => {
+                format!("{} {} / {}", lang.text("셀", "Cell"), idx + 1, total)
+            }
+            NotebookCellKind::Code => {
+                let lang_name = nb.language.as_deref().unwrap_or("code");
+                format!(
+                    "{lang_name} · {}",
+                    lang.text("저장된 셀 (실행 안 함)", "Saved cell (not executed)")
+                )
+            }
+            NotebookCellKind::Raw => lang.text("원시 셀", "Raw cell").to_string(),
+        };
+        let mut card = div()
+            .w_full()
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border(px(border::HAIRLINE))
+            .border_color(rgba(palette.line))
+            .p(px(space::S3U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.s2))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(tag),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(meta_label),
+                    ),
+            );
+        if cell.kind == NotebookCellKind::Code {
+            card = card.child(
+                div()
+                    .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.sunk))
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(SharedString::from(cell.source.clone())),
+            );
+        } else {
+            card = card.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg2))
+                    .child(SharedString::from(cell.source.clone())),
+            );
+        }
+        for out in &cell.outputs {
+            let text_color = if out.is_error {
+                rgb(palette.failed)
+            } else {
+                rgb(palette.fg2)
+            };
+            let mut out_box = div()
+                .w_full()
+                .p(px(space::S2U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .border_l(px(border::FOCUS))
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(out.label.clone()),
+                );
+            if !out.text.is_empty() {
+                out_box = out_box.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(text_color)
+                        .child(SharedString::from(out.text.clone())),
+                );
+            }
+            if out.has_static_image {
+                out_box = out_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text(
+                            "저장된 정적 이미지 출력이 포함되어 있어요 (실행 차단 · 원문에서 확인)",
+                            "Contains saved static image output (execution blocked; view source)",
+                        )),
+                );
+            }
+            card = card.child(out_box);
+        }
+        col = col.child(card);
+    }
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(render_safety_banner(
+            lang.text(
+                "저장된 결과만 보여 줘요. 코드는 실행하지 않아요.",
+                "Showing saved outputs only. Code is not executed.",
+            ),
+            false,
+            palette,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(render_block_scroll_viewport(
+                    "fv-notebook-scroll",
+                    scroll,
+                    col,
+                )),
+        )
+}
+
+fn render_chart_preview(
+    chart: &ParsedChart,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+    scroll: &ScrollHandle,
+) -> Div {
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .p(px(space::S3U))
+        .gap(px(space::S3U));
+    match chart {
+        ParsedChart::InlineReport(entries) => {
+            col = col.child(crate::inline_report_view::render_inline_report_group(
+                0, entries, palette, true, None,
+            ));
+        }
+        ParsedChart::Summary {
+            title,
+            as_of,
+            kpis,
+            groups,
+            truncated,
+        } => {
+            if let Some(t) = title {
+                col = col.child(
+                    div()
+                        .text_size(px(type_scale::TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(t.clone()),
+                );
+            }
+            if let Some(ts) = as_of {
+                col = col.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(ts.clone()),
+                );
+            }
+            if *truncated {
+                col = col.child(render_safety_banner(
+                    lang.text(
+                        "차트 항목이 많아 일부만 표시해요.",
+                        "Chart exceeded limits; showing partial items only.",
+                    ),
+                    false,
+                    palette,
+                ));
+            }
+            if !kpis.is_empty() {
+                let mut kpi_row = div().w_full().flex().flex_wrap().gap(px(space::S2U));
+                for kpi in kpis {
+                    let mut card = div()
+                        .flex_1()
+                        .min_w(px(dim::legacy::D80))
+                        .p(px(space::S3U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s1))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(kpi.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(kpi.value.clone()),
+                        );
+                    if let Some(detail) = &kpi.detail {
+                        card = card.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(detail.clone()),
+                        );
+                    }
+                    kpi_row = kpi_row.child(card);
+                }
+                col = col.child(kpi_row);
+            }
+            for group in groups {
+                let mut section = div()
+                    .w_full()
+                    .p(px(space::S3U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s1))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child(group.key.clone()),
+                    );
+                for item in &group.items {
+                    section = section.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .truncate()
+                                            .child(item.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(item.value_label.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(space::S2U))
+                                    .rounded(px(radius::XS))
+                                    .bg(rgb(palette.s3))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(item.ratio))
+                                            .rounded(px(radius::XS))
+                                            .bg(rgb(palette.done)),
+                                    ),
+                            ),
+                    );
+                }
+                col = col.child(section);
+            }
+        }
+    }
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(render_safety_banner(
+            lang.text(
+                "저장된 집계 데이터로 그린 읽기 전용 차트예요",
+                "Read-only chart rendered from saved data",
+            ),
+            false,
+            palette,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(render_block_scroll_viewport("fv-chart-scroll", scroll, col)),
+        )
 }
 
 fn render_metadata_card(
@@ -3623,5 +5319,160 @@ mod tests {
         assert!(state.status_message.is_none());
         assert!(matches!(state.load_state, FileViewerLoadState::Failed(_)));
         assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn notebook_preview_parses_saved_cells_without_execution() {
+        let raw = r##"{
+            "nbformat": 4,
+            "metadata": { "language_info": { "name": "python" } },
+            "cells": [
+                { "cell_type": "markdown", "source": ["# Title\n", "Body"] },
+                {
+                    "cell_type": "code",
+                    "execution_count": 2,
+                    "source": ["print(1)"],
+                    "outputs": [
+                        { "output_type": "stream", "name": "stdout", "text": ["1\n"] },
+                        { "output_type": "display_data", "data": { "text/plain": ["fig"], "image/svg+xml": ["<svg></svg>"] } },
+                        { "output_type": "error", "ename": "ValueError", "evalue": "bad" }
+                    ]
+                }
+            ]
+        }"##;
+        let nb = parse_notebook_preview(raw).expect("notebook");
+        assert_eq!(nb.language.as_deref(), Some("python"));
+        assert_eq!(nb.cells.len(), 2);
+        assert_eq!(nb.cells[0].kind, NotebookCellKind::Markdown);
+        assert_eq!(nb.cells[1].execution_count, Some(2));
+        assert_eq!(nb.cells[1].outputs.len(), 3);
+        assert!(nb.cells[1].outputs[1].has_static_image);
+        assert!(nb.cells[1].outputs[2].is_error);
+        assert!(parse_notebook_preview(r#"{"cells":[]}"#).is_none());
+    }
+
+    #[test]
+    fn chart_preview_parses_inline_report_and_nara_report_v1() {
+        let inline_json = r#"{"version":1,"title":"지표","source":"ci","asOf":"2026-12-30T00:00:00Z","kpis":[{"label":"통과","value":3,"unit":"건"}]}"#;
+        assert!(matches!(
+            parse_chart_preview(inline_json),
+            Some(ParsedChart::InlineReport(_))
+        ));
+
+        let summary_json = r#"{
+            "schema": "nara.report.v1",
+            "title": "집계",
+            "asOf": "2026-12-31 01:00",
+            "kpis": [{ "label": "합계", "value": 10, "unit": "건", "delta": "+2" }],
+            "channels": [{ "name": "A", "applications": 7, "sharePct": 70.0 }]
+        }"#;
+        match parse_chart_preview(summary_json).expect("summary chart") {
+            ParsedChart::Summary {
+                title,
+                kpis,
+                groups,
+                ..
+            } => {
+                assert_eq!(title.as_deref(), Some("집계"));
+                assert_eq!(kpis.len(), 1);
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0].items[0].value_label, "7 (70.0%)");
+            }
+            ParsedChart::InlineReport(_) => panic!("expected summary chart"),
+        }
+        assert!(parse_chart_preview(r#"[{"a":1}]"#).is_none());
+    }
+
+    #[test]
+    fn svg_static_summary_detects_dimensions_and_active_markers() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 560" width="420" height="560"><script>alert(1)</script><image href="https://example.com/x.png"/></svg>"#;
+        let summary = parse_svg_static_summary(svg);
+        assert_eq!(summary.view_box.as_deref(), Some("0 0 420 560"));
+        assert_eq!(summary.width.as_deref(), Some("420"));
+        assert_eq!(summary.height.as_deref(), Some("560"));
+        assert!(summary.blocked_script_marker);
+        assert!(summary.blocked_external_ref);
+    }
+
+    #[test]
+    fn copyable_text_excludes_non_text_binary_and_image_paths() {
+        let mut state = FileViewerState::new(true);
+        state.meta = Some(FileMetaResponse {
+            exists: true,
+            path: "img.png".to_string(),
+            name: "img.png".to_string(),
+            size_bytes: 16,
+            etag: "\"aaaaaaaaaaaaaaaa\"".to_string(),
+            viewer_kind: ViewerKind::Image,
+            mime_type: "image/png".to_string(),
+            is_executable: false,
+            previewable: true,
+            max_preview_bytes: MAX_IMAGE_PREVIEW_BYTES,
+        });
+        assert_eq!(state.copyable_text(), None);
+
+        state.meta = Some(FileMetaResponse {
+            exists: true,
+            path: "doc.svg".to_string(),
+            name: "doc.svg".to_string(),
+            size_bytes: 12,
+            etag: "\"bbbbbbbbbbbbbbbb\"".to_string(),
+            viewer_kind: ViewerKind::Svg,
+            mime_type: "image/svg+xml".to_string(),
+            is_executable: false,
+            previewable: true,
+            max_preview_bytes: MAX_SVG_PREVIEW_BYTES,
+        });
+        state.text_content = Some("<svg></svg>".to_string());
+        assert_eq!(state.copyable_text().as_deref(), Some("<svg></svg>"));
+    }
+
+    #[test]
+    fn svg_render_validator_bounds_size_ratio_and_blocks_unsafe_markup() {
+        let valid = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 560" role="img"><rect width="420" height="560" fill="#F6F3EC"/><circle cx="210" cy="238" r="88" fill="#EF8662" opacity="0.82"/></svg>"##;
+        let out = validate_and_sanitize_svg_for_render(valid).expect("valid svg");
+        assert_eq!(out.width, 420.0);
+        assert_eq!(out.height, 560.0);
+        assert!(out.expected_width <= 1024);
+        assert!(out.expected_height <= 1024);
+        assert!(
+            (out.expected_width as u64) * (out.expected_height as u64) <= MAX_SVG_RENDER_PIXELS
+        );
+        assert!(!out.clean_svg.contains("role="));
+
+        let extreme_height = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 100000" width="1" height="100000"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(extreme_height).is_err());
+
+        let extreme_ratio =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 200"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(extreme_ratio).is_err());
+
+        let with_image = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><image href="/etc/passwd"/></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_image).is_err());
+
+        let with_script = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><script>alert(1)</script></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_script).is_err());
+
+        let with_doctype = r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_doctype).is_err());
+
+        let bad_unit =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100cm" height="100cm"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(bad_unit).is_err());
+
+        let partial_size = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100"></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(partial_size).is_err());
+
+        let with_external_url = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="10" height="10" fill="url(https://evil.example/g)"/></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_external_url).is_err());
+
+        let nested_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><svg viewBox="0 0 10 10"></svg></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(nested_svg).is_err());
+
+        let with_filter = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feGaussianBlur stdDeviation="5"/></filter></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_filter).is_err());
+
+        let with_unknown_entity = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text>&secret;</text></svg>"#;
+        assert!(validate_and_sanitize_svg_for_render(with_unknown_entity).is_err());
     }
 }

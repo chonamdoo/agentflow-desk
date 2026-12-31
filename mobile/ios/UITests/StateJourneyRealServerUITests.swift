@@ -906,4 +906,165 @@ final class StateJourneyRealServerUITests: XCTestCase {
             assertExpectedCost(startStr: monthStartStr, providerFilter: nil)
         }
     }
+
+    @MainActor
+    func testSessionHtmlResultPreviewRawExpandAndRevocation() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let serverURLString = try XCTUnwrap(env["AFDESK_SERVER_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let ownerToken = try XCTUnwrap(env["AFDESK_OWNER_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines))
+        let targetSessionId = try resolveHtmlArtifactSessionId(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            explicitSessionId: env["AFDESK_HTML_SESSION_ID"]
+        )
+
+        let uri = try mintPairUri(baseURLString: serverURLString, ownerToken: ownerToken, scope: "mobile:standard")
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]
+        app.launch()
+        app.open(try XCTUnwrap(URL(string: uri)))
+        _ = completePairingFlow(app)
+
+        let sessionButton = app.buttons["home-drawer-project-session-\(targetSessionId)"].firstMatch
+        if !sessionButton.waitForExistence(timeout: 3) {
+            let drawer = app.buttons["home-drawer-button"].firstMatch
+            XCTAssertTrue(drawer.waitForExistence(timeout: 12))
+            drawer.tap()
+        }
+        XCTAssertTrue(waitForScrollableElement(sessionButton, in: app, timeout: 12))
+        sessionButton.tap()
+
+        let card = app.descendants(matching: .any)["html-result-card"].firstMatch
+        XCTAssertTrue(waitForScrollableElement(card, in: app, timeout: 15))
+        let windowFrame = app.windows.firstMatch.frame
+        XCTAssertGreaterThan(card.frame.height, 44)
+        XCTAssertLessThanOrEqual(card.frame.maxX, windowFrame.maxX + 1.5)
+
+        let previewButton = app.buttons["html-result-mode-preview"].firstMatch
+        let rawButton = app.buttons["html-result-mode-raw"].firstMatch
+        let expandButton = app.buttons["html-result-expand-button"].firstMatch
+        XCTAssertTrue(previewButton.waitForExistence(timeout: 8))
+        XCTAssertTrue(rawButton.waitForExistence(timeout: 8))
+        XCTAssertTrue(expandButton.waitForExistence(timeout: 8))
+        for control in [previewButton, rawButton, expandButton] {
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44)
+            XCTAssertLessThanOrEqual(control.frame.maxX, windowFrame.maxX + 1.5)
+        }
+
+        let inlinePreview = app.descendants(matching: .any)["html-result-preview"].firstMatch
+        XCTAssertTrue(inlinePreview.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(inlinePreview.frame.height, 20)
+
+        rawButton.tap()
+        let inlineRaw = app.descendants(matching: .any)["html-result-raw"].firstMatch
+        XCTAssertTrue(inlineRaw.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(inlineRaw.frame.height, 20)
+
+        previewButton.tap()
+        XCTAssertTrue(inlinePreview.waitForExistence(timeout: 8))
+
+        expandButton.tap()
+        let expandedCard = app.descendants(matching: .any)["html-result-card-expanded"].firstMatch
+        XCTAssertTrue(expandedCard.waitForExistence(timeout: 10))
+        XCTAssertLessThanOrEqual(expandedCard.frame.maxX, windowFrame.maxX + 1.5)
+        let expandedPreview = app.descendants(matching: .any)["html-result-preview-expanded"].firstMatch
+        XCTAssertTrue(expandedPreview.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(expandedPreview.frame.height, 20)
+
+        let expandedRawButton = app.buttons["html-result-expanded-raw"].firstMatch
+        XCTAssertTrue(expandedRawButton.waitForExistence(timeout: 8))
+        expandedRawButton.tap()
+        let expandedRaw = app.descendants(matching: .any)["html-result-raw-expanded"].firstMatch
+        XCTAssertTrue(expandedRaw.waitForExistence(timeout: 8))
+        XCTAssertGreaterThan(expandedRaw.frame.height, 20)
+
+        let closeButton = app.buttons["html-result-expanded-close"].firstMatch
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 8))
+        closeButton.tap()
+        XCTAssertTrue(expandedCard.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(card.waitForExistence(timeout: 8))
+
+        expandButton.tap()
+        XCTAssertTrue(expandedCard.waitForExistence(timeout: 8))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state != .runningForeground)
+        let revokeStatus = try revokeAllDevicesOnServer(baseURLString: serverURLString, ownerToken: ownerToken)
+        XCTAssertEqual(revokeStatus, 200)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(expandedCard.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(card.waitForNonExistence(timeout: 10))
+    }
+
+    private func resolveHtmlArtifactSessionId(
+        baseURLString: String,
+        ownerToken: String,
+        explicitSessionId: String?
+    ) throws -> String {
+        if let explicit = explicitSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        guard let url = URL(string: "\(baseURLString)/api/sessions") else {
+            XCTFail("Invalid server URL")
+            return ""
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(ownerToken)", forHTTPHeaderField: "Authorization")
+        let sem = DispatchSemaphore(value: 0)
+        final class SessionsBox: @unchecked Sendable {
+            var status = 0
+            var rows: [[String: Any]] = []
+        }
+        let box = SessionsBox()
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            box.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if let data, let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                box.rows = parsed
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+        XCTAssertEqual(box.status, 200)
+        for row in box.rows {
+            guard let sid = row["id"] as? String, !sid.isEmpty,
+                  var components = URLComponents(string: "\(baseURLString)/api/artifacts") else {
+                continue
+            }
+            components.queryItems = [
+                URLQueryItem(name: "sessionId", value: sid),
+                URLQueryItem(name: "origin", value: "turn")
+            ]
+            guard let artURL = components.url else { continue }
+            var artReq = URLRequest(url: artURL)
+            artReq.httpMethod = "GET"
+            artReq.setValue("Bearer \(ownerToken)", forHTTPHeaderField: "Authorization")
+            let artSem = DispatchSemaphore(value: 0)
+            final class ArtifactsBox: @unchecked Sendable {
+                var rows: [[String: Any]] = []
+            }
+            let artBox = ArtifactsBox()
+            URLSession.shared.dataTask(with: artReq) { data, _, _ in
+                if let data, let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    artBox.rows = parsed
+                }
+                artSem.signal()
+            }.resume()
+            _ = artSem.wait(timeout: .now() + 10)
+            let hasHtml = artBox.rows.contains { art in
+                let id = (art["id"] as? String) ?? ""
+                let kind = (art["kind"] as? String) ?? ""
+                let mediaType = ((art["mediaType"] as? String) ?? "").lowercased()
+                let threadId = ((art["threadId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let itemId = ((art["itemId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return id.hasPrefix("tres-") && kind == "file" && mediaType.hasPrefix("text/html") && !threadId.isEmpty && !itemId.isEmpty
+            }
+            if hasHtml {
+                return sid
+            }
+        }
+        return try XCTUnwrap(nil as String?, "AFDESK_HTML_SESSION_ID 또는 서버 귀속 HTML 결과물이 있는 세션이 필요합니다.")
+    }
 }

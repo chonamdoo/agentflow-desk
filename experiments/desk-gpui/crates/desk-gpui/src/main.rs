@@ -17004,6 +17004,7 @@ impl DeskApp {
                     )
                 };
                 if accept {
+                    self.file_content_gen.fetch_add(1, Ordering::Relaxed);
                     self.backend.load_file_viewer_meta(
                         project_id,
                         path,
@@ -17076,13 +17077,43 @@ impl DeskApp {
                     if text.is_some() {
                         pane.file_viewer_state.status_message =
                             Some("클립보드에 복사했어요".to_string());
-                        cx.notify();
+                        pane.file_viewer_state.error_message = None;
+                    } else {
+                        pane.file_viewer_state.status_message = None;
+                        pane.file_viewer_state.error_message =
+                            Some("복사할 텍스트 원문이 없어요".to_string());
                     }
+                    cx.notify();
                     text
                 });
                 if let Some(text) = copied {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+                cx.notify();
+            }
+            BackendMsg::FileViewerToggleExpand => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    let fv = &mut pane.file_viewer_state;
+                    if fv.expanded {
+                        fv.expanded = false;
+                        cx.notify();
+                    } else if fv.load_state == ui_components::file_viewer::FileViewerLoadState::Ready
+                        && fv.meta.as_ref().is_some_and(|m| {
+                            !ui_components::file_viewer::is_executable_file(m)
+                                && matches!(
+                                    m.viewer_kind,
+                                    desk_protocol::file_viewer::ViewerKind::Html
+                                        | desk_protocol::file_viewer::ViewerKind::Svg
+                                        | desk_protocol::file_viewer::ViewerKind::Markdown
+                                        | desk_protocol::file_viewer::ViewerKind::Csv
+                                        | desk_protocol::file_viewer::ViewerKind::Json
+                                )
+                        })
+                    {
+                        fv.expanded = true;
+                        cx.notify();
+                    }
+                });
                 cx.notify();
             }
             BackendMsg::FileViewerExport => {
@@ -17215,6 +17246,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::FileViewerClose => {
+                self.file_content_gen.fetch_add(1, Ordering::Relaxed);
                 self.backend.clear_in_flight_file_viewer_galleries();
                 self.media_lightbox.close();
                 self.pending_media_lightbox_focus = false;
@@ -17537,12 +17569,14 @@ impl DeskApp {
                 result,
             } => {
                 let (rev, conflict, source_fetch) = self.diff_pane.update(cx, |pane, cx| {
+                    let was_current = generation == pane.file_viewer_state.request_generation;
                     let (rev, conflict) = pane.file_viewer_state.apply_preview_result(
                         generation,
                         &expected_etag,
                         result,
                     );
-                    let source_fetch = if rev == ui_components::file_viewer::RevocationAction::None
+                    let source_fetch = if was_current
+                        && rev == ui_components::file_viewer::RevocationAction::None
                         && conflict == ui_components::file_viewer::VersionConflictAction::None
                     {
                         pane.file_viewer_state.take_source_tab_raw_request()
@@ -17942,8 +17976,8 @@ impl DeskApp {
                 }
                 self.diff_pane.update(cx, |pane, cx| {
                     match result {
-                        Ok(content) => pane.apply_file_content(&path, content),
-                        Err(err) => pane.apply_file_error(&path, err),
+                        Ok(content) => pane.apply_session_file_content(&path, content),
+                        Err(err) => pane.apply_session_file_error(&path, err),
                     }
                     cx.notify();
                 });
@@ -25962,6 +25996,53 @@ impl DeskApp {
         }
     }
 
+    fn render_single_screen_right_drawer(
+        panel: gpui::AnyElement,
+        back_label: &'static str,
+        on_back: Arc<dyn Fn() + Send + Sync>,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        div().size_full().min_h_0().w_full().child(
+            div()
+                .id("fv-single-screen-drawer")
+                .size_full()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(palette.s1))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .border_b_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("fv-narrow-back")
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .cursor_pointer()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .on_click(move |_, _, _| on_back())
+                                .child(back_label),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().min_w_0().w_full().child(panel)),
+        )
+    }
+
     fn render_overlay_right_drawer(
         center: gpui::Div,
         panel: gpui::AnyElement,
@@ -32727,6 +32808,45 @@ impl DeskApp {
         let fold_tier =
             ui_components::nara::NaraDesktopTier::from_viewport(viewport_width, viewport_height);
         if show_diff_drawer {
+            if self.diff_pane.read(cx).file_viewer_state.expanded {
+                let esc_tx = self.backend.ui_tx.clone();
+                let focus_pane = self.diff_pane.clone();
+                return div().size_full().min_h_0().min_w_0().child(
+                    div()
+                        .id("fv-expanded-overlay")
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(palette.bg))
+                        .occlude()
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                focus_pane.read(cx).focus_handle.focus(window);
+                                let _ = esc_tx.try_send(BackendMsg::FileViewerToggleExpand);
+                            }
+                        })
+                        .child(self.diff_pane.clone()),
+                );
+            }
+            if viewport_width <= theme::nara_layout::BREAKPOINT_PHONE_MAX_PX {
+                let back_tx = self.backend.ui_tx.clone();
+                let back_label = self
+                    .diff_pane
+                    .read(cx)
+                    .display_lang
+                    .text("← 대화로 돌아가기", "← Back to chat");
+                return Self::render_single_screen_right_drawer(
+                    self.diff_pane.clone().into_any_element(),
+                    back_label,
+                    Arc::new(move || {
+                        let _ = back_tx.try_send(BackendMsg::ToggleDiffPane);
+                    }),
+                    palette,
+                );
+            }
             if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
                 return Self::render_overlay_right_drawer(
                     center,
@@ -35089,6 +35209,18 @@ impl Render for DeskApp {
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
                     this.show_target_switcher_menu = false;
                     this.remote_access.keeps_new_draft = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.diff_pane.read(cx).file_viewer_state.expanded
+                {
+                    this.diff_pane.update(cx, |pane, cx| {
+                        pane.file_viewer_state.expanded = false;
+                        pane.focus_handle.focus(window);
+                        cx.notify();
+                    });
                     cx.stop_propagation();
                     cx.notify();
                     return;
