@@ -3958,7 +3958,7 @@ async fn prepare_pins_with_skipped(
         return (None, Vec::new());
     }
     let bots_root = data_dir.join("bots");
-    let Ok((resolved_inputs, skipped_pins)) = run_db(&db, move |conn_db| {
+    let Ok((resolved_inputs, mut skipped_pins)) = run_db(&db, move |conn_db| {
         let listed = conn_db.list_bot_skills(&bid)?;
         let mut out = Vec::new();
         let mut skipped = Vec::new();
@@ -3994,6 +3994,11 @@ async fn prepare_pins_with_skipped(
                         crate::providers::improvement_scope::is_codebase_gardener_skill_id,
                     );
             if is_gardener && gardener_filter.is_some_and(|filter| filter.block_skill) {
+                eprintln!("bot_skill_skipped reason=skill_scope_blocked");
+                skipped.push(bot_skill_host::SkippedPin {
+                    name: name.to_string(),
+                    reason_code: "skill_scope_blocked",
+                });
                 continue;
             }
             let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name) {
@@ -4027,6 +4032,11 @@ async fn prepare_pins_with_skipped(
                     crate::providers::improvement_scope::is_codebase_gardener_skill_id(&b.skill_id)
                 });
             if is_gardener && gardener_filter.is_some_and(|filter| filter.block_skill) {
+                eprintln!("bot_skill_skipped reason=skill_scope_blocked");
+                skipped.push(bot_skill_host::SkippedPin {
+                    name: name.to_string(),
+                    reason_code: "skill_scope_blocked",
+                });
                 continue;
             }
             if is_gardener
@@ -4039,6 +4049,11 @@ async fn prepare_pins_with_skipped(
                     )
                 });
                 if is_legacy_or_unpinned {
+                    eprintln!("bot_skill_skipped reason=skill_scope_blocked");
+                    skipped.push(bot_skill_host::SkippedPin {
+                        name: name.to_string(),
+                        reason_code: "skill_scope_blocked",
+                    });
                     continue;
                 }
             }
@@ -4115,19 +4130,38 @@ async fn prepare_pins_with_skipped(
         return (None, skipped_pins);
     }
     let Some(af_bin) = af_bin else {
+        eprintln!("bot_skill_catalog_unavailable reason=af_bin_unavailable");
+        for item in resolved_inputs {
+            skipped_pins.push(bot_skill_host::SkippedPin {
+                name: item.name,
+                reason_code: "af_bin_unavailable",
+            });
+        }
         return (None, skipped_pins);
     };
-    let Some(mut session) = tokio::task::spawn_blocking(move || {
+    let input_names: Vec<String> = resolved_inputs
+        .iter()
+        .map(|item| item.name.clone())
+        .collect();
+    let session_result = tokio::task::spawn_blocking(move || {
         if !probe_af_supports_skill_mcp(&af_bin) {
-            return None;
+            return Err("skill_mcp_unsupported");
         }
         let compact = format_bot_pinned_skills_index(&resolved_inputs);
         materialize_manifest_session(&data_dir, &af_bin, transport, &resolved_inputs, compact)
+            .ok_or("manifest_prepare_failed")
     })
     .await
-    .ok()
-    .flatten() else {
-        return (None, skipped_pins);
+    .unwrap_or(Err("manifest_prepare_failed"));
+    let mut session = match session_result {
+        Ok(session) => session,
+        Err(reason_code) => {
+            eprintln!("bot_skill_catalog_unavailable reason={reason_code}");
+            for name in input_names {
+                skipped_pins.push(bot_skill_host::SkippedPin { name, reason_code });
+            }
+            return (None, skipped_pins);
+        }
     };
     session.skipped_pins = skipped_pins;
     (Some(session), Vec::new())

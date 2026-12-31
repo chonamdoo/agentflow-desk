@@ -136,14 +136,14 @@ fn explicit_pins_take_priority_over_topic_matches() {
 }
 
 #[test]
-fn writing_requests_load_only_matching_skills() {
+fn writing_requests_load_only_named_skills() {
     for (query, expected) in [
         ("안녕", [false, false]),
-        ("업무 메일을 다듬어 줘", [true, false]),
+        ("업무 메일을 다듬어 줘", [false, false]),
         ("테이블 칼럼을 바꿔 줘", [false, false]),
         ("메일 서버 설정 검토", [false, false]),
-        ("에세이 원고 퇴고", [false, true]),
-        ("보고서와 소설을 다듬어 줘", [true, true]),
+        ("에세이 원고 퇴고", [false, false]),
+        ("보고서와 소설을 다듬어 줘", [false, false]),
         ("write-for-work 버전이 뭐야?", [false, false]),
         ("edit-manuscript 적용해 줘", [false, true]),
     ] {
@@ -250,7 +250,7 @@ fn sandbox_reads_only_its_own_catalog() {
 async fn failed_host_load_does_not_drop_native_catalog_or_record_a_success() {
     use super::super::{MaterializedSkillInput, materialize_manifest_session};
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    let prompt = "메일 초안";
+    let prompt = "/skill write-for-work";
     for (transport, native) in [(SkillTransport::Stdio, true), (SkillTransport::Host, false)] {
         let active = materialize_manifest_session(
             &root,
@@ -429,7 +429,7 @@ async fn default_host_skill_transport_delivers_verified_references_and_rejects_t
         "<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">"
     ));
     assert!(ok_ctx.prompt.contains(ref_body));
-    assert_eq!(ok_ctx.events.len(), 1);
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-mcp-ref-tamper.sh", "TAMPERED_REF_BODY");
     let mut bad_ctx = BotSkillContext {
@@ -629,7 +629,7 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
     ));
     assert!(ok_ctx.prompt.contains(fit_body));
     assert!(!ok_ctx.prompt.contains(big_rel));
-    assert_eq!(ok_ctx.events.len(), 1);
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-large-tamper.sh", "TAMPERED_FITTING_REF");
     let mut bad_ctx = BotSkillContext {
@@ -652,7 +652,8 @@ async fn oversized_references_do_not_block_skill_body_and_fitting_refs_stay_veri
 
 #[cfg(unix)]
 #[tokio::test]
-async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejects_tamper() {
+async fn default_host_skill_transport_delivers_verified_body_without_model_event_and_rejects_tamper()
+ {
     use super::super::{MaterializedSkillInput, materialize_manifest_session};
     use std::os::unix::fs::PermissionsExt;
 
@@ -692,11 +693,11 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
     )
     .expect("materialize ok session");
     let mut ok_ctx = BotSkillContext {
-        prompt: "메일 초안을 써 줘".into(),
+        prompt: "/skill write-for-work".into(),
         ..Default::default()
     };
     ok_ctx
-        .attach(ok_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .attach(ok_session, BotTurnContext::Direct, "/skill write-for-work")
         .await;
     assert!(ok_ctx.attachment().is_none());
     assert!(
@@ -705,11 +706,7 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
             .contains("<loaded-skill name=\"write-for-work\">")
     );
     assert!(ok_ctx.prompt.contains(verified_body));
-    assert_eq!(ok_ctx.events.len(), 1);
-    assert_eq!(ok_ctx.events[0]["kind"], "skill");
-    assert_eq!(ok_ctx.events[0]["name"], "write-for-work");
-    assert_eq!(ok_ctx.events[0]["status"], "done");
-    assert_eq!(ok_ctx.events[0]["summary"], "MCP 본문 확인");
+    assert!(ok_ctx.events.is_empty());
 
     let bad_bin = write_fake_mcp("fake-mcp-tamper.sh", "TAMPERED_HOST_BODY");
     let bad_session = materialize_manifest_session(
@@ -729,11 +726,11 @@ async fn default_host_skill_transport_delivers_verified_body_and_event_and_rejec
     )
     .expect("materialize bad session");
     let mut bad_ctx = BotSkillContext {
-        prompt: "메일 초안을 써 줘".into(),
+        prompt: "/skill write-for-work".into(),
         ..Default::default()
     };
     bad_ctx
-        .attach(bad_session, BotTurnContext::Direct, "메일 초안을 써 줘")
+        .attach(bad_session, BotTurnContext::Direct, "/skill write-for-work")
         .await;
     assert!(bad_ctx.attachment().is_none());
     assert!(bad_ctx.events.is_empty());
@@ -1019,7 +1016,7 @@ async fn bot_skill_context_blocks_no_tools_without_attaching_mcp() {
     )
     .await;
     assert!(allowed_ctx.attachment().is_some());
-    assert_eq!(allowed_ctx.events.len(), 1);
+    assert!(allowed_ctx.events.is_empty());
     assert!(
         allowed_ctx
             .prompt
