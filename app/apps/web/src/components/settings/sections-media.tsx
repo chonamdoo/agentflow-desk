@@ -53,123 +53,118 @@ export function NotificationSettings() {
   const [requestingPermission, setRequestingPermission] = useState(false);
   const categories = settings.notifications.categories;
   return (
-    <SettingsSection
-      title={t("settings.notifications.title")}
-      description={t("settings.notifications.desc")}
-    >
-      <SettingRow
-        label={t("settings.notifications.toasts")}
-        help={t("settings.notifications.toastsHelp")}
+    <>
+      <SettingsSection
+        title={t("settings.notifications.title")}
+        description={t("settings.notifications.desc")}
       >
-        <Switch
-          checked={settings.notifications.toasts}
-          onCheckedChange={(toasts) => update({ notifications: { toasts } })}
-        />
-      </SettingRow>
-      <SettingRow
-        label={t("settings.notifications.notifyAbout")}
-        help={t("settings.notifications.notifyAboutHelp")}
-        stacked
-      >
-        <div className="grid gap-2.5 sm:grid-cols-2">
-          {CATEGORIES.map((c) => (
-            <div
-              key={c.id}
-              className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1)]"
+        <SettingRow
+          label={t("settings.notifications.toasts")}
+          help={t("settings.notifications.toastsHelp")}
+        >
+          <Switch
+            aria-label={t("settings.notifications.toasts")}
+            checked={settings.notifications.toasts}
+            onCheckedChange={(toasts) => update({ notifications: { toasts } })}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t("settings.notifications.browser")}
+          help={
+            permission === "denied"
+              ? t("settings.notifications.blocked")
+              : t("settings.notifications.tabUnfocused")
+          }
+        >
+          <div className="flex items-center gap-2">
+            {permission !== "granted" && permission !== "unsupported" && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={requestingPermission}
+                onClick={async () => {
+                  if (requestingPermission) return;
+                  setRequestingPermission(true);
+                  try {
+                    const next = await platform.requestNotificationPermission();
+                    setPermission(next);
+                    if (next === "granted") {
+                      update({ notifications: { browser: true } });
+                    }
+                  } finally {
+                    setRequestingPermission(false);
+                  }
+                }}
+              >
+                <BellRing /> {t("settings.notifications.allow")}
+              </Button>
+            )}
+            <Switch
+              aria-label={t("settings.notifications.browser")}
+              checked={settings.notifications.browser}
+              disabled={permission === "unsupported"}
+              onCheckedChange={(browser) => update({ notifications: { browser } })}
+            />
+          </div>
+        </SettingRow>
+        <SettingRow
+          label={t("settings.notifications.sound")}
+          help={t("settings.notifications.soundHelp")}
+        >
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                chime.unlock();
+                chime.play();
+              }}
             >
-              <div className="min-w-0">
-                <div className="text-[length:var(--t-ui)] font-medium">{t(c.labelKey)}</div>
-                <div className="mt-0.5 text-2xs leading-relaxed text-muted-foreground">
-                  {t(c.helpKey)}
-                </div>
-              </div>
-              <Switch
-                aria-label={t(c.labelKey)}
-                checked={categories[c.id]}
-                onCheckedChange={(on) =>
-                  update({ notifications: { categories: categoryPatch(c.id, on) } })
-                }
-              />
-            </div>
-          ))}
-        </div>
-      </SettingRow>
-      <SettingRow
-        label={t("settings.notifications.sound")}
-        help={t("settings.notifications.soundHelp")}
-      >
-        <div className="flex items-center gap-2">
+              <Volume2 /> {t("settings.notifications.test")}
+            </Button>
+            <Switch
+              aria-label={t("settings.notifications.sound")}
+              checked={settings.notifications.sound}
+              onCheckedChange={(sound) => update({ notifications: { sound } })}
+            />
+          </div>
+        </SettingRow>
+        <SettingRow
+          label={t("settings.notifications.sendTest")}
+          help={t("settings.notifications.sendTestHelp")}
+        >
           <Button
             size="sm"
             variant="outline"
             onClick={() => {
-              chime.unlock();
-              chime.play();
+              toast(t("settings.notifications.testTitle"), {
+                description: "Force push to agentflow/fix-checkout-flake",
+              });
+              platform.notify(t("settings.notifications.testTitle"), {
+                body: "Force push to agentflow/fix-checkout-flake",
+              });
             }}
           >
-            <Volume2 /> {t("settings.notifications.test")}
+            {t("settings.notifications.test")}
           </Button>
-          <Switch
-            aria-label={t("settings.notifications.sound")}
-            checked={settings.notifications.sound}
-            onCheckedChange={(sound) => update({ notifications: { sound } })}
-          />
-        </div>
-      </SettingRow>
-      <SettingRow
-        label={t("settings.notifications.browser")}
-        help={
-          permission === "denied"
-            ? t("settings.notifications.blocked")
-            : t("settings.notifications.tabUnfocused")
-        }
+        </SettingRow>
+      </SettingsSection>
+      <SettingsSection
+        title={t("settings.notifications.notifyAbout")}
+        description={t("settings.notifications.notifyAboutHelp")}
       >
-        <div className="flex items-center gap-2">
-          {permission !== "granted" && permission !== "unsupported" && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={requestingPermission}
-              onClick={async () => {
-                if (requestingPermission) return;
-                setRequestingPermission(true);
-                try {
-                  const next = await platform.requestNotificationPermission();
-                  setPermission(next);
-                  if (next === "granted") {
-                    update({ notifications: { browser: true } });
-                  }
-                } finally {
-                  setRequestingPermission(false);
-                }
-              }}
-            >
-              <BellRing /> {t("settings.notifications.allow")}
-            </Button>
-          )}
-          <Switch
-            checked={settings.notifications.browser}
-            disabled={permission === "unsupported"}
-            onCheckedChange={(browser) => update({ notifications: { browser } })}
-          />
-        </div>
-      </SettingRow>
-      <SettingRow label={t("settings.notifications.sendTest")}>
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => {
-            toast(t("settings.notifications.testTitle"), {
-              description: "Force push to agentflow/fix-checkout-flake",
-            });
-            platform.notify(t("settings.notifications.testTitle"), {
-              body: "Force push to agentflow/fix-checkout-flake",
-            });
-          }}
-        >
-          {t("settings.notifications.test")}
-        </Button>
-      </SettingRow>
-    </SettingsSection>
+        {CATEGORIES.map((c) => (
+          <SettingRow key={c.id} label={t(c.labelKey)} help={t(c.helpKey)}>
+            <Switch
+              aria-label={t(c.labelKey)}
+              checked={categories[c.id]}
+              onCheckedChange={(on) =>
+                update({ notifications: { categories: categoryPatch(c.id, on) } })
+              }
+            />
+          </SettingRow>
+        ))}
+      </SettingsSection>
+    </>
   );
 }

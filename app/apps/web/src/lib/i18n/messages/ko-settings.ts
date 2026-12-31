@@ -200,8 +200,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.themeDark": "다크",
   "settings.general.themeLight": "라이트",
   "settings.general.themeSystem": "시스템",
-  "settings.general.language": "언어",
-  "settings.general.languageHelp": "Nara 인터페이스에 표시할 언어를 선택합니다.",
+  "settings.general.language": "표시 언어",
+  "settings.general.languageHelp":
+    "같은 서버의 Mac·웹 메뉴와 봇·그룹방의 기본 답변에 적용돼요. 받아쓰기 언어는 그대로예요.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "후속 프롬프트",
@@ -472,33 +473,37 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.guideConfirm": "확인",
   "settings.updates.guideClose": "닫기",
   "settings.updates.sidebarNotice": "새 버전 {version}",
-  "settings.notifications.title": "알림",
-  "settings.notifications.desc": "확인이 필요한 항목이 생겼을 때 Nara가 알리는 방식입니다.",
-  "settings.notifications.toasts": "토스트 알림",
+  "settings.notifications.title": "웹 알림 채널",
+  "settings.notifications.desc":
+    "채널 선택은 서버에 저장돼요. 시스템 권한과 테스트는 이 브라우저 기준이에요.",
+  "settings.notifications.toasts": "앱 안 알림",
   "settings.notifications.toastsHelp":
-    "아래 카테고리의 새 받은함 항목에 대해 앱 내 토스트를 표시합니다. 동시에 여러 개가 오면 하나로 묶입니다.",
+    "아래 항목에 맞는 새 확인함 소식을 웹 화면 안에서 알려요. 동시에 여러 개가 오면 하나로 묶어요.",
   "settings.notifications.notifyAbout": "알림 받을 항목",
   "settings.notifications.notifyAboutHelp":
-    "토스트와 데스크톱 알림에 적용됩니다. 승인과 질문은 항상 알림이 울리며, 모든 항목은 받은함에 기록됩니다.",
+    "웹과 모바일에 함께 쓰이는 분류예요. 승인·질문은 분류를 꺼도 확인 대기로 남아요. 실제 알림 전달은 전달 권한과 기기 채널에 따라 달라져요.",
   "settings.notifications.catNeedsYou": "확인 필요",
   "settings.notifications.catNeedsYouHelp":
-    "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
+    "병합해야 하는 PR, 확인이 필요한 결정, 충돌, 예산 보류 항목이에요.",
   "settings.notifications.catFailure": "실패",
-  "settings.notifications.catFailureHelp": "내 세션의 실행 실패, 회귀, 제거하지 못한 워크트리.",
+  "settings.notifications.catFailureHelp":
+    "내 대화의 실행 실패, 회귀, 정리하지 못한 작업 폴더예요.",
   "settings.notifications.catFactory": "팩토리 활동",
   "settings.notifications.catFactoryHelp":
-    "팩토리가 스스로 처리하는 항목: 자체 결정, 리뷰·병합한 PR, 팩토리 세션 실패, 일일 요약.",
+    "자체 결정, 리뷰·병합한 PR, 팩토리 실행 실패, 일일 요약이에요.",
   "settings.notifications.catAutomation": "자동화",
-  "settings.notifications.catAutomationHelp": "자동화 실행 결과 및 분류 결정.",
-  "settings.notifications.sound": "에이전트가 확인을 요청할 때 알림음",
-  "settings.notifications.soundHelp":
-    "백그라운드에 있을 때도 승인이나 질문이 도착하면 짧은 알림음을 재생합니다.",
+  "settings.notifications.catAutomationHelp": "자동화 실행 결과와 분류 결정이에요.",
+  "settings.notifications.sound": "알림음",
+  "settings.notifications.soundHelp": "승인 요청이나 질문이 오면 짧은 알림음을 울려요.",
   "settings.notifications.test": "테스트",
-  "settings.notifications.browser": "브라우저 알림",
-  "settings.notifications.blocked": "브라우저 설정에서 차단되어 있습니다.",
-  "settings.notifications.tabUnfocused": "Nara 탭이 포커스되지 않았을 때 표시됩니다.",
-  "settings.notifications.allow": "허용",
+  "settings.notifications.browser": "시스템 알림",
+  "settings.notifications.blocked":
+    "이 브라우저에서 알림을 차단했어요. 브라우저 설정에서 허용한 뒤 다시 시도해 주세요.",
+  "settings.notifications.tabUnfocused": "다른 창을 보고 있을 때 시스템 알림을 보내요.",
+  "settings.notifications.allow": "이 브라우저에서 허용",
   "settings.notifications.sendTest": "테스트 알림 보내기",
+  "settings.notifications.sendTestHelp":
+    "이 기기에서만 확인해요. 실제 승인이나 모델 호출은 만들지 않아요.",
   "settings.notifications.testTitle": "확인 필요",
   "settings.github.title": "GitHub",
   "settings.github.desc":
