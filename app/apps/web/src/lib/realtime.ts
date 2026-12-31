@@ -104,7 +104,7 @@ import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
 import { updatesHostKey, updatesKey } from "./updates";
 
-type EnvelopeListener = (env: EventEnvelope) => void;
+type EnvelopeListener = (env: EventEnvelope, prevSnapshotSeq?: number) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
 type BotChatMessageListener = (event: BotChatMessageEvent) => void;
 type WorkflowLifecycleListener = (event: {
@@ -944,6 +944,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     const env = withSnapshotProjectId(queryClient, parsed.data);
+    let prevSnapshotSeq: number | undefined;
     if (env.type === "bot.chat.done") {
       recordBotChatTerminal(
         env.payload.botId,
@@ -997,9 +998,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
             .getQueryData<Snapshot>(snapshotKey)
             ?.sessions.find((s) => s.id === targetSessionId)
         : undefined;
-      queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) =>
-        s ? applyDomainEvent(s, env) : s,
-      );
+      queryClient.setQueryData(snapshotKey, (s: Snapshot | undefined) => {
+        prevSnapshotSeq = s?.seq;
+        return s ? applyDomainEvent(s, env) : s;
+      });
       if (env.type === "host.mode_changed") {
         conn().setHostMode(env.payload.mode, env.payload.instanceId);
         for (const queryKey of POLICY_EVALUATION_QUERY_KEYS) rereadFromStart(queryKey);
@@ -1088,7 +1090,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
     }
     if (env.seq > conn().seq) conn().setSeq(env.seq);
-    for (const l of listeners) l(env);
+    for (const l of listeners) l(env, prevSnapshotSeq);
   };
 
   const resetProjectionRetry = () => {
