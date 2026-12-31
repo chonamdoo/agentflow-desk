@@ -5,7 +5,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,6 +27,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -297,6 +305,73 @@ fun ProviderBrandBadge(
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = tokens.fg,
                 maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+fun ProviderAccountBadge(
+    providerId: String,
+    displayName: String,
+    accountBadge: String? = null,
+    isUnknownAccount: Boolean = false,
+    modifier: Modifier = Modifier,
+    size: Dp = 20.dp,
+    showTile: Boolean = false,
+    ringColor: Color = AgentFlowTokens.colors.s1,
+    badgeTestTag: String? = null,
+) {
+    val badgeText = if (isUnknownAccount) "?" else accountBadge?.trim().orEmpty()
+    if (badgeText.isEmpty()) {
+        ProviderBrandBadge(
+            providerId = providerId,
+            displayName = displayName,
+            modifier = modifier,
+            size = size,
+            showTile = showTile,
+        )
+        return
+    }
+    val tokens = AgentFlowTokens.colors
+    val badgeShape = RoundedCornerShape(AgentFlowRadius.sm)
+    val badgeBg = if (isUnknownAccount) tokens.ambs else tokens.s3
+    val badgeFg = if (isUnknownAccount) tokens.amb else tokens.fg
+    Box(
+        modifier = modifier
+            .padding(end = AgentFlowSpacing.s1_5u, bottom = AgentFlowSpacing.s0_5u),
+        contentAlignment = Alignment.Center,
+    ) {
+        ProviderBrandBadge(
+            providerId = providerId,
+            displayName = displayName,
+            size = size,
+            showTile = showTile,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .offset(x = AgentFlowSpacing.s1_5u, y = AgentFlowSpacing.s0_5u)
+                .widthIn(min = 15.dp)
+                .clip(badgeShape)
+                .background(badgeBg, badgeShape)
+                .border(AgentFlowBorder.focus, ringColor, badgeShape)
+                .padding(horizontal = AgentFlowSpacing.s1u)
+                .then(if (badgeTestTag != null) Modifier.testTag(badgeTestTag) else Modifier),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = badgeText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.sp,
+                ),
+                color = badgeFg,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.clearAndSetSemantics {},
             )
         }
     }

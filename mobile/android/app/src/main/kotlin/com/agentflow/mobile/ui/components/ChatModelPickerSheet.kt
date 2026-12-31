@@ -75,12 +75,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRadioCircle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.ProviderBrandBadge
+import com.agentflow.mobile.core.designsystem.components.ProviderAccountBadge
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
@@ -94,10 +95,24 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
+import com.agentflow.mobile.core.model.AccountDisplayEntry
+import com.agentflow.mobile.core.model.AccountNameRules
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.FavoriteModel
 import com.agentflow.mobile.core.model.ModelServiceTier
+import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.ui.screens.SearchInput
+
+private data class PickerRailItem(
+    val tabKey: String,
+    val providerId: String,
+    val providerName: String,
+    val accountId: String? = null,
+    val accountLabel: String? = null,
+    val accountBadge: String? = null,
+)
+
+private fun accountTabKey(providerId: String, accountId: String): String = "acct:$providerId:$accountId"
 
 private const val FAVORITES_TAB = "favorites"
 private const val MODEL_PICKER_SHEET_ID = "model-picker-sheet"
@@ -182,9 +197,14 @@ internal fun stripProviderPrefix(label: String, providerName: String): String {
     return localizedModelLabel(stripped)
 }
 
-internal fun matchesModelQuery(option: ChatModelOption, providerName: String, query: String): Boolean {
+internal fun matchesModelQuery(
+    option: ChatModelOption,
+    providerName: String,
+    query: String,
+    accountLabel: String? = null,
+): Boolean {
     val localized = localizedModelLabel(option.label)
-    val haystack = "${option.label} $localized ${option.model} $providerName"
+    val haystack = "${option.label} $localized ${option.model} $providerName ${accountLabel.orEmpty()}"
     return query.trim().split(Regex("\\s+")).all { haystack.contains(it, ignoreCase = true) }
 }
 
@@ -275,6 +295,7 @@ internal fun ChatModelPickerContent(
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
+    val accountDirectory = LocalProviderAccounts.current
     val favorites = LocalFavoriteModels.current
     val modelPreferences = LocalModelPreferences.current ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY
     val onPickerVisibilityChanged = favorites?.onPickerVisibilityChanged
@@ -321,15 +342,18 @@ internal fun ChatModelPickerContent(
             )
         }
     }
-    val defaultOptionKey = remember(matchedDefault) {
-        matchedDefault?.let { "${it.provider}:${it.accountId}:${it.model}" }
+    val defaultOptionKey = remember(matchedDefault, providers) {
+        matchedDefault?.let { "${providers.keyOf(it.provider)}:${it.accountId}:${it.model}" }
     }
     fun isDefault(option: ChatModelOption) = defaultOptionKey != null &&
-        "${option.provider}:${option.accountId}:${option.model}" == defaultOptionKey
+        "${providers.keyOf(option.provider)}:${option.accountId}:${option.model}" == defaultOptionKey
     fun nameOf(option: ChatModelOption) = formatProviderDisplayName(option.provider, option.providerLabel, providers)
     val railProviders = remember(groups, providers) {
         val byId = LinkedHashMap<String, String>()
-        groups.forEach { (id, models) -> byId[id] = nameOf(models.first()) }
+        groups.forEach { (id, models) ->
+            val key = providers.keyOf(id)
+            if (key.isNotEmpty()) byId[key] = nameOf(models.first())
+        }
         providers.entries.forEach { entry ->
             val id = entry.id.wire.trim().lowercase()
             if (id.isNotEmpty() && id !in byId) byId[id] = entry.displayName
@@ -338,27 +362,105 @@ internal fun ChatModelPickerContent(
             .sortedWith(compareBy<Map.Entry<String, String>> { providers.orderOf(it.key) }.thenBy { it.key })
             .map { it.key to it.value }
     }
+    val accountEntriesByProvider = remember(railProviders, providers, accountDirectory, choices) {
+        railProviders.associate { (providerId, _) ->
+            providerId to buildProviderAccountEntries(providerId, providers, accountDirectory, choices)
+        }
+    }
+    fun accountEntryFor(option: ChatModelOption): AccountDisplayEntry? {
+        val key = providers.keyOf(option.provider)
+        return accountEntriesByProvider[key]?.firstOrNull { it.id == option.accountId }
+    }
+    val railItems = remember(railProviders, accountEntriesByProvider) {
+        buildList {
+            railProviders.forEach { (providerId, providerName) ->
+                val entries = accountEntriesByProvider[providerId].orEmpty()
+                if (entries.size >= 2) {
+                    entries.forEach { entry ->
+                        add(
+                            PickerRailItem(
+                                tabKey = accountTabKey(providerId, entry.id),
+                                providerId = providerId,
+                                providerName = providerName,
+                                accountId = entry.id,
+                                accountLabel = entry.displayName,
+                                accountBadge = entry.badge,
+                            ),
+                        )
+                    }
+                } else {
+                    add(
+                        PickerRailItem(
+                            tabKey = providerId,
+                            providerId = providerId,
+                            providerName = providerName,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    val activeProviderRaw = selected?.provider ?: currentProvider
+    val activeAccountIdRaw = selected?.accountId ?: currentAccountId
+    val activeAccount = remember(activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
+        resolveActiveAccountInfo(
+            activeProvider = activeProviderRaw,
+            activeAccountId = activeAccountIdRaw,
+            providers = providers,
+            accountDirectory = accountDirectory,
+            choices = choices,
+        )
+    }
+    val hasMultiAccountOrUnknown = remember(railItems, activeAccount.isUnknown) {
+        railItems.any { it.accountId != null } || activeAccount.isUnknown
+    }
     val starred = choices.filter { it.favoriteKey() in favorites?.models.orEmpty() }
-    val initialTab = selected?.provider?.trim()?.lowercase()?.takeIf { id -> railProviders.any { it.first == id } }
-        ?: choices.firstOrNull(::isDefault)?.provider?.trim()?.lowercase()
+    fun railTabFor(provider: String?, accountId: String?): String? {
+        val pKey = providers.keyOf(provider)
+        if (pKey.isEmpty()) return null
+        val cleanAccount = accountId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanAccount != null) {
+            railItems.firstOrNull { it.providerId == pKey && it.accountId == cleanAccount }?.let { return it.tabKey }
+        }
+        return railItems.firstOrNull { it.providerId == pKey }?.tabKey
+    }
+    val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
+        ?: choices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
         ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: railProviders.firstOrNull()?.first
+        ?: activeAccount.providerKey?.let { railTabFor(it, null) }
+        ?: railItems.firstOrNull()?.tabKey
         ?: FAVORITES_TAB
-    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railProviders.any { it.first == id } } ?: initialTab
+    val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
+    val selectedRailItem = railItems.firstOrNull { it.tabKey == tab }
     val searching = query.isNotBlank()
     val shown = when {
-        searching -> choices.filter { matchesModelQuery(it, nameOf(it), query) }
+        searching -> choices.filter { option ->
+            val pKey = providers.keyOf(option.provider)
+            val isMulti = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
+            matchesModelQuery(
+                option = option,
+                providerName = nameOf(option),
+                query = query,
+                accountLabel = if (isMulti) accountEntryFor(option)?.displayName else null,
+            )
+        }
         tab == FAVORITES_TAB -> starred
-        else -> groups.firstOrNull { it.first == tab }?.second.orEmpty()
+        selectedRailItem?.accountId != null -> choices.filter {
+            providers.keyOf(it.provider) == selectedRailItem.providerId &&
+                it.accountId == selectedRailItem.accountId
+        }
+        selectedRailItem != null -> groups.firstOrNull { providers.keyOf(it.first) == selectedRailItem.providerId }?.second.orEmpty()
+        else -> emptyList()
     }
     val title = when {
         searching -> "검색 결과"
         tab == FAVORITES_TAB -> "즐겨찾기"
-        else -> railProviders.firstOrNull { it.first == tab }?.second.orEmpty()
+        selectedRailItem?.accountId != null -> "${selectedRailItem.providerName} · ${selectedRailItem.accountLabel}"
+        else -> selectedRailItem?.providerName.orEmpty()
     }
-    val activeOption = remember(selected, matchedDefault, choices, currentEffort, currentServiceTier) {
+    val activeOption = remember(selected, matchedDefault, choices, currentEffort, currentServiceTier, providers) {
         when {
-            selected != null -> activeModelOption(selected, choices)
+            selected != null -> activeModelOption(selected, choices, providers)
             matchedDefault != null -> resolveActiveDefaultOption(matchedDefault, currentEffort, currentServiceTier)
             else -> null
         }
@@ -379,22 +481,36 @@ internal fun ChatModelPickerContent(
             ) {
                 if (title.isNotBlank()) {
                     item(key = "title") {
-                        val headerProviderId = tab.takeUnless { searching || it == FAVORITES_TAB }
+                        val headerItem = selectedRailItem.takeUnless { searching || tab == FAVORITES_TAB }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                             modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
                         ) {
-                            if (headerProviderId != null) {
-                                ProviderBrandBadge(
-                                    providerId = headerProviderId,
-                                    displayName = title,
+                            if (headerItem != null) {
+                                ProviderAccountBadge(
+                                    providerId = headerItem.providerId,
+                                    displayName = headerItem.providerName,
+                                    accountBadge = headerItem.accountBadge,
                                     size = 16.dp,
                                     showTile = false,
+                                    ringColor = tokens.s1,
                                 )
                             }
                             PickerLabel(title, modifier = Modifier.padding(horizontal = AgentFlowSpacing.zero, vertical = AgentFlowSpacing.zero))
                         }
+                    }
+                }
+                if (activeAccount.isUnknown) {
+                    item(key = "unknown-account-notice") {
+                        NoticeBox(
+                            title = AccountNameRules.UNKNOWN_LABEL,
+                            body = AccountNameRules.UNKNOWN_NOTICE,
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier
+                                .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
+                                .testTag("model-picker-unknown-account-notice"),
+                        )
                     }
                 }
                 if (!searching) {
@@ -425,14 +541,26 @@ internal fun ChatModelPickerContent(
                             modifier = Modifier.padding(AgentFlowSpacing.s2u),
                         )
                     }
-                    else -> items(shown, key = { "${it.accountId}:${it.model}" }) { option ->
+                    else -> items(shown, key = { "${providers.keyOf(it.provider)}:${it.accountId}:${it.model}" }) { option ->
                         val key = option.favoriteKey()
+                        val pKey = providers.keyOf(option.provider)
                         val providerLabel = nameOf(option)
+                        val isMultiProvider = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
+                        val accountName = if (isMultiProvider) accountEntryFor(option)?.displayName else null
                         val rowTitle = stripProviderPrefix(option.label, providerLabel)
+                        val rowCaption = if (searching || tab == FAVORITES_TAB) {
+                            listOfNotNull(providerLabel, accountName).joinToString(" · ")
+                        } else {
+                            null
+                        }
+                        val isSelectedRow = selected != null &&
+                            providers.keyOf(selected.provider) == pKey &&
+                            selected.accountId == option.accountId &&
+                            selected.model == option.model
                         ModelRadioRow(
                             title = rowTitle,
-                            caption = providerLabel.takeIf { searching || tab == FAVORITES_TAB },
-                            selected = selected?.accountId == option.accountId && selected.model == option.model,
+                            caption = rowCaption,
+                            selected = isSelectedRow,
                             isDefault = isDefault(option),
                             starred = favorites?.let { key in it.models },
                             onToggleStar = favorites?.onToggle?.let { toggle -> { toggle(key) } },
@@ -520,9 +648,60 @@ internal fun ChatModelPickerContent(
                     }
                 }
             }
+            if (hasMultiAccountOrUnknown && (activeProviderRaw != null || activeAccount.isUnknown)) {
+                val activeProviderName = activeProviderRaw?.takeIf { it.isNotBlank() }?.let {
+                    formatProviderDisplayName(it, selected?.providerLabel, providers)
+                }
+                val activeModelLabel = selected?.label?.let(::localizedModelLabel)
+                    ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
+                    ?: "자동"
+                val activeAccountText = when {
+                    activeAccount.isUnknown -> AccountNameRules.UNKNOWN_LABEL
+                    activeAccount.isMultiAccount -> activeAccount.displayName
+                    else -> null
+                }
+                val summaryText = listOfNotNull(activeProviderName, activeModelLabel, activeAccountText)
+                    .joinToString(" · ")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1_5u)
+                        .testTag("model-picker-current-account"),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "사용 중",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    if (!activeProviderRaw.isNullOrBlank()) {
+                        ProviderAccountBadge(
+                            providerId = activeProviderRaw,
+                            displayName = activeProviderName ?: activeProviderRaw,
+                            accountBadge = activeAccount.badge.takeIf { activeAccount.isMultiAccount && !activeAccount.isUnknown },
+                            isUnknownAccount = activeAccount.isUnknown,
+                            size = 18.dp,
+                            showTile = false,
+                            ringColor = tokens.s1,
+                            badgeTestTag = "model-picker-active-account-badge",
+                        )
+                    }
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (activeAccount.isUnknown) tokens.amb else tokens.fg2,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
             Row(Modifier.fillMaxWidth().weight(1f)) {
                 ModelProviderRail(
-                    groups = railProviders,
+                    items = railItems,
                     showFavorites = favorites != null,
                     selectedTab = tab.takeUnless { searching },
                     onSelect = {
@@ -563,9 +742,14 @@ internal fun ChatModelPickerContent(
     }
 }
 
-private fun activeModelOption(selected: ChatModelOption, choices: List<ChatModelOption>): ChatModelOption {
+private fun activeModelOption(
+    selected: ChatModelOption,
+    choices: List<ChatModelOption>,
+    providers: ProviderDirectory,
+): ChatModelOption {
+    val selectedProviderKey = providers.keyOf(selected.provider)
     val matched = choices.firstOrNull {
-        it.provider.equals(selected.provider, ignoreCase = true) &&
+        providers.keyOf(it.provider) == selectedProviderKey &&
             it.accountId == selected.accountId &&
             it.model == selected.model
     } ?: return selected
@@ -581,18 +765,20 @@ private fun activeModelOption(selected: ChatModelOption, choices: List<ChatModel
 
 @Composable
 private fun ModelProviderRail(
-    groups: List<Pair<String, String>>,
+    items: List<PickerRailItem>,
     showFavorites: Boolean,
     selectedTab: String?,
     onSelect: (String) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val hasMultiAccounts = items.any { it.accountId != null }
+    val railWidth = if (hasMultiAccounts) 76.dp else AgentFlowModelPickerMetrics.railWidth
     Column(
         modifier = Modifier
-            .width(AgentFlowModelPickerMetrics.railWidth)
+            .width(railWidth)
             .fillMaxHeight()
             .verticalScroll(rememberScrollState())
-            .padding(vertical = AgentFlowSpacing.s2u)
+            .padding(vertical = AgentFlowSpacing.s2u, horizontal = if (hasMultiAccounts) AgentFlowSpacing.s1u else 0.dp)
             .testTag("model-picker-rail"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -607,13 +793,33 @@ private fun ModelProviderRail(
                 )
             }
         }
-        groups.forEach { (id, name) ->
-            RailTile(name, selectedTab == id, { onSelect(id) }, Modifier.testTag("model-picker-tab-$id")) {
-                ProviderBrandBadge(
-                    providerId = id,
-                    displayName = name,
+        items.forEach { item ->
+            val tileLabel = if (item.accountLabel != null) {
+                "${item.providerName} · ${item.accountLabel}"
+            } else {
+                item.providerName
+            }
+            val tileTag = if (item.accountId != null) {
+                "model-picker-tab-${item.providerId}-${item.accountId}"
+            } else {
+                "model-picker-tab-${item.providerId}"
+            }
+            RailTile(
+                label = tileLabel,
+                selected = selectedTab == item.tabKey,
+                onClick = { onSelect(item.tabKey) },
+                modifier = Modifier.testTag(tileTag),
+                caption = item.accountLabel,
+                fillWidth = hasMultiAccounts,
+            ) {
+                ProviderAccountBadge(
+                    providerId = item.providerId,
+                    displayName = item.providerName,
+                    accountBadge = item.accountBadge,
                     size = 20.dp,
                     showTile = false,
+                    ringColor = if (selectedTab == item.tabKey) tokens.sel else tokens.s1,
+                    badgeTestTag = item.accountId?.let { "model-picker-rail-badge-$it" },
                     modifier = Modifier.clearAndSetSemantics {},
                 )
             }
@@ -627,20 +833,42 @@ private fun RailTile(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    caption: String? = null,
+    fillWidth: Boolean = false,
     icon: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.md)
-    Box(
-        modifier = modifier
-            .size(44.dp)
+    val baseModifier = if (fillWidth) {
+        modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget)
+    } else {
+        modifier.size(44.dp)
+    }
+    Column(
+        modifier = baseModifier
             .clip(shape)
             .background(if (selected) tokens.sel else Color.Transparent, shape)
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .padding(horizontal = if (caption != null) AgentFlowSpacing.s1u else 0.dp, vertical = if (caption != null) AgentFlowSpacing.s1_5u else 0.dp)
             .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u, Alignment.CenterVertically),
     ) {
         icon()
+        if (!caption.isNullOrBlank()) {
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = AgentFlowTypeScale.xs2Size,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                color = if (selected) tokens.fg else tokens.fg2,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clearAndSetSemantics {},
+            )
+        }
     }
 }
 

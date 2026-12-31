@@ -51,10 +51,134 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountBadgeInput
+import com.agentflow.mobile.core.model.AccountDisplayEntry
+import com.agentflow.mobile.core.model.AccountNameRules
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ModelServiceTier
+import com.agentflow.mobile.core.model.ProviderAccountDirectory
 import com.agentflow.mobile.core.model.ProviderDirectory
 import kotlinx.coroutines.ensureActive
+
+internal data class ResolvedActiveAccount(
+    val providerKey: String? = null,
+    val accountId: String? = null,
+    val badge: String? = null,
+    val displayName: String? = null,
+    val isMultiAccount: Boolean = false,
+    val isUnknown: Boolean = false,
+)
+
+internal fun buildProviderAccountEntries(
+    providerKey: String,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    choices: List<ChatModelOption> = emptyList(),
+): List<AccountDisplayEntry> {
+    if (providerKey.isEmpty()) return emptyList()
+    val serverAccounts = accountDirectory.accountsFor(providerKey, providers)
+    val rawEntries = mutableListOf<Triple<String, String?, String>>()
+    val seenIds = mutableSetOf<String>()
+    serverAccounts.forEachIndexed { index, item ->
+        if (seenIds.add(item.id)) {
+            val alias = AccountNameRules.badgeAlias(item)
+            val displayName = AccountNameRules.displayName(item, index + 1)
+            rawEntries.add(Triple(item.id, alias, displayName))
+        }
+    }
+    choices.forEach { option ->
+        if (providers.keyOf(option.provider) != providerKey) return@forEach
+        val id = option.accountId.trim()
+        if (id.isEmpty() || !seenIds.add(id)) return@forEach
+        val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, id, providers)
+        if (!accountDirectory.isLoaded || isHostDefault) {
+            val fallbackName = if (isHostDefault) "기본" else "#${rawEntries.size + 1}"
+            rawEntries.add(Triple(id, null, fallbackName))
+        }
+    }
+    val badges = AccountNameRules.badges(rawEntries.map { AccountBadgeInput(it.first, it.second) })
+    return rawEntries.map { (id, alias, displayName) ->
+        AccountDisplayEntry(
+            id = id,
+            providerKey = providerKey,
+            alias = alias,
+            displayName = displayName,
+            badge = badges[id].orEmpty(),
+        )
+    }
+}
+
+internal fun resolveActiveAccountInfo(
+    activeProvider: String?,
+    activeAccountId: String?,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    choices: List<ChatModelOption> = emptyList(),
+): ResolvedActiveAccount {
+    val cleanProvider = activeProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanAccountId = activeAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanProvider == null && cleanAccountId == null) {
+        return ResolvedActiveAccount()
+    }
+    if (cleanProvider == null) {
+        return ResolvedActiveAccount(
+            accountId = cleanAccountId,
+            displayName = AccountNameRules.UNKNOWN_LABEL.takeIf { accountDirectory.isLoaded },
+            badge = "?".takeIf { accountDirectory.isLoaded },
+            isUnknown = accountDirectory.isLoaded,
+        )
+    }
+    val providerKey = providers.keyOf(cleanProvider)
+    val entries = buildProviderAccountEntries(providerKey, providers, accountDirectory, choices)
+    val isMulti = entries.size >= 2
+    if (cleanAccountId == null) {
+        return if (isMulti) {
+            ResolvedActiveAccount(
+                providerKey = providerKey,
+                badge = "?",
+                displayName = AccountNameRules.UNKNOWN_LABEL,
+                isMultiAccount = true,
+                isUnknown = true,
+            )
+        } else {
+            ResolvedActiveAccount(providerKey = providerKey)
+        }
+    }
+    val matched = entries.firstOrNull { it.id == cleanAccountId }
+    if (matched != null) {
+        return ResolvedActiveAccount(
+            providerKey = providerKey,
+            accountId = matched.id,
+            badge = matched.badge.takeIf { it.isNotEmpty() },
+            displayName = matched.displayName.takeIf { isMulti },
+            isMultiAccount = isMulti,
+            isUnknown = false,
+        )
+    }
+    val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, cleanAccountId, providers)
+    if (isHostDefault && choices.isEmpty()) {
+        return ResolvedActiveAccount(
+            providerKey = providerKey,
+            accountId = cleanAccountId,
+            badge = if (entries.isNotEmpty()) "#${entries.size + 1}" else null,
+            displayName = if (entries.isNotEmpty()) "기본" else null,
+            isMultiAccount = entries.isNotEmpty(),
+            isUnknown = false,
+        )
+    }
+    val canJudgeUnknown = accountDirectory.isLoaded || entries.isNotEmpty()
+    if (!canJudgeUnknown) {
+        return ResolvedActiveAccount(providerKey = providerKey, accountId = cleanAccountId)
+    }
+    return ResolvedActiveAccount(
+        providerKey = providerKey,
+        accountId = cleanAccountId,
+        badge = "?",
+        displayName = AccountNameRules.UNKNOWN_LABEL,
+        isMultiAccount = isMulti,
+        isUnknown = true,
+    )
+}
 
 internal fun formatProviderDisplayName(
     provider: String,
@@ -427,9 +551,22 @@ internal fun ChatModelPickerChips(
     onOpenEffort: () -> Unit,
     modifier: Modifier = Modifier,
     currentServiceTier: String? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
+    val accountDirectory = LocalProviderAccounts.current
+    val activeProviderRaw = selected?.provider ?: currentProvider
+    val activeAccountIdRaw = selected?.accountId ?: currentAccountId
+    val activeAccount = remember(activeProviderRaw, activeAccountIdRaw, providers, accountDirectory) {
+        resolveActiveAccountInfo(
+            activeProvider = activeProviderRaw,
+            activeAccountId = activeAccountIdRaw,
+            providers = providers,
+            accountDirectory = accountDirectory,
+        )
+    }
     val labelText = selected?.label?.let(::localizedModelLabel)
         ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
         ?: "자동"
@@ -465,6 +602,8 @@ internal fun ChatModelPickerChips(
         ) {
             val selectedProviderName = selected?.let {
                 formatProviderDisplayName(it.provider, it.providerLabel, providers)
+            } ?: currentProvider?.takeIf { it.isNotBlank() && (activeAccount.isMultiAccount || activeAccount.isUnknown) }?.let {
+                formatProviderDisplayName(it, null, providers)
             }
             val effortKo = selected?.effort?.takeIf { it.isNotBlank() }?.let(::formatEffortLabelKo)
             val rawWithoutProvider = if (selected != null && !selectedProviderName.isNullOrBlank()) {
@@ -489,12 +628,30 @@ internal fun ChatModelPickerChips(
             } else {
                 null
             }
-            val pillMeta = when {
+            val accountMeta = when {
+                activeAccount.isUnknown -> AccountNameRules.UNKNOWN_LABEL
+                activeAccount.isMultiAccount -> activeAccount.displayName
+                else -> null
+            }
+            val baseMeta = when {
                 effortMeta != null && speedKo != null -> "$effortMeta · $speedKo"
                 speedKo != null -> "· $speedKo"
                 else -> effortMeta
             }
-            val pillAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
+            val pillMeta = when {
+                accountMeta != null && baseMeta != null -> "· $accountMeta · ${baseMeta.trimStart('·', ' ')}"
+                accountMeta != null -> "· $accountMeta"
+                else -> baseMeta
+            }
+            val baseAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
+            val pillAccessibleLabel = when {
+                accountMeta != null && !selectedProviderName.isNullOrBlank() && !baseAccessibleLabel.contains(selectedProviderName, ignoreCase = true) ->
+                    "$selectedProviderName · $baseAccessibleLabel · $accountMeta"
+                accountMeta != null -> "$baseAccessibleLabel · $accountMeta"
+                else -> baseAccessibleLabel
+            }
+            val chipProviderId = selected?.provider
+                ?: currentProvider?.takeIf { it.isNotBlank() && (activeAccount.isMultiAccount || activeAccount.isUnknown) }
             ComposerPickerChip(
                 label = modelDisplayTitle,
                 accessibleLabel = pillAccessibleLabel,
@@ -502,10 +659,12 @@ internal fun ChatModelPickerChips(
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
-                providerId = selected?.provider,
+                providerId = chipProviderId,
                 providerName = selectedProviderName,
                 metaLabel = pillMeta,
                 showChevron = false,
+                accountBadge = activeAccount.badge.takeIf { activeAccount.isMultiAccount && !activeAccount.isUnknown },
+                isUnknownAccount = activeAccount.isUnknown,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,
             )
@@ -597,6 +756,8 @@ internal fun ChatModelPicker(
         onOpenEffort = { effortSheetOpen = true },
         modifier = modifier,
         currentServiceTier = currentServiceTier,
+        currentProvider = currentProvider,
+        currentAccountId = currentAccountId,
     )
 
     if (open) {

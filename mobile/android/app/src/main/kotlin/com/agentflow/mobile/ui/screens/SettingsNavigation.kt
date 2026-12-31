@@ -44,12 +44,15 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
@@ -70,7 +73,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
+import com.agentflow.mobile.core.model.AccountBadgeInput
+import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.domain.repository.ImageEngine
@@ -419,13 +426,58 @@ internal fun AccountDialog(
     close: () -> Unit,
     onSaveFailure: ((String) -> Unit)? = null,
     saveScope: CoroutineScope = rememberCoroutineScope(),
+    existingAccounts: List<ProviderAccountItem> = emptyList(),
     save: suspend (WorkspaceEdit.Account) -> Result<String>,
 ) {
-    val providers = LocalProviderDirectory.current.entries
+    val directory = LocalProviderDirectory.current
+    val providers = directory.entries
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
-    var name by rememberSaveable { mutableStateOf("") }
-    PreferenceDialog("계정 추가", provider != null && name.isNotBlank(), close, onSaveFailure, saveScope, { save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), name)) }) { busy ->
-        AccountFields(providers, provider, name, busy, onProvider = { provider = it }, onName = { name = it })
+    var nameValue by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
+    val providerAccounts = remember(existingAccounts, provider, directory) {
+        val selectedKey = directory.keyOf(provider)
+        if (selectedKey.isEmpty()) emptyList()
+        else existingAccounts.filter { directory.keyOf(it.provider.wire) == selectedKey }
+    }
+    val existingNames = remember(providerAccounts) {
+        providerAccounts.mapNotNull(AccountNameRules::aliasForValidation)
+    }
+    val existingBadgeAccounts = remember(providerAccounts) {
+        providerAccounts.map { AccountBadgeInput(it.id, AccountNameRules.badgeAlias(it)) }
+    }
+    val isComposing = nameValue.composition != null
+    val validation = remember(nameValue.text, existingNames) {
+        AccountNameRules.validate(nameValue.text, existingNames)
+    }
+    val canSave = provider != null && !isComposing && validation is AccountNameValidation.Valid
+    PreferenceDialog(
+        title = "계정 추가",
+        enabled = canSave,
+        close = close,
+        onSaveFailure = onSaveFailure,
+        saveScope = saveScope,
+        save = {
+            if (isComposing) {
+                Result.failure(IllegalArgumentException(AccountNameRules.EMPTY_HINT))
+            } else {
+                when (val checked = AccountNameRules.validate(nameValue.text, existingNames)) {
+                    is AccountNameValidation.Invalid -> Result.failure(IllegalArgumentException(checked.message))
+                    is AccountNameValidation.Valid -> save(WorkspaceEdit.Account(ProviderId(requireNotNull(provider)), checked.name))
+                }
+            }
+        },
+    ) { busy ->
+        AccountFields(
+            providers = providers,
+            provider = provider,
+            name = nameValue.text,
+            busy = busy,
+            onProvider = { provider = it },
+            onName = { nameValue = TextFieldValue(it) },
+            nameValue = nameValue,
+            onNameValueChange = { nameValue = it },
+            existingNames = existingNames,
+            existingBadgeAccounts = existingBadgeAccounts,
+        )
     }
 }
 
@@ -437,7 +489,12 @@ internal fun AccountFields(
     busy: Boolean,
     onProvider: (String) -> Unit,
     onName: (String) -> Unit,
+    nameValue: TextFieldValue? = null,
+    onNameValueChange: ((TextFieldValue) -> Unit)? = null,
+    existingNames: List<String> = emptyList(),
+    existingBadgeAccounts: List<AccountBadgeInput> = emptyList(),
 ) {
+    val tokens = AgentFlowTokens.colors
     Text("새 프로필은 비활성 상태로 추가됩니다. 연결된 컴퓨터에서 로그인하고 사용을 허용하세요.")
     if (providers.isEmpty()) {
         Text("연결된 컴퓨터에서 프로바이더 목록을 받지 못했습니다. 연결을 확인하세요.")
@@ -456,7 +513,43 @@ internal fun AccountFields(
             NaraRow(title = option.displayName, subtitle = "이 프로바이더는 로그인 계정을 쓰지 않습니다.")
         }
     }
-    OutlinedTextField(name, onName, Modifier.fillMaxWidth(), label = { Text("계정 표시 이름") }, singleLine = true, enabled = !busy)
+    val rawText = nameValue?.text ?: name
+    val isComposing = nameValue?.composition != null
+    val (hintText, showError) = remember(rawText, isComposing, existingNames, existingBadgeAccounts) {
+        AccountNameRules.hintForInput(rawText, isComposing, existingNames, existingBadgeAccounts)
+    }
+    val supporting: @Composable () -> Unit = {
+        Text(
+            text = hintText,
+            color = if (showError) tokens.amb else tokens.fg3,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+    if (nameValue != null && onNameValueChange != null) {
+        OutlinedTextField(
+            value = nameValue,
+            onValueChange = onNameValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(AccountNameRules.FIELD_LABEL) },
+            placeholder = { Text(AccountNameRules.FIELD_PLACEHOLDER) },
+            supportingText = supporting,
+            isError = showError,
+            singleLine = true,
+            enabled = !busy,
+        )
+    } else {
+        OutlinedTextField(
+            value = name,
+            onValueChange = onName,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(AccountNameRules.FIELD_LABEL) },
+            placeholder = { Text(AccountNameRules.FIELD_PLACEHOLDER) },
+            supportingText = supporting,
+            isError = showError,
+            singleLine = true,
+            enabled = !busy,
+        )
+    }
 }
 
 @Composable
