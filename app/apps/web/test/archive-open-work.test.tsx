@@ -1,4 +1,4 @@
-import type { Session, WorkTasksView } from "@codeden/contracts";
+import type { Session, Snapshot, WorkTasksView } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -6,7 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import { GeneralSettings } from "@/components/settings/sections-core";
@@ -89,6 +89,98 @@ it("keeps every day step when the previous cleanup save has not returned", async
   expect(writes).toHaveBeenCalledTimes(2);
   expect((field as HTMLInputElement).value).toBe("12");
 });
+
+it.each(["same", "switch", "switch-before-response"])(
+  "scopes queued cleanup days and late responses to one server (%s)",
+  async (transition) => {
+    const before = useConnectionStore.getState();
+    const scope = {
+      origin: "http://127.0.0.1:4318",
+      hostEnvironmentId: "env-a",
+      accountScope: "acct-a",
+      deviceId: "dev-a",
+    };
+    const switchHost = () =>
+      useConnectionStore.setState({
+        hostInstanceId: "host-b",
+        draftScope: { ...scope, origin: "http://127.0.0.1:4319", hostEnvironmentId: "env-b" },
+        checkingDrafts: false,
+      });
+    const client = createMockClient();
+    await client.updateSettings({ worktrees: { cleanup: true, afterDays: 7 } });
+    const first = Promise.withResolvers<void>();
+    const save = client.updateSettings.bind(client);
+    const writes = vi.spyOn(client, "updateSettings").mockImplementationOnce(async (patch) => {
+      await first.promise;
+      return save(patch);
+    });
+    useConnectionStore.setState({
+      auth: "ok",
+      hostInstanceId: "host-a",
+      accountScope: "acct-a",
+      draftScope: scope,
+      checkingDrafts: false,
+      hostOriginExpired: false,
+      disconnected: false,
+      connectionPeriod: 0,
+    });
+    const other = await client.getSnapshot();
+    const view = renderWithClient(<GeneralSettings />, client, { withRouter: true });
+    try {
+      const field = await screen.findByRole<HTMLInputElement>("textbox", {
+        name: t("settings.general.daysBeforeCleanup"),
+      });
+      await waitFor(() => expect(field.value).toBe("7"));
+      const plus = screen.getByRole("button", { name: t("settings.general.daysIncrease") });
+      for (let i = 0; i < 5; i++) fireEvent.click(plus);
+      await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+      expect(field.value).toBe("12");
+      act(() => {
+        if (transition === "switch-before-response") {
+          switchHost();
+          view.queryClient.setQueryData(snapshotKey, {
+            ...other,
+            settings: {
+              ...other.settings,
+              worktrees: { ...other.settings.worktrees, afterDays: 24 },
+            },
+          });
+        } else
+          useConnectionStore.setState({
+            draftScope: null,
+            checkingDrafts: true,
+            connectionPeriod: 1,
+          });
+      });
+      first.resolve();
+      await waitFor(() => expect(view.queryClient.isMutating()).toBe(0));
+      const cached = transition === "switch-before-response" ? 24 : 8;
+      expect(
+        view.queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.worktrees.afterDays,
+      ).toBe(cached);
+      expect(writes).toHaveBeenCalledTimes(1);
+      if (transition !== "switch-before-response") {
+        expect(field.value).toBe("12");
+        act(() => {
+          if (transition === "same")
+            useConnectionStore.setState({ draftScope: scope, checkingDrafts: false });
+          else switchHost();
+        });
+      }
+      const same = transition === "same";
+      await waitFor(() => expect(field.value).toBe(same ? "12" : String(cached)));
+      await waitFor(async () =>
+        expect((await client.getSnapshot()).settings.worktrees.afterDays).toBe(same ? 12 : 8),
+      );
+      expect(writes).toHaveBeenCalledTimes(same ? 2 : 1);
+      if (same) expect(writes).toHaveBeenLastCalledWith({ worktrees: { afterDays: 12 } });
+    } finally {
+      first.resolve();
+      view.unmount();
+      useConnectionStore.setState(before);
+    }
+  },
+);
 
 describe("archive and project removal with open work tasks (#2778)", () => {
   it("offers stop-and-archive, keep-and-archive, and cancel when archiving a session with open tasks and uses Korean labels", async () => {

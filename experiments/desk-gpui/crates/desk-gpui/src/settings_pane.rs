@@ -5166,8 +5166,8 @@ this.spawn_computer_action(cx, async move {
         let mut ops_card = Self::render_section_card(
             palette,
             ui_lang.text(
-                "백그라운드 · 작업트리 · 업데이트",
-                "Background · Worktrees · Updates",
+                "백그라운드 · 작업 폴더 · 업데이트",
+                "Background · Work folders · Updates",
             ),
             Some(ui_lang.text(
                 "자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다.",

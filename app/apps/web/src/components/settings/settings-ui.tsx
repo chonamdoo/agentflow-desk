@@ -13,6 +13,10 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import {
+  captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
+} from "@/lib/api/http-orchestration";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -119,7 +123,8 @@ export function useSettings(): {
       });
       useLocaleStore.getState().setLanguage(language);
     }
-    return { patch, seq, themeGeneration: getThemeRuntimeMeta().choiceGeneration };
+    const worktreeScope = patch.worktrees ? captureArchiveConnectionGuard() : null;
+    return { patch, seq, themeGeneration: getThemeRuntimeMeta().choiceGeneration, worktreeScope };
   }
   const m = useMutation({
     mutationFn: async ({ patch, themeGeneration, seq }: ReturnType<typeof prepare>) => {
@@ -127,7 +132,8 @@ export function useSettings(): {
       const next = await client.updateSettings(patch);
       return { next, hasThemePatch, themeGeneration, seq };
     },
-    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }, { patch }) => {
+    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }, { patch, worktreeScope }) => {
+      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
       const change = languageMutationByClient.get(queryClient);
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
@@ -153,6 +159,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
+      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       if (
@@ -185,7 +192,8 @@ export function useSettings(): {
         queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
       ]);
     },
-    onError: async (e, { patch, seq }) => {
+    onError: async (e, { patch, seq, worktreeScope }) => {
+      if (worktreeScope && hasArchiveServerSwitched(worktreeScope)) return;
       if (patch.appearance?.language !== undefined) {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;

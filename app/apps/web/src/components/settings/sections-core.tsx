@@ -1,7 +1,7 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import { type CSSProperties, useRef, useState } from "react";
+import { type CSSProperties, useState, useSyncExternalStore } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -15,6 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   type ArchiveConnectionGuard,
   captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
   isArchiveServerIdentityCertain,
 } from "@/lib/api/http-orchestration";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -27,6 +28,8 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { AgentEnvironmentSettings } from "./agent-environment";
@@ -87,41 +90,85 @@ function StopAllSettingRow() {
   );
 }
 
-function useWorktreeDays(saved: number, update: ReturnType<typeof useSettings>["updateAsync"]) {
-  type Save = { scope: ArchiveConnectionGuard; days: number };
-  const pending = useRef<Save | null>(null);
-  const [draft, setDraft] = useState<Save | null>(null);
+function isWorktreeSaveAborted(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (hasArchiveServerSwitched(guard)) return true;
+  if (conn.auth === "unauthorized" || conn.hostOriginExpired) return true;
+  if (guard.auth === "ok" && conn.auth !== "ok") return true;
+  if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
+    return true;
+  }
+  return false;
+}
 
-  async function changeDays(days: number) {
-    const current = pending.current;
-    if (current && isArchiveServerIdentityCertain(current.scope)) {
-      current.days = days;
-      setDraft({ ...current });
+type SaveWorktreeDays = ReturnType<typeof useSettings>["updateAsync"];
+
+function createWorktreeDaysStore() {
+  type Save = {
+    scope: ArchiveConnectionGuard;
+    days: number;
+    update: SaveWorktreeDays;
+    inFlight: boolean;
+  };
+  let pending: Save | null = null;
+  let changed: (() => void) | undefined;
+  function clear() {
+    pending = null;
+    changed?.();
+  }
+  async function flush() {
+    const save = pending;
+    if (!save) return;
+    if (isWorktreeSaveAborted(save.scope)) return clear();
+    if (
+      save.inFlight ||
+      !isArchiveServerIdentityCertain(save.scope) ||
+      useConnectionStore.getState().disconnected
+    )
       return;
-    }
-    const save = { scope: captureArchiveConnectionGuard(), days };
-    pending.current = save;
-    setDraft({ ...save });
+    save.inFlight = true;
+    const afterDays = save.days;
     try {
-      while (pending.current === save && isArchiveServerIdentityCertain(save.scope)) {
-        const afterDays = save.days;
-        await update({ worktrees: { afterDays } });
-        if (afterDays === save.days) break;
-      }
+      await save.update({ worktrees: { afterDays } });
     } catch {
+      if (pending === save) clear();
       return;
     } finally {
-      if (pending.current === save) {
-        pending.current = null;
-        setDraft(null);
-      }
+      save.inFlight = false;
     }
+    if (pending !== save) return;
+    if (afterDays === save.days) return clear();
+    await flush();
   }
+  return {
+    read: () => pending?.days ?? null,
+    subscribe(onChange: () => void) {
+      changed = onChange;
+      const offConnection = useConnectionStore.subscribe(flush);
+      const offEpoch = useComposerDraftAuthEpoch.subscribe(flush);
+      return () => {
+        changed = undefined;
+        pending = null;
+        offConnection();
+        offEpoch();
+      };
+    },
+    save(days: number, update: SaveWorktreeDays) {
+      if (pending && !isWorktreeSaveAborted(pending.scope)) {
+        pending.days = days;
+      } else {
+        pending = { scope: captureArchiveConnectionGuard(), days, update, inFlight: false };
+      }
+      changed?.();
+      return flush();
+    },
+  };
+}
 
-  return [
-    draft && isArchiveServerIdentityCertain(draft.scope) ? draft.days : saved,
-    changeDays,
-  ] as const;
+function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
+  const [store] = useState(createWorktreeDaysStore);
+  const draft = useSyncExternalStore(store.subscribe, store.read, store.read);
+  return [draft ?? saved, (days: number) => store.save(days, update)] as const;
 }
 
 export function GeneralSettings() {

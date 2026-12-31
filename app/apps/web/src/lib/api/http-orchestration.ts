@@ -27,7 +27,7 @@ import {
 import { z } from "zod";
 import { resolveClientMessageId } from "@/lib/client-message-id";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
-import { useConnectionStore } from "@/stores/connection";
+import { type AuthState, useConnectionStore } from "@/stores/connection";
 import { resolveHomeProjectChoiceSurface } from "../home-project-choice";
 import type { ArchiveSessionResult, CodeDenClient } from "./client";
 import type {
@@ -416,6 +416,10 @@ export interface ArchiveConnectionGuard {
   readonly authEpoch: number;
   readonly origin: string | null;
   readonly connectionPeriod: number;
+  readonly hostEnvironmentId?: string | null;
+  readonly draftAccountScope?: string | null;
+  readonly deviceId?: string | null;
+  readonly auth?: AuthState;
 }
 
 export function captureArchiveConnectionGuard(): ArchiveConnectionGuard {
@@ -426,6 +430,10 @@ export function captureArchiveConnectionGuard(): ArchiveConnectionGuard {
     authEpoch: getComposerDraftAuthEpoch(),
     origin: conn.draftScope?.origin ?? null,
     connectionPeriod: conn.connectionPeriod,
+    hostEnvironmentId: conn.draftScope?.hostEnvironmentId ?? null,
+    draftAccountScope: conn.draftScope ? conn.draftScope.accountScope : undefined,
+    deviceId: conn.draftScope ? conn.draftScope.deviceId : undefined,
+    auth: conn.auth,
   };
 }
 
@@ -436,12 +444,35 @@ function hasArchiveHostOrEpochChanged(guard: ArchiveConnectionGuard): boolean {
   );
 }
 
+function hasArchiveDraftScopeSwitched(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (guard.origin === null || conn.draftScope === null) return false;
+  if (conn.draftScope.origin !== guard.origin) return true;
+  if (
+    guard.hostEnvironmentId !== undefined &&
+    guard.hostEnvironmentId !== null &&
+    conn.draftScope.hostEnvironmentId !== guard.hostEnvironmentId
+  ) {
+    return true;
+  }
+  if (
+    guard.draftAccountScope !== undefined &&
+    conn.draftScope.accountScope !== guard.draftAccountScope
+  ) {
+    return true;
+  }
+  if (guard.deviceId !== undefined && conn.draftScope.deviceId !== guard.deviceId) {
+    return true;
+  }
+  return false;
+}
+
 export function hasArchiveServerSwitched(guard: ArchiveConnectionGuard): boolean {
   const conn = useConnectionStore.getState();
   return (
     hasArchiveHostOrEpochChanged(guard) ||
     conn.accountScope !== guard.accountScope ||
-    (guard.origin !== null && (conn.draftScope === null || conn.draftScope.origin !== guard.origin))
+    hasArchiveDraftScopeSwitched(guard)
   );
 }
 
@@ -450,14 +481,15 @@ export function hasArchiveAuthContextChanged(
   status: number,
 ): boolean {
   const conn = useConnectionStore.getState();
+  const authEpoch = getComposerDraftAuthEpoch();
   if (
     status === 401 &&
     conn.auth === "unauthorized" &&
     conn.hostInstanceId === guard.hostInstanceId &&
-    conn.connectionPeriod === guard.connectionPeriod &&
+    (guard.hostInstanceId !== null || conn.connectionPeriod === guard.connectionPeriod) &&
     conn.accountScope === null &&
     conn.draftScope === null &&
-    getComposerDraftAuthEpoch() === guard.authEpoch + 1
+    (authEpoch === guard.authEpoch || authEpoch === guard.authEpoch + 1)
   ) {
     return false;
   }
@@ -468,6 +500,9 @@ export function isArchiveServerIdentityCertain(guard: ArchiveConnectionGuard): b
   const conn = useConnectionStore.getState();
   if (hasArchiveServerSwitched(guard)) return false;
   if (conn.auth === "unauthorized" || conn.hostOriginExpired) return false;
+  if (guard.auth === "ok" && conn.auth !== "ok") return false;
+  if (conn.checkingDrafts) return false;
+  if (guard.origin !== null && conn.draftScope === null) return false;
   if (guard.hostInstanceId === null && conn.connectionPeriod !== guard.connectionPeriod) {
     return false;
   }
@@ -491,6 +526,13 @@ export function parseArchiveSessionResponse(
       "Server connection changed during archive",
     );
   }
+  if (!isArchiveServerIdentityCertain(guard)) {
+    throw new ApiRequestError(
+      0,
+      "archive_response_interrupted",
+      "Archive response could not be verified while reconnecting",
+    );
+  }
   const strict = ArchiveSessionResponse.safeParse(raw);
   if (strict.success) {
     if (strict.data.session.id !== sessionId) {
@@ -502,7 +544,7 @@ export function parseArchiveSessionResponse(
     }
     return strict.data;
   }
-  if (!isArchiveServerIdentityCertain(guard) || !isPlainRecord(raw)) {
+  if (!isPlainRecord(raw)) {
     throw new ApiRequestError(
       200,
       "archive_response_invalid",
@@ -587,6 +629,13 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
               0,
               "archive_server_switched",
               "Server connection changed during archive",
+            );
+          }
+          if (!isArchiveServerIdentityCertain(guard)) {
+            throw new ApiRequestError(
+              0,
+              "archive_response_interrupted",
+              "Archive response could not be verified while reconnecting",
             );
           }
           throw new ApiRequestError(

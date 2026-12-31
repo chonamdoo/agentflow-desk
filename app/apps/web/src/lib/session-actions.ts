@@ -26,6 +26,7 @@ import {
   captureArchiveConnectionGuard,
   hasArchiveAuthContextChanged,
   hasArchiveServerSwitched,
+  isArchiveServerIdentityCertain,
 } from "./api/http-orchestration";
 import { isCapabilityAvailable } from "./capabilities";
 import { copyWithFeedback, notifyCopyFailed } from "./copy";
@@ -155,11 +156,23 @@ function isZodError(error: unknown): boolean {
   return error instanceof Error && error.name === "ZodError";
 }
 
-function isArchiveGuardStillValid(guard: ArchiveConnectionGuard): boolean {
-  const conn = useConnectionStore.getState();
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function hasErrorName(error: unknown, names: readonly string[]): boolean {
   return (
-    !hasArchiveServerSwitched(guard) && conn.auth !== "unauthorized" && !conn.hostOriginExpired
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    typeof (error as { name?: unknown }).name === "string" &&
+    names.includes((error as { name: string }).name)
   );
+}
+
+function isArchiveServerContextLost(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  return hasArchiveServerSwitched(guard) || conn.auth === "unauthorized" || conn.hostOriginExpired;
 }
 
 export function classifyArchiveError(
@@ -172,24 +185,30 @@ export function classifyArchiveError(
   if (error instanceof ApiRequestError && (error.status === 401 || error.status === 403)) {
     return hasArchiveAuthContextChanged(guard, error.status) ? "server_switched" : "rejected";
   }
-  if (hasArchiveServerSwitched(guard)) {
+  if (isArchiveServerContextLost(guard)) {
     return "server_switched";
   }
-  if (isZodError(error) || error instanceof SyntaxError || error instanceof TypeError) {
+  if (
+    isZodError(error) ||
+    error instanceof SyntaxError ||
+    error instanceof TypeError ||
+    hasErrorName(error, ["AbortError", "TimeoutError"])
+  ) {
     return "uncertain";
   }
   if (error instanceof ApiRequestError) {
+    if (error.code === "capability_unavailable") {
+      return "rejected";
+    }
     if (
+      error.status === 0 ||
       error.code === "network" ||
       error.code === "archive_response_interrupted" ||
       error.code === "archive_response_invalid"
     ) {
       return "uncertain";
     }
-    if (
-      (error.status === 502 || error.status === 503 || error.status === 504) &&
-      error.code !== "capability_unavailable"
-    ) {
+    if (error.status >= 500 && error.status < 600 && error.status !== 501) {
       return "uncertain";
     }
     return "rejected";
@@ -198,7 +217,12 @@ export function classifyArchiveError(
 }
 
 export function formatArchiveErrorMessage(error: unknown): string {
-  if (isZodError(error) || error instanceof SyntaxError || error instanceof TypeError) {
+  if (
+    isZodError(error) ||
+    error instanceof SyntaxError ||
+    error instanceof TypeError ||
+    hasErrorName(error, ["AbortError", "TimeoutError"])
+  ) {
     return t("sidebar.archiveChatStatusUnknownDetail");
   }
   if (error instanceof ApiRequestError) {
@@ -219,38 +243,64 @@ export function formatArchiveErrorMessage(error: unknown): string {
   return message(error);
 }
 
+type ArchiveRecheckRead =
+  | { readonly kind: "found"; readonly session: Session | null }
+  | { readonly kind: "server_switched" }
+  | { readonly kind: "uncertain" };
+
 async function readSessionForArchiveRecheck(
   client: CodeDenClient,
   sessionId: string,
   guard: ArchiveConnectionGuard,
-): Promise<{ readonly ok: true; readonly session: Session | null } | { readonly ok: false }> {
+): Promise<ArchiveRecheckRead> {
+  if (isArchiveServerContextLost(guard)) {
+    return { kind: "server_switched" };
+  }
+  if (!isArchiveServerIdentityCertain(guard)) {
+    return { kind: "uncertain" };
+  }
   let sawSuccess = false;
   try {
     const sessions = await client.getSessions([sessionId]);
-    if (!isArchiveGuardStillValid(guard)) {
-      return { ok: false };
+    if (isArchiveServerContextLost(guard)) {
+      return { kind: "server_switched" };
+    }
+    if (!isArchiveServerIdentityCertain(guard)) {
+      return { kind: "uncertain" };
     }
     sawSuccess = true;
     const matched = sessions.find((item) => item.id === sessionId);
     if (matched) {
-      return { ok: true, session: matched };
+      return { kind: "found", session: matched };
     }
   } catch {
-    if (hasArchiveServerSwitched(guard)) {
-      return { ok: false };
+    if (isArchiveServerContextLost(guard)) {
+      return { kind: "server_switched" };
+    }
+    if (!isArchiveServerIdentityCertain(guard)) {
+      return { kind: "uncertain" };
     }
   }
   try {
     clearSnapshotCoalesce(client);
     const snap = await client.getSnapshot();
-    if (!isArchiveGuardStillValid(guard)) {
-      return { ok: false };
+    if (isArchiveServerContextLost(guard)) {
+      return { kind: "server_switched" };
+    }
+    if (!isArchiveServerIdentityCertain(guard)) {
+      return { kind: "uncertain" };
     }
     sawSuccess = true;
     const matched = snap.sessions.find((item) => item.id === sessionId) ?? null;
-    return { ok: true, session: matched };
+    return { kind: "found", session: matched };
   } catch {
-    return sawSuccess ? { ok: true, session: null } : { ok: false };
+    if (isArchiveServerContextLost(guard)) {
+      return { kind: "server_switched" };
+    }
+    if (!isArchiveServerIdentityCertain(guard)) {
+      return { kind: "uncertain" };
+    }
+    return sawSuccess ? { kind: "found", session: null } : { kind: "uncertain" };
   }
 }
 
@@ -269,34 +319,34 @@ export async function recheckArchivedSession({
   readonly wasArchived: boolean;
   readonly error?: unknown;
 }): Promise<Exclude<ArchiveExecutionOutcome, { readonly kind: "archived" | "rejected" }>> {
-  if (!isArchiveGuardStillValid(guard)) {
+  if (isArchiveServerContextLost(guard)) {
     return { kind: "server_switched" };
+  }
+  if (!isArchiveServerIdentityCertain(guard)) {
+    return { kind: "status_unknown", error };
   }
   const read = await readSessionForArchiveRecheck(client, sessionId, guard);
-  if (!isArchiveGuardStillValid(guard)) {
+  if (read.kind === "server_switched" || isArchiveServerContextLost(guard)) {
     return { kind: "server_switched" };
   }
-  if (!read.ok || !read.session) {
-    if (read.ok) {
-      clearSnapshotCoalesce(client);
-      void queryClient.invalidateQueries({ queryKey: snapshotKey });
-    }
+  if (read.kind === "uncertain" || !isArchiveServerIdentityCertain(guard)) {
+    return { kind: "status_unknown", error };
+  }
+  if (!read.session) {
+    clearSnapshotCoalesce(client);
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
     return { kind: "status_unknown", error };
   }
   const found = read.session;
   queryClient.setQueryData<Session>(sessionRecordKey(sessionId), found);
-  const archivedAt =
-    typeof found.archivedAt === "string" && found.archivedAt.trim().length > 0
-      ? found.archivedAt
-      : null;
+  const archivedAt = hasNonEmptyString(found.archivedAt) ? found.archivedAt : null;
   if (archivedAt) {
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s ? withArchivedSession(s, sessionId, { ...found, archivedAt }) : s,
     );
     clearSnapshotCoalesce(client);
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
-    const hasWorktreeRemovedAt =
-      typeof found.worktreeRemovedAt === "string" && found.worktreeRemovedAt.trim().length > 0;
+    const hasWorktreeRemovedAt = hasNonEmptyString(found.worktreeRemovedAt);
     const worktree: ArchiveWorktreeCleanupOutcome = hasWorktreeRemovedAt
       ? { status: "removed", reason: null, message: null, unpushed: null }
       : !wasArchived && !found.worktreePath
@@ -339,15 +389,21 @@ export async function runArchiveWithRecovery({
 }): Promise<ArchiveExecutionOutcome> {
   try {
     const result = await client.archiveSession(sessionId, opts);
-    if (!isArchiveGuardStillValid(guard)) {
+    if (isArchiveServerContextLost(guard)) {
       return { kind: "server_switched" };
     }
+    if (!isArchiveServerIdentityCertain(guard)) {
+      return {
+        kind: "status_unknown",
+        error: new ApiRequestError(
+          0,
+          "archive_response_interrupted",
+          "Archive response could not be verified while reconnecting",
+        ),
+      };
+    }
     const missingConfirmedArchive =
-      result?.worktree?.status === "unknown" &&
-      !(
-        typeof result.session?.archivedAt === "string" &&
-        result.session.archivedAt.trim().length > 0
-      );
+      result?.worktree?.status === "unknown" && !hasNonEmptyString(result.session?.archivedAt);
     if ((result?.session && result.session.id !== sessionId) || missingConfirmedArchive) {
       return recheckArchivedSession({
         client,
@@ -388,9 +444,10 @@ export function announceArchiveStatusUnknown(onRecheck: () => void): void {
     description: t("sidebar.archiveChatStatusUnknownDetail"),
     action: {
       label: t("sidebar.archiveChatRecheck"),
-      onClick: () => {
+      onClick: (event?: { preventDefault?: () => void }) => {
         if (checking) return;
         if (isClientDisconnected()) {
+          event?.preventDefault?.();
           toast.error(offlineActionErrorMessage());
           return;
         }
@@ -405,7 +462,7 @@ export function announceArchiveStatusUnknown(onRecheck: () => void): void {
 export function announceArchive(
   result: ArchiveSessionResult,
   actions: {
-    undo: () => void;
+    undo: (event?: { preventDefault?: () => void }) => void;
     retry: () => void;
     requestRemoval: () => void;
     forceContainer: () => void;
@@ -537,7 +594,7 @@ export const EXPORT_HINT = "Secrets redacted";
  * it, stop, fork, hand off, review with another agent, archive (with Undo) and unarchive. They
  * all use this, so they show the same toasts.
  */
-function isViewingSession(pathname: string, sessionId: string): boolean {
+export function isViewingSession(pathname: string, sessionId: string): boolean {
   return (
     pathname === `/sessions/${sessionId}` ||
     pathname === `/sessions/${encodeURIComponent(sessionId)}`
@@ -646,7 +703,7 @@ export function useSessionActions(session: Session) {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
       toast.success(
-        "Session restored to the sidebar",
+        t("sessionMenu.unarchiveDone"),
         restored?.worktreeRemovedAt || session.worktreeRemovedAt
           ? { description: t("sessionMenu.unarchiveRemovedWorktreeNote") }
           : undefined,
@@ -674,7 +731,14 @@ export function useSessionActions(session: Session) {
       }
     }
     announceArchive(result, {
-      undo: () => unarchive.mutate(),
+      undo: (event) => {
+        if (isClientDisconnected()) {
+          event?.preventDefault?.();
+          toast.error(offlineActionErrorMessage());
+          return;
+        }
+        unarchive.mutate();
+      },
       retry: () => archive.mutate(false),
       requestRemoval: () => setWorktreeRemovalSessionId(session.id),
       forceContainer: () => archive.mutate(true),
@@ -760,6 +824,15 @@ export function useSessionActions(session: Session) {
       return client.deleteSession(session.id);
     },
     onSuccess: (deleted) => {
+      const snapshotSession = queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.sessions.find((item) => item.id === session.id);
+      const recordSession = queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      const worktreeAlreadyRemoved =
+        hasNonEmptyString(snapshotSession?.worktreeRemovedAt) ||
+        hasNonEmptyString(recordSession?.worktreeRemovedAt) ||
+        hasNonEmptyString(session.worktreeRemovedAt) ||
+        deleted?.worktree?.reason === "already_removed";
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
         s ? withDeletedSession(s, session.id) : s,
       );
@@ -771,10 +844,12 @@ export function useSessionActions(session: Session) {
       queryClient.removeQueries({ queryKey: usageKeys.session(session.id) });
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.resetQueries({ queryKey: ["search", "transcripts"] });
-      const worktreeNote = deleted?.worktree?.path
-        ? deleted.worktree.removed
+      const worktreeNote = hasNonEmptyString(deleted?.worktree?.path)
+        ? deleted?.worktree?.removed
           ? t("sessionMenu.deleteWorktreeRemoved")
-          : t("sessionMenu.deleteWorktreeKept")
+          : worktreeAlreadyRemoved
+            ? undefined
+            : t("sessionMenu.deleteWorktreeKept")
         : undefined;
       toast.success(
         t("sessionMenu.deleteDone"),

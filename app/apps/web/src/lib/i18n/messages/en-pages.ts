@@ -1944,6 +1944,7 @@ export const enPages = {
   "worktree.removal.locked":
     "A Git lock or another cleanup operation is active and it cannot be removed.",
   "worktree.removal.missing": "The registered worktree directory was not found.",
+  "worktree.removal.none": "No work folder to remove.",
   "worktree.removal.alreadyRemoved": "This worktree has already been removed.",
   "worktree.removal.identityUnavailable":
     "The worktree registration fingerprint is unavailable, so it cannot be removed safely.",
@@ -3110,6 +3111,7 @@ export const enPages = {
   "sessionMenu.deleteDone": "Conversation deleted",
   "sessionMenu.deleteWorktreeRemoved": "Its work folder was also removed.",
   "sessionMenu.deleteWorktreeKept": "Its work folder was kept on disk.",
+  "sessionMenu.unarchiveDone": "Session restored to the sidebar",
   "sessionMenu.unarchiveRemovedWorktreeNote":
     "A work folder that was already removed is not restored.",
   "sessionMenu.deleteFailed": "Couldn't delete the conversation",

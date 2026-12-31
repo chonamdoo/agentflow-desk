@@ -6,7 +6,7 @@ import {
   type WorkTaskSummary,
 } from "@codeden/contracts";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -38,6 +38,7 @@ import {
   announceArchive,
   announceArchiveStatusUnknown,
   formatArchiveErrorMessage,
+  isViewingSession,
   recheckArchivedSession,
   runArchiveWithRecovery,
 } from "@/lib/session-actions";
@@ -204,6 +205,7 @@ export function ArchiveSessionDialog({
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const setWorktreeRemovalSessionId = useUiStore((s) => s.setWorktreeRemovalSessionId);
   const [busy, setBusy] = useState(false);
   const [notStoppedCount, setNotStoppedCount] = useState<number | null>(null);
@@ -272,8 +274,9 @@ export function ArchiveSessionDialog({
               })
           : undefined,
       },
-      undo: () => {
+      undo: (event) => {
         if (isClientDisconnected()) {
+          event?.preventDefault?.();
           toast.error(offlineActionErrorMessage());
           return;
         }
@@ -286,7 +289,7 @@ export function ArchiveSessionDialog({
             void queryClient.invalidateQueries({ queryKey: snapshotKey });
             void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
             toast.success(
-              "Session restored to the sidebar",
+              t("sessionMenu.unarchiveDone"),
               restored?.worktreeRemovedAt || archived.worktree.status === "removed"
                 ? { description: t("sessionMenu.unarchiveRemovedWorktreeNote") }
                 : undefined,
@@ -316,6 +319,10 @@ export function ArchiveSessionDialog({
 
   function navigateAfterArchive() {
     if (!active) return;
+    const pathname = router?.state.location.pathname;
+    if (pathname !== undefined && !isViewingSession(pathname, sessionId)) {
+      return;
+    }
     if (projectId) {
       void navigate({ to: "/projects/$projectId", params: { projectId } });
     } else {

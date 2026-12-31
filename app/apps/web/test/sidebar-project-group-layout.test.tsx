@@ -134,9 +134,11 @@ describe("ProjectGroup sidebar narrow layout", () => {
     const dialog = await screen.findByTestId("delete-task-dialog-sess-del-active");
     expect(within(dialog).getByText("대화 보관")).toBeTruthy();
     expect(dialog.textContent).toContain(
-      "정산 API 점검이 대화를 보관함으로 옮겨요. 하던 답변은 멈추고, 이 대화만 쓰던 작업 폴더는 정리될 수 있어요.",
+      "변경 사항이 없는 앱 생성 작업 폴더는 기간 설정을 꺼도 바로 정리될 수 있어요.",
     );
-    expect(dialog.textContent).not.toContain("삭제");
+    expect(dialog.textContent).toContain("정산 API 점검");
+    expect(dialog.textContent).toContain("대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.");
+    expect(within(dialog).queryByRole("button", { name: /삭제/ })).toBeNull();
     expect(dialog.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
     expect(archiveSession).not.toHaveBeenCalled();
 

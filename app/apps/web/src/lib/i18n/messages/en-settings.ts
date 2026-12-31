@@ -267,8 +267,6 @@ export const enSettings = {
     "The stop setting is on for all projects. Check running jobs for their status.",
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
   "settings.general.worktreesTitle": "Work folders",
-  "settings.general.worktreesDesc":
-    "Clean folders created by the app may be removed right away on archive. Externally registered folders and folders with changes are kept.",
   "settings.general.worktreesImmediateTitle": "When archiving or permanently deleting a chat",
   "settings.general.worktreesImmediateHelp":
     "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",

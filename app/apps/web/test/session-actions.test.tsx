@@ -1,7 +1,16 @@
-import type { ArchiveSessionResponse, Session } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import type { ArchiveSessionResponse, Session, Snapshot } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { announceInboxWorktreeRemovalResult } from "@/components/inbox/inbox-actions";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
+import { ArchiveSessionDialog } from "@/components/shell/sidebar/archive-open-work-list";
 import {
   type RowMenuAction,
   RowMenuButton,
@@ -10,12 +19,17 @@ import {
 } from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { forkableTurn } from "@/components/thread/fork-from-here";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { compactBlocked, compactSupported } from "@/lib/compact-session";
+import { t } from "@/lib/i18n";
+import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import {
   announceArchive,
+  announceArchiveStatusUnknown,
   canPushFirst,
   canStop,
   forkBlocked,
@@ -82,7 +96,7 @@ async function actionsFor(target: Session, client = createMockClient()) {
   );
   await screen.findByText("ready");
   if (!latest) throw new Error("not rendered");
-  return { actions: latest, client, unmount: view.unmount };
+  return { actions: latest, client, queryClient: view.queryClient, unmount: view.unmount };
 }
 
 function SessionMenuHarness({ entries }: { entries: RowMenuEntry[] }) {
@@ -839,7 +853,7 @@ describe("archived sessions", () => {
       const { actions } = await actionsFor(removedSession, client);
       actions.unarchive();
       await waitFor(() => expect(toast.success).toHaveBeenCalled());
-      expect(toast.success).toHaveBeenLastCalledWith("Session restored to the sidebar", {
+      expect(toast.success).toHaveBeenLastCalledWith("대화를 사이드바에 복구했어요", {
         description: "이미 삭제한 작업 폴더는 복원되지 않아요.",
       });
 
@@ -851,9 +865,77 @@ describe("archived sessions", () => {
       });
       const err = await actions.deleteSession();
       expect(err).toBeNull();
+      expect(toast.success).toHaveBeenLastCalledWith("대화를 삭제했어요", undefined);
+
+      toast.success.mockClear();
+      const stalePropSession: Session = {
+        ...session("s-deps"),
+        id: "s-delete-cached-removed",
+        status: "idle",
+        archivedAt: new Date().toISOString(),
+        worktreePath: "/tmp/wt/cached-removed",
+        worktreeRemovedAt: null,
+      };
+      const cachedRemovedClient = createMockClient();
+      const cachedBaseSnap = await cachedRemovedClient.getSnapshot();
+      const cachedRemovedSnap: Snapshot = {
+        ...cachedBaseSnap,
+        sessions: [
+          ...cachedBaseSnap.sessions,
+          { ...stalePropSession, worktreeRemovedAt: "2026-12-31T01:00:00.000Z" },
+        ],
+      };
+      vi.spyOn(cachedRemovedClient, "getSnapshot").mockResolvedValue(cachedRemovedSnap);
+      vi.spyOn(cachedRemovedClient, "deleteSession").mockResolvedValueOnce({
+        ok: true,
+        sessionId: stalePropSession.id,
+        worktree: { removed: false, reason: "kept_on_delete", path: "/tmp/wt/cached-removed" },
+      });
+      const cachedView = await actionsFor(stalePropSession, cachedRemovedClient);
+      cachedView.queryClient.setQueryData(snapshotKey, cachedRemovedSnap);
+      cachedView.queryClient.setQueryData(sessionRecordKey(stalePropSession.id), {
+        ...stalePropSession,
+        worktreeRemovedAt: "2026-12-31T01:00:00.000Z",
+      });
+      expect(await cachedView.actions.deleteSession()).toBeNull();
+      expect(toast.success).toHaveBeenLastCalledWith("대화를 삭제했어요", undefined);
+      cachedView.unmount();
+
+      toast.success.mockClear();
+      const keptSession: Session = {
+        ...session("s-deps"),
+        id: "s-delete-kept",
+        status: "idle",
+        archivedAt: new Date().toISOString(),
+        worktreePath: "/tmp/wt/kept",
+        worktreeRemovedAt: null,
+      };
+      const keptClient = createMockClient();
+      vi.spyOn(keptClient, "deleteSession").mockResolvedValueOnce({
+        ok: true,
+        sessionId: keptSession.id,
+        worktree: { removed: false, reason: "kept_on_delete", path: "/tmp/wt/kept" },
+      });
+      const keptView = await actionsFor(keptSession, keptClient);
+      expect(await keptView.actions.deleteSession()).toBeNull();
       expect(toast.success).toHaveBeenLastCalledWith("대화를 삭제했어요", {
         description: "작업 폴더는 디스크에 그대로 남겼어요.",
       });
+      keptView.unmount();
+
+      toast.success.mockClear();
+      const removedOnDeleteClient = createMockClient();
+      vi.spyOn(removedOnDeleteClient, "deleteSession").mockResolvedValueOnce({
+        ok: true,
+        sessionId: keptSession.id,
+        worktree: { removed: true, reason: null, path: "/tmp/wt/kept" },
+      });
+      const removedOnDeleteView = await actionsFor(keptSession, removedOnDeleteClient);
+      expect(await removedOnDeleteView.actions.deleteSession()).toBeNull();
+      expect(toast.success).toHaveBeenLastCalledWith("대화를 삭제했어요", {
+        description: "작업 폴더도 함께 정리했어요.",
+      });
+      removedOnDeleteView.unmount();
     } finally {
       useLocaleStore.getState().setLanguage("en");
     }
@@ -1045,5 +1127,290 @@ describe("archived sessions", () => {
         disconnected: prevConnection.disconnected,
       });
     }
+  });
+
+  describe("archive recovery", () => {
+    const sameScope = {
+      origin: "http://127.0.0.1:4318",
+      hostEnvironmentId: "env-a",
+      accountScope: "acct-a",
+      deviceId: "dev-a",
+    };
+    const target: Session = {
+      ...session("s-deps"),
+      archivedAt: null,
+      worktreePath: "/tmp/wt/deps",
+      worktreeRemovedAt: null,
+    };
+    const archivedRemoved: Session = {
+      ...target,
+      archivedAt: "2026-12-31T01:12:00.000Z",
+      worktreeRemovedAt: "2026-12-31T01:12:01.000Z",
+    };
+    const checking = { draftScope: null, checkingDrafts: true, connectionPeriod: 1 };
+
+    beforeEach(() => {
+      const connection = useConnectionStore.getState();
+      const locale = useLocaleStore.getState();
+      useLocaleStore.getState().setLanguage("en");
+      toast.mockClear();
+      toast.success.mockClear();
+      toast.warning.mockClear();
+      toast.error.mockClear();
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        accountScope: "acct-a",
+        draftScope: sameScope,
+        checkingDrafts: false,
+        hostOriginExpired: false,
+        disconnected: false,
+        connectionPeriod: 0,
+      });
+      return () => {
+        useLocaleStore.setState(locale);
+        useConnectionStore.setState(connection);
+      };
+    });
+
+    it.each([true, false])(
+      "verifies archive across draft checks when the origin is unchanged (%s)",
+      async (sameOrigin) => {
+        const client = createMockClient();
+        const archive = vi.spyOn(client, "archiveSession").mockImplementationOnce(async () => {
+          useConnectionStore.setState(checking);
+          if (sameOrigin)
+            throw new ApiRequestError(0, "archive_response_interrupted", "interrupted");
+          return {
+            session: archivedRemoved,
+            worktree: { status: "removed" as const, message: null },
+          };
+        });
+        const sessions = vi.spyOn(client, "getSessions").mockResolvedValue([archivedRemoved]);
+        const snapshot = vi.spyOn(client, "getSnapshot");
+        const { actions, unmount } = await actionsFor(target, client);
+        snapshot.mockClear();
+        actions.archive();
+        for (const count of [1, 2]) {
+          await waitFor(() => expect(toast.warning).toHaveBeenCalledTimes(count));
+          expect(toast.warning).toHaveBeenLastCalledWith(
+            "Couldn't confirm whether the chat was archived",
+            expect.objectContaining({ action: expect.objectContaining({ label: "Check again" }) }),
+          );
+          expect(sessions).not.toHaveBeenCalled();
+          expect(snapshot).not.toHaveBeenCalled();
+          if (count === 2)
+            useConnectionStore.setState({
+              draftScope: sameOrigin
+                ? sameScope
+                : { ...sameScope, origin: "http://127.0.0.1:4319" },
+              checkingDrafts: false,
+            });
+          toast.warning.mock.calls[count - 1]?.[1].action.onClick();
+        }
+        if (sameOrigin) {
+          await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+          expect(toast.success).toHaveBeenLastCalledWith(
+            "Session archived and its worktree removed",
+            expect.objectContaining({ action: expect.objectContaining({ label: "Undo" }) }),
+          );
+          expect(sessions).toHaveBeenCalledTimes(1);
+        } else {
+          await waitFor(() =>
+            expect(toast.warning).toHaveBeenLastCalledWith(
+              "The connected server changed, so the archive result could not be confirmed.",
+            ),
+          );
+          expect(sessions).not.toHaveBeenCalled();
+          expect(toast.success).not.toHaveBeenCalled();
+        }
+        expect(archive).toHaveBeenCalledTimes(1);
+        unmount();
+      },
+    );
+
+    it("rechecks a server error but not an explicit capability rejection", async () => {
+      const client = createMockClient();
+      const archiveSpy = vi
+        .spyOn(client, "archiveSession")
+        .mockRejectedValueOnce(new ApiRequestError(500, "internal_error", "Internal server error"))
+        .mockRejectedValueOnce(
+          new ApiRequestError(503, "capability_unavailable", "Archive unavailable"),
+        );
+      const getSessionsSpy = vi
+        .spyOn(client, "getSessions")
+        .mockResolvedValueOnce([archivedRemoved]);
+
+      const { actions, unmount } = await actionsFor(target, client);
+      actions.archive();
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+      expect(getSessionsSpy).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalled();
+
+      actions.archive();
+      await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+      expect(toast.error).toHaveBeenLastCalledWith("Archive unavailable");
+      expect(getSessionsSpy).toHaveBeenCalledTimes(1);
+      expect(archiveSpy).toHaveBeenCalledTimes(2);
+      unmount();
+    });
+    it("keeps the recheck action available while offline", () => {
+      useConnectionStore.setState({ disconnected: true, hostOriginExpired: false });
+      const onRecheck = vi.fn();
+      announceArchiveStatusUnknown(onRecheck);
+      expect(toast.warning).toHaveBeenCalledTimes(1);
+      const [, options] = toast.warning.mock.calls[0] ?? [];
+
+      const preventDefaultOffline = vi.fn();
+      options.action.onClick({ preventDefault: preventDefaultOffline });
+      expect(preventDefaultOffline).toHaveBeenCalledTimes(1);
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(onRecheck).not.toHaveBeenCalled();
+
+      expect(() => options.action.onClick()).not.toThrow();
+      expect(toast.error).toHaveBeenCalledTimes(2);
+      expect(onRecheck).not.toHaveBeenCalled();
+
+      useConnectionStore.setState({ disconnected: false });
+      const preventDefaultOnline = vi.fn();
+      options.action.onClick({ preventDefault: preventDefaultOnline });
+      expect(preventDefaultOnline).not.toHaveBeenCalled();
+      expect(onRecheck).toHaveBeenCalledTimes(1);
+
+      options.action.onClick();
+      expect(onRecheck).toHaveBeenCalledTimes(1);
+    });
+    it.each([true, false])(
+      "only redirects if the archived chat is still open (moved %s)",
+      async (moved) => {
+        const client = createMockClient();
+        const baseSnap = await client.getSnapshot();
+        const target: Session = {
+          ...session("s-deps"),
+          id: "s-deferred-nav",
+          projectId: "p-storefront",
+          status: "idle",
+          archivedAt: null,
+          worktreePath: "/tmp/wt/deferred-nav",
+          worktreeRemovedAt: null,
+        };
+        const archivedTarget: Session = {
+          ...target,
+          archivedAt: "2026-12-31T01:20:00.000Z",
+          worktreeRemovedAt: "2026-12-31T01:20:01.000Z",
+        };
+        const snapWithTarget: Snapshot = { ...baseSnap, sessions: [...baseSnap.sessions, target] };
+        vi.spyOn(client, "getSessionWorkTasks").mockResolvedValue(null);
+        vi.spyOn(client, "archiveSession").mockRejectedValueOnce(
+          new ApiRequestError(0, "network", "Can't reach the Nara server"),
+        );
+        vi.spyOn(client, "getSessions")
+          .mockRejectedValueOnce(new ApiRequestError(0, "network", "offline"))
+          .mockResolvedValueOnce([archivedTarget]);
+
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        queryClient.setQueryData(snapshotKey, snapWithTarget);
+        const router = createRouter({
+          routeTree: createRootRoute({
+            component: () => (
+              <ArchiveSessionDialog
+                sessionId={target.id}
+                projectId={target.projectId}
+                title={target.title ?? target.purpose}
+                session={target}
+                active
+                open
+                onOpenChange={() => undefined}
+              />
+            ),
+          }),
+          history: createMemoryHistory({ initialEntries: [`/sessions/${target.id}`] }),
+        });
+        const view = render(
+          <ClientProvider client={client}>
+            <QueryClientProvider client={queryClient}>
+              <TooltipProvider>
+                <RouterProvider router={router} />
+              </TooltipProvider>
+            </QueryClientProvider>
+          </ClientProvider>,
+        );
+
+        const confirmBtn = (await screen.findByTestId(
+          "confirm-task-delete-btn",
+        )) as HTMLButtonElement;
+        await waitFor(() => expect(confirmBtn.disabled).toBe(false));
+        vi.spyOn(client, "getSnapshot")
+          .mockRejectedValueOnce(new ApiRequestError(0, "network", "offline"))
+          .mockResolvedValue(snapWithTarget);
+        fireEvent.click(confirmBtn);
+        await waitFor(() => expect(toast.warning).toHaveBeenCalledTimes(1));
+
+        if (moved) {
+          await act(async () => {
+            await router.navigate({ to: "/sessions/s-other-chat" as never });
+          });
+          expect(router.state.location.pathname).toBe("/sessions/s-other-chat");
+        }
+        toast.warning.mock.calls[0]?.[1].action.onClick();
+        await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+        await waitFor(() =>
+          expect(router.state.location.pathname).toBe(
+            moved ? "/sessions/s-other-chat" : "/projects/p-storefront",
+          ),
+        );
+        view.unmount();
+      },
+    );
+    it("handles inbox worktree cleanup status none as a legitimate outcome instead of outcomeUnknown", () => {
+      const baseSession: Session = {
+        ...session("s-deps"),
+        archivedAt: "2026-12-31T01:25:00.000Z",
+      };
+      const commonActions = {
+        sessionId: baseSession.id,
+        translate: t,
+        lang: "en" as const,
+        onForceDelete: vi.fn(),
+        onReviewRemoval: vi.fn(),
+      };
+
+      announceInboxWorktreeRemovalResult(
+        {
+          session: baseSession,
+          worktree: { status: "none", reason: "already_removed", message: null, unpushed: null },
+        },
+        commonActions,
+      );
+      expect(toast.success).toHaveBeenLastCalledWith("This worktree has already been removed.", {
+        description: undefined,
+      });
+      expect(toast.warning).not.toHaveBeenCalled();
+
+      toast.success.mockClear();
+      announceInboxWorktreeRemovalResult(
+        {
+          session: baseSession,
+          worktree: { status: "none", reason: null, message: null, unpushed: null },
+        },
+        commonActions,
+      );
+      expect(toast.success).toHaveBeenLastCalledWith("No work folder to remove.", {
+        description: undefined,
+      });
+      expect(toast.warning).not.toHaveBeenCalled();
+
+      announceInboxWorktreeRemovalResult(
+        {
+          session: baseSession,
+          worktree: { status: "unknown", reason: null, message: null, unpushed: null },
+        },
+        commonActions,
+      );
+      expect(toast.warning).toHaveBeenLastCalledWith(
+        "Session archived, but the work folder cleanup result could not be confirmed.",
+        { description: undefined },
+      );
+    });
   });
 });

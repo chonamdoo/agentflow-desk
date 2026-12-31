@@ -260,8 +260,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
   "settings.general.worktreesTitle": "작업 폴더",
-  "settings.general.worktreesDesc":
-    "앱에서 만든 폴더에 변경 사항이 없으면 보관할 때 바로 정리할 수 있어요. 외부에서 등록했거나 변경 사항이 있는 폴더는 보존해요.",
   "settings.general.worktreesImmediateTitle": "대화를 보관하거나 영구 삭제할 때",
   "settings.general.worktreesImmediateHelp":
     "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
