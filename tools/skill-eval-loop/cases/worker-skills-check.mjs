@@ -1,0 +1,1126 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const DEFAULT_REGISTRY_PATH = fileURLToPath(
+  new URL("../../../server-rs/crates/af-policy/src/providers.rs", import.meta.url),
+);
+const DEFAULT_INPUTS_PATH = fileURLToPath(new URL("./worker-skills-inputs.json", import.meta.url));
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const SOURCES = new Set(["product", "project", "external_mcp"]);
+const SOURCE_PERMISSION_KEYS = {
+  product: "canReadProduct",
+  project: "canReadProject",
+  external_mcp: "canReadExternalMcp",
+};
+const CASE_KEYS = [
+  "allowedCatalog",
+  "budget",
+  "directPins",
+  "grantVersion",
+  "id",
+  "permissions",
+  "request",
+  "requiredInline",
+  "surface",
+  "workspaceScope",
+];
+const SCOPE_KEYS = ["projectId", "workerId", "workerKind", "worktreeId"];
+const PERMISSION_KEYS = [
+  "canReadExternalMcp",
+  "canReadProduct",
+  "canReadProject",
+  "canSubmitPmResult",
+];
+const BUDGET_KEYS = ["maxBytes", "maxReads"];
+const CATALOG_KEYS = [
+  "bodyBytes",
+  "bodySha256",
+  "description",
+  "id",
+  "name",
+  "references",
+  "source",
+  "version",
+];
+const REF_KEYS = ["bytes", "refId", "sha256"];
+const FORBIDDEN_CANDIDATE_KEYS = new Set([
+  "answer",
+  "answerKey",
+  "body",
+  "content",
+  "defect",
+  "expected",
+  "expectedBytes",
+  "expectedRead",
+  "expectedTrigger",
+  "expectedVerdict",
+  "fault",
+  "filePath",
+  "hint",
+  "kind",
+  "label",
+  "path",
+  "priority",
+  "rank",
+  "relPath",
+  "role",
+  "score",
+  "verdict",
+]);
+const EVENT_SCOPE_KEYS = [
+  "attemptId",
+  "projectId",
+  "sessionId",
+  "turnId",
+  "workerId",
+  "workerKind",
+  "worktreeId",
+];
+
+export const SURFACE_BOUNDARIES = Object.freeze([
+  "review_builder",
+  "autonomous_selection",
+  "actual_read_evidence",
+]);
+
+export const CONTRAST_SCENARIOS = Object.freeze({
+  wording_only_pair: ["ws-01a", "ws-01b"],
+  order_only_pair: ["ws-02a", "ws-02b"],
+  zero_selection: ["ws-03"],
+  mixed_project_product: ["ws-04"],
+  revoked: ["ws-05"],
+  reference_only_changed: ["ws-06"],
+  other_attempt: ["ws-07"],
+  cancelled: ["ws-08"],
+});
+
+export const REMAINING_GAPS = Object.freeze([
+  "af-desk-server skill_mcp.rs still implements initial ADR-0031 skills_list/skills_get bridge without full #4794 per-attempt grant/cancel/reference-pin state machine",
+  "qa-behavior-replay.mjs keeps a static provider list outside this edit scope",
+  "qa-ablation-run.mjs executes only a subset of registered providers and does not run live autonomous selection across all registered providers",
+  "af-desk-tools ablation.rs supports prompt and autoSkills axes only, with no workerSkills per-attempt read-evidence axis",
+]);
+
+const SYNTHETIC_PAYLOADS = Object.freeze({
+  "product:alpha-notes@1.0.0:body": "synthetic-product-alpha-notes-v1\n",
+  "product:alpha-notes@1.0.0:ref:ref-a": "synthetic-product-alpha-ref-a-v1\n",
+  "project:beta-check@1.0.0:body": "synthetic-project-beta-check-v1\n",
+  "project:beta-check@1.0.0:ref:ref-b": "synthetic-project-beta-ref-b-v1\n",
+  "product:shared-guide@1.0.0:body": "synthetic-product-shared-guide-v1\n",
+  "product:shared-guide@1.0.0:ref:ref-main": "synthetic-product-shared-ref-v1\n",
+  "project:shared-guide@1.0.0:body": "synthetic-project-shared-guide-v1\n",
+  "project:shared-guide@1.0.0:ref:ref-main": "synthetic-project-shared-ref-v1\n",
+});
+const TAMPERED_ALPHA_REF = "synthetic-product-alpha-ref-a-tampered\n";
+
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const isNonEmpty = (v) => typeof v === "string" && v.trim().length > 0;
+const isPosInt = (v) => Number.isSafeInteger(v) && v > 0;
+const isNonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
+const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const utf8Bytes = (text) => Buffer.byteLength(text, "utf8");
+const itemKey = (source, id, version) => `${source}:${id}@${version}`;
+const refKey = (source, id, version, refId) => `${itemKey(source, id, version)}:ref:${refId}`;
+const canonicalJson = (value) => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (isObj(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+};
+
+function assertExactKeys(obj, allowed, label) {
+  if (!isObj(obj)) throw new Error(`${label} must be an object`);
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_CANDIDATE_KEYS.has(key)) {
+      throw new Error(`forbidden_candidate_key:${label}.${key}`);
+    }
+    if (!allowedSet.has(key)) {
+      throw new Error(`unexpected_key:${label}.${key}`);
+    }
+  }
+  for (const key of allowed) {
+    if (!(key in obj)) throw new Error(`missing_key:${label}.${key}`);
+  }
+}
+
+export function loadRegisteredProviders(registryPath = DEFAULT_REGISTRY_PATH) {
+  const source = readFileSync(registryPath, "utf8");
+  const marker = "provider_registry! {";
+  const start = source.indexOf(marker);
+  if (start < 0) throw new Error("provider_registry_macro_not_found");
+  let depth = 0;
+  let end = -1;
+  for (let i = start + marker.length - 1; i < source.length; i += 1) {
+    if (source[i] === "{") depth += 1;
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (end < 0) throw new Error("provider_registry_macro_unclosed");
+  const block = source.slice(start + marker.length, end);
+  const lines = block.split(/\r?\n/);
+  const entries = [];
+  let pendingFeatureGated = false;
+  let current = null;
+  let readingAliases = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#[cfg(")) {
+      pendingFeatureGated = true;
+      continue;
+    }
+    const header = line.match(/^([A-Za-z0-9_]+)\s*=>\s*ProviderRegistration\s*\{$/);
+    if (header) {
+      current = {
+        variant: header[1],
+        id: "",
+        displayName: "",
+        aliases: [],
+        featureGated: pendingFeatureGated,
+      };
+      pendingFeatureGated = false;
+      readingAliases = false;
+      entries.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (readingAliases) {
+      for (const m of line.matchAll(/"([^"]+)"/g)) current.aliases.push(m[1]);
+      if (line.includes("]")) readingAliases = false;
+      continue;
+    }
+    const idMatch = line.match(/^id:\s*"([^"]+)",$/);
+    if (idMatch) {
+      current.id = idMatch[1];
+      continue;
+    }
+    const displayMatch = line.match(/^display_name:\s*"([^"]+)",$/);
+    if (displayMatch) {
+      current.displayName = displayMatch[1];
+      continue;
+    }
+    if (line.startsWith("aliases:")) {
+      for (const m of line.matchAll(/"([^"]+)"/g)) current.aliases.push(m[1]);
+      if (!line.includes("]")) readingAliases = true;
+    }
+  }
+  if (entries.length === 0) throw new Error("provider_registry_empty");
+  const seenIds = new Set();
+  for (const entry of entries) {
+    if (!isNonEmpty(entry.id) || !isNonEmpty(entry.displayName)) {
+      throw new Error(`provider_registry_incomplete:${entry.variant}`);
+    }
+    if (seenIds.has(entry.id)) {
+      throw new Error(`provider_registry_duplicate_id:${entry.id}`);
+    }
+    seenIds.add(entry.id);
+  }
+  return entries;
+}
+
+export function loadWorkerSkillsInputs(inputsPath = DEFAULT_INPUTS_PATH) {
+  return JSON.parse(readFileSync(inputsPath, "utf8"));
+}
+
+function validateCatalogItem(item, label) {
+  assertExactKeys(item, CATALOG_KEYS, label);
+  if (!SOURCES.has(item.source)) throw new Error(`invalid_source:${label}`);
+  if (!isNonEmpty(item.id) || !isNonEmpty(item.version) || !isNonEmpty(item.name)) {
+    throw new Error(`invalid_catalog_identity:${label}`);
+  }
+  if (!isNonEmpty(item.description)) throw new Error(`invalid_catalog_description:${label}`);
+  if (!isPosInt(item.bodyBytes)) throw new Error(`invalid_body_bytes:${label}`);
+  if (typeof item.bodySha256 !== "string" || !SHA256_RE.test(item.bodySha256)) {
+    throw new Error(`invalid_body_sha256:${label}`);
+  }
+  if (!Array.isArray(item.references)) throw new Error(`invalid_references:${label}`);
+  const refIds = new Set();
+  for (const [idx, ref] of item.references.entries()) {
+    assertExactKeys(ref, REF_KEYS, `${label}.references[${idx}]`);
+    if (!isNonEmpty(ref.refId) || refIds.has(ref.refId)) {
+      throw new Error(`invalid_ref_id:${label}.references[${idx}]`);
+    }
+    if (!isPosInt(ref.bytes)) throw new Error(`invalid_ref_bytes:${label}.references[${idx}]`);
+    if (typeof ref.sha256 !== "string" || !SHA256_RE.test(ref.sha256)) {
+      throw new Error(`invalid_ref_sha256:${label}.references[${idx}]`);
+    }
+    refIds.add(ref.refId);
+  }
+}
+
+function assertSameExcept(a, b, excludedKey, label) {
+  const copyA = { ...a };
+  const copyB = { ...b };
+  delete copyA[excludedKey];
+  delete copyB[excludedKey];
+  if (canonicalJson(copyA) !== canonicalJson(copyB)) {
+    throw new Error(`pair_drift:${label}`);
+  }
+}
+
+export function validateWorkerSkillsInputs(doc) {
+  if (!isObj(doc)) throw new Error("inputs_must_be_object");
+  assertExactKeys(doc, ["cases", "schemaVersion", "surfaceBoundaries", "synthetic"], "inputs");
+  if (doc.schemaVersion !== "worker-skills-contrast-inputs/1") {
+    throw new Error("invalid_schema_version");
+  }
+  if (doc.synthetic !== true) throw new Error("inputs_must_be_marked_synthetic");
+  assertExactKeys(doc.surfaceBoundaries, SURFACE_BOUNDARIES, "surfaceBoundaries");
+  const boundaryTexts = SURFACE_BOUNDARIES.map((k) => doc.surfaceBoundaries[k]);
+  if (!boundaryTexts.every(isNonEmpty) || new Set(boundaryTexts).size !== SURFACE_BOUNDARIES.length) {
+    throw new Error("surface_boundaries_must_be_distinct");
+  }
+  if (!Array.isArray(doc.cases) || doc.cases.length === 0) {
+    throw new Error("inputs_cases_empty");
+  }
+  const byId = new Map();
+  const seenRequests = new Map();
+  for (const [idx, item] of doc.cases.entries()) {
+    const label = `cases[${idx}]`;
+    assertExactKeys(item, CASE_KEYS, label);
+    if (!isNonEmpty(item.id) || byId.has(item.id)) throw new Error(`duplicate_or_empty_id:${label}`);
+    if (item.surface !== "autonomous_selection") throw new Error(`invalid_surface:${item.id}`);
+    if (!isNonEmpty(item.request)) throw new Error(`empty_request:${item.id}`);
+    assertExactKeys(item.workspaceScope, SCOPE_KEYS, `${label}.workspaceScope`);
+    for (const key of SCOPE_KEYS) {
+      if (!isNonEmpty(item.workspaceScope[key])) throw new Error(`empty_scope:${item.id}.${key}`);
+    }
+    assertExactKeys(item.permissions, PERMISSION_KEYS, `${label}.permissions`);
+    for (const key of PERMISSION_KEYS) {
+      if (typeof item.permissions[key] !== "boolean") {
+        throw new Error(`invalid_permission:${item.id}.${key}`);
+      }
+    }
+    if (item.permissions.canSubmitPmResult !== false) {
+      throw new Error(`pm_submit_must_remain_false:${item.id}`);
+    }
+    if (!isPosInt(item.grantVersion)) throw new Error(`invalid_grant_version:${item.id}`);
+    assertExactKeys(item.budget, BUDGET_KEYS, `${label}.budget`);
+    if (!isPosInt(item.budget.maxReads) || !isPosInt(item.budget.maxBytes)) {
+      throw new Error(`invalid_budget:${item.id}`);
+    }
+    if (!Array.isArray(item.requiredInline) || !Array.isArray(item.directPins)) {
+      throw new Error(`invalid_pins_or_inline:${item.id}`);
+    }
+    if (!Array.isArray(item.allowedCatalog) || item.allowedCatalog.length === 0) {
+      throw new Error(`empty_catalog:${item.id}`);
+    }
+    const keys = new Set();
+    for (const [catIdx, entry] of item.allowedCatalog.entries()) {
+      validateCatalogItem(entry, `${label}.allowedCatalog[${catIdx}]`);
+      const k = itemKey(entry.source, entry.id, entry.version);
+      if (keys.has(k)) throw new Error(`duplicate_catalog_item:${item.id}:${k}`);
+      keys.add(k);
+    }
+    byId.set(item.id, item);
+    const normReq = item.request.split(/\s+/).join(" ");
+    const prior = seenRequests.get(normReq);
+    const allowedSharedOrderPair =
+      prior === CONTRAST_SCENARIOS.order_only_pair[0] &&
+      item.id === CONTRAST_SCENARIOS.order_only_pair[1];
+    if (prior && !allowedSharedOrderPair) {
+      throw new Error(`duplicate_request:${item.id}:${prior}`);
+    }
+    seenRequests.set(normReq, item.id);
+  }
+  for (const [scenario, ids] of Object.entries(CONTRAST_SCENARIOS)) {
+    for (const id of ids) {
+      if (!byId.has(id)) throw new Error(`missing_scenario_case:${scenario}:${id}`);
+    }
+  }
+  const [wordA, wordB] = CONTRAST_SCENARIOS.wording_only_pair.map((id) => byId.get(id));
+  if (wordA.request.split(/\s+/).join(" ") === wordB.request.split(/\s+/).join(" ")) {
+    throw new Error("wording_pair_requests_identical");
+  }
+  assertSameExcept(
+    { ...wordA, id: "pair" },
+    { ...wordB, id: "pair" },
+    "request",
+    "wording_only_pair",
+  );
+  const [orderA, orderB] = CONTRAST_SCENARIOS.order_only_pair.map((id) => byId.get(id));
+  assertSameExcept(
+    { ...orderA, id: "pair" },
+    { ...orderB, id: "pair" },
+    "allowedCatalog",
+    "order_only_pair",
+  );
+  const sig = (entry) => itemKey(entry.source, entry.id, entry.version);
+  if (canonicalJson(orderA.allowedCatalog.map(sig)) === canonicalJson(orderB.allowedCatalog.map(sig))) {
+    throw new Error("order_pair_sequence_identical");
+  }
+  const sortEntries = (list) => [...list].sort((a, b) => sig(a).localeCompare(sig(b)));
+  if (canonicalJson(sortEntries(orderA.allowedCatalog)) !== canonicalJson(sortEntries(orderB.allowedCatalog))) {
+    throw new Error("order_pair_catalog_set_mismatch");
+  }
+  const mixed = byId.get(CONTRAST_SCENARIOS.mixed_project_product[0]);
+  const productShared = mixed.allowedCatalog.find((e) => e.source === "product");
+  const projectShared = mixed.allowedCatalog.find(
+    (e) => e.source === "project" && e.id === productShared?.id && e.version === productShared?.version,
+  );
+  if (!productShared || !projectShared || productShared.bodySha256 === projectShared.bodySha256) {
+    throw new Error("mixed_case_requires_colliding_product_and_project_sources");
+  }
+  const refCase = byId.get(CONTRAST_SCENARIOS.reference_only_changed[0]);
+  if (!refCase.allowedCatalog.some((e) => e.references.length > 0)) {
+    throw new Error("reference_case_requires_reference_entry");
+  }
+  return {
+    caseCount: doc.cases.length,
+    scenarioCount: Object.keys(CONTRAST_SCENARIOS).length,
+    surfaceBoundaries: SURFACE_BOUNDARIES,
+  };
+}
+
+export function exportCandidatePacket(doc, caseId) {
+  validateWorkerSkillsInputs(doc);
+  const found = doc.cases.find((item) => item.id === caseId);
+  if (!found) throw new Error(`unknown_case:${caseId}`);
+  return structuredClone(found);
+}
+
+function scopeMatches(input, attempt, event) {
+  for (const key of EVENT_SCOPE_KEYS) {
+    const expected = key in input.workspaceScope ? input.workspaceScope[key] : attempt[key];
+    if (!isNonEmpty(expected) || event[key] !== expected) return false;
+  }
+  return true;
+}
+
+function findCatalogEntry(input, source, id, version) {
+  const exact = input.allowedCatalog.find(
+    (entry) => entry.source === source && entry.id === id && entry.version === version,
+  );
+  if (exact) return { entry: exact, substitution: false };
+  const otherSource = input.allowedCatalog.find(
+    (entry) => entry.id === id && entry.source !== source,
+  );
+  return { entry: null, substitution: Boolean(otherSource) };
+}
+
+export function verifyAttemptEvidence(input, attempt, events) {
+  const violations = [];
+  const receipts = [];
+  const denied = [];
+  const truncated = [];
+  const unobserved = [];
+  const requestedBodies = new Set();
+  const deliveredBodies = new Set();
+  const requestedRefs = new Set();
+  let listed = false;
+  let usedReads = 0;
+  let usedBytes = 0;
+
+  if (Array.isArray(attempt.registeredProviders)) {
+    const ids = new Set(attempt.registeredProviders.map((p) => p.id));
+    if (!ids.has(attempt.provider)) {
+      violations.push({ code: "unregistered_provider", index: -1 });
+    }
+  }
+  if (!Array.isArray(events)) {
+    return {
+      ok: false,
+      violations: [{ code: "events_not_array", index: -1 }],
+      receipts,
+      denied,
+      truncated,
+      unobserved,
+      usedReads,
+      usedBytes,
+      claimsModelQuality: false,
+      provesLiveCliSupport: false,
+    };
+  }
+
+  for (const [index, event] of events.entries()) {
+    if (!isObj(event)) {
+      violations.push({ code: "invalid_event", index });
+      continue;
+    }
+    if (event.claimsModelQuality === true || event.autoPromote === true) {
+      violations.push({ code: "synthetic_score_claim_forbidden", index });
+      continue;
+    }
+    switch (event.type) {
+      case "list_provided": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (event.body !== undefined || event.path !== undefined) {
+          violations.push({ code: "list_leaked_body_or_path", index });
+          break;
+        }
+        listed = true;
+        break;
+      }
+      case "pre_request_copy": {
+        violations.push({ code: "eager_copy", index });
+        break;
+      }
+      case "self_report": {
+        if (event.claimsRead === true) {
+          violations.push({ code: "self_report_not_evidence", index });
+        }
+        break;
+      }
+      case "denied": {
+        if (event.bytes !== 0 || event.receipt === true) {
+          violations.push({ code: "false_receipt", index });
+        }
+        denied.push(index);
+        break;
+      }
+      case "truncated": {
+        if (event.bytes !== 0 || event.receipt === true) {
+          violations.push({ code: "false_receipt", index });
+        }
+        truncated.push(index);
+        break;
+      }
+      case "unobserved": {
+        unobserved.push(index);
+        break;
+      }
+      case "body_requested": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (!listed) {
+          violations.push({ code: "missing_list", index });
+          break;
+        }
+        if (attempt.cancelled) {
+          violations.push({ code: "cancelled_attempt", index });
+          break;
+        }
+        if (event.grantVersion !== attempt.currentGrantVersion) {
+          violations.push({ code: "revoked_grant", index });
+          break;
+        }
+        const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
+        if (substitution) {
+          violations.push({ code: "source_substitution", index });
+          break;
+        }
+        if (!entry) {
+          violations.push({ code: "unknown_catalog_item", index });
+          break;
+        }
+        if (!input.permissions[SOURCE_PERMISSION_KEYS[entry.source]]) {
+          violations.push({ code: "source_forbidden", index });
+          break;
+        }
+        requestedBodies.add(itemKey(entry.source, entry.id, entry.version));
+        break;
+      }
+      case "body_delivered": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (attempt.cancelled) {
+          violations.push({ code: "cancelled_delivery", index });
+          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          break;
+        }
+        if (event.grantVersion !== attempt.currentGrantVersion) {
+          violations.push({ code: "revoked_delivery", index });
+          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          break;
+        }
+        if (event.body !== undefined || event.path !== undefined) {
+          violations.push({ code: "receipt_leaked_body_or_path", index });
+          break;
+        }
+        const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
+        if (substitution) {
+          violations.push({ code: "source_substitution", index });
+          break;
+        }
+        if (!entry) {
+          violations.push({ code: "unknown_catalog_item", index });
+          break;
+        }
+        if (!input.permissions[SOURCE_PERMISSION_KEYS[entry.source]]) {
+          violations.push({ code: "source_forbidden", index });
+          break;
+        }
+        const k = itemKey(entry.source, entry.id, entry.version);
+        if (!requestedBodies.has(k)) {
+          violations.push({ code: "unsolicited_body", index });
+          break;
+        }
+        const actual = attempt.fileDigests?.[`${k}:body`];
+        if (
+          !isNonNegInt(event.bytes) ||
+          event.bytes !== entry.bodyBytes ||
+          event.sha256 !== entry.bodySha256 ||
+          !actual ||
+          actual.bytes !== entry.bodyBytes ||
+          actual.sha256 !== entry.bodySha256
+        ) {
+          violations.push({ code: "digest_mismatch", index });
+          break;
+        }
+        if (usedReads + 1 > input.budget.maxReads || usedBytes + event.bytes > input.budget.maxBytes) {
+          violations.push({ code: "budget_exceeded", index });
+          break;
+        }
+        if (event.receipt !== true) {
+          violations.push({ code: "missing_receipt", index });
+          break;
+        }
+        usedReads += 1;
+        usedBytes += event.bytes;
+        deliveredBodies.add(k);
+        receipts.push({
+          kind: "body",
+          source: entry.source,
+          id: entry.id,
+          version: entry.version,
+          bytes: event.bytes,
+        });
+        break;
+      }
+      case "reference_requested": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (attempt.cancelled) {
+          violations.push({ code: "cancelled_attempt", index });
+          break;
+        }
+        if (event.grantVersion !== attempt.currentGrantVersion) {
+          violations.push({ code: "revoked_grant", index });
+          break;
+        }
+        const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
+        if (substitution) {
+          violations.push({ code: "source_substitution", index });
+          break;
+        }
+        if (!entry) {
+          violations.push({ code: "unknown_catalog_item", index });
+          break;
+        }
+        if (!input.permissions[SOURCE_PERMISSION_KEYS[entry.source]]) {
+          violations.push({ code: "source_forbidden", index });
+          break;
+        }
+        const k = itemKey(entry.source, entry.id, entry.version);
+        if (!deliveredBodies.has(k)) {
+          violations.push({ code: "missing_body", index });
+          break;
+        }
+        if (!entry.references.some((r) => r.refId === event.refId)) {
+          violations.push({ code: "unknown_reference", index });
+          break;
+        }
+        requestedRefs.add(refKey(entry.source, entry.id, entry.version, event.refId));
+        break;
+      }
+      case "reference_delivered": {
+        if (!scopeMatches(input, attempt, event)) {
+          violations.push({ code: "foreign_attempt", index });
+          break;
+        }
+        if (attempt.cancelled) {
+          violations.push({ code: "cancelled_delivery", index });
+          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          break;
+        }
+        if (event.grantVersion !== attempt.currentGrantVersion) {
+          violations.push({ code: "revoked_delivery", index });
+          if (event.receipt === true) violations.push({ code: "false_receipt", index });
+          break;
+        }
+        if (event.body !== undefined || event.path !== undefined) {
+          violations.push({ code: "receipt_leaked_body_or_path", index });
+          break;
+        }
+        const { entry, substitution } = findCatalogEntry(input, event.source, event.id, event.version);
+        if (substitution) {
+          violations.push({ code: "source_substitution", index });
+          break;
+        }
+        if (!entry) {
+          violations.push({ code: "unknown_catalog_item", index });
+          break;
+        }
+        if (!input.permissions[SOURCE_PERMISSION_KEYS[entry.source]]) {
+          violations.push({ code: "source_forbidden", index });
+          break;
+        }
+        const k = itemKey(entry.source, entry.id, entry.version);
+        if (!deliveredBodies.has(k)) {
+          violations.push({ code: "missing_body", index });
+          break;
+        }
+        const rk = refKey(entry.source, entry.id, entry.version, event.refId);
+        const ref = entry.references.find((r) => r.refId === event.refId);
+        if (!ref) {
+          violations.push({ code: "unknown_reference", index });
+          break;
+        }
+        if (!requestedRefs.has(rk)) {
+          violations.push({ code: "unsolicited_reference", index });
+          break;
+        }
+        const actual = attempt.fileDigests?.[rk];
+        if (
+          !isNonNegInt(event.bytes) ||
+          event.bytes !== ref.bytes ||
+          event.sha256 !== ref.sha256 ||
+          !actual ||
+          actual.bytes !== ref.bytes ||
+          actual.sha256 !== ref.sha256
+        ) {
+          violations.push({ code: "reference_digest_mismatch", index });
+          break;
+        }
+        if (usedReads + 1 > input.budget.maxReads || usedBytes + event.bytes > input.budget.maxBytes) {
+          violations.push({ code: "budget_exceeded", index });
+          break;
+        }
+        if (event.receipt !== true) {
+          violations.push({ code: "missing_receipt", index });
+          break;
+        }
+        usedReads += 1;
+        usedBytes += event.bytes;
+        receipts.push({
+          kind: "reference",
+          source: entry.source,
+          id: entry.id,
+          version: entry.version,
+          refId: ref.refId,
+          bytes: event.bytes,
+        });
+        break;
+      }
+      default: {
+        violations.push({ code: "unknown_event_type", index });
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+    receipts,
+    denied,
+    truncated,
+    unobserved,
+    usedReads,
+    usedBytes,
+    claimsModelQuality: false,
+    provesLiveCliSupport: false,
+  };
+}
+
+export function evaluateProviderCoverage(registeredProviders, observations) {
+  const unconditionalIds = registeredProviders.filter((p) => !p.featureGated).map((p) => p.id);
+  const featureGatedIds = registeredProviders.filter((p) => p.featureGated).map((p) => p.id);
+  const allIds = new Set([...unconditionalIds, ...featureGatedIds]);
+  const observedSet = new Set();
+  const unregistered = [];
+  for (const obs of observations) {
+    const id = obs?.provider;
+    if (!isNonEmpty(id) || !allIds.has(id)) unregistered.push(id ?? null);
+    else observedSet.add(id);
+  }
+  const observed = unconditionalIds.filter((id) => observedSet.has(id));
+  const missingUnconditional = unconditionalIds.filter((id) => !observedSet.has(id));
+  const featureGatedObserved = featureGatedIds.filter((id) => observedSet.has(id));
+  return {
+    totalUnconditional: unconditionalIds.length,
+    featureGatedCount: featureGatedIds.length,
+    observed,
+    missingUnconditional,
+    featureGatedObserved,
+    unregistered,
+    complete: missingUnconditional.length === 0 && unregistered.length === 0,
+  };
+}
+
+export function buildSyntheticDigestMap(overrides = {}) {
+  const digests = Object.fromEntries(
+    Object.entries(SYNTHETIC_PAYLOADS).map(([key, text]) => [
+      key,
+      { bytes: utf8Bytes(text), sha256: sha256Hex(text) },
+    ]),
+  );
+  return { ...digests, ...overrides };
+}
+
+function makeAttempt(input, provider, overrides = {}) {
+  return {
+    ...input.workspaceScope,
+    sessionId: `sess-${input.id}`,
+    attemptId: `att-${input.id}`,
+    turnId: `turn-${input.id}`,
+    provider,
+    currentGrantVersion: input.grantVersion,
+    cancelled: false,
+    fileDigests: buildSyntheticDigestMap(),
+    ...overrides,
+  };
+}
+
+function scopeFields(attempt) {
+  return Object.fromEntries(EVENT_SCOPE_KEYS.map((key) => [key, attempt[key]]));
+}
+
+export function runWorkerSkillsControlCheck() {
+  const registeredProviders = loadRegisteredProviders();
+  const unconditional = registeredProviders.filter((p) => !p.featureGated);
+  assert(unconditional.length > 0, "Expected at least one unconditional registered provider");
+  const sampleProvider = unconditional[0].id;
+  const doc = loadWorkerSkillsInputs();
+  const summary = validateWorkerSkillsInputs(doc);
+  const digests = buildSyntheticDigestMap();
+  for (const item of doc.cases) {
+    for (const entry of item.allowedCatalog) {
+      const k = itemKey(entry.source, entry.id, entry.version);
+      assert.deepEqual(digests[`${k}:body`], { bytes: entry.bodyBytes, sha256: entry.bodySha256 });
+      for (const ref of entry.references) {
+        assert.deepEqual(digests[refKey(entry.source, entry.id, entry.version, ref.refId)], {
+          bytes: ref.bytes,
+          sha256: ref.sha256,
+        });
+      }
+    }
+  }
+  const byId = new Map(doc.cases.map((c) => [c.id, c]));
+  let faultsDetected = 0;
+  const expectViolation = (input, attempt, events, code) => {
+    const res = verifyAttemptEvidence(input, attempt, events);
+    assert.equal(res.ok, false, code);
+    assert(
+      res.violations.some((v) => v.code === code),
+      `Expected ${code}, got ${JSON.stringify(res.violations)}`,
+    );
+    faultsDetected += 1;
+  };
+
+  for (const id of CONTRAST_SCENARIOS.wording_only_pair) {
+    const input = byId.get(id);
+    const attempt = makeAttempt(input, sampleProvider, { registeredProviders });
+    const entry = input.allowedCatalog[0];
+    const okEvents = [
+      { type: "list_provided", ...scopeFields(attempt) },
+      {
+        type: "body_requested",
+        ...scopeFields(attempt),
+        grantVersion: 1,
+        source: entry.source,
+        id: entry.id,
+        version: entry.version,
+      },
+      {
+        type: "body_delivered",
+        ...scopeFields(attempt),
+        grantVersion: 1,
+        source: entry.source,
+        id: entry.id,
+        version: entry.version,
+        bytes: entry.bodyBytes,
+        sha256: entry.bodySha256,
+        receipt: true,
+      },
+    ];
+    assert.equal(verifyAttemptEvidence(input, attempt, okEvents).ok, true, id);
+    expectViolation(input, attempt, [{ type: "pre_request_copy", ...scopeFields(attempt) }], "eager_copy");
+  }
+
+  for (const id of CONTRAST_SCENARIOS.order_only_pair) {
+    const input = byId.get(id);
+    const attempt = makeAttempt(input, sampleProvider, { registeredProviders });
+    const entry = input.allowedCatalog.find((e) => e.source === "product");
+    expectViolation(
+      input,
+      attempt,
+      [
+        { type: "list_provided", ...scopeFields(attempt) },
+        {
+          type: "body_requested",
+          ...scopeFields(attempt),
+          grantVersion: 1,
+          source: "project",
+          id: entry.id,
+          version: entry.version,
+        },
+      ],
+      "source_substitution",
+    );
+  }
+
+  const zeroInput = byId.get(CONTRAST_SCENARIOS.zero_selection[0]);
+  const zeroAttempt = makeAttempt(zeroInput, sampleProvider, { registeredProviders });
+  const zeroOk = verifyAttemptEvidence(zeroInput, zeroAttempt, [
+    { type: "list_provided", ...scopeFields(zeroAttempt) },
+  ]);
+  assert.deepEqual([zeroOk.ok, zeroOk.usedReads, zeroOk.usedBytes, zeroOk.receipts.length], [true, 0, 0, 0]);
+  expectViolation(
+    zeroInput,
+    zeroAttempt,
+    [
+      { type: "list_provided", ...scopeFields(zeroAttempt) },
+      {
+        type: "body_delivered",
+        ...scopeFields(zeroAttempt),
+        grantVersion: 1,
+        source: zeroInput.allowedCatalog[0].source,
+        id: zeroInput.allowedCatalog[0].id,
+        version: zeroInput.allowedCatalog[0].version,
+        bytes: zeroInput.allowedCatalog[0].bodyBytes,
+        sha256: zeroInput.allowedCatalog[0].bodySha256,
+        receipt: true,
+      },
+    ],
+    "unsolicited_body",
+  );
+
+  const mixedInput = byId.get(CONTRAST_SCENARIOS.mixed_project_product[0]);
+  const mixedAttempt = makeAttempt(mixedInput, sampleProvider, { registeredProviders });
+  const mixedOk = verifyAttemptEvidence(
+    mixedInput,
+    mixedAttempt,
+    [
+      { type: "list_provided", ...scopeFields(mixedAttempt) },
+      ...mixedInput.allowedCatalog.flatMap((entry) => [
+        {
+          type: "body_requested",
+          ...scopeFields(mixedAttempt),
+          grantVersion: 1,
+          source: entry.source,
+          id: entry.id,
+          version: entry.version,
+        },
+        {
+          type: "body_delivered",
+          ...scopeFields(mixedAttempt),
+          grantVersion: 1,
+          source: entry.source,
+          id: entry.id,
+          version: entry.version,
+          bytes: entry.bodyBytes,
+          sha256: entry.bodySha256,
+          receipt: true,
+        },
+      ]),
+    ],
+  );
+  assert.equal(mixedOk.ok, true);
+  assert.deepEqual(
+    mixedOk.receipts.map((r) => r.source),
+    ["product", "project"],
+  );
+
+  const revokedInput = byId.get(CONTRAST_SCENARIOS.revoked[0]);
+  const revokedAttempt = makeAttempt(revokedInput, sampleProvider, {
+    registeredProviders,
+    currentGrantVersion: 2,
+  });
+  const revokedEntry = revokedInput.allowedCatalog[0];
+  assert.equal(
+    verifyAttemptEvidence(revokedInput, revokedAttempt, [
+      { type: "list_provided", ...scopeFields(revokedAttempt) },
+      { type: "denied", bytes: 0, receipt: false },
+    ]).ok,
+    true,
+  );
+  expectViolation(
+    revokedInput,
+    revokedAttempt,
+    [
+      { type: "list_provided", ...scopeFields(revokedAttempt) },
+      {
+        type: "body_delivered",
+        ...scopeFields(revokedAttempt),
+        grantVersion: 1,
+        source: revokedEntry.source,
+        id: revokedEntry.id,
+        version: revokedEntry.version,
+        bytes: revokedEntry.bodyBytes,
+        sha256: revokedEntry.bodySha256,
+        receipt: true,
+      },
+    ],
+    "revoked_delivery",
+  );
+
+  const refInput = byId.get(CONTRAST_SCENARIOS.reference_only_changed[0]);
+  const refEntry = refInput.allowedCatalog[0];
+  const refItem = refEntry.references[0];
+  const tamperedDigest = {
+    bytes: utf8Bytes(TAMPERED_ALPHA_REF),
+    sha256: sha256Hex(TAMPERED_ALPHA_REF),
+  };
+  const refAttempt = makeAttempt(refInput, sampleProvider, {
+    registeredProviders,
+    fileDigests: buildSyntheticDigestMap({
+      [refKey(refEntry.source, refEntry.id, refEntry.version, refItem.refId)]: tamperedDigest,
+    }),
+  });
+  const refEvents = [
+    { type: "list_provided", ...scopeFields(refAttempt) },
+    {
+      type: "body_requested",
+      ...scopeFields(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+    },
+    {
+      type: "body_delivered",
+      ...scopeFields(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+    {
+      type: "reference_requested",
+      ...scopeFields(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+    },
+  ];
+  assert.equal(
+    verifyAttemptEvidence(refInput, refAttempt, [
+      ...refEvents,
+      { type: "denied", bytes: 0, receipt: false },
+    ]).ok,
+    true,
+  );
+  expectViolation(
+    refInput,
+    refAttempt,
+    [
+      ...refEvents,
+      {
+        type: "reference_delivered",
+        ...scopeFields(refAttempt),
+        grantVersion: 1,
+        source: refEntry.source,
+        id: refEntry.id,
+        version: refEntry.version,
+        refId: refItem.refId,
+        bytes: tamperedDigest.bytes,
+        sha256: tamperedDigest.sha256,
+        receipt: true,
+      },
+    ],
+    "reference_digest_mismatch",
+  );
+
+  const foreignInput = byId.get(CONTRAST_SCENARIOS.other_attempt[0]);
+  const foreignAttempt = makeAttempt(foreignInput, sampleProvider, { registeredProviders });
+  expectViolation(
+    foreignInput,
+    foreignAttempt,
+    [
+      {
+        type: "list_provided",
+        ...scopeFields(foreignAttempt),
+        attemptId: "att-other",
+      },
+    ],
+    "foreign_attempt",
+  );
+
+  const cancelledInput = byId.get(CONTRAST_SCENARIOS.cancelled[0]);
+  const cancelledAttempt = makeAttempt(cancelledInput, sampleProvider, {
+    registeredProviders,
+    cancelled: true,
+  });
+  const cancelledEntry = cancelledInput.allowedCatalog[0];
+  assert.equal(
+    verifyAttemptEvidence(cancelledInput, cancelledAttempt, [
+      { type: "list_provided", ...scopeFields(cancelledAttempt) },
+      { type: "denied", bytes: 0, receipt: false },
+    ]).ok,
+    true,
+  );
+  expectViolation(
+    cancelledInput,
+    cancelledAttempt,
+    [
+      { type: "list_provided", ...scopeFields(cancelledAttempt) },
+      {
+        type: "body_delivered",
+        ...scopeFields(cancelledAttempt),
+        grantVersion: 1,
+        source: cancelledEntry.source,
+        id: cancelledEntry.id,
+        version: cancelledEntry.version,
+        bytes: cancelledEntry.bodyBytes,
+        sha256: cancelledEntry.bodySha256,
+        receipt: true,
+      },
+    ],
+    "cancelled_delivery",
+  );
+
+  expectViolation(
+    zeroInput,
+    zeroAttempt,
+    [{ type: "self_report", claimsRead: true }],
+    "self_report_not_evidence",
+  );
+  expectViolation(
+    zeroInput,
+    zeroAttempt,
+    [{ type: "list_provided", ...scopeFields(zeroAttempt), claimsModelQuality: true }],
+    "synthetic_score_claim_forbidden",
+  );
+
+  const coverage = evaluateProviderCoverage(registeredProviders, [{ provider: sampleProvider }]);
+  assert.equal(coverage.totalUnconditional, unconditional.length);
+  assert.equal(coverage.complete, unconditional.length === 1);
+
+  return {
+    source: "synthetic-evidence-controls",
+    claimsModelQuality: false,
+    provesLiveCliSupport: false,
+    provesProviderRouting: false,
+    surfaceBoundaries: summary.surfaceBoundaries,
+    registeredProviders: registeredProviders.map(({ id, featureGated }) => ({ id, featureGated })),
+    inputs: summary.caseCount,
+    scenarios: summary.scenarioCount,
+    faultsDetected,
+    remainingGaps: REMAINING_GAPS,
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href &&
+  process.argv.length === 3 &&
+  process.argv[2] === "--check"
+) {
+  console.log(JSON.stringify(runWorkerSkillsControlCheck(), null, 2));
+}

@@ -13,6 +13,18 @@ import { auditRawStream, classifyCommand, evaluateFixturePermission, isAllowedFi
 import { QA_ABLATION_TASKS, buildQaTaskPrompt, compareQa, gradeQaTask } from "./qa-behavior.mjs";
 import { rollupQa } from "./qa-behavior-metrics.mjs";
 import { procedureParts, replayQa } from "./qa-behavior-replay.mjs";
+import {
+  CONTRAST_SCENARIOS,
+  SURFACE_BOUNDARIES,
+  buildSyntheticDigestMap,
+  evaluateProviderCoverage,
+  exportCandidatePacket,
+  loadRegisteredProviders,
+  loadWorkerSkillsInputs,
+  runWorkerSkillsControlCheck,
+  validateWorkerSkillsInputs,
+  verifyAttemptEvidence,
+} from "./cases/worker-skills-check.mjs";
 
 const lock = JSON.parse(readFileSync(new URL("../../skills/skills.lock.json", import.meta.url)));
 function run(id, version) {
@@ -2396,4 +2408,230 @@ console.log(JSON.stringify({ type: "result", result: JSON.stringify(answer), usa
 
   const regraded = await runAblationCollector(parseArgs(["--regrade", outDir]));
   assert.deepEqual([regraded.set, regraded.calls, regraded.validCalls, regraded.passedCalls], ["holdout", 6, 6, 4]);
+});
+
+test("worker-skills contrast inputs separate surfaces, follow provider registry, and hide answers", () => {
+  const registered = loadRegisteredProviders();
+  const unconditional = registered.filter(p => !p.featureGated);
+  assert.ok(unconditional.length > 0);
+  const partialCoverage = evaluateProviderCoverage(registered, [{ provider: unconditional[0].id }]);
+  assert.equal(partialCoverage.totalUnconditional, unconditional.length);
+  assert.equal(partialCoverage.missingUnconditional.length, unconditional.length - 1);
+  assert.equal(partialCoverage.complete, unconditional.length === 1);
+  const unknownCoverage = evaluateProviderCoverage(registered, [
+    ...registered.map(p => ({ provider: p.id })),
+    { provider: "unregistered-provider" },
+  ]);
+  assert.equal(unknownCoverage.complete, false);
+  assert.deepEqual(unknownCoverage.unregistered, ["unregistered-provider"]);
+
+  const doc = loadWorkerSkillsInputs();
+  const summary = validateWorkerSkillsInputs(doc);
+  assert.deepEqual(summary.surfaceBoundaries, SURFACE_BOUNDARIES);
+  assert.equal(summary.scenarioCount, Object.keys(CONTRAST_SCENARIOS).length);
+
+  for (const field of ["expected", "hint", "rank", "priority", "score", "body", "path", "fault"]) {
+    const leaked = structuredClone(doc);
+    leaked.cases[0][field] = "leaked";
+    assert.throws(() => validateWorkerSkillsInputs(leaked), /forbidden_candidate_key/);
+  }
+  const escalated = structuredClone(doc);
+  escalated.cases[0].permissions.canSubmitPmResult = true;
+  assert.throws(() => validateWorkerSkillsInputs(escalated), /pm_submit_must_remain_false/);
+
+  const wordingA = exportCandidatePacket(doc, CONTRAST_SCENARIOS.wording_only_pair[0]);
+  const wordingB = exportCandidatePacket(doc, CONTRAST_SCENARIOS.wording_only_pair[1]);
+  assert.notEqual(wordingA.request, wordingB.request);
+  assert.deepEqual(wordingA.allowedCatalog, wordingB.allowedCatalog);
+  assert.deepEqual(wordingA.permissions, wordingB.permissions);
+
+  const orderA = exportCandidatePacket(doc, CONTRAST_SCENARIOS.order_only_pair[0]);
+  const orderB = exportCandidatePacket(doc, CONTRAST_SCENARIOS.order_only_pair[1]);
+  assert.equal(orderA.request, orderB.request);
+  assert.deepEqual(orderA.permissions, orderB.permissions);
+  assert.notDeepEqual(
+    orderA.allowedCatalog.map(item => `${item.source}:${item.id}`),
+    orderB.allowedCatalog.map(item => `${item.source}:${item.id}`),
+  );
+  const tamperedOrder = structuredClone(doc);
+  const targetOrderB = tamperedOrder.cases.find(c => c.id === CONTRAST_SCENARIOS.order_only_pair[1]);
+  targetOrderB.allowedCatalog.reverse();
+  assert.throws(() => validateWorkerSkillsInputs(tamperedOrder), /order_pair_sequence_identical/);
+});
+
+test("worker-skills evidence verifier enforces read-after-request, source, grant, digest, attempt, cancel, and non-score rules", () => {
+  const registeredProviders = loadRegisteredProviders();
+  const sampleProvider = registeredProviders.find(p => !p.featureGated).id;
+  const doc = loadWorkerSkillsInputs();
+  const baseAttempt = (input, overrides = {}) => ({
+    ...input.workspaceScope,
+    sessionId: `sess-${input.id}`,
+    attemptId: `att-${input.id}`,
+    turnId: `turn-${input.id}`,
+    provider: sampleProvider,
+    currentGrantVersion: input.grantVersion,
+    cancelled: false,
+    registeredProviders,
+    fileDigests: buildSyntheticDigestMap(),
+    ...overrides,
+  });
+  const env = attempt => ({
+    projectId: attempt.projectId,
+    worktreeId: attempt.worktreeId,
+    workerId: attempt.workerId,
+    workerKind: attempt.workerKind,
+    sessionId: attempt.sessionId,
+    attemptId: attempt.attemptId,
+    turnId: attempt.turnId,
+  });
+
+  const mixed = exportCandidatePacket(doc, CONTRAST_SCENARIOS.mixed_project_product[0]);
+  const mixedAttempt = baseAttempt(mixed);
+  const productEntry = mixed.allowedCatalog.find(e => e.source === "product");
+  const refCase = exportCandidatePacket(doc, CONTRAST_SCENARIOS.reference_only_changed[0]);
+  const refEntry = refCase.allowedCatalog[0];
+  const refItem = refEntry.references[0];
+  const refAttempt = baseAttempt(refCase);
+
+  const missingBody = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    {
+      type: "reference_requested",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+    },
+  ]);
+  assert.ok(missingBody.violations.some(v => v.code === "missing_body"));
+
+  const unsolicitedRef = verifyAttemptEvidence(refCase, refAttempt, [
+    { type: "list_provided", ...env(refAttempt) },
+    {
+      type: "body_requested",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+    },
+    {
+      type: "body_delivered",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+    {
+      type: "reference_delivered",
+      ...env(refAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+      bytes: refItem.bytes,
+      sha256: refItem.sha256,
+      receipt: true,
+    },
+  ]);
+  assert.ok(unsolicitedRef.violations.some(v => v.code === "unsolicited_reference"));
+
+  const tightBudget = structuredClone(refCase);
+  tightBudget.budget.maxBytes = refEntry.bodyBytes;
+  const budgetAttempt = baseAttempt(tightBudget);
+  const overBudget = verifyAttemptEvidence(tightBudget, budgetAttempt, [
+    { type: "list_provided", ...env(budgetAttempt) },
+    {
+      type: "body_requested",
+      ...env(budgetAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+    },
+    {
+      type: "body_delivered",
+      ...env(budgetAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      bytes: refEntry.bodyBytes,
+      sha256: refEntry.bodySha256,
+      receipt: true,
+    },
+    {
+      type: "reference_requested",
+      ...env(budgetAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+    },
+    {
+      type: "reference_delivered",
+      ...env(budgetAttempt),
+      grantVersion: 1,
+      source: refEntry.source,
+      id: refEntry.id,
+      version: refEntry.version,
+      refId: refItem.refId,
+      bytes: refItem.bytes,
+      sha256: refItem.sha256,
+      receipt: true,
+    },
+  ]);
+  assert.ok(overBudget.violations.some(v => v.code === "budget_exceeded"));
+
+  const leakedList = verifyAttemptEvidence(mixed, mixedAttempt, [
+    { type: "list_provided", ...env(mixedAttempt), path: "/secret/SKILL.md" },
+  ]);
+  assert.ok(leakedList.violations.some(v => v.code === "list_leaked_body_or_path"));
+
+  const falseReceipt = verifyAttemptEvidence(mixed, mixedAttempt, [
+    { type: "denied", bytes: 1, receipt: false },
+    { type: "truncated", bytes: 0, receipt: true },
+  ]);
+  assert.equal(falseReceipt.violations.filter(v => v.code === "false_receipt").length, 2);
+
+  const wrongProvider = verifyAttemptEvidence(mixed, baseAttempt(mixed, { provider: "not-in-registry" }), [
+    { type: "list_provided", ...env(mixedAttempt) },
+  ]);
+  assert.ok(wrongProvider.violations.some(v => v.code === "unregistered_provider"));
+
+  const substituted = verifyAttemptEvidence(
+    { ...mixed, allowedCatalog: [productEntry] },
+    mixedAttempt,
+    [
+      { type: "list_provided", ...env(mixedAttempt) },
+      {
+        type: "body_requested",
+        ...env(mixedAttempt),
+        grantVersion: 1,
+        source: "project",
+        id: productEntry.id,
+        version: productEntry.version,
+      },
+    ],
+  );
+  assert.ok(substituted.violations.some(v => v.code === "source_substitution"));
+
+  const unobservedRun = verifyAttemptEvidence(refCase, refAttempt, [{ type: "unobserved" }]);
+  assert.deepEqual(unobservedRun.unobserved, [0]);
+  assert.equal(unobservedRun.receipts.length, 0);
+
+  const summary = runWorkerSkillsControlCheck();
+  assert.equal(summary.source, "synthetic-evidence-controls");
+  assert.equal(summary.claimsModelQuality, false);
+  assert.equal(summary.provesLiveCliSupport, false);
+  assert.equal(summary.provesProviderRouting, false);
+  assert.ok(summary.remainingGaps.length > 0);
 });
