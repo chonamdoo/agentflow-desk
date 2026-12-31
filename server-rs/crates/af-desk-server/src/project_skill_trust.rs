@@ -209,11 +209,11 @@ fn is_forbidden_tree_entry(name: &str) -> bool {
             .any(|seg| name.eq_ignore_ascii_case(seg))
 }
 
-fn read_regular_file_bytes_no_follow(
+fn open_checked_regular_file_no_follow(
     dir: &PinnedDirHandle,
     name: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, ProjectSkillExclusionKind> {
+) -> Result<(std::fs::File, std::fs::Metadata), ProjectSkillExclusionKind> {
     let (file, meta) =
         dir.open_child_regular_file_no_follow(name)
             .map_err(|err| match err.code() {
@@ -231,6 +231,15 @@ fn read_regular_file_bytes_no_follow(
     if meta.len() > max_bytes {
         return Err(ProjectSkillExclusionKind::Capacity("file_too_large"));
     }
+    Ok((file, meta))
+}
+
+fn read_regular_file_bytes_no_follow(
+    dir: &PinnedDirHandle,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ProjectSkillExclusionKind> {
+    let (file, meta) = open_checked_regular_file_no_follow(dir, name, max_bytes)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -247,7 +256,7 @@ fn collect_skill_companions_no_follow(
     depth: usize,
     file_count: &mut usize,
     total_bytes: &mut u64,
-    out: &mut Vec<ApprovedSkillFilePin>,
+    mut out: Option<&mut Vec<ApprovedSkillFilePin>>,
 ) -> Result<(), ProjectSkillExclusionKind> {
     if depth > MAX_SKILL_TREE_DEPTH {
         return Err(ProjectSkillExclusionKind::Capacity("tree_depth_exceeded"));
@@ -292,7 +301,7 @@ fn collect_skill_companions_no_follow(
                     depth + 1,
                     file_count,
                     total_bytes,
-                    out,
+                    out.as_deref_mut(),
                 )?;
             }
             DirEntryKind::RegularFile => {
@@ -308,22 +317,43 @@ fn collect_skill_companions_no_follow(
                 if entry.size_bytes > MAX_TEXT_FILE_BYTES {
                     return Err(ProjectSkillExclusionKind::Capacity("file_too_large"));
                 }
-                let bytes =
-                    read_regular_file_bytes_no_follow(dir, &entry.name, MAX_TEXT_FILE_BYTES)?;
-                if std::str::from_utf8(&bytes).is_err() {
-                    return Err(ProjectSkillExclusionKind::Security("invalid_utf8"));
-                }
-                let len = bytes.len() as u64;
-                *total_bytes = total_bytes.saturating_add(len);
-                if *total_bytes > MAX_TOTAL_BYTES {
-                    return Err(ProjectSkillExclusionKind::Capacity("total_size_exceeded"));
-                }
+                let next_total = match out.as_deref_mut() {
+                    Some(pins) => {
+                        let bytes = read_regular_file_bytes_no_follow(
+                            dir,
+                            &entry.name,
+                            MAX_TEXT_FILE_BYTES,
+                        )?;
+                        if std::str::from_utf8(&bytes).is_err() {
+                            return Err(ProjectSkillExclusionKind::Security("invalid_utf8"));
+                        }
+                        let len = bytes.len() as u64;
+                        let next_total = total_bytes.saturating_add(len);
+                        if next_total > MAX_TOTAL_BYTES {
+                            return Err(ProjectSkillExclusionKind::Capacity("total_size_exceeded"));
+                        }
+                        pins.push(ApprovedSkillFilePin {
+                            rel_path: rel,
+                            sha256: sha256_lower_hex(&bytes),
+                            bytes: len,
+                        });
+                        next_total
+                    }
+                    None => {
+                        let (_file, meta) = open_checked_regular_file_no_follow(
+                            dir,
+                            &entry.name,
+                            MAX_TEXT_FILE_BYTES,
+                        )?;
+                        let next_total = total_bytes.saturating_add(meta.len());
+                        if next_total > MAX_TOTAL_BYTES {
+                            return Err(ProjectSkillExclusionKind::Capacity("total_size_exceeded"));
+                        }
+                        next_total
+                    }
+                };
+                *total_bytes = next_total;
                 *file_count += 1;
-                out.push(ApprovedSkillFilePin {
-                    rel_path: rel,
-                    sha256: sha256_lower_hex(&bytes),
-                    bytes: len,
-                });
             }
         }
     }
@@ -388,10 +418,19 @@ fn scan_skill_companions(
         0,
         &mut file_count,
         &mut total_bytes,
-        &mut files,
+        Some(&mut files),
     )?;
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(files)
+}
+
+fn check_skill_companions_metadata(
+    child: &PinnedDirHandle,
+    skill_md_bytes: u64,
+) -> Result<(), ProjectSkillExclusionKind> {
+    let mut file_count = 1usize;
+    let mut total_bytes = skill_md_bytes;
+    collect_skill_companions_no_follow(child, "", 0, &mut file_count, &mut total_bytes, None)
 }
 
 fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanReport, ScanError> {
@@ -503,7 +542,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         if requested.is_some_and(|list| !list.contains(&approval)) {
             continue;
         }
-        if let Err(kind) = scan_skill_companions(&child, skill_md_bytes.len() as u64) {
+        if let Err(kind) = check_skill_companions_metadata(&child, skill_md_bytes.len() as u64) {
             match kind {
                 ProjectSkillExclusionKind::Security(_) => excluded_security += 1,
                 ProjectSkillExclusionKind::Capacity(_) => excluded_capacity += 1,
@@ -655,18 +694,17 @@ fn collect_unique_sources(
     Ok((sources, shadowed_keys))
 }
 
-fn verify_persisted_pin_set(
-    settings: &Value,
+fn check_persisted_approvals<'a>(
+    settings: &'a Value,
     pid: &str,
-    approval_version: u64,
-    root_identity: &DirIdentity,
-    scope: &str,
-    required_approvals: &[Approval],
-) -> Result<Vec<ApprovedProjectSkillPin>, ProjectSkillVerifyError> {
+) -> Result<(Option<&'a serde_json::Map<String, Value>>, Vec<Approval>), ProjectSkillVerifyError> {
     let entry = af_desk_db::settings::read_project_settings_entry(settings, pid);
-    let raw_list = entry
-        .and_then(|p| p.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY))
-        .and_then(Value::as_array);
+    let raw_list =
+        match entry.and_then(|p| p.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)) {
+            None => None,
+            Some(Value::Array(list)) => Some(list),
+            Some(_) => return Err(ProjectSkillVerifyError::Revoked),
+        };
     if raw_list.is_some_and(|list| list.len() > MAX_APPROVALS) {
         return Err(ProjectSkillVerifyError::Excluded(
             ProjectSkillExclusionKind::Capacity("approval_limit_exceeded"),
@@ -677,6 +715,18 @@ fn verify_persisted_pin_set(
     if raw_len != saved.len() {
         return Err(ProjectSkillVerifyError::Revoked);
     }
+    Ok((entry, saved))
+}
+
+fn verify_persisted_pin_set(
+    settings: &Value,
+    pid: &str,
+    approval_version: u64,
+    root_identity: &DirIdentity,
+    scope: &str,
+    required_approvals: &[Approval],
+) -> Result<Vec<ApprovedProjectSkillPin>, ProjectSkillVerifyError> {
+    let (entry, saved) = check_persisted_approvals(settings, pid)?;
     if required_approvals.iter().any(|item| !saved.contains(item)) {
         return Err(ProjectSkillVerifyError::Revoked);
     }
@@ -689,9 +739,7 @@ fn verify_persisted_pin_set(
     let raw_pins = entry
         .and_then(|p| p.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_PINS_KEY))
         .ok_or(ProjectSkillVerifyError::Revoked)?;
-    if !serde_json::to_vec(raw_pins)
-        .is_ok_and(|bytes| bytes.len() <= MAX_PERSISTED_PINS_BYTES)
-    {
+    if !serde_json::to_vec(raw_pins).is_ok_and(|bytes| bytes.len() <= MAX_PERSISTED_PINS_BYTES) {
         return Err(ProjectSkillVerifyError::Excluded(
             ProjectSkillExclusionKind::Capacity("pins_size_exceeded"),
         ));
@@ -850,6 +898,22 @@ pub fn allowed_catalog_snapshot(
     let approval_version =
         af_desk_db::settings::checked_project_skill_approval_version(&settings, pid)
             .ok_or(ProjectSkillVerifyError::Revoked)?;
+    let (_entry, saved) = check_persisted_approvals(&settings, pid)?;
+    if saved.is_empty() {
+        return Ok(ProjectSkillCatalogSnapshot {
+            binding: ProjectSkillApprovalBinding {
+                project_id: pid.to_owned(),
+                project_root: root.to_path_buf(),
+                data_dir: data_dir.to_path_buf(),
+                approval_version,
+                scope: String::new(),
+                root_dev: 0,
+                root_ino: 0,
+            },
+            pinned_approvals: Vec::new(),
+            pins: Vec::new(),
+        });
+    }
     let (project, identity, scope) = open_and_check_project_root(pid, root)
         .map_err(|_| ProjectSkillVerifyError::RootUnavailable)?;
     drop(project);
@@ -1131,7 +1195,8 @@ pub fn capture_approval_pins(
         root_ino: identity.ino,
         pins,
     };
-    let pin_bytes = serde_json::to_vec(&pin_set).map_err(|_| PatchValidationError::InvalidFormat)?;
+    let pin_bytes =
+        serde_json::to_vec(&pin_set).map_err(|_| PatchValidationError::InvalidFormat)?;
     if pin_bytes.len() > MAX_PERSISTED_PINS_BYTES {
         return Err(PatchValidationError::Excluded(
             ProjectSkillExclusionKind::Capacity("pins_size_exceeded"),
@@ -1212,10 +1277,14 @@ enum CatalogIssue {
     },
 }
 
+pub fn unavailable_catalog() -> Value {
+    json!({"candidates":[],"saved":[],"limit":MAX_APPROVALS,"issues":[CatalogIssue::Unavailable { source: None }]})
+}
+
 pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
     let Some(version) = af_desk_db::settings::checked_project_skill_approval_version(settings, pid)
     else {
-        return json!({"candidates":[],"saved":[],"limit":MAX_APPROVALS,"issues":[CatalogIssue::Unavailable { source: None }]});
+        return unavailable_catalog();
     };
     let saved = saved_approvals(settings, pid);
     let (candidates, issues) = match scan(pid, root, None) {
