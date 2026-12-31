@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
-    WorkspaceStack, affinity_skill_ids, detect_workspace_stacks, resolve_auto_skills,
-    resolve_auto_skills_with_budget,
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, EMBEDDED_REVIEWED_CATALOG_SOURCE,
+    MANDATORY_CODING_PRINCIPLES_SKILL_ID, RegisteredSkillCatalog, SkillCatalogEntry,
+    WorkspaceStack, affinity_skill_ids, detect_workspace_stacks, list_embedded_skill_catalog_page,
+    registered_embedded_skill_catalog, resolve_auto_skills, resolve_auto_skills_with_budget,
 };
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
@@ -2082,4 +2083,202 @@ fn tdd_and_solid_architecture_review_require_explicit_opt_in() {
             }
         }
     }
+}
+
+#[test]
+fn deterministic_catalog_enumerates_all_active_embedded_skills_without_body_or_paths() {
+    let releases = reviewed_releases().expect("reviewed releases");
+    let expected_active_ids: BTreeSet<&str> = releases
+        .iter()
+        .filter(|r| !r.release.revoked && !r.release.purged)
+        .map(|r| r.id.as_str())
+        .collect();
+
+    let catalog = registered_embedded_skill_catalog().expect("embedded catalog");
+    assert_eq!(catalog.len(), expected_active_ids.len());
+    assert!(catalog.len() > af_skill_bundle::auto_resolve::MAX_AUTO_SKILLS_LIMIT);
+
+    let scope = "project-a:worker-1:turn-1";
+    let all = catalog.list_all(scope).expect("list all");
+    assert_eq!(all.total_count, expected_active_ids.len());
+    assert_eq!(all.entries.len(), expected_active_ids.len());
+    assert!(all.next_cursor.is_none());
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = list_embedded_skill_catalog_page(scope, 11, cursor.as_deref()).expect("page");
+        assert_eq!(page.snapshot_sha256, all.snapshot_sha256);
+        assert_eq!(page.total_count, all.total_count);
+        collected.extend(page.entries);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(collected, all.entries);
+
+    let listed_ids: BTreeSet<&str> = collected.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(listed_ids, expected_active_ids);
+    for entry in &collected {
+        assert_eq!(entry.source, EMBEDDED_REVIEWED_CATALOG_SOURCE);
+        assert!(!entry.description.is_empty());
+        assert_eq!(entry.sha256.len(), 64);
+        assert!(entry.pinned_ref().contains("@sha256:"));
+        let json = serde_json::to_value(entry).expect("serialize entry");
+        let obj = json.as_object().expect("entry object");
+        assert!(!obj.contains_key("instructionsMd"));
+        assert!(!obj.contains_key("rawSkillMd"));
+        assert!(!obj.contains_key("path"));
+        assert!(!obj.contains_key("sourcePath"));
+        assert!(!obj.contains_key("relPath"));
+    }
+
+    let first_page = list_embedded_skill_catalog_page(scope, 11, None).expect("first page");
+    let first_cursor = first_page.next_cursor.expect("next cursor");
+    assert_eq!(
+        list_embedded_skill_catalog_page("project-b:worker-1:turn-1", 11, Some(&first_cursor))
+            .expect_err("scope mismatch")
+            .code(),
+        "catalog_cursor_scope_mismatch"
+    );
+    assert_eq!(
+        catalog
+            .list_page(scope, 0, None)
+            .expect_err("zero page size")
+            .code(),
+        "invalid_page_size"
+    );
+    let mut injected = serde_json::to_value(&collected[0]).expect("entry json");
+    injected["instructionsMd"] = serde_json::Value::String("body".to_string());
+    assert!(serde_json::from_value::<SkillCatalogEntry>(injected).is_err());
+}
+
+#[test]
+fn catalog_isolates_sources_sanitizes_metadata_and_rejects_incomplete_entries() {
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    let catalog = RegisteredSkillCatalog::from_entries(vec![
+        SkillCatalogEntry {
+            source: "project_approved".to_string(),
+            id: "shared-skill".to_string(),
+            version: "1.0.0".to_string(),
+            name: "shared-skill".to_string(),
+            description: "Token sk-ant-secret1234567890 value".to_string(),
+            sha256: format!("sha256:{sha_b}"),
+            origin: None,
+            body_bytes: None,
+            reference_count: None,
+        },
+        SkillCatalogEntry {
+            source: EMBEDDED_REVIEWED_CATALOG_SOURCE.to_string(),
+            id: "shared-skill".to_string(),
+            version: "2.0.0".to_string(),
+            name: "shared-skill".to_string(),
+            description: "Clean <tag>\u{202E} description".to_string(),
+            sha256: sha_a.clone(),
+            origin: Some("agentflow-desk".to_string()),
+            body_bytes: Some(120),
+            reference_count: Some(1),
+        },
+    ])
+    .expect("valid multi-source catalog");
+
+    assert_eq!(catalog.len(), 2);
+    let embedded = catalog
+        .find(EMBEDDED_REVIEWED_CATALOG_SOURCE, "shared-skill")
+        .expect("embedded");
+    let project = catalog
+        .find("project_approved", "shared-skill")
+        .expect("project");
+    assert_eq!(embedded.sha256, sha_a);
+    assert_eq!(project.sha256, sha_b);
+    assert_eq!(embedded.description, "Clean tag description");
+    assert_eq!(project.description, "[redacted description]");
+    assert!(catalog.find("other_source", "shared-skill").is_none());
+
+    let page = catalog.list_page("scope-1", 1, None).expect("page 1");
+    let cursor = page.next_cursor.expect("cursor");
+    assert_eq!(page.entries[0].source, EMBEDDED_REVIEWED_CATALOG_SOURCE);
+
+    let changed = RegisteredSkillCatalog::from_entries(vec![SkillCatalogEntry {
+        source: EMBEDDED_REVIEWED_CATALOG_SOURCE.to_string(),
+        id: "shared-skill".to_string(),
+        version: "2.0.1".to_string(),
+        name: "shared-skill".to_string(),
+        description: "Updated".to_string(),
+        sha256: sha_a.clone(),
+        origin: None,
+        body_bytes: None,
+        reference_count: None,
+    }])
+    .expect("changed catalog");
+    assert_eq!(
+        changed
+            .list_page("scope-1", 1, Some(&cursor))
+            .expect_err("snapshot mismatch")
+            .code(),
+        "catalog_cursor_scope_mismatch"
+    );
+
+    let missing_desc = RegisteredSkillCatalog::from_entries(vec![SkillCatalogEntry {
+        source: "project_approved".to_string(),
+        id: "shared-skill".to_string(),
+        version: "1.0.0".to_string(),
+        name: "shared-skill".to_string(),
+        description: "   ".to_string(),
+        sha256: sha_a.clone(),
+        origin: None,
+        body_bytes: None,
+        reference_count: None,
+    }]);
+    assert_eq!(
+        missing_desc.expect_err("missing desc").code(),
+        "invalid_catalog_description"
+    );
+
+    let path_source = RegisteredSkillCatalog::from_entries(vec![SkillCatalogEntry {
+        source: ".claude/skills".to_string(),
+        id: "shared-skill".to_string(),
+        version: "1.0.0".to_string(),
+        name: "shared-skill".to_string(),
+        description: "Valid description".to_string(),
+        sha256: sha_a.clone(),
+        origin: None,
+        body_bytes: None,
+        reference_count: None,
+    }]);
+    assert_eq!(
+        path_source.expect_err("path source").code(),
+        "invalid_catalog_source"
+    );
+
+    let duplicate = RegisteredSkillCatalog::from_entries(vec![
+        SkillCatalogEntry {
+            source: "project_approved".to_string(),
+            id: "dup-skill".to_string(),
+            version: "1.0.0".to_string(),
+            name: "dup-skill".to_string(),
+            description: "First".to_string(),
+            sha256: sha_a,
+            origin: None,
+            body_bytes: None,
+            reference_count: None,
+        },
+        SkillCatalogEntry {
+            source: "project_approved".to_string(),
+            id: "dup-skill".to_string(),
+            version: "2.0.0".to_string(),
+            name: "dup-skill".to_string(),
+            description: "Second".to_string(),
+            sha256: sha_b,
+            origin: None,
+            body_bytes: None,
+            reference_count: None,
+        },
+    ]);
+    assert_eq!(
+        duplicate.expect_err("duplicate").code(),
+        "duplicate_catalog_entry"
+    );
 }
