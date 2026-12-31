@@ -1469,6 +1469,32 @@ impl std::fmt::Debug for MobilePairingMeasuredBounds {
 /// Observer callback invoked after prepaint when layout measurement probes are attached.
 pub type MobilePairingBoundsObserver = Rc<dyn Fn(MobilePairingMeasuredBounds)>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairingRequestItem {
+    pub id: String,
+    pub device_label: String,
+    pub scope: MobileScope,
+    pub expires_at_secs: Option<i64>,
+}
+
+impl PendingPairingRequestItem {
+    pub fn is_expired(&self, now_secs: i64) -> bool {
+        self.expires_at_secs.is_some_and(|exp| exp <= now_secs)
+    }
+}
+
+pub fn dismiss_pending_pairing_request_in_list(
+    requests: &mut Vec<PendingPairingRequestItem>,
+    id: &str,
+    read_only: bool,
+) -> Option<PendingPairingRequestItem> {
+    if read_only {
+        return None;
+    }
+    let pos = requests.iter().position(|req| req.id == id)?;
+    Some(requests.remove(pos))
+}
+
 /// Action callbacks supplied by the host application to [`MobilePairingView`].
 #[derive(Clone)]
 pub struct MobilePairingCallbacks {
@@ -1495,6 +1521,7 @@ pub struct MobilePairingView {
     pub tailscale_error: Option<String>,
     pub vpn_probe: Option<TailscaleVpnProbe>,
     pub active_issuance: Option<PairingIssuance>,
+    pub pending_requests: Vec<PendingPairingRequestItem>,
     requested_issuance: Option<IssuanceSource>,
     expiry_tick_task: Option<Task<()>>,
     pub now_override_secs: Option<i64>,
@@ -1558,6 +1585,7 @@ impl MobilePairingView {
             tailscale_error: None,
             vpn_probe: None,
             active_issuance: None,
+            pending_requests: Vec::new(),
             requested_issuance: None,
             expiry_tick_task: None,
             now_override_secs: None,
@@ -1727,9 +1755,38 @@ impl MobilePairingView {
         scope.description_ko()
     }
 
+    pub fn set_pending_requests(
+        &mut self,
+        requests: Vec<PendingPairingRequestItem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_requests = requests;
+        cx.notify();
+    }
+
+    pub fn dismiss_pending_request(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(removed) = dismiss_pending_pairing_request_in_list(
+            &mut self.pending_requests,
+            id,
+            self.network.remote,
+        ) {
+            let name = format_remote_device_name(&removed.device_label, self.display_lang);
+            self.status_banner = Some(format!(
+                "{name} 연결 요청을 닫았습니다. 닫기는 기기 승인이 아니며 남은 요청은 {}건입니다.",
+                self.pending_requests.len()
+            ));
+            self.error_message = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Clears issued pairing QR codes and advances request generations on connection change.
     pub fn on_connection_generation_changed(&mut self, cx: &mut Context<Self>) {
         self.clear_active_issuance();
+        self.pending_requests.clear();
         self.requested_issuance = None;
         self.tailscale_busy = false;
         self.pending_tailscale_opt_in = false;
@@ -3471,6 +3528,127 @@ impl MobilePairingView {
         row
     }
 
+    fn render_pending_requests_section(
+        &self,
+        palette: &'static ThemePalette,
+        now_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if self.pending_requests.is_empty() {
+            return None;
+        }
+        let lang = self.display_lang;
+        let is_remote = self.network.remote;
+        let mut section = render_raised_card_column(palette).child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T13_5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(format!(
+                            "대기 중인 연결 요청 ({})",
+                            self.pending_requests.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .text_color(rgb(palette.fg3))
+                        .child(if is_remote {
+                            "읽기 전용 세션에서는 요청을 확인할 수만 있으며 승인이나 취소를 실행할 수 없습니다."
+                        } else {
+                            "닫기·거절·만료는 승인 처리가 아닙니다. 한 요청을 닫아도 다른 기기 요청은 남습니다."
+                        }),
+                ),
+        );
+
+        for (ix, req) in self.pending_requests.iter().enumerate() {
+            let expired = req.is_expired(now_secs);
+            let ttl_label = format_remaining_ttl_ko(req.expires_at_secs, now_secs);
+            let display_name = format_remote_device_name(&req.device_label, lang);
+            let req_id = req.id.clone();
+            let row = div()
+                .id(SharedString::from(format!("mobile-pending-request-{ix}")))
+                .w_full()
+                .min_w_0()
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(dim::legacy::D180))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            render_wrap_row_tight_clamped()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(display_name),
+                                )
+                                .child(render_device_scope_pill(
+                                    palette,
+                                    Some(req.scope.as_str()),
+                                    lang,
+                                ))
+                                .child(status_pill(
+                                    palette,
+                                    "⏱",
+                                    ttl_label,
+                                    if expired {
+                                        StatusTone::Failed
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(if expired {
+                                    "만료된 요청입니다. 자동 승인되지 않습니다."
+                                } else {
+                                    req.scope.description_ko()
+                                }),
+                        ),
+                )
+                .when(!is_remote, |row| {
+                    row.child(Self::render_pill_button(
+                        SharedString::from(format!("mobile-dismiss-pending-request-{ix}")),
+                        "닫기",
+                        true,
+                        palette,
+                        move |this, cx| {
+                            this.dismiss_pending_request(&req_id, cx);
+                        },
+                        cx,
+                    ))
+                });
+            section = section.child(row);
+        }
+
+        Some(section)
+    }
+
     fn render_devices_section(
         &self,
         palette: &'static ThemePalette,
@@ -3722,6 +3900,7 @@ impl Render for MobilePairingView {
         });
 
         body_col = body_col
+            .children(self.render_pending_requests_section(palette, now_secs, cx))
             .child(self.render_local_pairing_section(
                 palette,
                 now_secs,
@@ -4305,5 +4484,37 @@ mod tests {
             mobile_pairing_escape_action(false),
             MobilePairingEscapeAction::CloseModal
         );
+    }
+
+    #[test]
+    fn pending_pairing_requests_dismiss_individually_without_approval_and_block_readonly() {
+        let now_secs = 1_800_000_000;
+        let mut requests = vec![
+            PendingPairingRequestItem {
+                id: "req-1".to_string(),
+                device_label: "iPhone".to_string(),
+                scope: MobileScope::MobileStandard,
+                expires_at_secs: Some(now_secs + 600),
+            },
+            PendingPairingRequestItem {
+                id: "req-2".to_string(),
+                device_label: "Tablet".to_string(),
+                scope: MobileScope::MobileReadonly,
+                expires_at_secs: Some(now_secs - 10),
+            },
+        ];
+
+        assert!(!requests[0].is_expired(now_secs));
+        assert!(requests[1].is_expired(now_secs));
+
+        assert!(dismiss_pending_pairing_request_in_list(&mut requests, "req-1", true).is_none());
+        assert_eq!(requests.len(), 2);
+
+        let removed = dismiss_pending_pairing_request_in_list(&mut requests, "req-1", false)
+            .expect("host dismisses single request");
+        assert_eq!(removed.id, "req-1");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "req-2");
+        assert_eq!(requests[0].scope, MobileScope::MobileReadonly);
     }
 }

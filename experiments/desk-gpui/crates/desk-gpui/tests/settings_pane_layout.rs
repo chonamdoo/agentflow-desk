@@ -4887,6 +4887,14 @@ impl Render for ProbeRoot {
                                             .to_string(),
                                     );
                                 }
+                                if !new_pane.read(cx).server_version.is_empty()
+                                    || new_pane.read(cx).server_connected
+                                {
+                                    return Err(
+                                        "replaced settings_pane must not carry stale server version across reconnect"
+                                            .to_string(),
+                                    );
+                                }
                                 if new_pane.read(cx).display_lang
                                     != crate::ui_components::nara::NaraDisplayLang::En
                                 {
@@ -4898,6 +4906,45 @@ impl Render for ProbeRoot {
                                 new_pane.update(cx, |p, cx| {
                                     p.apply_settings_document(ko_doc, false, cx);
                                 });
+                                app.update(cx, |a, cx| {
+                                    a.open_settings_overlay(
+                                        Some(crate::SettingsPage::Native(SettingsTab::About)),
+                                        cx,
+                                    );
+                                });
+                                {
+                                    let a = app.read(cx);
+                                    if !a.settings_open
+                                        || a.settings_page
+                                            != crate::SettingsPage::Native(SettingsTab::About)
+                                        || a.show_mobile_pairing_modal
+                                        || a.center_mode == crate::CenterMode::Setup
+                                    {
+                                        return Err(
+                                            "opening About must stay read-only without launching setup or pairing"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                app.update(cx, |a, cx| {
+                                    a.enter_onboarding(true, cx);
+                                    a.navigate_onboarding(
+                                        crate::setup_view::SetupAction::Close,
+                                        cx,
+                                    );
+                                });
+                                {
+                                    let a = app.read(cx);
+                                    if !a.settings_open
+                                        || a.settings_page
+                                            != crate::SettingsPage::Native(SettingsTab::About)
+                                    {
+                                        return Err(
+                                            "closing initial setup opened from About must restore About page"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
                                 Ok::<_, String>(())
                             });
                             if let Err(e) = step2 {

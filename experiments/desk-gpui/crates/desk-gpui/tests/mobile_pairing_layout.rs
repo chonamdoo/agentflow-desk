@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::mobile_pairing_view::{
     IssuanceSource, MobilePairingCallbacks, MobilePairingMeasuredBounds, MobilePairingView,
-    PairingIssuance, parse_rfc3339_unix_secs,
+    PairingIssuance, PendingPairingRequestItem, parse_rfc3339_unix_secs,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -46,6 +46,7 @@ enum Scenario {
     FullTailscaleGuideExpanded,
     ReadonlyTailscaleQr,
     ExpiredTailscaleQr,
+    PendingRequests,
     RemoteReadonly,
 }
 
@@ -59,6 +60,7 @@ impl Scenario {
             Self::FullTailscaleGuideExpanded => "full_tailscale_guide_expanded",
             Self::ReadonlyTailscaleQr => "readonly_tailscale_qr",
             Self::ExpiredTailscaleQr => "expired_tailscale_qr",
+            Self::PendingRequests => "pending_requests",
             Self::RemoteReadonly => "remote_readonly",
         }
     }
@@ -463,6 +465,47 @@ fn build_view_for_scenario(
                     "Tailscale QR must replace the earlier local issuance with expected SAS"
                 );
             }
+            Scenario::PendingRequests => {
+                view.apply_network_state(
+                    NetworkStatus {
+                        enabled: true,
+                        password_set: true,
+                        password_set_at: Some("2026-11-29T00:00:00.000Z".to_string()),
+                        listening: NetworkListeningMode::Network,
+                        port: 4317,
+                        addresses: Vec::new(),
+                        candidates: Vec::new(),
+                        devices: sample_devices(),
+                        remote: false,
+                    },
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+                view.set_pending_requests(
+                    vec![
+                        PendingPairingRequestItem {
+                            id: "req-iphone".to_string(),
+                            device_label: "iPhone".to_string(),
+                            scope: MobileScope::MobileStandard,
+                            expires_at_secs: Some(fixed_live_now_secs() + 600),
+                        },
+                        PendingPairingRequestItem {
+                            id: "req-tablet".to_string(),
+                            device_label: "Tablet Browser".to_string(),
+                            scope: MobileScope::MobileReadonly,
+                            expires_at_secs: Some(fixed_live_now_secs() - 30),
+                        },
+                    ],
+                    cx,
+                );
+                let before_devices = view.network.devices.len();
+                assert!(view.dismiss_pending_request("req-iphone", cx));
+                assert_eq!(view.pending_requests.len(), 1);
+                assert_eq!(view.pending_requests[0].id, "req-tablet");
+                assert_eq!(view.network.devices.len(), before_devices);
+            }
             Scenario::RemoteReadonly => {
                 view.apply_network_state(
                     NetworkStatus {
@@ -496,6 +539,17 @@ fn build_view_for_scenario(
                     None,
                     cx,
                 );
+                view.set_pending_requests(
+                    vec![PendingPairingRequestItem {
+                        id: "req-readonly".to_string(),
+                        device_label: "Tablet".to_string(),
+                        scope: MobileScope::MobileReadonly,
+                        expires_at_secs: Some(fixed_live_now_secs() + 300),
+                    }],
+                    cx,
+                );
+                assert!(!view.dismiss_pending_request("req-readonly", cx));
+                assert_eq!(view.pending_requests.len(), 1);
             }
         }
         view
@@ -778,6 +832,7 @@ fn run_viewport_checks(
         Scenario::FullTailscaleGuideExpanded,
         Scenario::ReadonlyTailscaleQr,
         Scenario::ExpiredTailscaleQr,
+        Scenario::PendingRequests,
         Scenario::RemoteReadonly,
     ];
     for mode in themes {
