@@ -664,6 +664,7 @@ export const enSettings = {
   "settings.voice.targetExternal":
     "External provider ({provider}) · sent externally via the connected server",
   "settings.voice.localStatusInstalled": "installed",
+  "settings.voice.localStatusSetupRequired": "runtime setup required · unavailable",
   "settings.voice.localStatusMissing": "model not installed · unavailable",
   "settings.voice.localStatusDownloading": "downloading",
   "settings.voice.localStatusFailed": "download failed · existing installs kept",
@@ -673,6 +674,8 @@ export const enSettings = {
     "The connected server ignores Korean hints on English-only models. Nothing is switched, downloaded, or sent externally. Select an installed multilingual model ({models}) manually below. Actual Korean accuracy is unverified.",
   "settings.voice.koreanEnglishOnlyNone":
     "The connected server ignores Korean hints on English-only models. No multilingual model is installed right now. Nothing is switched, downloaded, or sent externally; existing installs stay intact.",
+  "settings.voice.koreanEnglishOnlySetupRequired":
+    "The connected server ignores Korean hints on English-only models. The local speech runtime needs setup, so it's unavailable right now. Nothing is switched, downloaded, or sent externally; existing installs stay intact.",
   "settings.voice.koreanEnglishOnlyUnknown":
     "The connected server ignores Korean hints on English-only models. Installed multilingual model status is unconfirmed. Nothing is switched, downloaded, or sent externally.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",

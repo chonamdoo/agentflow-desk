@@ -1340,9 +1340,11 @@ export const enPages = {
   "composer.voice.dictate": "Dictate · {combo}",
   "composer.voice.dictateWithHold": "Dictate · {combo} · hold {hold}",
   "composer.voice.targetBrowser": "Browser speech · on-device-only not guaranteed",
-  "composer.voice.targetLocal": "Connected server · local Whisper ({model}) · status unconfirmed",
+  "composer.voice.targetLocal": "Connected server · local Whisper ({model}) · {status}",
   "composer.voice.targetExternal": "External provider ({provider}) · sent externally via server",
   "composer.voice.koreanEnglishOnlyHint": "Korean hint ignored",
+  "composer.voice.koreanEnglishOnlyRecommend":
+    "Korean hint ignored · installed multilingual: {models}",
   "composer.commandsAndSkillsTitle": "Commands & skills",
   "composer.commandsGroup": "Commands",
   "composer.skillsGroup": "Skills",

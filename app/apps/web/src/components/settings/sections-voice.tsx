@@ -24,6 +24,7 @@ import {
   isKoreanLanguage,
   localSttCanRun,
   localSttModelIsEnglishOnly,
+  localSttModelStatusKey,
   localSttNeedsSetup,
   useLocalStt,
 } from "./local-whisper";
@@ -91,20 +92,7 @@ export function VoiceSettings() {
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
   const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
-  const selectedLocalModel = local.data?.models.find((m) => m.id === v.dictation.local.model);
-  const localStatusLabel = !local.data
-    ? t("settings.voice.localStatusUnknown")
-    : localSttNeedsSetup(local.data)
-      ? t("settings.voice.localStatusMissing")
-      : selectedLocalModel?.state === "installed"
-        ? t("settings.voice.localStatusInstalled")
-        : selectedLocalModel?.state === "downloading"
-          ? t("settings.voice.localStatusDownloading")
-          : selectedLocalModel?.state === "failed"
-            ? t("settings.voice.localStatusFailed")
-            : selectedLocalModel?.state === "missing"
-              ? t("settings.voice.localStatusMissing")
-              : t("settings.voice.localStatusUnknown");
+  const localStatusLabel = t(localSttModelStatusKey(local.data, v.dictation.local.model));
   const dictationTargetText =
     v.dictation.engine === "browser"
       ? t("settings.voice.targetBrowser")
@@ -123,11 +111,13 @@ export function VoiceSettings() {
   const multilingualInstalled = installedMultilingualModels(local.data);
   const koreanEnglishOnlyReason = !local.data
     ? t("settings.voice.koreanEnglishOnlyUnknown")
-    : multilingualInstalled.length > 0
-      ? t("settings.voice.koreanEnglishOnlyInstalled", {
-          models: multilingualInstalled.map((m) => `${m.label} (${m.id})`).join(", "),
-        })
-      : t("settings.voice.koreanEnglishOnlyNone");
+    : localSttNeedsSetup(local.data)
+      ? t("settings.voice.koreanEnglishOnlySetupRequired")
+      : multilingualInstalled.length > 0
+        ? t("settings.voice.koreanEnglishOnlyInstalled", {
+            models: multilingualInstalled.map((m) => `${m.label} (${m.id})`).join(", "),
+          })
+        : t("settings.voice.koreanEnglishOnlyNone");
 
   return (
     <>

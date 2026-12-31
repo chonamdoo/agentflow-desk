@@ -652,6 +652,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.targetLocal": "연결한 서버 (로컬 Whisper · {model}) · {status}",
   "settings.voice.targetExternal": "외부 제공자 ({provider}) · 연결한 서버를 거쳐 외부 전송",
   "settings.voice.localStatusInstalled": "설치됨",
+  "settings.voice.localStatusSetupRequired": "실행 프로그램 준비 필요 · 사용 불가",
   "settings.voice.localStatusMissing": "모델 미설치 · 사용 불가",
   "settings.voice.localStatusDownloading": "다운로드 중",
   "settings.voice.localStatusFailed": "다운로드 실패 · 기존 설치 보존",
@@ -661,6 +662,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 자동 교체·다운로드·외부 전환은 하지 않습니다. 설치된 다국어 모델({models})을 아래에서 직접 선택하세요. 실제 한국어 정확도는 별도 확인이 필요합니다.",
   "settings.voice.koreanEnglishOnlyNone":
     "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 현재 설치된 다국어 모델이 없습니다. 자동 교체·다운로드·외부 전환은 하지 않으며 기존 설치는 유지됩니다.",
+  "settings.voice.koreanEnglishOnlySetupRequired":
+    "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 로컬 음성 실행 프로그램 준비가 필요해 현재 사용할 수 없습니다. 자동 교체·다운로드·외부 전환은 하지 않으며 기존 설치는 유지됩니다.",
   "settings.voice.koreanEnglishOnlyUnknown":
     "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 설치된 다국어 모델 상태는 미확인입니다. 자동 교체·다운로드·외부 전환은 하지 않습니다.",
   "settings.voice.addKeyHelp": "이 엔진을 사용하려면 아래에 {provider} 키를 추가하세요.",

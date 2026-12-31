@@ -116,9 +116,9 @@ describe("dictation toolbar", () => {
       useComposerStore.getState().setText(KEY, "");
       const { run, runs, view, cancel, send } = begin();
       fireEvent.click(mic());
-      fireEvent.click(screen.getByText("Change conversation"));
-      expect(cancel).not.toHaveBeenCalled();
       cancel.mockImplementationOnce(() => run.onEnd("during release"));
+      fireEvent.click(screen.getByText("Change conversation"));
+      expect(cancel).toHaveBeenCalledTimes(1);
       if (mode === "unmount") view.unmount();
       if (mode === "epoch") act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
       if (mode === "restart") fireEvent.click(mic());

@@ -1283,6 +1283,21 @@ fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
     )
 }
 
+fn local_voice_needs_setup(local: &VoiceInventoryResponse) -> bool {
+    if local.supported == Some(false) {
+        return true;
+    }
+    let Some(runtime) = local.runtime.as_ref() else {
+        return false;
+    };
+    let state = runtime.get("state").and_then(Value::as_str);
+    let total_bytes = runtime
+        .get("totalBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    state == Some("failed") || (state == Some("missing") && total_bytes == 0)
+}
+
 fn sanitize_computer_feedback(
     result: Result<String, String>,
     lang: NaraDisplayLang,
@@ -2873,6 +2888,8 @@ impl SettingsPane {
             || !self.server_version.is_empty()
             || self.setup_status.is_some()
             || self.setup_status_error.is_some()
+            || self.local_voice.is_some()
+            || self.voices.is_some()
             || !self.connected_devices.is_empty()
             || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
@@ -2910,6 +2927,8 @@ impl SettingsPane {
             .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
+        self.local_voice = None;
+        self.voices = None;
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
         if had_any || had_block || had_limit_mode || had_pending {
@@ -2919,8 +2938,12 @@ impl SettingsPane {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if capabilities.is_none() {
-            let had_any = self.capabilities.is_some();
+            let had_any = self.capabilities.is_some()
+                || self.local_voice.is_some()
+                || self.voices.is_some();
             self.capabilities = None;
+            self.local_voice = None;
+            self.voices = None;
             self.reset_personal_style();
             self.image_test_busy = false;
             if had_any {
@@ -2931,6 +2954,7 @@ impl SettingsPane {
         let next = capabilities.map(|caps| self.personal.mask_blocked_capability(caps));
         if self.capabilities != next {
             let had_personal = self.is_capability_available(CapabilityId::PersonalAssistReplyStyle);
+            let had_voice_avail = should_refresh_voice_inventory(self.capabilities.as_ref());
             self.capabilities = next;
             if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
                 || !self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
@@ -2940,8 +2964,20 @@ impl SettingsPane {
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
+            if !self.is_capability_available(CapabilityId::VoiceLocalStt) {
+                self.local_voice = None;
+            }
+            if !self.is_capability_available(CapabilityId::VoiceSpeech) {
+                self.voices = None;
+            }
             if self.active_tab == SettingsTab::CodeReview {
                 self.load_code_review_status_if_needed();
+            }
+            if self.active_tab == SettingsTab::Media
+                && should_refresh_voice_inventory(self.capabilities.as_ref())
+                && !had_voice_avail
+            {
+                (self.callbacks.on_refresh_voice)();
             }
             cx.notify();
         }
@@ -8006,21 +8042,26 @@ this.spawn_computer_action(cx, async move {
             .unwrap_or(0);
         let cloud_voices_count = self.voices.as_ref().map(|v| v.voices.len()).unwrap_or(0);
         let local_status_loaded = self.local_voice.is_some();
+        let local_needs_setup = self.local_voice.as_ref().is_some_and(local_voice_needs_setup);
         let selected_local_state = self.local_voice.as_ref().and_then(|v| {
             v.models
                 .iter()
                 .find(|m| m.id == voice.dictation.local.model)
                 .and_then(|m| m.state.as_deref())
         });
-        let selected_local_label = match (local_status_loaded, selected_local_state) {
-            (false, _) => lang.text("상태 미확인", "status unconfirmed"),
-            (true, Some("installed")) => lang.text("설치됨", "installed"),
-            (true, Some("downloading")) => lang.text("다운로드 중", "downloading"),
-            (true, Some("failed")) => lang.text(
+        let selected_local_label = match (local_status_loaded, local_needs_setup, selected_local_state) {
+            (false, _, _) => lang.text("상태 미확인", "status unconfirmed"),
+            (true, true, _) => lang.text(
+                "실행 프로그램 준비 필요 · 사용 불가",
+                "runtime setup required · unavailable",
+            ),
+            (true, false, Some("installed")) => lang.text("설치됨", "installed"),
+            (true, false, Some("downloading")) => lang.text("다운로드 중", "downloading"),
+            (true, false, Some("failed")) => lang.text(
                 "다운로드 실패 · 기존 설치 보존",
                 "download failed · existing installs kept",
             ),
-            (true, _) => lang.text(
+            (true, false, _) => lang.text(
                 "모델 미설치 · 사용 불가",
                 "model not installed · unavailable",
             ),
@@ -8032,17 +8073,20 @@ this.spawn_computer_action(cx, async move {
                 .as_deref()
                 .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("ko"))
             && voice.dictation.local.model.ends_with(".en");
-        let installed_multilingual: Vec<&str> = self
-            .local_voice
-            .as_ref()
-            .map(|v| {
-                v.models
-                    .iter()
-                    .filter(|m| !m.id.ends_with(".en") && m.state.as_deref() == Some("installed"))
-                    .map(|m| m.id.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let installed_multilingual: Vec<&str> = if local_needs_setup {
+            Vec::new()
+        } else {
+            self.local_voice
+                .as_ref()
+                .map(|v| {
+                    v.models
+                        .iter()
+                        .filter(|m| !m.id.ends_with(".en") && m.state.as_deref() == Some("installed"))
+                        .map(|m| m.id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let engine_target_hint = match voice.dictation.engine.as_str() {
             "browser" => lang
                 .text(
@@ -8050,17 +8094,23 @@ this.spawn_computer_action(cx, async move {
                     "Browser speech · on-device-only not guaranteed",
                 )
                 .to_string(),
-            "local" if local_status_loaded => lang_format!(
-                lang,
-                "연결한 서버 (로컬 Whisper) · 설치됨 {local_models_count}개",
-                "Connected server (local Whisper) · {local_models_count} installed"
-            ),
-            "local" => lang
+            "local" if !local_status_loaded => lang
                 .text(
                     "연결한 서버 (로컬 Whisper) · 상태 미확인",
                     "Connected server (local Whisper) · status unconfirmed",
                 )
                 .to_string(),
+            "local" if local_needs_setup => lang
+                .text(
+                    "연결한 서버 (로컬 Whisper) · 실행 프로그램 준비 필요 · 사용 불가",
+                    "Connected server (local Whisper) · runtime setup required · unavailable",
+                )
+                .to_string(),
+            "local" => lang_format!(
+                lang,
+                "연결한 서버 (로컬 Whisper) · 설치됨 {local_models_count}개",
+                "Connected server (local Whisper) · {local_models_count} installed"
+            ),
             "openai" => lang
                 .text(
                     "외부 제공자 (OpenAI) · 서버 경유 외부 전송",
@@ -8081,6 +8131,14 @@ this.spawn_computer_action(cx, async move {
                     lang.text(
                         "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 설치 상태는 미확인입니다(자동 교체·다운로드 없음).",
                         "Warning: Korean is paired with an English-only model. Korean hints are ignored and install status is unconfirmed (no auto-switch or download).",
+                    )
+                    .to_string(),
+                )
+            } else if local_needs_setup {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 로컬 음성 실행 프로그램 준비가 필요해 현재 사용할 수 없습니다(자동 교체·다운로드·외부 전환 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and the local speech runtime needs setup, so it's unavailable (no auto-switch, download, or external fallback).",
                     )
                     .to_string(),
                 )

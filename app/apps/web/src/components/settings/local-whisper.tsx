@@ -158,6 +158,28 @@ export function localSttCanRun(status: LocalSttStatus | undefined): boolean {
   return status !== undefined && !localSttNeedsSetup(status);
 }
 
+export type LocalSttStatusKey =
+  | "settings.voice.localStatusUnknown"
+  | "settings.voice.localStatusSetupRequired"
+  | "settings.voice.localStatusInstalled"
+  | "settings.voice.localStatusDownloading"
+  | "settings.voice.localStatusFailed"
+  | "settings.voice.localStatusMissing";
+
+export function localSttModelStatusKey(
+  status: LocalSttStatus | undefined,
+  modelId: WhisperModelId,
+): LocalSttStatusKey {
+  if (!status) return "settings.voice.localStatusUnknown";
+  if (localSttNeedsSetup(status)) return "settings.voice.localStatusSetupRequired";
+  const model = status.models.find((m) => m.id === modelId);
+  if (model?.state === "installed") return "settings.voice.localStatusInstalled";
+  if (model?.state === "downloading") return "settings.voice.localStatusDownloading";
+  if (model?.state === "failed") return "settings.voice.localStatusFailed";
+  if (model?.state === "missing") return "settings.voice.localStatusMissing";
+  return "settings.voice.localStatusUnknown";
+}
+
 export function isKoreanLanguage(language: string | null | undefined): boolean {
   return Boolean(language?.trim().toLowerCase().startsWith("ko"));
 }

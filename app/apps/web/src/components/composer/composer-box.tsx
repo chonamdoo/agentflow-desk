@@ -12,7 +12,6 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { useSettings } from "@/components/settings/settings-ui";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -62,7 +61,7 @@ import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "./inline-chip-editor";
 import { type Dictation, useDictation } from "./use-dictation";
-import { getDictationTargetHint, VoiceButton } from "./voice-button";
+import { DictationTargetNotice, useDictationTargetNotice, VoiceButton } from "./voice-button";
 
 export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
   orchestrator: "composer.placeholder.orchestrator",
@@ -345,12 +344,10 @@ function DraftComposerBox({
     language: dictationLanguage,
     engine: dictationEngine,
   });
-  const { settings } = useSettings();
   const activeVoice = dictation.phase !== "idle";
-  const showDictationNotice = !locked && !activeVoice && dictation.engine.supported;
-  const dictationTarget = showDictationNotice
-    ? getDictationTargetHint(t, settings.voice.dictation)
-    : null;
+  const dictationTarget = useDictationTargetNotice(
+    !locked && !activeVoice && dictation.engine.supported,
+  );
   const requested = useRef<{
     draftKey: string;
     epoch: number;
@@ -680,21 +677,7 @@ function DraftComposerBox({
                     : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
               </div>
             ) : null}
-            {dictationTarget ? (
-              <div
-                data-testid="dictation-target-notice"
-                data-tone={dictationTarget.warning ? "warning" : "info"}
-                title={dictationTarget.text}
-                className={cn(
-                  "text-2xs leading-tight wrap-anywhere",
-                  dictationTarget.warning
-                    ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
-                    : "px-1 pb-0.5 text-muted-foreground",
-                )}
-              >
-                {dictationTarget.text}
-              </div>
-            ) : null}
+            {dictationTarget ? <DictationTargetNotice notice={dictationTarget} /> : null}
           </>
         ) : null
       }

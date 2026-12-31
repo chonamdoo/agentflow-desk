@@ -1,6 +1,13 @@
-import type { Settings } from "@codeden/contracts";
+import type { LocalSttStatus, Settings } from "@codeden/contracts";
 import { Loader2, Mic, MicOff } from "lucide-react";
-import { isKoreanLanguage, localSttModelIsEnglishOnly } from "@/components/settings/local-whisper";
+import {
+  installedMultilingualModels,
+  isKoreanLanguage,
+  localSttModelIsEnglishOnly,
+  localSttModelStatusKey,
+  localSttNeedsSetup,
+  useLocalStt,
+} from "@/components/settings/local-whisper";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -9,22 +16,38 @@ import { formatCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import type { Dictation } from "./use-dictation";
 
+export interface DictationTargetHint {
+  readonly text: string;
+  readonly warning: boolean;
+}
+
 export function getDictationTargetHint(
   t: ReturnType<typeof useI18n>["t"],
   dictationSettings: Settings["voice"]["dictation"],
-): { text: string; warning: boolean } {
+  localStatus?: LocalSttStatus,
+): DictationTargetHint {
   if (dictationSettings.engine === "browser") {
     return { text: t("composer.voice.targetBrowser"), warning: false };
   }
   if (dictationSettings.engine === "local") {
+    const modelId = dictationSettings.local.model;
+    const statusLabel = t(localSttModelStatusKey(localStatus, modelId));
     const warning =
       isKoreanLanguage(dictationSettings.language) &&
-      localSttModelIsEnglishOnly(undefined, dictationSettings.local.model);
+      localSttModelIsEnglishOnly(localStatus, modelId);
+    const multilingual =
+      warning && localStatus && !localSttNeedsSetup(localStatus)
+        ? installedMultilingualModels(localStatus)
+        : [];
+    const warningText = !warning
+      ? null
+      : multilingual.length > 0
+        ? t("composer.voice.koreanEnglishOnlyRecommend", {
+            models: multilingual.map((m) => m.id).join(", "),
+          })
+        : t("composer.voice.koreanEnglishOnlyHint");
     return {
-      text: [
-        t("composer.voice.targetLocal", { model: dictationSettings.local.model }),
-        warning ? t("composer.voice.koreanEnglishOnlyHint") : null,
-      ]
+      text: [t("composer.voice.targetLocal", { model: modelId, status: statusLabel }), warningText]
         .filter(Boolean)
         .join(" · "),
       warning,
@@ -38,6 +61,34 @@ export function getDictationTargetHint(
   };
 }
 
+export function useDictationTargetNotice(visible: boolean): DictationTargetHint | null {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const dictationSettings = settings.voice.dictation;
+  const local = useLocalStt(visible && dictationSettings.engine === "local");
+  if (!visible) return null;
+  return getDictationTargetHint(t, dictationSettings, local.data);
+}
+
+export function DictationTargetNotice({ notice }: { notice: DictationTargetHint | null }) {
+  if (!notice) return null;
+  return (
+    <div
+      data-testid="dictation-target-notice"
+      data-tone={notice.warning ? "warning" : "info"}
+      title={notice.text}
+      className={cn(
+        "text-2xs leading-tight wrap-anywhere",
+        notice.warning
+          ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
+          : "px-1 pb-0.5 text-muted-foreground",
+      )}
+    >
+      {notice.text}
+    </div>
+  );
+}
+
 /**
  * Dictation button (§11.3): toggles dictation (or hold the push-to-talk shortcut) and stays
  * honest when no engine is available. While the last segments are transcribed after stopping,
@@ -45,14 +96,12 @@ export function getDictationTargetHint(
  */
 export function VoiceButton({ dictation, disabled }: { dictation: Dictation; disabled?: boolean }) {
   const { t } = useI18n();
-  const { settings } = useSettings();
   const { engine, phase, combo, pushToTalk, toggle } = dictation;
   const recording = phase === "listening";
   const finishing = phase === "finishing";
-  const targetHint =
-    !engine.supported || recording || finishing
-      ? null
-      : getDictationTargetHint(t, settings.voice.dictation).text;
+  const targetHint = useDictationTargetNotice(
+    !disabled && engine.supported && !recording && !finishing,
+  )?.text;
 
   const label = !engine.supported
     ? t("composer.voice.unsupported")
