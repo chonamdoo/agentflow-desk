@@ -6,6 +6,7 @@ import {
   isWorkerFresh,
   isWorkerInLane,
   type RemoteApprovedPlan,
+  type RemoteCloudWorkerSummary,
   type RemoteWorkerSummary,
   type RemoteWorkLane,
   type RemoteWorkLease,
@@ -129,7 +130,7 @@ function WorkerCard({
   onSelect,
   t,
 }: {
-  worker: RemoteWorkerSummary;
+  worker: RemoteWorkerSummary | RemoteCloudWorkerSummary;
   nowMs: number;
   selected: boolean;
   selectable: boolean;
@@ -379,7 +380,15 @@ export function ExecutionComputerPanel({
       : null;
   const nowMs = Date.now();
   const workers = statusData?.workers ?? [];
-  const cloudWorkers = workers.filter((w) => isWorkerInLane(w, "cloud_web"));
+  const statusCloudWorkers = statusData?.cloudWorkers ?? [];
+  const cloudWorkers: readonly (RemoteWorkerSummary | RemoteCloudWorkerSummary)[] = [
+    ...statusCloudWorkers,
+    ...workers.filter(
+      (w) =>
+        isWorkerInLane(w, "cloud_web") &&
+        !statusCloudWorkers.some((cw) => cw.nodeId === w.nodeId),
+    ),
+  ];
   const macWorkers = workers.filter((w) => isWorkerInLane(w, "mac_device"));
   const activeLaneWorkers = lane === "cloud_web" ? cloudWorkers : macWorkers;
 
