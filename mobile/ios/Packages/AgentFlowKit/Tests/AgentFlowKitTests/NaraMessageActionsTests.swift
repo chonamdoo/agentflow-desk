@@ -186,4 +186,23 @@ final class NaraMessageActionsTests: XCTestCase {
             ]
         )
     }
+
+    func testSegmentSelectionDeselectionReportsRemainingSelectionOrNil() {
+        var selections: [Int: String] = [:]
+        XCTAssertEqual(
+            NaraSelectableBlockSegment.updateSelection(&selections, segmentIndex: 0, selected: "앞 구절"),
+            "앞 구절"
+        )
+        XCTAssertEqual(
+            NaraSelectableBlockSegment.updateSelection(&selections, segmentIndex: 2, selected: "뒤 구절"),
+            "뒤 구절"
+        )
+        XCTAssertEqual(
+            NaraSelectableBlockSegment.updateSelection(&selections, segmentIndex: 2, selected: nil),
+            "앞 구절"
+        )
+        XCTAssertNil(
+            NaraSelectableBlockSegment.updateSelection(&selections, segmentIndex: 0, selected: nil)
+        )
+    }
 }

@@ -490,6 +490,19 @@ enum NaraSelectableBlockSegment: Sendable, Equatable {
         }
         return segments
     }
+
+    static func updateSelection(
+        _ selectionBySegment: inout [Int: String],
+        segmentIndex: Int,
+        selected: String?
+    ) -> String? {
+        if let selected {
+            selectionBySegment[segmentIndex] = selected
+            return selected
+        }
+        selectionBySegment.removeValue(forKey: segmentIndex)
+        return selectionBySegment.keys.sorted().compactMap { selectionBySegment[$0] }.first
+    }
 }
 
 public struct NaraSelectableAnswerText: View {
@@ -552,15 +565,12 @@ public struct NaraSelectableAnswerText: View {
                                     onSideChatSelection: onSideChatSelection,
                                     onSelectionChanged: onSelectionChanged.map { handler in
                                         { selected in
-                                            if let selected {
-                                                selectionBySegment[index] = selected
-                                                handler(selected)
-                                            } else {
-                                                selectionBySegment.removeValue(forKey: index)
-                                                if selectionBySegment.isEmpty {
-                                                    handler(nil)
-                                                }
-                                            }
+                                            let nextSelection = NaraSelectableBlockSegment.updateSelection(
+                                                &selectionBySegment,
+                                                segmentIndex: index,
+                                                selected: selected
+                                            )
+                                            handler(nextSelection)
                                         }
                                     }
                                 )

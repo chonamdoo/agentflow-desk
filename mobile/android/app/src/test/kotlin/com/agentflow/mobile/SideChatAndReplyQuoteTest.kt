@@ -4,8 +4,11 @@ import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
+import android.view.WindowManager
+import android.widget.Magnifier
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuData
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
@@ -44,6 +47,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerActionSurface
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuGroup
@@ -105,6 +109,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -605,6 +611,239 @@ class SideChatAndReplyQuoteTest {
         compose.waitForIdle()
         assertEquals(listOf("선택 구절"), copiedToReal)
         assertEquals(listOf(true to NaraMessageActionCopy.COPY_SUCCESS), toasts)
+    }
+
+    @Implements(Magnifier::class)
+    class SafeMagnifierShadow {
+        @Implementation
+        fun show(sourcePosX: Float, sourcePosY: Float) = Unit
+
+        @Implementation
+        fun show(
+            sourcePosX: Float,
+            sourcePosY: Float,
+            magnifierCenterX: Float,
+            magnifierCenterY: Float,
+        ) = Unit
+
+        @Implementation
+        fun dismiss() = Unit
+
+        @Implementation
+        fun update() = Unit
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(shadows = [SafeMagnifierShadow::class])
+    fun touchLongPressOpensFullAnswerMenuAndLongPressDragKeepsSelectionPopover() {
+        val fullAnswer = "첫번째 두번째 세번째 네번째 다섯번째"
+        val quoted = mutableListOf<String>()
+        val copiedToReal = mutableListOf<String>()
+
+        compose.setContent {
+            val baseClipboard = LocalClipboard.current
+            val recordingClipboard = remember(baseClipboard) {
+                object : Clipboard {
+                    override suspend fun getClipEntry(): ClipEntry? = baseClipboard.getClipEntry()
+                    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                        clipEntry?.clipData?.getItemAt(0)?.text?.toString()?.let(copiedToReal::add)
+                    }
+
+                    override val nativeClipboard: NativeClipboard
+                        get() = baseClipboard.nativeClipboard
+                }
+            }
+            val selectionController = rememberNaraSelectionController()
+            CompositionLocalProvider(LocalClipboard provides recordingClipboard) {
+                AgentFlowTheme(darkTheme = false) {
+                    val groups = listOf(
+                        NaraAnswerMenuGroup(
+                            title = "이어서 하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-quote",
+                                    label = "이 답변으로 이어 묻기",
+                                    onClick = {
+                                        if (selectionController.hasActiveSelection) {
+                                            selectionController.captureSelectedText { selected ->
+                                                selectionController.hide()
+                                                quoted += selected
+                                            }
+                                        } else {
+                                            quoted += fullAnswer
+                                        }
+                                    },
+                                ),
+                            ),
+                        ),
+                        NaraAnswerMenuGroup(
+                            title = "복사하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-sel",
+                                    label = "선택 영역 복사",
+                                    enabled = selectionController.hasActiveSelection,
+                                    onClick = {
+                                        selectionController.copySelectedText()
+                                        selectionController.hide()
+                                    },
+                                ),
+                            ),
+                        ),
+                    )
+                    NaraAnswerActionSurface(
+                        messageId = "touch-sel-1",
+                        groups = groups,
+                        selectionActive = selectionController.hasActiveSelection,
+                        onMenuOpened = { selectionController.snapshotSelection() },
+                        onMenuClosed = { selectionController.clearMenuSnapshot() },
+                        modifier = Modifier.testTag("nara-assistant-msg"),
+                    ) {
+                        NaraSelectionQuoteScope(
+                            controller = selectionController,
+                            onQuoteSelected = { text -> quoted += text },
+                            onSideChatSelected = null,
+                            onCopyResult = { _, _ -> },
+                        ) {
+                            Text(
+                                text = fullAnswer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp)
+                                    .testTag("sel-touch-text"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithTag("sel-touch-text").performTouchInput {
+            val start = Offset(width * 0.15f, height * 0.5f)
+            down(start)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100L)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("answer-context-menu").assertIsDisplayed()
+        compose.onAllNodesWithTag("nara-selection-popover").assertCountEquals(0)
+        compose.onNodeWithTag("answer-menu-item-msg-sel").assertIsNotEnabled()
+        compose.onNodeWithTag("answer-menu-item-msg-quote").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(fullAnswer), quoted)
+        assertTrue(copiedToReal.isEmpty())
+
+        compose.onNodeWithTag("sel-touch-text").performTouchInput {
+            val start = Offset(width * 0.08f, height * 0.5f)
+            val end = Offset(width * 0.5f, height * 0.5f)
+            down(start)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100L)
+            for (step in 1..6) {
+                moveTo(start + (end - start) * (step / 6f), delayMillis = 30L)
+            }
+            advanceEventTime(60L)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("answer-context-menu").assertCountEquals(0)
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+        compose.onNodeWithTag("nara-sel-quote").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals(2, quoted.size)
+        val draggedQuote = quoted.last()
+        assertTrue(draggedQuote.isNotBlank())
+        assertTrue(draggedQuote.length < fullAnswer.length)
+        assertTrue(fullAnswer.contains(draggedQuote))
+        assertTrue(copiedToReal.isEmpty())
+    }
+
+    @Test
+    fun selectionPopoverTracksContentBoundsAndIgnoresStaleSessionClose() {
+        var toolbarProvider: TextContextMenuProvider? = null
+        var scopeRef: CoroutineScope? = null
+        var controllerRef: com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionController? = null
+        var bounds by mutableStateOf(Rect(10f, 400f, 180f, 440f))
+        val sessionAClosed = CompletableDeferred<Unit>()
+
+        compose.setContent {
+            val selectionController = rememberNaraSelectionController()
+            controllerRef = selectionController
+            val scope = rememberCoroutineScope()
+            scopeRef = scope
+            AgentFlowTheme(darkTheme = false) {
+                NaraSelectionQuoteScope(
+                    controller = selectionController,
+                    onQuoteSelected = {},
+                    onSideChatSelected = null,
+                    onCopyResult = { _, _ -> },
+                ) {
+                    toolbarProvider = LocalTextContextMenuToolbarProvider.current
+                    Text("스크롤 위치 추적 본문")
+                }
+            }
+        }
+
+        fun buildProvider(onCopy: () -> Unit): TextContextMenuDataProvider = object : TextContextMenuDataProvider {
+            override fun position(destinationCoordinates: LayoutCoordinates): Offset = bounds.topLeft
+            override fun contentBounds(destinationCoordinates: LayoutCoordinates): Rect = bounds
+            override fun data(): TextContextMenuData = TextContextMenuData(
+                listOf(
+                    TextContextMenuItem(
+                        key = TextContextMenuKeys.CopyKey,
+                        label = "복사",
+                        leadingIcon = 0,
+                        onClick = { onCopy() },
+                    ),
+                ),
+            )
+        }
+
+        val provider = requireNotNull(toolbarProvider)
+        val controller = requireNotNull(controllerRef)
+        val scope = requireNotNull(scopeRef)
+
+        val jobA = scope.launch {
+            try {
+                provider.showTextContextMenu(buildProvider {})
+            } finally {
+                sessionAClosed.complete(Unit)
+            }
+        }
+        compose.waitForIdle()
+        fun selectionPopoverWindowY(): Int {
+            val node = compose.onNodeWithTag("nara-selection-popover").fetchSemanticsNode()
+            val view = requireNotNull(node.root as? View) {
+                "Expected View root for selection popover popup"
+            }
+            val params = requireNotNull(view.rootView.layoutParams as? WindowManager.LayoutParams) {
+                "Expected WindowManager.LayoutParams on selection popover popup root"
+            }
+            return params.y
+        }
+
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+        val initialTopY = selectionPopoverWindowY()
+
+        compose.runOnIdle { bounds = Rect(10f, 600f, 180f, 640f) }
+        compose.waitForIdle()
+        val movedTopY = selectionPopoverWindowY()
+        assertTrue("Expected popup window y ($movedTopY) > initial ($initialTopY)", movedTopY > initialTopY)
+        assertEquals(200, movedTopY - initialTopY)
+
+        val jobB = scope.launch {
+            provider.showTextContextMenu(buildProvider {})
+        }
+        compose.waitForIdle()
+        assertTrue(sessionAClosed.isCompleted)
+        assertTrue(jobA.isCompleted)
+        assertTrue(controller.isShown)
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+
+        compose.runOnIdle { controller.hide() }
+        compose.waitForIdle()
+        assertFalse(controller.isShown)
+        assertTrue(jobB.isCompleted)
     }
 
     @Test

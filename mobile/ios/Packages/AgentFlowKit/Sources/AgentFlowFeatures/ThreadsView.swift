@@ -1016,7 +1016,9 @@ public struct BotLiveRunView: View {
         )
         var nextDraft = reconciled.text
         var didClearQuotedDraft = false
-        if let pending = pendingSentBotQuotesByBotId.removeValue(forKey: botId) {
+        if let pending = pendingSentBotQuotesByBotId[botId],
+           sentCount > pending.sentCountAtSubmit {
+            pendingSentBotQuotesByBotId.removeValue(forKey: botId)
             composerQuotesByBotId.removeValue(forKey: pending.id)
             if let cleared = NaraMessageActionPolicy.reconcileDraftAfterQuotedSendSuccess(
                 currentDraft: nextDraft,
@@ -1749,6 +1751,16 @@ public struct BotLiveRunView: View {
                         quote: pending.quote
                     )
                     draft = resolution.draft
+                    if let onUpdateDraft {
+                        let nextSnapshot = ComposerDraftSnapshot(
+                            text: resolution.draft,
+                            attachments: attachments,
+                            attachedMaterial: attachedMaterial
+                        )
+                        if nextSnapshot != storedDraft {
+                            onUpdateDraft(nextSnapshot)
+                        }
+                    }
                     if resolution.shouldRestoreQuote {
                         composerQuotesByBotId[pending.id] = pending.quote
                     } else {
@@ -1779,21 +1791,34 @@ public struct BotLiveRunView: View {
             onUpdateDraft?(nextSnapshot)
         }
         .onChange(of: promptError) { _, nextError in
-            guard let nextError, !nextError.isEmpty,
-                  let pending = pendingSentBotQuotesByBotId.removeValue(forKey: botId) else {
+            guard let nextError, !nextError.isEmpty else {
                 return
             }
-            let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
-                currentDraft: draft,
-                originalDraft: pending.originalDraft,
-                combinedDraft: pending.combined,
-                quote: pending.quote
-            )
-            draft = resolution.draft
-            if resolution.shouldRestoreQuote {
-                composerQuotesByBotId[pending.id] = pending.quote
-            } else {
-                composerQuotesByBotId.removeValue(forKey: pending.id)
+            if let pending = pendingSentBotQuotesByBotId.removeValue(forKey: botId) {
+                let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
+                    currentDraft: draft,
+                    originalDraft: pending.originalDraft,
+                    combinedDraft: pending.combined,
+                    quote: pending.quote
+                )
+                draft = resolution.draft
+                if let onUpdateDraft {
+                    let nextSnapshot = ComposerDraftSnapshot(
+                        text: resolution.draft,
+                        attachments: attachments,
+                        attachedMaterial: attachedMaterial
+                    )
+                    if nextSnapshot != storedDraft {
+                        onUpdateDraft(nextSnapshot)
+                    }
+                }
+                if resolution.shouldRestoreQuote {
+                    composerQuotesByBotId[pending.id] = pending.quote
+                } else {
+                    composerQuotesByBotId.removeValue(forKey: pending.id)
+                }
+            } else if !storedDraft.text.isEmpty, storedDraft.text != draft {
+                draft = storedDraft.text
             }
         }
         .onChange(of: sentCount) { _, _ in

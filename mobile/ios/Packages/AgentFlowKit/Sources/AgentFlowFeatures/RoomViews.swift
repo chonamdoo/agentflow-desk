@@ -911,7 +911,9 @@ public struct RoomDetailView: View {
                     continue
                 }
                 if finishedRoomId == roomId {
-                    if store.state.errorMessage != nil {
+                    if store.state.pending != nil || store.state.pendingByRoomId[finishedRoomId] != nil {
+                        composerQuotesByRoomId.removeValue(forKey: pending.id)
+                    } else if store.state.errorMessage != nil {
                         let resolution = NaraMessageActionPolicy.reconcileQuotedSendFailure(
                             currentDraft: store.state.composerText,
                             originalDraft: pending.originalDraft,
