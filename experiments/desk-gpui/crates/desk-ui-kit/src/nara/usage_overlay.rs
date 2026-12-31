@@ -986,10 +986,9 @@ pub fn group_limit_accounts(
                     has_fresh_measured = true;
                 }
             }
-            let is_sub_one_percent = has_fresh_sub_one
-                || (!has_fresh_exhausted
-                    && lowest == Some(0)
-                    && acc.remaining_is_zero == Some(false));
+            let is_sub_one_percent = !has_fresh_exhausted
+                && (has_fresh_sub_one
+                    || (lowest == Some(0) && acc.remaining_is_zero == Some(false)));
             let is_exhausted = if window_views.is_empty() {
                 acc.remaining_is_zero == Some(true)
                     || acc.quota_origin.as_deref() == Some("zero")
@@ -3315,6 +3314,8 @@ mod tests {
             now_ms,
             NaraDisplayLang::Ko,
         );
+        assert!(grouped[0].accounts[0].is_exhausted);
+        assert!(!grouped[0].accounts[0].is_sub_one_percent);
         let wins = &grouped[0].accounts[0].windows;
 
         assert_eq!(wins[0].remaining_percent, Some(80));

@@ -23,7 +23,7 @@ import {
 } from "@/components/usage/format";
 import { accountStatusKey } from "@/components/usage/summary-services";
 import type { MessageKey } from "@/lib/i18n";
-import { formatMeasuredClock } from "@/lib/usage-limit";
+import { formatMeasuredClock, windowRemainingPercent } from "@/lib/usage-limit";
 
 export type UsageOverlayTab = "limits" | "cost" | "tokens";
 export type UsageOverlayRange = "day" | "week" | "month";
@@ -338,17 +338,6 @@ export function isLowRemaining(
   if (remainingPercent <= 0) return false;
   const warnRemaining = Math.max(0, Math.min(100, 100 - warnPercent));
   return remainingPercent <= warnRemaining;
-}
-
-function windowRemainingPercent(window: RateLimitWindow): number | null {
-  const used = window.usedPercent;
-  if (used == null || !Number.isFinite(used)) return null;
-  if ((window.status === "limited" || window.status === "restricted") && used < 100) {
-    return null;
-  }
-  if (window.remainingIsZero === true || used >= 100) return 0;
-  if (window.remainingIsZero === false && used > 99) return 0;
-  return Math.max(1, Math.min(100, Math.round(100 - used)));
 }
 
 function toLimitRowView(
@@ -726,8 +715,9 @@ export function groupUsageLimitProviders(
           : null;
       const effectiveHostId = entry.hostId ?? data.hostId ?? hostId;
       const isSubOnePercent =
-        freshRows.some((r) => r.isSubOnePercent) ||
-        (!hasFreshExhausted && lowestRemainingPercent === 0 && entry.remainingIsZero === false);
+        !hasFreshExhausted &&
+        (freshRows.some((r) => r.isSubOnePercent) ||
+          (lowestRemainingPercent === 0 && entry.remainingIsZero === false));
       const isExhausted =
         rowViews.length === 0
           ? entry.state === "limited" ||
@@ -807,7 +797,7 @@ export function groupUsageLimitProviders(
             : "Account");
       const stale = Boolean(hostOffline || rowViews.some((r) => r.isStale));
       const effectiveHostId = first.hostId ?? data.hostId ?? hostId;
-      const isSubOnePercent = freshRows.some((r) => r.isSubOnePercent);
+      const isSubOnePercent = !hasFreshExhausted && freshRows.some((r) => r.isSubOnePercent);
       const isExhausted = hasFreshExhausted || (lowestRemainingPercent === 0 && !isSubOnePercent);
       const { statusLabel, statusCritical } = resolveAccountWorstStatus(
         freshRows,

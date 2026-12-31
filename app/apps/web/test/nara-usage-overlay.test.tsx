@@ -1783,6 +1783,13 @@ describe("NaraUsageOverlay rendering contract", () => {
       "20% 사용",
     );
     expect(cards[7]?.querySelector("time")).toBeNull();
+    const [provider] = groupUsageLimitProviders(inputs, {
+      hostFilter: "",
+      providerFilter: "",
+      nowMs: BASE_NOW,
+      lang: "ko",
+    });
+    expect(provider?.accounts[0]).toMatchObject({ isExhausted: true, isSubOnePercent: false });
 
     const measured = cards[0];
     expect(measured?.textContent).toContain("80% 남음");

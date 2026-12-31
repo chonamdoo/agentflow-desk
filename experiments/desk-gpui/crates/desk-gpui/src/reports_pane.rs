@@ -2725,8 +2725,9 @@ pub(crate) fn render_quota_grid_for_lang(
                     .text("주의 · 남은 양 미확인", "Low · amount left unknown")
                     .to_string(),
                 None if w.stale || w.status.trim().eq_ignore_ascii_case("stale") => {
-                    if let Some(used_raw) = w.used_percent.filter(|u| u.is_finite()) {
-                        let prev_rem = (100.0 - used_raw.clamp(0.0, 100.0)).round() as u8;
+                    if let Some(prev_rem) =
+                        desk_ui_kit::nara::compute_remaining_percent(w.used_percent)
+                    {
                         let prev_used = 100u8.saturating_sub(prev_rem);
                         lang_format!(
                             lang,
@@ -2756,7 +2757,6 @@ pub(crate) fn render_quota_grid_for_lang(
             let measured_line = w
                 .used_percent_at
                 .as_deref()
-                .or(Some(w.observed_at.as_str()))
                 .and_then(|raw| quota_measured_at_label_at(raw, now, None, lang));
             let bar_hex = quota_meter_color_hex(remaining, tone == StatusTone::Failed, palette);
             let pill_tone = if bar_hex == palette.failed {

@@ -10,7 +10,7 @@ import type {
   RateLimitWindow,
   UpdateAfReviewPolicyRequest,
 } from "@codeden/contracts";
-import { limitResetLabel } from "@/lib/usage-limit";
+import { limitResetLabel, windowRemainingPercent } from "@/lib/usage-limit";
 
 export interface CodeReviewPolicyDraft {
   readonly revision: string | null;
@@ -568,17 +568,11 @@ function classifyWindowLimit(window: RateLimitWindow): ReviewLifecycleBadge | nu
     ? `초기화 ${formattedReset || window.resetsAt}`
     : "초기화 시각 미확인";
   const pct = (() => {
-    if (window.usedPercent === null || !Number.isFinite(window.usedPercent)) {
-      return "한도 상태 보고됨";
-    }
-    const clamped = Math.max(0, Math.min(100, window.usedPercent));
-    if (clamped > 99 && clamped < 100 && window.remainingIsZero === false) {
+    const remaining = windowRemainingPercent(window);
+    if (remaining === null) return "한도 상태 보고됨";
+    if (remaining === 0 && window.remainingIsZero === false && window.quotaOrigin !== "zero") {
       return "1% 미만 남음 (99% 초과 사용)";
     }
-    if (window.remainingIsZero === true || clamped >= 100) {
-      return "0% 남음 (100% 사용)";
-    }
-    const remaining = Math.max(0, Math.min(100, 100 - Math.round(clamped)));
     const used = 100 - remaining;
     return `${remaining}% 남음 (${used}% 사용)`;
   })();

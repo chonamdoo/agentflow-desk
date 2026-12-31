@@ -764,16 +764,6 @@ pub(crate) fn quota_period_label(window_id: &str, lang: NaraDisplayLang) -> &str
     }
 }
 
-fn remaining_quota_percent(used_percent: Option<f64>) -> Option<u8> {
-    used_percent.filter(|used| used.is_finite()).map(|used| {
-        if used >= 100.0 {
-            0
-        } else {
-            (100.0 - used.clamp(0.0, 100.0)).round().max(1.0) as u8
-        }
-    })
-}
-
 pub(crate) fn quota_reset_passed(raw: Option<&str>, now: i64) -> bool {
     raw.and_then(|s| {
         chrono::DateTime::parse_from_rfc3339(s)
@@ -1021,13 +1011,6 @@ pub(crate) fn quota_reading(
     lang: NaraDisplayLang,
 ) -> (Option<u8>, &'static str, StatusTone) {
     let status = status.trim();
-    if status.eq_ignore_ascii_case("stale") {
-        return (
-            None,
-            lang.text("최신 한도 미확인", "Latest limit unknown"),
-            StatusTone::Idle,
-        );
-    }
     if expired || status.eq_ignore_ascii_case("expired") {
         return (
             None,
@@ -1035,7 +1018,14 @@ pub(crate) fn quota_reading(
             StatusTone::Idle,
         );
     }
-    let remaining = remaining_quota_percent(used);
+    if status.eq_ignore_ascii_case("stale") {
+        return (
+            None,
+            lang.text("최신 한도 미확인", "Latest limit unknown"),
+            StatusTone::Idle,
+        );
+    }
+    let remaining = nara::compute_remaining_percent(used);
     if status.eq_ignore_ascii_case("restricted")
         || (status.eq_ignore_ascii_case("limited") && remaining != Some(0))
     {

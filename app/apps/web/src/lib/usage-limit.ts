@@ -1,6 +1,17 @@
-import type { LimitResumeReason, UiLanguage } from "@codeden/contracts";
+import type { LimitResumeReason, RateLimitWindow, UiLanguage } from "@codeden/contracts";
 import type { MessageKey } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
+
+export function windowRemainingPercent(window: RateLimitWindow): number | null {
+  const used = window.usedPercent;
+  if (used == null || !Number.isFinite(used)) return null;
+  if ((window.status === "limited" || window.status === "restricted") && used < 100) {
+    return null;
+  }
+  if (window.remainingIsZero === true || used >= 100) return 0;
+  if (window.remainingIsZero === false && used > 99) return 0;
+  return Math.max(1, Math.min(100, Math.round(100 - used)));
+}
 
 const LIMIT_RESUME_REASON_KEYS: Record<LimitResumeReason, MessageKey> = {
   setting_off: "limit.resume.reason.setting_off",
