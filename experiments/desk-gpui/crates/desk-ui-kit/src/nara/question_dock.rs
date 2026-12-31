@@ -1126,6 +1126,9 @@ pub fn render_question_dock_with_outcome(
                         }
                         if matches!(ks.key.as_str(), "enter" | "space") {
                             cx.stop_propagation();
+                            if event.is_held {
+                                return;
+                            }
                             if let Some(fh) = &card_focus_for_check {
                                 fh.focus(window);
                             }

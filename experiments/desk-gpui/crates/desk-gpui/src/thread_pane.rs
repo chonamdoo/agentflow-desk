@@ -12681,6 +12681,10 @@ impl ThreadPane {
             }
             match ks.key.as_str() {
                 "enter" => {
+                    if event.is_held && !ks.modifiers.shift {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if ks.modifiers.shift {
                         if !self.question_dock_blocks_free_text() {
                             let _ = self.question_dock_composer.insert_newline_tracked();
@@ -13191,6 +13195,10 @@ impl ThreadPane {
             }
             "enter" => {
                 if self.composer.is_composing() {
+                    return;
+                }
+                if dock_card_only_focused && event.is_held {
+                    cx.stop_propagation();
                     return;
                 }
                 if ks.modifiers.shift {
