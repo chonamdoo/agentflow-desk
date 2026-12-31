@@ -152,10 +152,10 @@ impl Decision {
             })
         });
         let card = div()
-            .w_full()
-            .max_w(px(modal_layout::AVATAR_GRID_WIDTH_PX
+            .w(px(modal_layout::AVATAR_GRID_WIDTH_PX
                 + space::legacy::PX22 * 2.
                 + border::HAIRLINE * 2.))
+            .max_w_full()
             .max_h_full()
             .min_h_0()
             .flex()
