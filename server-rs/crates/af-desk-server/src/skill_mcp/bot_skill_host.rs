@@ -781,17 +781,8 @@ fn skill_name_part(c: char) -> bool {
 }
 
 fn has_undelivered_host_catalog(active: &ActiveSkillMcpSession, query: &str) -> bool {
-    if active.transport != SkillTransport::Host || active.pins.is_empty() {
-        return false;
-    }
-    let names: Vec<&str> = active.pins.iter().map(|pin| pin.name.as_str()).collect();
-    if opted_out(query, &names) {
-        return false;
-    }
-    active
-        .pins
-        .iter()
-        .any(|pin| !named_request(query, &pin.name) && !declines_named_skill(query, &pin.name))
+    active.transport == SkillTransport::Host
+        && active.pins.iter().any(|pin| !named_request(query, &pin.name))
 }
 
 fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'a Pin> {
