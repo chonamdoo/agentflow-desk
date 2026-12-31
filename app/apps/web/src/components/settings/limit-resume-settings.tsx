@@ -49,8 +49,10 @@ export function supportsLimitResumeSplit(
 
 export function LimitResumeSettings() {
   const { settings, updateAsync, isPending } = useSettings();
+  const snapshotLoaded = useOptionalSnapshotData(() => true, false);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const offline = useConnectionStore((s) => s.disconnected);
+  const serverConfirmed = snapshotLoaded && !offline;
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const accountScope = useConnectionStore((s) => s.accountScope);
   const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
@@ -100,8 +102,20 @@ export function LimitResumeSettings() {
         >
           <AlertTriangle aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-[var(--warn)]" />
           <div className="min-w-0 space-y-1">
-            <div className="font-medium text-[var(--fg)]">{t("settings.sessions.legacyBadge")}</div>
-            <p>{t("settings.sessions.legacyNotice")}</p>
+            <div className="font-medium text-[var(--fg)]">
+              {t(
+                serverConfirmed
+                  ? "settings.sessions.legacyBadge"
+                  : "settings.sessions.unconfirmedBadge",
+              )}
+            </div>
+            <p>
+              {t(
+                serverConfirmed
+                  ? "settings.sessions.legacyNotice"
+                  : "settings.sessions.unconfirmedNotice",
+              )}
+            </p>
           </div>
         </div>
         <SettingRow

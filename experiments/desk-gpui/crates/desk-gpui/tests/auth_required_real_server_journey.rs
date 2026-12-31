@@ -3082,8 +3082,10 @@ fn verify_issue_2764_limit_resume_real_server(
         stages,
     } = ctx;
     stages.mark("issue_2764_limit_resume");
-    rt.block_on(client.patch_settings_document(&json!({ "sessions": { "autoRetry": true } })))
-        .map_err(|e| format!("PATCH /api/settings autoRetry=true: {e}"))?;
+    rt.block_on(client.patch_settings_document(&json!({
+        "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" }
+    })))
+    .map_err(|e| format!("PATCH /api/settings auto_resume: {e}"))?;
 
     let reset_dt = chrono::Utc::now() + chrono::Duration::hours(1);
     let reset_at = reset_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

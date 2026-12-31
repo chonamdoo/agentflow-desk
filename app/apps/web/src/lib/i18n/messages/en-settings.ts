@@ -239,6 +239,9 @@ export const enSettings = {
   "settings.sessions.legacyNotice":
     "This server controls short transient retries and post-limit auto-resume with a single combined switch. Separate choices (Continue manually · Notify only · Continue automatically) open only on servers that support the split contract.",
   "settings.sessions.legacyBadge": "Legacy server · Combined switch",
+  "settings.sessions.unconfirmedNotice":
+    "Could not confirm which features the connected server supports yet. Split choices (Continue manually · Notify only · Continue automatically) stay closed until confirmed, and this switch may change both transient retries and post-limit auto-resume.",
+  "settings.sessions.unconfirmedBadge": "Server unconfirmed · Combined switch",
   "settings.sessions.limitModeLabel": "After a usage limit is reached",
   "settings.sessions.limitModeHelp":
     "Choose what happens after a usage limit resets. Short transient error retries are configured separately under Advanced below.",

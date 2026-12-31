@@ -577,7 +577,7 @@ export function UsageLimitReservation({
         </dl>
       )}
 
-      {autoScheduled && splitSupported && !showAlreadyStarted && (
+      {autoScheduled && !showAlreadyStarted && (
         <p
           data-testid="usage-limit-cost-warning"
           className="flex items-start gap-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg2)]"

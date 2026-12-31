@@ -39,15 +39,12 @@ import {
   limitOutlook,
   limitResetLabel,
   limitResumeReasonKey,
-  limitStreak,
   mayCallBot,
 } from "@/lib/usage-limit";
 import { useConnectionStore } from "@/stores/connection";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { UsageLimitReservation } from "./usage-limit-reservation";
-
-const MAX_RESUMED_STREAK = 3;
 
 function poolKey(provider: string, accountId: string): string {
   return `${normalizeAccountFailoverProvider(provider)}\0${accountId}`;
@@ -181,7 +178,6 @@ export function UsageLimitCard({
   const switchedTurn = useSessionLimitsStore((s) => s.switchedTurn[sessionId]);
   const switching = useIsMutating({ mutationKey: ["session-account", sessionId] }) > 0;
   const unconfirmed = useAccountRecovery(sessionId).data === true;
-  const streak = useTranscriptsStore((s) => limitStreak(s.byId[sessionId]));
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
@@ -285,14 +281,7 @@ export function UsageLimitCard({
             : null;
   const outlook = limitOutlook({
     resetsAt,
-    scheduled:
-      limitResume !== undefined
-        ? matchedResume?.state === "scheduled"
-          ? true
-          : null
-        : live
-          ? live.resumes && streak <= MAX_RESUMED_STREAK
-          : null,
+    scheduled: matchedResume?.state === "scheduled" ? true : null,
     autoRetry: limitResume !== undefined ? true : autoRetry,
   });
   const targets =
@@ -311,14 +300,9 @@ export function UsageLimitCard({
     if (unconfirmed) return t("limit.unconfirmed");
     if (!own) return t("limit.outlook.other");
     if (switched)
-      return t(
-        limitResume === undefined && outlook === "resumes"
-          ? "limit.switchedResumes"
-          : "limit.switchedOutlook",
-        {
-          account: current ? nameOf(current) : providerName,
-        },
-      );
+      return t("limit.switchedOutlook", {
+        account: current ? nameOf(current) : providerName,
+      });
     if (matchedResume?.state === "scheduled") {
       return t("limit.resume.scheduled", {
         when: limitResetLabel(matchedResume.resumeAt, lang),
