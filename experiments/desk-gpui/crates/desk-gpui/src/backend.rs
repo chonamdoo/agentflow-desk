@@ -1882,6 +1882,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::ComputerStatusLoaded(_)
                 | Self::RealtimeStartFailed { .. }
                 | Self::WorkItemsUpdated { .. }
                 | Self::WorkItemHistoryLoaded { .. }
@@ -9160,13 +9161,13 @@ impl BackendController {
     }
 
     pub fn refresh_computer_status(&self) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ComputerStatusLoaded(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::ComputerStatusLoaded(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_computer_status()
@@ -9177,13 +9178,13 @@ impl BackendController {
     }
 
     pub fn set_bot_computer_takeover(&self, bot_id: String, mode: String) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::BotComputerActionDone(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = match client.set_bot_computer_takeover(&bot_id, &mode).await {
                 Ok(_) => {
@@ -9205,13 +9206,13 @@ impl BackendController {
     }
 
     pub fn stop_bot_computer(&self, bot_id: String) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::BotComputerActionDone(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = match client.stop_bot_computer(&bot_id).await {
                 Ok(_) => {

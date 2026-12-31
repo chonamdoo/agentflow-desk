@@ -66,7 +66,7 @@ pub(crate) fn build_device_permission_entries(
 ) -> Vec<DevicePermissionEntry> {
     let is_macos = status
         .map(|s| s.platform.eq_ignore_ascii_case("macos"))
-        .unwrap_or(IS_MACOS);
+        .unwrap_or(false);
     let can_open_host = computer_control_available && is_macos && !is_remote;
     let ax_state = status
         .map(ComputerStatusDto::effective_accessibility_state)
@@ -87,10 +87,15 @@ pub(crate) fn build_device_permission_entries(
                     "헬퍼 응답이 없어 허용 여부를 확인할 수 없습니다.",
                     "Permission state cannot be verified without a helper probe.",
                 )
-            } else if is_remote {
+            } else if is_remote && is_macos {
                 lang.text(
                     "연결된 Mac의 상태를 읽기 전용으로 표시합니다.",
                     "Showing the connected Mac's permission state as read-only.",
+                )
+            } else if is_remote {
+                lang.text(
+                    "연결된 기기의 상태를 읽기 전용으로 표시합니다.",
+                    "Showing the connected device's permission state as read-only.",
                 )
             } else {
                 lang.text(normal_ko, normal_en)
@@ -189,7 +194,7 @@ pub(crate) fn build_redacted_diagnostics_preview(
     let platform = computer_status
         .map(|s| s.platform.as_str())
         .filter(|p| !p.trim().is_empty())
-        .unwrap_or(if IS_MACOS { "macos" } else { "unknown" });
+        .unwrap_or("unknown");
     let ax_state = computer_status
         .map(ComputerStatusDto::effective_accessibility_state)
         .unwrap_or(PermissionProbeState::Unverifiable);
@@ -242,9 +247,14 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let lang = self.display_lang;
-        let is_remote = is_remote_client_connection(self.client_slot.as_ref());
+        let (permission_gate, is_remote) = self.computer_permission_gate_and_remote();
         let computer_control_avail =
             self.is_capability_available(CapabilityId::BotsComputerControl);
+        let can_open_host = permission_gate == ComputerPermissionActionGate::Allowed;
+        let status_is_macos = self
+            .computer_status
+            .as_ref()
+            .is_some_and(|s| s.platform.eq_ignore_ascii_case("macos"));
         let entries = build_device_permission_entries(
             self.computer_status.as_ref(),
             computer_control_avail,
@@ -452,39 +462,88 @@ impl SettingsPane {
 
         stack = stack.child(privacy_card);
 
-        let perms_row_title = if is_remote {
-            lang.text(
-                "연결된 Mac에서 사용하는 권한",
-                "Permissions on the connected Mac",
-            )
-        } else {
-            lang.text("이 Mac에서 사용하는 권한", "Permissions on this Mac")
-        };
-        let perms_row_help = if is_remote {
-            lang.text(
-                "원격 연결에서는 연결된 Mac의 권한 상태를 읽기 전용으로 표시합니다. 설정 열기는 로컬 Mac에서만 제공합니다.",
-                "Over a remote connection, permissions for the connected Mac are read-only. Open Settings is available only on the local Mac.",
-            )
-        } else {
-            lang.text(
-                "목록을 펼치면 권한별 확인 상태를 볼 수 있습니다. 자동으로 요청하지 않습니다.",
-                "Expand to inspect each permission state. Nothing is requested automatically.",
-            )
+        let (perms_row_title, perms_row_help) = match (permission_gate, is_remote) {
+            (ComputerPermissionActionGate::ConnectionUnverified, _)
+            | (ComputerPermissionActionGate::PlatformUnverified, _)
+            | (ComputerPermissionActionGate::PlatformUnsupported, _) => (
+                lang.text(
+                    "대상 기기에서 사용하는 권한",
+                    "Permissions on the target device",
+                ),
+                computer_permission_gate_message(permission_gate, lang),
+            ),
+            (ComputerPermissionActionGate::RemoteReadOnly, _) if status_is_macos => (
+                lang.text(
+                    "연결된 Mac에서 사용하는 권한",
+                    "Permissions on the connected Mac",
+                ),
+                lang.text(
+                    "원격 연결에서는 연결된 Mac의 권한 상태를 읽기 전용으로 표시합니다. 설정 열기는 로컬 Mac에서만 제공합니다.",
+                    "Over a remote connection, permissions for the connected Mac are read-only. Open Settings is available only on the local Mac.",
+                ),
+            ),
+            (ComputerPermissionActionGate::RemoteReadOnly, _) => (
+                lang.text(
+                    "연결된 기기에서 사용하는 권한",
+                    "Permissions on the connected device",
+                ),
+                computer_permission_gate_message(permission_gate, lang),
+            ),
+            (ComputerPermissionActionGate::CapabilityUnavailable, true) => (
+                if status_is_macos {
+                    lang.text(
+                        "연결된 Mac에서 사용하는 권한",
+                        "Permissions on the connected Mac",
+                    )
+                } else {
+                    lang.text(
+                        "연결된 기기에서 사용하는 권한",
+                        "Permissions on the connected device",
+                    )
+                },
+                lang.text(
+                    "이 서버에서는 컴퓨터 제어 기능을 사용할 수 없어 권한 상태를 확인하거나 변경할 수 없습니다.",
+                    "Computer control is unavailable on this server, so permissions cannot be verified or changed.",
+                ),
+            ),
+            (ComputerPermissionActionGate::CapabilityUnavailable, false) => (
+                if status_is_macos {
+                    lang.text("이 Mac에서 사용하는 권한", "Permissions on this Mac")
+                } else {
+                    lang.text(
+                        "대상 기기에서 사용하는 권한",
+                        "Permissions on the target device",
+                    )
+                },
+                lang.text(
+                    "이 서버에서는 컴퓨터 제어 기능을 사용할 수 없어 설정 열기를 제공하지 않습니다. 자동으로 요청하지 않습니다.",
+                    "Computer control is unavailable on this server, so Open Settings is hidden. Nothing is requested automatically.",
+                ),
+            ),
+            (ComputerPermissionActionGate::Allowed, _) => (
+                lang.text("이 Mac에서 사용하는 권한", "Permissions on this Mac"),
+                lang.text(
+                    "목록을 펼치면 권한별 확인 상태를 볼 수 있습니다. 자동으로 요청하지 않습니다.",
+                    "Expand to inspect each permission state. Nothing is requested automatically.",
+                ),
+            ),
         };
 
-        let mut perms_card = Self::render_section_card(
-            palette,
-            lang.text("기기별 권한", "Device Permissions"),
-            Some(lang.text(
-                "직접 확인할 수 있는 권한과 확인할 수 없는 상태를 구분합니다. 설정 열기는 지원되는 로컬 macOS 권한에서만 표시합니다.",
-                "Distinguishes verifiable permissions from unverifiable ones. Open Settings is shown only for supported local macOS panes.",
-            )),
-        )
-        .child(Self::render_setting_row(
-            palette,
-            perms_row_title,
-            Some(perms_row_help.to_string()),
-            Self::render_action_button(
+        let perms_row_trailing = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U))
+            .when(!can_open_host, |row| {
+                row.child(status_pill(
+                    palette,
+                    "○",
+                    self.computer_permission_gate_pill_label(permission_gate),
+                    StatusTone::Idle,
+                ))
+            })
+            .child(Self::render_action_button(
                 "privacy-permissions-toggle",
                 if self.privacy_state.permissions_expanded {
                     lang.text("접기", "Hide")
@@ -502,7 +561,21 @@ impl SettingsPane {
                     cx.notify();
                 },
                 cx,
-            ),
+            ));
+
+        let mut perms_card = Self::render_section_card(
+            palette,
+            lang.text("기기별 권한", "Device Permissions"),
+            Some(lang.text(
+                "직접 확인할 수 있는 권한과 확인할 수 없는 상태를 구분합니다. 설정 열기는 지원되는 로컬 macOS 권한에서만 표시합니다.",
+                "Distinguishes verifiable permissions from unverifiable ones. Open Settings is shown only for supported local macOS panes.",
+            )),
+        )
+        .child(Self::render_setting_row(
+            palette,
+            perms_row_title,
+            Some(perms_row_help.to_string()),
+            perms_row_trailing,
         ));
 
         if let Some((feedback, is_err)) = &self.computer_feedback {
@@ -542,7 +615,7 @@ impl SettingsPane {
                     .items_center()
                     .gap(px(space::S2U))
                     .child(status_pill(palette, glyph, label, tone));
-                if computer_control_avail && let Some(pane) = entry.open_pane {
+                if can_open_host && let Some(pane) = entry.open_pane {
                     let pane_owned = pane.to_string();
                     let btn_id = format!("privacy-open-perm-{}", entry.id);
                     trailing = trailing.child(Self::render_action_button(
@@ -551,37 +624,42 @@ impl SettingsPane {
                         false,
                         palette,
                         move |this, _, cx| {
-                            if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                                cx.notify();
+                            let Some(target) = this.guard_computer_permission_action(cx) else {
                                 return;
-                            }
-                            if let Some((client, _)) = this.backend_client_and_runtime() {
-                                let pane_for_req = pane_owned.clone();
-                                let lang = this.display_lang;
-                                this.spawn_computer_action(cx, async move {
-                                    match client.open_computer_permissions(&pane_for_req).await {
-                                        Ok(_) => (
-                                            client.get_computer_status().await.ok(),
-                                            Ok(lang
-                                                .text(
-                                                    "시스템 설정 화면을 열었습니다.",
-                                                    "Opened System Settings.",
-                                                )
-                                                .to_string()),
-                                        ),
-                                        Err(_) => (
-                                            None,
-                                            Err(lang
-                                                .text(
-                                                    "시스템 설정 화면을 열지 못했습니다.",
-                                                    "Couldn't open System Settings.",
-                                                )
-                                                .to_string()),
-                                        ),
-                                    }
-                                });
-                            } else {
-                                (this.callbacks.on_open_computer_permissions)(pane_owned.clone());
+                            };
+                            match target {
+                                ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                    let pane_for_req = pane_owned.clone();
+                                    let lang = this.display_lang;
+                                    this.spawn_computer_action(runtime, cx, async move {
+                                        match client.open_computer_permissions(&pane_for_req).await
+                                        {
+                                            Ok(_) => (
+                                                client.get_computer_status().await.ok(),
+                                                Ok(lang
+                                                    .text(
+                                                        "시스템 설정 화면을 열었습니다.",
+                                                        "Opened System Settings.",
+                                                    )
+                                                    .to_string()),
+                                            ),
+                                            Err(_) => (
+                                                None,
+                                                Err(lang
+                                                    .text(
+                                                        "시스템 설정 화면을 열지 못했습니다.",
+                                                        "Couldn't open System Settings.",
+                                                    )
+                                                    .to_string()),
+                                            ),
+                                        }
+                                    });
+                                }
+                                ComputerPermissionActionTarget::Callback => {
+                                    (this.callbacks.on_open_computer_permissions)(
+                                        pane_owned.clone(),
+                                    );
+                                }
                             }
                             cx.notify();
                         },
