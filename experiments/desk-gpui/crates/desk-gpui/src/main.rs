@@ -3393,6 +3393,7 @@ pub struct DeskApp {
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
+    saved_fold_overview_override: Option<(CenterMode, bool)>,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -3661,6 +3662,7 @@ pub struct DeskApp {
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     live_surface_width_px: f32,
     live_surface_resize_drag: Option<(f32, f32)>,
+    live_surface_resize_settled: bool,
     live_surface_resize_focus: FocusHandle,
     last_viewport_width: f32,
     last_viewport_height: f32,
@@ -7214,6 +7216,7 @@ impl DeskApp {
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
+            saved_fold_overview_override: None,
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -7498,6 +7501,7 @@ impl DeskApp {
             live_surface_panel,
             live_surface_width_px: LIVE_SURFACE_DEFAULT_WIDTH_PX,
             live_surface_resize_drag: None,
+            live_surface_resize_settled: false,
             live_surface_resize_focus: cx.focus_handle().tab_stop(true),
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
@@ -9516,6 +9520,7 @@ impl DeskApp {
         self.media_lightbox.close();
         self.pending_media_lightbox_focus = false;
         self.live_surface_resize_drag = None;
+        self.live_surface_resize_settled = false;
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -17579,6 +17584,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseLiveSurfaceRightPanel => {
+                if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                    self.nara_fold.reset_saved_right_panel();
+                }
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
+                }
                 self.right_panel.close_live_surface();
                 self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
@@ -25682,9 +25693,33 @@ impl DeskApp {
         }
     }
 
+    fn restore_saved_fold_overview_override(&mut self) {
+        if self.overview_override.is_some() {
+            self.saved_fold_overview_override = None;
+            return;
+        }
+        if let Some((mode, open)) = self.saved_fold_overview_override
+            && overview_rail::overview_override_matches_mode(mode, self.center_mode)
+        {
+            self.saved_fold_overview_override = None;
+            self.overview_override = Some((mode, open));
+        }
+    }
+
+    fn live_surface_matches_context(
+        live_state: &features::live_surface::state::LiveSurfaceViewState,
+        session_id: &Option<String>,
+        conn_gen: u64,
+    ) -> bool {
+        can_restore_live_surface(live_state)
+            && live_state.session_id == *session_id
+            && live_state.connection_generation == conn_gen
+    }
+
     fn clear_saved_fold_panels(&mut self) {
         self.saved_fold_image_preview = None;
         self.saved_fold_workflow_drawer = None;
+        self.saved_fold_overview_override = None;
     }
 
     fn current_foldable_right_panel(
@@ -25739,11 +25774,14 @@ impl DeskApp {
         }
         if collapse_overview {
             if live_surface_changed && preserve_for_restore {
-                self.overview_override = None;
-            } else {
-                self.overview_override = Some((self.center_mode, false));
+                if matches!(self.overview_override, Some((_, true))) {
+                    self.saved_fold_overview_override = self.overview_override;
+                }
+            } else if self.nara_fold.saved_right_panel() != Some(FoldableRightPanel::LiveSurface) {
+                self.saved_fold_overview_override = None;
             }
-        } else if matches!(self.overview_override, Some((_, true))) {
+        }
+        if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
         if live_surface_changed {
@@ -25754,6 +25792,95 @@ impl DeskApp {
                 });
             });
         }
+    }
+
+    fn restore_live_surface_from_fold(&mut self, cx: &mut Context<Self>) {
+        let restore_session_id = self.active_session_id.clone();
+        let restore_conn_gen = self.backend.connection_generation();
+        let (same_context, restore_surface_id) = {
+            let live_state = &self.live_surface_panel.read(cx).state;
+            (
+                Self::live_surface_matches_context(
+                    live_state,
+                    &restore_session_id,
+                    restore_conn_gen,
+                ),
+                live_state.active_surface_id.clone(),
+            )
+        };
+        if !same_context
+            || self.active_right_panel() != ActiveRightPanel::None
+            || self.is_workflow_drawer_visible()
+        {
+            self.nara_fold.reset_saved_right_panel();
+            self.restore_saved_fold_overview_override();
+            return;
+        }
+        if !overview_rail::holds_conversation(self.center_mode) {
+            self.nara_fold
+                .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+            return;
+        }
+        self.nara_fold.reset_saved_right_panel();
+        self.restore_saved_fold_overview_override();
+        self.right_panel.open_live_surface();
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |this, cx| {
+                if !this.right_panel.live_surface_open
+                    || this.active_session_id != restore_session_id
+                    || this.backend.connection_generation() != restore_conn_gen
+                {
+                    return;
+                }
+                if !overview_rail::holds_conversation(this.center_mode)
+                    || this.active_right_panel() != ActiveRightPanel::LiveSurface
+                {
+                    let live_state = &this.live_surface_panel.read(cx).state;
+                    let keep_saved = !overview_rail::holds_conversation(this.center_mode)
+                        && this.active_right_panel() == ActiveRightPanel::None
+                        && !this.is_workflow_drawer_visible()
+                        && Self::live_surface_matches_context(
+                            live_state,
+                            &restore_session_id,
+                            restore_conn_gen,
+                        )
+                        && live_state.active_surface_id == restore_surface_id;
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    if keep_saved {
+                        this.nara_fold
+                            .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let slot = &this.right_panel;
+                let keep_slot = this.live_surface_panel.update(cx, |panel, cx| {
+                    let valid = Self::live_surface_matches_context(
+                        &panel.state,
+                        &restore_session_id,
+                        restore_conn_gen,
+                    );
+                    if valid
+                        && panel.state.active_surface_id == restore_surface_id
+                        && apply_slot_restore_if_owned(slot, &mut panel.state)
+                    {
+                        panel.sync_after_slot_restore(cx);
+                        true
+                    } else {
+                        valid
+                            && panel.state.mode
+                                == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                    }
+                });
+                if !keep_slot {
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn sync_nara_fold(
@@ -25779,7 +25906,15 @@ impl DeskApp {
         self.last_viewport_width = viewport_width;
         self.last_viewport_height = viewport_height;
         match transition {
-            ui_components::nara::NaraFoldTransition::None => {}
+            ui_components::nara::NaraFoldTransition::None => {
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                        self.restore_live_surface_from_fold(cx);
+                    } else {
+                        self.restore_saved_fold_overview_override();
+                    }
+                }
+            }
             ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
                 self.narrow_start_rail_expanded = false;
                 self.collapse_open_right_drawers_for_fold(true, overview_was_open, cx);
@@ -25802,15 +25937,7 @@ impl DeskApp {
                         }
                     }
                     FoldableRightPanel::LiveSurface => {
-                        if !self.live_surface_panel.read(cx).state.dismissed {
-                            self.right_panel.open_live_surface();
-                            let app = cx.weak_entity();
-                            cx.defer(move |cx| {
-                                let _ = app.update(cx, |this, cx| {
-                                    this.sync_live_surface_slot_collapsed(cx);
-                                });
-                            });
-                        }
+                        self.restore_live_surface_from_fold(cx);
                     }
                     FoldableRightPanel::Workflow => {
                         if let Some(drawer) = self.saved_fold_workflow_drawer.take() {
@@ -25828,6 +25955,8 @@ impl DeskApp {
                     && to == ui_components::nara::NaraDesktopTier::Narrow
                 {
                     self.collapse_open_right_drawers_for_fold(false, overview_was_open, cx);
+                } else if to == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
                 }
             }
         }
@@ -25959,7 +26088,6 @@ impl DeskApp {
                 .set_left_drawer_open(self.narrow_start_rail_expanded);
             if self.narrow_start_rail_expanded {
                 self.close_right_drawers(cx);
-                self.overview_override = Some((self.center_mode, false));
             }
         } else if self.sidebar_auto_collapsed_for_live_surface(vw, vh) {
             self.action_notice = Some((
@@ -32738,6 +32866,7 @@ impl DeskApp {
                             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.live_surface_resize_drag =
                                     Some((f32::from(event.position.x), width_px));
+                                this.live_surface_resize_settled = true;
                                 this.live_surface_resize_focus.focus(window);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -32787,6 +32916,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32808,6 +32938,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32821,6 +32952,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32831,6 +32963,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32850,6 +32983,7 @@ impl DeskApp {
                                             LIVE_SURFACE_MIN_WIDTH_PX,
                                             LIVE_SURFACE_MAX_WIDTH_PX,
                                         );
+                                        this.live_surface_resize_settled = true;
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -32873,7 +33007,7 @@ impl DeskApp {
                         .child(panel)
                         .child(resize_handle)
                         .into_any_element();
-                    if is_dragging {
+                    if is_dragging || self.live_surface_resize_settled {
                         let drawer_slot = div()
                             .h_full()
                             .min_h_0()
@@ -35126,39 +35260,38 @@ impl Render for DeskApp {
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
             .when(self.live_surface_resize_drag.is_some(), |root| {
-                root.on_mouse_move(
-                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                root.on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
                         let Some((start_x, start_w)) = this.live_surface_resize_drag else {
                             return;
                         };
+                        let viewport = window.viewport_size();
+                        let vw = f32::from(viewport.width);
+                        let vh = f32::from(viewport.height);
                         let delta_x = start_x - f32::from(event.position.x);
                         let desired_w = start_w + delta_x;
                         let overview_w = if overview_rail::overview_placement(
-                            this.overview_open(viewport_width, this.last_viewport_height),
-                            viewport_width,
-                            this.last_viewport_height,
+                            this.overview_open(vw, vh),
+                            vw,
+                            vh,
                         ) == overview_rail::OverviewPlacement::Side
                         {
-                            theme::nara_layout::thread_dock_width_px(viewport_width)
+                            theme::nara_layout::thread_dock_width_px(vw)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let base_sidebar = if this.show_sidebar {
-                            theme::nara_layout::sidebar_width_for_viewport(
-                                viewport_width,
-                                this.last_viewport_height,
-                            )
+                            theme::nara_layout::sidebar_width_for_viewport(vw, vh)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
                         let eff_sidebar = live_surface_effective_sidebar_width(
-                            viewport_width,
+                            vw,
                             base_sidebar,
                             overview_w,
                             desired_w,
                         );
-                        let avail =
-                            available_workspace_width(viewport_width, eff_sidebar + overview_w);
+                        let avail = available_workspace_width(vw, eff_sidebar + overview_w);
                         let next_w = clamp_right_drawer_width(
                             avail,
                             desired_w,
@@ -35169,8 +35302,8 @@ impl Render for DeskApp {
                             this.live_surface_width_px = next_w;
                             cx.notify();
                         }
-                    }),
-                )
+                    },
+                ))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -37194,6 +37327,24 @@ fn apply_slot_collapse_if_unowned(
     {
         state.collapse_to_pip();
         return true;
+    }
+    false
+}
+
+fn can_restore_live_surface(state: &features::live_surface::state::LiveSurfaceViewState) -> bool {
+    !state.dismissed && state.active_surface().is_some() && state.has_live_surface_capability()
+}
+
+fn apply_slot_restore_if_owned(
+    slot: &RightPanelSlotState,
+    state: &mut features::live_surface::state::LiveSurfaceViewState,
+) -> bool {
+    if slot.live_surface_open
+        && can_restore_live_surface(state)
+        && state.mode != features::live_surface::state::LiveSurfacePanelMode::RightPanel
+    {
+        state.expand_to_right_panel();
+        return state.mode == features::live_surface::state::LiveSurfacePanelMode::RightPanel;
     }
     false
 }
@@ -43603,10 +43754,20 @@ mod tests {
 
         state.expand_to_right_panel();
         slot.open_live_surface();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
         slot.close_live_surface();
         assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
         assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
         assert!(!apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+
+        slot.open_live_surface();
+        assert!(apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::RightPanel);
+
+        state.dismiss();
+        assert!(!apply_slot_restore_if_owned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Hidden);
     }
 
     #[test]
