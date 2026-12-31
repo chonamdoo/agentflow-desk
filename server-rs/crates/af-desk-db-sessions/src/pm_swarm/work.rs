@@ -2590,7 +2590,7 @@ impl SessionsDb<'_> {
         self.with_write_tx(|conn| {
             let task = require_resumable(conn, task_id)?;
             if let Some(session_id) = task.session_id.as_deref()
-                && (task.pause().is_some() || !task.has_active_turn())
+                && !task.has_active_turn()
             {
                 revoke_session_work_task_tokens_on_conn(conn, session_id)?;
             }

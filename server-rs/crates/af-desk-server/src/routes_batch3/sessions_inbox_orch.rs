@@ -1827,6 +1827,14 @@ async fn dispatch_session_turn_action_locked_inner(
             };
             let mut register_on_tx =
                 |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                    if !is_control
+                        && resp.get("status").and_then(Value::as_str) == Some("running")
+                        && (clear_auto_pause || origin == TurnOrigin::Owner)
+                    {
+                        af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                            tx, &sid_c,
+                        )?;
+                    }
                     if is_control || prepared_artifacts.is_empty() {
                         return Ok(());
                     }
@@ -1886,13 +1894,10 @@ async fn dispatch_session_turn_action_locked_inner(
             } else {
                 let mut register_on_tx =
                     |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
-                        if act == "messages"
+                        if !is_control
                             && resp.get("status").and_then(Value::as_str) == Some("running")
                             && (clear_auto_pause || origin == TurnOrigin::Owner)
                         {
-                            af_desk_db::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
-                                tx, &sid_c,
-                            )?;
                             af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
                                 tx, &sid_c,
                             )?;
@@ -5103,6 +5108,15 @@ pub async fn handle(
                         .map_err(|err| DbError::Conflict {
                             code: err.code,
                             message: err.message,
+                        })?;
+                        db.with_write_tx(|tx| {
+                            af_desk_db::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                                tx, &sid_c,
+                            )?;
+                            af_desk_db::pm_swarm::work::clear_auto_pause_for_session_on_conn(
+                                tx, &sid_c,
+                            )?;
+                            Ok(())
                         })?;
                         Ok((
                             val,

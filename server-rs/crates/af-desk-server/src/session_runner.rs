@@ -13052,14 +13052,13 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         let session_work_items_mcp = if let Some(scope) = scope {
-            crate::work_items::maybe_prepare_session_work_items_mcp(
+            crate::work_items::maybe_prepare_session_work_items_mcp_for_turn(
                 &db,
                 &data_dir,
                 &state,
-                &session.id,
-                session.project_id.as_deref(),
+                (&session.id, session.project_id.as_deref()),
                 provider,
-                scope,
+                (scope, Some(&turn_id)),
             )
             .await
         } else {

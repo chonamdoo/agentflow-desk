@@ -250,6 +250,25 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     provider: SupportedProvider,
     scope: SessionMcpScope,
 ) -> Option<ActiveSessionWorkItemsMcp> {
+    maybe_prepare_session_work_items_mcp_for_turn(
+        db,
+        data_dir,
+        state,
+        (session_id, project_id),
+        provider,
+        (scope, None),
+    )
+    .await
+}
+
+pub(crate) async fn maybe_prepare_session_work_items_mcp_for_turn(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    state: &Arc<SessionRuntimeState>,
+    (session_id, project_id): (&str, Option<&str>),
+    provider: SupportedProvider,
+    (scope, turn_id): (SessionMcpScope, Option<&str>),
+) -> Option<ActiveSessionWorkItemsMcp> {
     if !supports_scoped_session_mcp(provider, scope) {
         return None;
     }
@@ -321,11 +340,25 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let turn_issue = turn_id.map(ToOwned::to_owned);
     run_db(db, move |d| {
-        d.issue_mcp_token(&tok_issue, scope.role(), &sid_issue, pid_issue.as_deref())
+        if scope == SessionMcpScope::WorkTask
+            && let Some(turn_id) = turn_issue.as_deref()
+        {
+            d.issue_mcp_token_if_turn_active(
+                &tok_issue,
+                scope.role(),
+                &sid_issue,
+                pid_issue.as_deref(),
+                turn_id,
+            )
+        } else {
+            d.issue_mcp_token(&tok_issue, scope.role(), &sid_issue, pid_issue.as_deref())
+                .map(Some)
+        }
     })
     .await
-    .ok()?;
+    .ok()??;
 
     let claude_config_guard = match provider.skill_transport() {
         SkillTransport::StdioConfig => {

@@ -5336,6 +5336,9 @@ impl DeskDb {
                     {
                         finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     }
+                    af_desk_db_sessions::pm_swarm::work::revoke_session_work_task_tokens_on_conn(
+                        tx, &sid,
+                    )?;
                 }
 
                 let turn_id = new_uuid();

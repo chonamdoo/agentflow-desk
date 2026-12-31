@@ -539,6 +539,45 @@ impl BaseDb<'_> {
         })
     }
 
+    pub fn issue_mcp_token_if_turn_active(
+        &self,
+        raw_token: &str,
+        role: &str,
+        session_id: &str,
+        project_id: Option<&str>,
+        turn_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        let id = new_uuid();
+        let token_hash = sha256_lower_hex(raw_token.as_bytes());
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM turns WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                        params![session_id, turn_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if !matches!(status.as_deref(), Some("running" | "starting")) {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "INSERT INTO mcp_tokens (id, token_hash, role, session_id, project_id, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, token_hash, role, session_id, project_id, now],
+                )?;
+                Ok(Some(json!({
+                    "id": id,
+                    "role": role,
+                    "sessionId": session_id,
+                    "projectId": project_id,
+                    "createdAt": now
+                })))
+            })
+        })
+    }
+
     pub fn verify_mcp_token(&self, raw_token: &str) -> Result<Option<(String, String)>, DbError> {
         let token_hash = sha256_lower_hex(raw_token.as_bytes());
         self.with_conn(|conn| {
