@@ -196,6 +196,7 @@ data class SideChatUiState(
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val history: ImmutableList<ProjectSessionSummary> = persistentListOf(),
     val isSending: Boolean = false,
+    val isSendingFollowUp: Boolean = false,
     val errorMessage: String? = null,
     val followUpErrorMessage: String? = null,
 )
@@ -694,6 +695,7 @@ class ProjectSessionViewModel internal constructor(
             parentId.isBlank() ||
             question.isEmpty() ||
             current.sideChat.isSending ||
+            current.sideChat.isSendingFollowUp ||
             parentId in inFlightFollowUpTokens ||
             current.isDeleted ||
             current.session?.isArchived == true ||
@@ -710,6 +712,7 @@ class ProjectSessionViewModel internal constructor(
         mutableState.value = current.copy(
             sideChat = current.sideChat.copy(
                 isSending = true,
+                isSendingFollowUp = true,
                 followUpErrorMessage = null,
             ),
         )
@@ -738,6 +741,7 @@ class ProjectSessionViewModel internal constructor(
                             isOpen = true,
                             activeChildSessionId = child.sessionId,
                             isSending = false,
+                            isSendingFollowUp = false,
                             history = nextHistory,
                             errorMessage = null,
                             followUpErrorMessage = null,
@@ -752,6 +756,7 @@ class ProjectSessionViewModel internal constructor(
                     } else {
                         side.copy(
                             isSending = if (ownsFollowUp) false else side.isSending,
+                            isSendingFollowUp = if (ownsFollowUp) false else side.isSendingFollowUp,
                             history = nextHistory,
                             followUpErrorMessage = null,
                         )
@@ -789,7 +794,8 @@ class ProjectSessionViewModel internal constructor(
                         mutableState.value = latest.copy(
                             sideChat = latest.sideChat.copy(
                                 isSending = if (isActiveScopeRequest || ownsFollowUp) false else latest.sideChat.isSending,
-                                followUpErrorMessage = if (isActiveScopeRequest) {
+                                isSendingFollowUp = if (ownsFollowUp) false else latest.sideChat.isSendingFollowUp,
+                                followUpErrorMessage = if (isActiveScopeRequest || ownsFollowUp) {
                                     failureMsg
                                 } else {
                                     latest.sideChat.followUpErrorMessage
@@ -818,7 +824,7 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val question = current.sideChat.draft.trim()
         val parentId = current.sessionId
-        if (parentId.isBlank() || question.isEmpty() || current.sideChat.isSending) return
+        if (parentId.isBlank() || question.isEmpty() || current.sideChat.isSending || parentId in inFlightFollowUpTokens) return
         val scopeGen = sideChatScopeGeneration
         val requestGen = sideChatRequestGeneration
         val existingChildId = current.sideChat.activeChildSessionId
@@ -1044,7 +1050,11 @@ class ProjectSessionViewModel internal constructor(
                 subagents = nextSubagents,
                 failoverNotice = current.failoverNotice.takeIf { wasVisible },
                 sideChat = if (!wasVisible) {
-                    current.sideChat.copy(isSending = current.sessionId in inFlightFollowUpTokens)
+                    val sendingFollowUp = current.sessionId in inFlightFollowUpTokens
+                    current.sideChat.copy(
+                        isSending = sendingFollowUp,
+                        isSendingFollowUp = sendingFollowUp,
+                    )
                 } else {
                     current.sideChat
                 },
@@ -1114,6 +1124,10 @@ class ProjectSessionViewModel internal constructor(
                 attachments = restoredDraft.composer.attachments,
                 isLoading = true,
                 recall = restoredRecall,
+                sideChat = SideChatUiState(
+                    isSending = sessionId in inFlightFollowUpTokens,
+                    isSendingFollowUp = sessionId in inFlightFollowUpTokens,
+                ),
                 subagents = resetSubagents,
                 compaction = compactionBySession[sessionId] ?: SessionCompactionUiState(),
             )
@@ -2598,6 +2612,8 @@ class ProjectSessionViewModel internal constructor(
         if (trimmed.isEmpty() ||
             current.sessionId.isBlank() ||
             current.isSending ||
+            current.sideChat.isSendingFollowUp ||
+            current.sessionId in inFlightFollowUpTokens ||
             current.starter.isRevalidatingForSend ||
             current.recall.isVerifyingForSend
         ) {
@@ -2617,6 +2633,8 @@ class ProjectSessionViewModel internal constructor(
             current.session.isArchived ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
+            current.sideChat.isSendingFollowUp ||
+            current.sessionId in inFlightFollowUpTokens ||
             current.starter.isRevalidatingForSend ||
             current.recall.isVerifyingForSend
         ) {
@@ -4209,10 +4227,15 @@ class ProjectSessionViewModel internal constructor(
                     return@launch
                 }
                 evaluation = evaluateExpressReplyInMessages(targetedDetail.messages, messageId, source, expectedText)
-                if (evaluation == ExpressReplyCheckStatus.OPEN &&
-                    hasExpressReplyInMessages(firstDetail.messages, source, expectedText)
-                ) {
-                    evaluation = ExpressReplyCheckStatus.SETTLED
+                if (evaluation == ExpressReplyCheckStatus.OPEN || evaluation == ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED) {
+                    if (hasExpressReplyInMessages(firstDetail.messages, source, expectedText)) {
+                        evaluation = ExpressReplyCheckStatus.SETTLED
+                    } else if (
+                        evaluation == ExpressReplyCheckStatus.OPEN &&
+                        hasCancelledExpressReplyInMessages(firstDetail.messages, source, expectedText)
+                    ) {
+                        evaluation = ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED
+                    }
                 }
             }
             if (choiceOutcomeScopeGeneration != scopeGen ||
@@ -4235,6 +4258,18 @@ class ProjectSessionViewModel internal constructor(
                     )
                     onSettled?.invoke()
                     refresh()
+                }
+                ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED -> {
+                    unconfirmedExpressReplies.remove(messageId)
+                    choiceClientMessageIds.keys.removeAll { it.first == sid && it.second == messageId }
+                    mutableState.value = latest.copy(
+                        choiceOutcomeStates = (latest.choiceOutcomeStates - messageId).toImmutableMap(),
+                        choiceOutcomeNotices = (latest.choiceOutcomeNotices + (
+                            messageId to NaraQuestionDockCopy.STILL_OPEN_NOTICE
+                            )).toImmutableMap(),
+                        errorMessage = null,
+                        isConnectionLost = false,
+                    )
                 }
                 ExpressReplyCheckStatus.OPEN -> {
                     mutableState.value = latest.copy(
@@ -4288,6 +4323,7 @@ class ProjectSessionViewModel internal constructor(
     private enum class ExpressReplyCheckStatus {
         SETTLED,
         OPEN,
+        OPEN_AFTER_CANCELLED,
         MISSING,
     }
 
@@ -4295,8 +4331,10 @@ class ProjectSessionViewModel internal constructor(
         message: ProjectSessionMessage,
         source: NaraQuestionSource?,
         expectedText: String?,
+        allowCancelled: Boolean = false,
     ): Boolean {
-        if (message.role != BotChatRole.USER || message.turnState == SessionMessageTurnState.CANCELLED) return false
+        if (message.role != BotChatRole.USER) return false
+        if (!allowCancelled && message.turnState == SessionMessageTurnState.CANCELLED) return false
         val candidates = listOfNotNull(message.rawUserText, message.content)
         val normalizedExpected = expectedText?.replace("\r\n", "\n")?.trim()?.takeIf { it.isNotEmpty() }
         return candidates.any { raw ->
@@ -4312,6 +4350,15 @@ class ProjectSessionViewModel internal constructor(
         expectedText: String?,
     ): Boolean = messages.any { matchesExpressUserMessage(it, source, expectedText) }
 
+    private fun hasCancelledExpressReplyInMessages(
+        messages: List<ProjectSessionMessage>,
+        source: NaraQuestionSource?,
+        expectedText: String?,
+    ): Boolean = messages.any {
+        it.turnState == SessionMessageTurnState.CANCELLED &&
+            matchesExpressUserMessage(it, source, expectedText, allowCancelled = true)
+    }
+
     private fun evaluateExpressReplyInMessages(
         messages: List<ProjectSessionMessage>,
         messageId: String,
@@ -4320,12 +4367,17 @@ class ProjectSessionViewModel internal constructor(
     ): ExpressReplyCheckStatus {
         val cardIndex = messages.indexOfFirst { it.messageId == messageId }
         if (cardIndex < 0) return ExpressReplyCheckStatus.MISSING
+        var sawCancelledMatch = false
         for (i in (cardIndex + 1) until messages.size) {
-            if (matchesExpressUserMessage(messages[i], source, expectedText)) {
-                return ExpressReplyCheckStatus.SETTLED
+            val msg = messages[i]
+            if (matchesExpressUserMessage(msg, source, expectedText, allowCancelled = true)) {
+                if (msg.turnState != SessionMessageTurnState.CANCELLED) {
+                    return ExpressReplyCheckStatus.SETTLED
+                }
+                sawCancelledMatch = true
             }
         }
-        return ExpressReplyCheckStatus.OPEN
+        return if (sawCancelledMatch) ExpressReplyCheckStatus.OPEN_AFTER_CANCELLED else ExpressReplyCheckStatus.OPEN
     }
 
     private fun isUncertainSendError(error: Throwable): Boolean = when {

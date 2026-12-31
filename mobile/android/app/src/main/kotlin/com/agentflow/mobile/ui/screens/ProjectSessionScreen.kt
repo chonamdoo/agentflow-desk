@@ -1682,7 +1682,7 @@ fun ProjectSessionScreen(
                 },
                 canSend = lockReason == null &&
                     !composerBusy &&
-                    !state.sideChat.isSending &&
+                    !state.sideChat.isSendingFollowUp &&
                     (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
                 onEdit = { next ->
@@ -1690,7 +1690,7 @@ fun ProjectSessionScreen(
                     onEditInput(next)
                 },
                 onSend = {
-                    if (state.sideChat.isSending) return@UnifiedChatComposer
+                    if (state.sideChat.isSendingFollowUp) return@UnifiedChatComposer
                     if (canShowQuestionDock && activeDockState != null) {
                         val rawFollowUp = state.inputText
                         val trimmedFollowUp = rawFollowUp.trim()
