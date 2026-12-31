@@ -2382,6 +2382,9 @@ impl SessionsDb<'_> {
                 ));
             }
             ensure_unfinished(&task)?;
+            if task.pause().is_some() {
+                return Err(conflict("task_paused", "The work task is paused"));
+            }
             if matches!(
                 input.request_type,
                 WorkRequestType::Result | WorkRequestType::Send
