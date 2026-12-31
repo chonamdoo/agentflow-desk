@@ -499,8 +499,9 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         </p>
       )}
       <div
+        key={scopeKey}
         ref={body}
-        data-panel-scroll="diff"
+        data-panel-scroll={`diff:${scopeKey}`}
         className="min-h-0 flex-1 overflow-y-auto pb-[calc(var(--s5u)*2)] scroll-pb-[calc(var(--s5u)*2)] scroll-thin"
         onWheel={(e) => {
           if (wrapScrollRef.current.pending && e.deltaY !== 0) clearWrapAnchor();

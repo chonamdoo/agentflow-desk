@@ -1108,7 +1108,8 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
 
         <div
-          data-panel-scroll="files-preview"
+          key={selected ?? "none"}
+          data-panel-scroll={selected ? `files-preview:${selected}` : undefined}
           className="flex min-h-0 flex-1 flex-col overflow-auto pb-8 scroll-pb-8 scroll-thin"
         >
           {matches && (
