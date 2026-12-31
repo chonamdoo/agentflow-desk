@@ -434,9 +434,35 @@ pub fn is_internal_account_identifier(raw: &str) -> bool {
         || trimmed.starts_with("host:")
 }
 
+pub fn is_sensitive_account_name(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    text.contains('@')
+        || text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.contains(":\\")
+        || [
+            "sk-", "bearer ", "bearer\t", "basic ", "basic\t", "ghp_", "gho_", "ghu_", "ghs_",
+            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "ya29.",
+        ]
+        .iter()
+        .filter_map(|prefix| lower.strip_prefix(prefix))
+        .any(|value| value.len() >= 12 && value.is_ascii() && !value.contains(' '))
+        || lower
+            .strip_prefix("aiza")
+            .is_some_and(|value| value.len() >= 16 && value.is_ascii() && !value.contains(' '))
+}
+
 pub fn mask_account_id_hint(account_id: &str) -> Option<String> {
     let trimmed = account_id.trim();
-    if trimmed.is_empty() || is_internal_account_identifier(trimmed) {
+    if trimmed.is_empty()
+        || is_internal_account_identifier(trimmed)
+        || is_sensitive_account_name(trimmed)
+    {
         return None;
     }
     let char_count = trimmed.chars().count();
@@ -590,12 +616,15 @@ pub fn mask_usage_account_label(
 ) -> String {
     let cleaned = raw_label.map(str::trim).filter(|s| !s.is_empty());
     if let Some(label) = cleaned {
-        if is_internal_account_identifier(label) {
+        if is_internal_account_identifier(label) || is_sensitive_account_name(label) {
             return lang.text("내 계정", "My account").to_string();
         }
         return label.to_string();
     }
-    if is_internal_account_identifier(account_id) || account_id.trim().is_empty() {
+    if is_internal_account_identifier(account_id)
+        || account_id.trim().is_empty()
+        || is_sensitive_account_name(account_id)
+    {
         return lang.text("내 계정", "My account").to_string();
     }
     account_id.to_string()

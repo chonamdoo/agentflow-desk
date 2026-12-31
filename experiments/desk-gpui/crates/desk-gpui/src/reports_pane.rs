@@ -1044,7 +1044,12 @@ impl ReportsPane {
             .map(|a| ReportQuotaAccount {
                 provider: a.account.provider_kind.clone(),
                 id: a.account.id.clone(),
-                label: a.account.label.clone(),
+                label: crate::provider_accounts_view::localized_account_name_in_accounts(
+                    &self.registry,
+                    a,
+                    accounts,
+                    NaraDisplayLang::Ko,
+                ),
                 subscribed: a.account.enabled
                     && a.account.archived_at.is_none()
                     && a.account.auth_mode
@@ -2665,12 +2670,16 @@ pub(crate) fn render_quota_grid_for_lang(
         sorted_report_quota_windows(&mut items, now);
         let account = accounts.iter().find(|a| a.id == id && a.provider == prov);
         let display = format_provider_display_name(registry, prov);
-        let label = account.map(|a| a.label.trim()).filter(|s| !s.is_empty());
+        let label = account
+            .and_then(|a| crate::provider_accounts_view::safe_display_account_name(&a.label))
+            .map(|s| crate::provider_accounts_view::localize_account_name_text(s, lang));
         let title = match label {
-            Some(s) if s.starts_with(&display) => s.to_owned(),
+            Some(s) if s.starts_with(&display) => s,
             Some(s) => format!("{display} · {s}"),
-            None if id.is_empty() || id.starts_with("default:") => display,
-            None => format!("{display} · {id}"),
+            None => match crate::provider_accounts_view::safe_display_account_name(id) {
+                Some(safe_id) => format!("{display} · {safe_id}"),
+                None => display,
+            },
         };
         let mut body = div().w_full().flex().flex_col().gap(px(space::S2U));
         if account.is_some_and(|a| a.subscribed)
