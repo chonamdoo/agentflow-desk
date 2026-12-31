@@ -16,6 +16,7 @@ const MAX_BYTES: u64 = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
     + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
 const MAX_SKILL_TREE_DEPTH: usize = 8;
 const MAX_PERSISTED_PINS_BYTES: usize = 512 * 1024;
+const MAX_PROJECT_EXPOSURE_LOG_READ_BYTES: u64 = 512 * 1024;
 const PROJECT_SKILL_TREE_DOMAIN: &[u8] = b"af-project-skill-tree-v1\0";
 const FORBIDDEN_TREE_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 const OS_METADATA_FILES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
@@ -77,6 +78,31 @@ struct PersistedProjectSkillPinSet {
     root_dev: u64,
     root_ino: u64,
     pins: Vec<PersistedSkillPin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSkillExposureSnapshot {
+    pub project_id: String,
+    pub approval_version: u64,
+    pub scope: String,
+    pub root_dev: u64,
+    pub root_ino: u64,
+    pub pin_version: String,
+    pub tree_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedProjectSkillExposureLine {
+    session_id_sha256: String,
+    resume_token_sha256: String,
+    project_id: String,
+    approval_version: u64,
+    scope: String,
+    root_dev: u64,
+    root_ino: u64,
+    pin_version: String,
+    tree_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1077,6 +1103,281 @@ pub fn verify_and_read_project_skill_file(
     Ok(bytes)
 }
 
+fn invalid_utf8_reason_at(index: usize) -> &'static str {
+    const REASONS: [&str; MAX_APPROVALS] = [
+        "invalid_utf8:index=0",
+        "invalid_utf8:index=1",
+        "invalid_utf8:index=2",
+        "invalid_utf8:index=3",
+        "invalid_utf8:index=4",
+        "invalid_utf8:index=5",
+        "invalid_utf8:index=6",
+        "invalid_utf8:index=7",
+        "invalid_utf8:index=8",
+        "invalid_utf8:index=9",
+        "invalid_utf8:index=10",
+        "invalid_utf8:index=11",
+        "invalid_utf8:index=12",
+        "invalid_utf8:index=13",
+        "invalid_utf8:index=14",
+        "invalid_utf8:index=15",
+        "invalid_utf8:index=16",
+        "invalid_utf8:index=17",
+        "invalid_utf8:index=18",
+        "invalid_utf8:index=19",
+        "invalid_utf8:index=20",
+        "invalid_utf8:index=21",
+        "invalid_utf8:index=22",
+        "invalid_utf8:index=23",
+    ];
+    REASONS.get(index).copied().unwrap_or("invalid_utf8")
+}
+
+fn project_exposures_file_name(session_id: &str) -> String {
+    let mut path = crate::agent_instructions::session_skill_receipts_path(Path::new(""), session_id);
+    path.set_extension("project-exposures.jsonl");
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "session.project-exposures.jsonl".to_owned())
+}
+
+fn read_project_skill_exposure_lines(
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<PersistedProjectSkillExposureLine>, String> {
+    let (root, _) = PinnedDirHandle::open_trusted_root(data_dir).map_err(|err| match err {
+        af_skill_bundle::SkillBundleError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            "not_found".to_owned()
+        }
+        other => other.to_string(),
+    })?;
+    let dir = root
+        .open_child_dir_no_follow("session-skill-receipts")
+        .map_err(|err| match err {
+            af_skill_bundle::SkillBundleError::Io(io)
+                if io.kind() == std::io::ErrorKind::NotFound =>
+            {
+                "not_found".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    let file_name = project_exposures_file_name(session_id);
+    let (file, meta) = dir
+        .open_child_regular_file_no_follow(&file_name)
+        .map_err(|err| match err {
+            af_skill_bundle::SkillBundleError::Io(io)
+                if io.kind() == std::io::ErrorKind::NotFound =>
+            {
+                "not_found".to_owned()
+            }
+            other => other.to_string(),
+        })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("non_regular_file".to_owned());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        return Err("hardlink_rejected".to_owned());
+    }
+    if meta.len() > MAX_PROJECT_EXPOSURE_LOG_READ_BYTES {
+        return Err("exposure_log_too_large".to_owned());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PROJECT_EXPOSURE_LOG_READ_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() as u64 > MAX_PROJECT_EXPOSURE_LOG_READ_BYTES {
+        return Err("exposure_log_too_large".to_owned());
+    }
+    let raw = String::from_utf8(bytes).map_err(|_| "invalid_utf8".to_owned())?;
+    let mut records = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: PersistedProjectSkillExposureLine =
+            serde_json::from_str(trimmed).map_err(|err| err.to_string())?;
+        records.push(parsed);
+    }
+    Ok(records)
+}
+
+pub fn persist_project_skill_exposures(
+    data_dir: &Path,
+    session_id: &str,
+    resume_token: &str,
+    exposures: &[ProjectSkillExposureSnapshot],
+) -> Result<(), String> {
+    let trimmed_token = resume_token.trim();
+    if trimmed_token.is_empty() || exposures.is_empty() {
+        return Ok(());
+    }
+    let (root, canonical_data_dir) =
+        PinnedDirHandle::open_trusted_root(data_dir).map_err(|err| err.to_string())?;
+    let receipts_dir = root
+        .create_or_open_child_dir_no_follow("session-skill-receipts")
+        .map_err(|err| err.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            canonical_data_dir.join("session-skill-receipts"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+    }
+    drop(receipts_dir);
+    let existing = match read_project_skill_exposure_lines(&canonical_data_dir, session_id) {
+        Ok(lines) => lines,
+        Err(err) if err == "not_found" => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    let session_id_sha256 = sha256_lower_hex(session_id.as_bytes());
+    let resume_token_sha256 = sha256_lower_hex(trimmed_token.as_bytes());
+    let mut pending_lines = Vec::new();
+    for exposure in exposures {
+        let record = PersistedProjectSkillExposureLine {
+            session_id_sha256: session_id_sha256.clone(),
+            resume_token_sha256: resume_token_sha256.clone(),
+            project_id: exposure.project_id.clone(),
+            approval_version: exposure.approval_version,
+            scope: exposure.scope.clone(),
+            root_dev: exposure.root_dev,
+            root_ino: exposure.root_ino,
+            pin_version: exposure.pin_version.clone(),
+            tree_sha256: exposure.tree_sha256.clone(),
+        };
+        if !existing.contains(&record) {
+            let line = serde_json::to_string(&record).map_err(|err| err.to_string())?;
+            if !pending_lines.contains(&line) {
+                pending_lines.push(line);
+            }
+        }
+    }
+    if pending_lines.is_empty() {
+        return Ok(());
+    }
+    let file_path = canonical_data_dir
+        .join("session-skill-receipts")
+        .join(project_exposures_file_name(session_id));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&file_path).map_err(|err| err.to_string())?;
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("non_regular_file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        if meta.nlink() != 1 {
+            return Err("hardlink_rejected".to_owned());
+        }
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let additional_bytes: u64 = pending_lines
+        .iter()
+        .map(|line| line.len() as u64 + 1)
+        .sum();
+    if meta.len().saturating_add(additional_bytes) > MAX_PROJECT_EXPOSURE_LOG_READ_BYTES {
+        return Err("exposure_log_too_large".to_owned());
+    }
+    use std::io::Write;
+    for line in pending_lines {
+        file.write_all(line.as_bytes())
+            .map_err(|err| err.to_string())?;
+        file.write_all(b"\n").map_err(|err| err.to_string())?;
+    }
+    file.flush().map_err(|err| err.to_string())?;
+    file.sync_data().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+pub fn resume_token_needs_project_skill_reseed(
+    db: &af_desk_db::DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    session_project_id: Option<&str>,
+    resume_token: &str,
+) -> bool {
+    let trimmed_token = resume_token.trim();
+    if trimmed_token.is_empty() {
+        return false;
+    }
+    let records = match read_project_skill_exposure_lines(data_dir, session_id) {
+        Ok(lines) => lines,
+        Err(err) if err == "not_found" => return false,
+        Err(_) => return true,
+    };
+    let session_id_sha256 = sha256_lower_hex(session_id.as_bytes());
+    let resume_token_sha256 = sha256_lower_hex(trimmed_token.as_bytes());
+    let matching: Vec<&PersistedProjectSkillExposureLine> = records
+        .iter()
+        .filter(|rec| {
+            rec.session_id_sha256 == session_id_sha256
+                && rec.resume_token_sha256 == resume_token_sha256
+        })
+        .collect();
+    if matching.is_empty() {
+        return false;
+    }
+    let Ok(settings) = af_desk_db::settings::try_read_persisted_settings_json(data_dir) else {
+        return true;
+    };
+    for record in matching {
+        if session_project_id != Some(record.project_id.as_str()) {
+            return true;
+        }
+        let Ok(project) = db.get_project(&record.project_id) else {
+            return true;
+        };
+        if project.archived_at.is_some() {
+            return true;
+        }
+        if af_desk_db::settings::checked_project_skill_approval_version(
+            &settings,
+            &record.project_id,
+        ) != Some(record.approval_version)
+        {
+            return true;
+        }
+        let Ok((_project_dir, identity, scope)) =
+            open_and_check_project_root(&record.project_id, Path::new(&project.path))
+        else {
+            return true;
+        };
+        if identity.dev != record.root_dev
+            || identity.ino != record.root_ino
+            || scope != record.scope
+        {
+            return true;
+        }
+        let Ok(pins) = verify_persisted_pin_set(
+            &settings,
+            &record.project_id,
+            record.approval_version,
+            &identity,
+            &scope,
+            &[],
+        ) else {
+            return true;
+        };
+        if !pins
+            .iter()
+            .any(|pin| pin.version == record.pin_version && pin.tree_sha256 == record.tree_sha256)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn capture_approval_pins(
     pid: &str,
     root: &Path,
@@ -1117,7 +1418,7 @@ pub fn capture_approval_pins(
         }
     })?;
     let mut pins = Vec::with_capacity(list.len());
-    for approval in list {
+    for (index, approval) in list.into_iter().enumerate() {
         if approval.scope != scope || catalog_origin_for_source(&approval.source).is_none() {
             return Err(PatchValidationError::Mismatch);
         }
@@ -1144,6 +1445,11 @@ pub fn capture_approval_pins(
                 ProjectSkillExclusionKind::Security("root_unavailable") => {
                     PatchValidationError::Mismatch
                 }
+                ProjectSkillExclusionKind::Security("invalid_utf8") => {
+                    PatchValidationError::Excluded(ProjectSkillExclusionKind::Security(
+                        invalid_utf8_reason_at(index),
+                    ))
+                }
                 other => PatchValidationError::Excluded(other),
             })?;
         let description = crate::skill_mcp::sanitize_mcp_description(&skill.description);
@@ -1159,8 +1465,16 @@ pub fn capture_approval_pins(
         if format!("sha256:{skill_md_sha256}") != approval.sha256 {
             return Err(PatchValidationError::Mismatch);
         }
-        let files = scan_skill_companions(&child, skill_md_bytes.len() as u64)
-            .map_err(PatchValidationError::Excluded)?;
+        let files = scan_skill_companions(&child, skill_md_bytes.len() as u64).map_err(|kind| {
+            match kind {
+                ProjectSkillExclusionKind::Security("invalid_utf8") => {
+                    PatchValidationError::Excluded(ProjectSkillExclusionKind::Security(
+                        invalid_utf8_reason_at(index),
+                    ))
+                }
+                other => PatchValidationError::Excluded(other),
+            }
+        })?;
         let tree_sha256 =
             compute_tree_sha256(&skill_md_sha256, skill_md_bytes.len() as u64, &files);
         let version = format!("v{next_version}-{}", &tree_sha256[..12]);

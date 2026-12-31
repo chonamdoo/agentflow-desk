@@ -25,7 +25,8 @@ use uuid::Uuid;
 use crate::af_exec::resolve_af_executable;
 use crate::agent_instructions::project_skill_trust::{
     Approval as ProjectSkillApproval, ApprovedProjectSkillPin, PROJECT_APPROVED_CATALOG_SOURCE,
-    ProjectSkillApprovalBinding, ProjectSkillVerifyError, catalog_origin_for_source,
+    ProjectSkillApprovalBinding, ProjectSkillExposureSnapshot, ProjectSkillVerifyError,
+    catalog_origin_for_source, persist_project_skill_exposures,
     verify_and_read_project_skill_file, verify_project_approval_for_list,
 };
 use crate::agent_instructions::{
@@ -163,6 +164,13 @@ struct CatalogItemPlan {
     project_pin: Option<ApprovedProjectSkillPin>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectSkillExposureTarget {
+    pub data_dir: PathBuf,
+    pub session_id: String,
+    pub resume_token: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct ProductSkillReadState {
     revoked: bool,
@@ -171,6 +179,7 @@ struct ProductSkillReadState {
     delivered_bytes: u64,
     next_pending_id: u64,
     pending_reads: BTreeMap<(String, String), PendingReadReceipt>,
+    exposed_project_approvals: Vec<ProjectSkillExposureSnapshot>,
     events: VecDeque<ProductSkillCatalogEvent>,
     events_truncated: bool,
 }
@@ -895,6 +904,7 @@ struct ProductSkillCatalogState {
     project_binding: Option<ProjectSkillApprovalBinding>,
     project_pinned_approvals: Vec<ProjectSkillApproval>,
     project_active_check: Option<Arc<ProjectActiveChecker>>,
+    exposure_target: OnceLock<ProjectSkillExposureTarget>,
     shutdown: Arc<AtomicBool>,
     observation_consumed: AtomicBool,
     socket_paths: Option<HostSocketPaths>,
@@ -944,6 +954,7 @@ pub struct ActiveSkillMcpSession {
     transport: SkillTransport,
     pins: Vec<bot_skill_host::Pin>,
     reviewed: Vec<String>,
+    project_skills_dropped: bool,
     product_catalog: Option<Arc<ProductSkillCatalogState>>,
     product_catalog_host: Option<ProductSkillCatalogHost>,
 }
@@ -1467,6 +1478,7 @@ fn materialize_manifest_session(
                     bot_skill_host::Pin::from_manifest(skill, source, version)
                 })
                 .collect(),
+            project_skills_dropped: false,
             product_catalog: None,
             product_catalog_host: None,
         })
@@ -3039,6 +3051,68 @@ impl ProductSkillCatalogState {
                 }
             }
         }
+        let exposed_project = if item.source == PROJECT_APPROVED_CATALOG_SOURCE {
+            let (Some(binding), Some(pin)) = (
+                self.project_binding.as_ref(),
+                item.project_pin.as_ref(),
+            ) else {
+                state.revoke_project();
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            };
+            let snapshot = ProjectSkillExposureSnapshot {
+                project_id: binding.project_id.clone(),
+                approval_version: binding.approval_version,
+                scope: binding.scope.clone(),
+                root_dev: binding.root_dev,
+                root_ino: binding.root_ino,
+                pin_version: pin.version.clone(),
+                tree_sha256: pin.tree_sha256.clone(),
+            };
+            if let Some(target) = self.exposure_target.get()
+                && let Some(token) = target
+                    .resume_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && persist_project_skill_exposures(
+                    &target.data_dir,
+                    &target.session_id,
+                    token,
+                    std::slice::from_ref(&snapshot),
+                )
+                .is_err()
+            {
+                state.revoke_project();
+                state.push_event(ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    skill_id: Some(item.id.clone()),
+                    file_kind,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    truncated: false,
+                    unobservable: false,
+                    reason: Some("revoked"),
+                });
+                return Err(ProductSkillCatalogError::Revoked);
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         if let Some(entry) = state.pending_reads.get_mut(&key) {
             entry.reservations.pop_front();
             if entry.reservations.is_empty() {
@@ -3048,6 +3122,11 @@ impl ProductSkillCatalogState {
         state.delivered_bytes = state.delivered_bytes.saturating_add(bytes);
         if rel_path == "SKILL.md" {
             state.delivered_bodies.insert(item.id.clone());
+        }
+        if let Some(snapshot) = exposed_project
+            && !state.exposed_project_approvals.contains(&snapshot)
+        {
+            state.exposed_project_approvals.push(snapshot);
         }
         state.push_event(ProductSkillCatalogEvent {
             op: ProductSkillCatalogOpKind::Delivered,
@@ -3097,6 +3176,29 @@ impl ProductSkillCatalogState {
 impl ActiveSkillMcpSession {
     pub fn has_product_catalog(&self) -> bool {
         self.product_catalog.is_some()
+    }
+
+    pub fn project_skills_dropped(&self) -> bool {
+        self.project_skills_dropped
+    }
+
+    pub fn set_project_skill_exposure_target(&self, target: ProjectSkillExposureTarget) {
+        if let Some(catalog) = self.product_catalog.as_ref() {
+            let _ = catalog.exposure_target.set(target);
+        }
+    }
+
+    pub fn exposed_project_approvals(&self) -> Vec<ProjectSkillExposureSnapshot> {
+        self.product_catalog
+            .as_ref()
+            .and_then(|catalog| {
+                catalog
+                    .read_state
+                    .lock()
+                    .ok()
+                    .map(|state| state.exposed_project_approvals.clone())
+            })
+            .unwrap_or_default()
     }
 
     pub fn product_catalog_scope_key(&self) -> Option<&str> {
@@ -3284,6 +3386,7 @@ fn prepare_product_catalog_skill_mcp_inner(
     } else {
         snapshot
     };
+    let has_project_entries = !project_invalid && has_project_entries;
     if !probe_af_supports_skill_mcp_v2(af_bin) {
         return None;
     }
@@ -3544,6 +3647,7 @@ fn prepare_product_catalog_skill_mcp_inner(
             project_binding,
             project_pinned_approvals,
             project_active_check,
+            exposure_target: OnceLock::new(),
             shutdown: Arc::clone(&shutdown),
             observation_consumed: AtomicBool::new(false),
             socket_paths: Some(socket_paths.clone()),
@@ -3601,6 +3705,7 @@ fn prepare_product_catalog_skill_mcp_inner(
             transport,
             pins,
             reviewed,
+            project_skills_dropped: project_invalid,
             product_catalog: Some(catalog_state),
             product_catalog_host: Some(catalog_host),
         })
