@@ -4865,14 +4865,13 @@ async fn prepare_pins_with_skipped_for_project(
             .into_iter()
             .filter(|name| !seen.insert(*name))
             .collect();
-        skipped.extend(
-            ambiguous_names
-                .iter()
-                .map(|name| bot_skill_host::SkippedPin {
-                    name: (*name).to_owned(),
-                    reason_code: "ambiguous_skill_name",
-                }),
-        );
+        for name in &ambiguous_names {
+            eprintln!("bot_skill_skipped reason=ambiguous_skill_name");
+            skipped.push(bot_skill_host::SkippedPin {
+                name: (*name).to_owned(),
+                reason_code: "ambiguous_skill_name",
+            });
+        }
         for (name, listed_skill_id, catalog_description, listed_manifest) in entries {
             if ambiguous_names.contains(name) || bot_skill_host::declines_named_skill(&query, name)
             {
@@ -4891,8 +4890,23 @@ async fn prepare_pins_with_skipped_for_project(
                 });
                 continue;
             }
-            let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, name) {
-                Ok(resolved) => resolved,
+            let lookup = listed_skill_id.unwrap_or(name);
+            let resolved = match conn_db.resolve_pinned_bot_skill_for_turn(&bid, &bots_root, lookup)
+            {
+                Ok(resolved)
+                    if resolved.name == name
+                        && listed_skill_id.is_none_or(|id| resolved.skill_id == id) =>
+                {
+                    resolved
+                }
+                Ok(_) => {
+                    eprintln!("bot_skill_skipped reason=skill_resolve_failed");
+                    skipped.push(bot_skill_host::SkippedPin {
+                        name: name.to_owned(),
+                        reason_code: "skill_resolve_failed",
+                    });
+                    continue;
+                }
                 Err(err) => {
                     let reason_code = bot_skill_db_error_code(&err);
                     eprintln!("bot_skill_skipped reason={reason_code}");
