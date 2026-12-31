@@ -63,7 +63,7 @@ import kotlinx.coroutines.ensureActive
 private const val SERVER_DEFAULT_LOGIN_LABEL = "서버 기본 로그인"
 private const val SERVER_DEFAULT_LOGIN_BADGE = "@"
 
-private fun isExplicitLegacyDefaultAccountId(providerKey: String, accountId: String): Boolean {
+internal fun isExplicitLegacyDefaultAccountId(providerKey: String, accountId: String): Boolean {
     val cleanId = accountId.trim()
     return providerKey.isNotEmpty() && cleanId == "default:$providerKey"
 }
@@ -122,10 +122,8 @@ internal fun buildProviderAccountEntries(
         if (providers.keyOf(option.provider) != providerKey) return@forEach
         val id = option.accountId.trim()
         if (id.isEmpty() || !seenIds.add(id)) return@forEach
-        val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, id, providers)
-        if (!accountDirectory.isLoaded || isHostDefault) {
-            val fallbackName = if (isHostDefault) SERVER_DEFAULT_LOGIN_LABEL else "#${rawEntries.size + 1}"
-            rawEntries.add(Triple(id, null, fallbackName))
+        if (!accountDirectory.isLoaded && !accountDirectory.isHostDefaultAccount(providerKey, id, providers)) {
+            rawEntries.add(Triple(id, null, "#${rawEntries.size + 1}"))
         }
     }
     val badges = AccountNameRules.badges(rawEntries.map { AccountBadgeInput(it.first, it.second) })
@@ -188,10 +186,7 @@ internal fun resolveActiveAccountInfo(
     if (cleanAccountId == null) {
         if (hostLoginInUse) {
             if (!accountDirectory.isLoaded) {
-                return ResolvedActiveAccount(
-                    providerKey = providerKey,
-                    isHostDefault = true,
-                )
+                return ResolvedActiveAccount(providerKey = providerKey)
             }
             if (providerAccounts.isEmpty()) {
                 return ResolvedActiveAccount(
@@ -250,7 +245,6 @@ internal fun resolveActiveAccountInfo(
             return ResolvedActiveAccount(
                 providerKey = providerKey,
                 accountId = cleanAccountId,
-                isHostDefault = true,
             )
         }
         if (providerAccounts.isEmpty()) {

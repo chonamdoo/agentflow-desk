@@ -378,9 +378,23 @@ internal fun ChatModelPickerContent(
         )
     }
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
+    val cleanCurrentAccountId = currentAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    val currentProviderKey = providers.keyOf(currentProvider)
+    val isCurrentExplicitHostDefault = currentProviderKey.isNotEmpty() && (
+        (cleanCurrentAccountId == null && currentHostLoginInUse) ||
+            (cleanCurrentAccountId != null &&
+                isExplicitLegacyDefaultAccountId(currentProviderKey, cleanCurrentAccountId) &&
+                accountDirectory.accountsFor(currentProviderKey, providers).none { it.id == cleanCurrentAccountId })
+        )
+    val hostDefaultRegisteredProviderKey = currentProviderKey.takeIf { pKey ->
+        showAccountContext &&
+            accountDirectory.isLoaded &&
+            isCurrentExplicitHostDefault &&
+            accountDirectory.accountsFor(pKey, providers).isNotEmpty()
+    }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
-    val matchedDefault = remember(choices, defaultModel, currentProvider, currentAccountId) {
-        if (defaultModel == null) {
+    val matchedDefault = remember(choices, defaultModel, currentProvider, currentAccountId, isCurrentExplicitHostDefault) {
+        if (defaultModel == null || isCurrentExplicitHostDefault) {
             null
         } else {
             resolveScopedModelOption(
@@ -425,20 +439,21 @@ internal fun ChatModelPickerContent(
         val key = providers.keyOf(option.provider)
         return accountEntriesByProvider[key]?.firstOrNull { it.id == option.accountId }
     }
-    val railItems = remember(railProviders, accountEntriesByProvider) {
+    val railItems = remember(railProviders, accountEntriesByProvider, hostDefaultRegisteredProviderKey) {
         buildList {
             railProviders.forEach { (providerId, providerName) ->
                 val entries = accountEntriesByProvider[providerId].orEmpty()
-                if (entries.size >= 2) {
+                val showSingleEntryName = entries.size == 1 && providerId == hostDefaultRegisteredProviderKey
+                if (entries.size >= 2 || showSingleEntryName) {
                     entries.forEach { entry ->
                         add(
                             PickerRailItem(
-                                tabKey = accountTabKey(providerId, entry.id),
+                                tabKey = if (entries.size >= 2) accountTabKey(providerId, entry.id) else providerId,
                                 providerId = providerId,
                                 providerName = providerName,
                                 accountId = entry.id,
                                 accountLabel = entry.displayName,
-                                accountBadge = entry.badge,
+                                accountBadge = entry.badge.takeIf { it.isNotEmpty() },
                             ),
                         )
                     }
@@ -481,33 +496,14 @@ internal fun ChatModelPickerContent(
         val cleanAccount = accountId?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanAccount != null) {
             railItems.firstOrNull { it.providerId == pKey && it.accountId == cleanAccount }?.let { return it.tabKey }
-            if (accountDirectory.isHostDefaultAccount(pKey, cleanAccount, providers)) {
-                val registeredAccounts = accountDirectory.accountsFor(pKey, providers)
-                railItems.firstOrNull {
-                    it.providerId == pKey &&
-                        it.accountId != null &&
-                        accountDirectory.isHostDefaultAccount(pKey, it.accountId, providers) &&
-                        registeredAccounts.none { acc -> acc.id == it.accountId }
-                }?.let { return it.tabKey }
-            }
         }
         return railItems.firstOrNull { it.providerId == pKey }?.tabKey
     }
-    val hostDefaultTab = activeAccount.providerKey?.takeIf { activeHostLoginInUse }?.let { activeKey ->
-        val providerAccounts = accountDirectory.accountsFor(activeKey, providers)
-        railItems.firstOrNull { item ->
-            item.providerId == activeKey &&
-                item.accountId != null &&
-                accountDirectory.isHostDefaultAccount(activeKey, item.accountId, providers) &&
-                providerAccounts.none { acc -> acc.id == item.accountId }
-        }?.tabKey
-    }
     val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
         ?: choices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
-        ?: hostDefaultTab
         ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: activeAccount.providerKey?.let { railTabFor(it, activeAccount.accountId) }
-        ?: railItems.firstOrNull()?.tabKey
+        ?: activeAccount.providerKey?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.let { railTabFor(it, activeAccount.accountId) }
+        ?: railItems.firstOrNull()?.takeUnless { isCurrentExplicitHostDefault && !accountDirectory.isLoaded }?.tabKey
         ?: FAVORITES_TAB
     val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab
     val selectedRailItem = railItems.firstOrNull { it.tabKey == tab }
@@ -516,7 +512,8 @@ internal fun ChatModelPickerContent(
         searching -> choices.filter { option ->
             val pKey = providers.keyOf(option.provider)
             val providerLabel = nameOf(option)
-            val isMulti = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
+            val showAccountName = (accountEntriesByProvider[pKey]?.size ?: 0) >= 2 ||
+                pKey == hostDefaultRegisteredProviderKey
             val displayTitle = formatModelOptionTitle(
                 option = option,
                 providerName = providerLabel,
@@ -526,7 +523,7 @@ internal fun ChatModelPickerContent(
                 option = option,
                 providerName = providerLabel,
                 query = query,
-                accountLabel = if (isMulti) accountEntryFor(option)?.displayName else null,
+                accountLabel = if (showAccountName) accountEntryFor(option)?.displayName else null,
                 displayTitle = displayTitle,
             )
         }
@@ -617,7 +614,7 @@ internal fun ChatModelPickerContent(
                         ModelRadioRow(
                             title = "자동",
                             caption = formatDefaultModelCaption(defaultModel, currentEffort),
-                            selected = selected == null && !activeAccount.isUnknown && !activeAccount.isHostDefault,
+                            selected = selected == null && !activeAccount.isUnknown && !(activeAccount.isHostDefault && activeAccount.isMultiAccount),
                             isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },
                         )
@@ -643,8 +640,9 @@ internal fun ChatModelPickerContent(
                         val key = option.favoriteKey()
                         val pKey = providers.keyOf(option.provider)
                         val providerLabel = nameOf(option)
-                        val isMultiProvider = accountEntriesByProvider[pKey]?.size ?: 0 >= 2
-                        val accountName = if (isMultiProvider) accountEntryFor(option)?.displayName else null
+                        val showAccountName = (accountEntriesByProvider[pKey]?.size ?: 0) >= 2 ||
+                            pKey == hostDefaultRegisteredProviderKey
+                        val accountName = if (showAccountName) accountEntryFor(option)?.displayName else null
                         val rowTitle = formatModelOptionTitle(
                             option = option,
                             providerName = providerLabel,

@@ -1219,6 +1219,7 @@ pub enum BackendMsg {
         effort: Option<String>,
         service_tier: Option<String>,
         account_id: Option<String>,
+        host_login_in_use: Option<bool>,
         idle: bool,
     },
     SessionModelPatchFailed {
@@ -7548,6 +7549,9 @@ impl BackendController {
                     result: usage_result,
                 })
                 .await;
+            let host_login_in_use = (updated.account_id.is_none()
+                && updated.host_login_in_use == Some(true))
+            .then_some(true);
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
                     connection,
@@ -7558,6 +7562,7 @@ impl BackendController {
                     effort: updated.effort,
                     service_tier: updated.service_tier,
                     account_id: updated.account_id,
+                    host_login_in_use,
                     idle: updated.status == SessionStatus::Idle,
                 })
                 .await;

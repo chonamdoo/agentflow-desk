@@ -1153,7 +1153,18 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
         Some(text) => format!("{label} · {text}"),
         None => label,
     };
-    let tooltip_text = tooltip_override.unwrap_or_else(|| label.clone());
+    let tooltip_text = tooltip_override.unwrap_or_else(|| {
+        let prefix = if badged_indicator.is_some() {
+            lang.text("모델과 계정 선택", "Select model and account")
+        } else {
+            lang.text("모델 선택", "Select model")
+        };
+        if label == prefix {
+            label.clone()
+        } else {
+            format!("{prefix} · {label}")
+        }
+    });
     let shield_tooltip = lang.text("실행 권한: 전체 허용", "Permission: Full access");
     div().min_w_0().max_w_full().child(
         div()

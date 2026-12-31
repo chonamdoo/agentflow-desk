@@ -222,7 +222,8 @@ public enum ComposerAccountResolution: Equatable, Sendable {
 
 public struct ComposerAccountDirectory: Equatable, Sendable {
     public static let unloaded = ComposerAccountDirectory(accountsByProvider: [:], hasLoaded: false)
-    public static let hostDefaultAlias = "서버 기본 로그인"
+    public static let hostDefaultAlias = "기본 계정"
+    private static let serverDefaultLoginAlias = "서버 기본 로그인"
     public static let hostDefaultBadge = "@"
 
     public static func isHostDefaultAccountId(_ accountId: String, provider: String) -> Bool {
@@ -382,43 +383,7 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
     }
 
     public func mergingHostDefaults(from models: [ComposerModel], providers: ProviderDirectory) -> ComposerAccountDirectory {
-        guard hasLoaded else {
-            return Self.fallback(from: models, providers: providers)
-        }
-        var updated = accountsByProvider
-        var seenAdded = Set<AccountKey>()
-        var didChange = false
-        for model in models where !model.isDefaultReset {
-            let key = AccountKey(provider: model.provider, accountId: model.accountId)
-            guard Self.isHostDefaultAccountId(key.accountId, provider: key.provider),
-                  lookup[key] == nil,
-                  !registeredAccountKeys.contains(key),
-                  seenAdded.insert(key).inserted else {
-                continue
-            }
-            let providerName: String = {
-                if let label = model.providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-                    return label
-                }
-                if let existing = updated[key.provider]?.first?.providerName, !existing.isEmpty {
-                    return existing
-                }
-                return providers.name(for: key.provider)
-            }()
-            let info = Self.hostDefaultInfo(accountId: key.accountId, provider: key.provider, providerName: providerName)
-            var items = updated[key.provider] ?? []
-            items.append(info)
-            updated[key.provider] = Self.rebadged(items)
-            didChange = true
-        }
-        guard didChange else { return self }
-        return ComposerAccountDirectory(
-            accountsByProvider: updated,
-            hasLoaded: hasLoaded,
-            registeredSubscriptionProviders: registeredSubscriptionProviders,
-            rawLabelsByKey: rawLabelsByKey,
-            registeredAccountKeys: registeredAccountKeys
-        )
+        self
     }
 
     public func rawLabel(provider: String, accountId: String) -> String? {
@@ -456,7 +421,9 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
         return registeredAccountKeys.contains(key)
     }
 
-    private func hasRegisteredAccount(for cleanProvider: String) -> Bool {
+    public func hasRegisteredAccount(for provider: String) -> Bool {
+        let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanProvider.isEmpty else { return false }
         if registeredAccountKeys.contains(where: { $0.provider == cleanProvider }) {
             return true
         }
@@ -480,6 +447,7 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
                     accountId: nil,
                     provider: cleanProvider,
                     providerName: providerAccounts.first?.providerName ?? cleanProvider,
+                    alias: Self.serverDefaultLoginAlias,
                     badge: Self.hostDefaultBadge
                 ))
             }
@@ -509,10 +477,12 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
                 accountId: cleanAccountId,
                 provider: cleanProvider,
                 providerName: providerAccounts.first?.providerName ?? cleanProvider,
+                alias: Self.serverDefaultLoginAlias,
                 badge: Self.hostDefaultBadge
             ))
         }
-        if let matched = lookup[accountKey] {
+        if let matched = lookup[accountKey],
+           !Self.isHostDefaultAccountId(cleanAccountId, provider: cleanProvider) {
             return providerAccounts.count >= 2 ? .multi(matched) : .single(matched)
         }
         return .unknown
@@ -522,13 +492,14 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
         accountId: String? = nil,
         provider: String,
         providerName: String,
+        alias: String = hostDefaultAlias,
         badge: String = ""
     ) -> ComposerAccountInfo {
         ComposerAccountInfo(
             id: accountId ?? "host:\(provider)",
             provider: provider,
             providerName: providerName,
-            alias: hostDefaultAlias,
+            alias: alias,
             defaultDisplayNumber: nil,
             badge: badge,
             priority: Int.max,

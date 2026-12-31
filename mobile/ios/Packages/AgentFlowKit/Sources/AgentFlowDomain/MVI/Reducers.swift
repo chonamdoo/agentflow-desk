@@ -2678,6 +2678,9 @@ public struct OrchestratorReducer: MviReducer {
                 next.currentModel = ComposerModel.defaultModelId
             }
             if let sessionId, !sessionId.isEmpty {
+                if next.sessionId != nil && next.sessionId != sessionId {
+                    next.currentHostLoginInUse = false
+                }
                 next.sessionId = sessionId
             }
             if let status, !status.isEmpty {
