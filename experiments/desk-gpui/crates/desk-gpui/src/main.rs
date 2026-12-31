@@ -14520,8 +14520,8 @@ impl DeskApp {
                 request_seq,
                 result,
             } => {
-                let viewing_pm = self.active_session_id.as_deref()
-                    == Some(parent_session_id.as_str());
+                let viewing_pm =
+                    self.active_session_id.as_deref() == Some(parent_session_id.as_str());
                 if self.pm_work_tasks_state.accept_list(
                     connection,
                     &parent_session_id,
@@ -17510,6 +17510,12 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseLiveSurfaceRightPanel => {
+                if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                    self.nara_fold.reset_saved_right_panel();
+                }
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
+                }
                 self.right_panel.close_live_surface();
                 self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
@@ -25504,6 +25510,29 @@ impl DeskApp {
         }
     }
 
+    fn restore_saved_fold_overview_override(&mut self) {
+        if self.overview_override.is_some() {
+            self.saved_fold_overview_override = None;
+            return;
+        }
+        if let Some((mode, open)) = self.saved_fold_overview_override
+            && overview_rail::overview_override_matches_mode(mode, self.center_mode)
+        {
+            self.saved_fold_overview_override = None;
+            self.overview_override = Some((mode, open));
+        }
+    }
+
+    fn live_surface_matches_context(
+        live_state: &features::live_surface::state::LiveSurfaceViewState,
+        session_id: &Option<String>,
+        conn_gen: u64,
+    ) -> bool {
+        can_restore_live_surface(live_state)
+            && live_state.session_id == *session_id
+            && live_state.connection_generation == conn_gen
+    }
+
     fn clear_saved_fold_panels(&mut self) {
         self.saved_fold_image_preview = None;
         self.saved_fold_workflow_drawer = None;
@@ -25565,11 +25594,11 @@ impl DeskApp {
                 if matches!(self.overview_override, Some((_, true))) {
                     self.saved_fold_overview_override = self.overview_override;
                 }
-            } else {
+            } else if self.nara_fold.saved_right_panel() != Some(FoldableRightPanel::LiveSurface) {
                 self.saved_fold_overview_override = None;
             }
-            self.overview_override = None;
-        } else if matches!(self.overview_override, Some((_, true))) {
+        }
+        if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
         if live_surface_changed {
@@ -25580,6 +25609,95 @@ impl DeskApp {
                 });
             });
         }
+    }
+
+    fn restore_live_surface_from_fold(&mut self, cx: &mut Context<Self>) {
+        let restore_session_id = self.active_session_id.clone();
+        let restore_conn_gen = self.backend.connection_generation();
+        let (same_context, restore_surface_id) = {
+            let live_state = &self.live_surface_panel.read(cx).state;
+            (
+                Self::live_surface_matches_context(
+                    live_state,
+                    &restore_session_id,
+                    restore_conn_gen,
+                ),
+                live_state.active_surface_id.clone(),
+            )
+        };
+        if !same_context
+            || self.active_right_panel() != ActiveRightPanel::None
+            || self.is_workflow_drawer_visible()
+        {
+            self.nara_fold.reset_saved_right_panel();
+            self.restore_saved_fold_overview_override();
+            return;
+        }
+        if !overview_rail::holds_conversation(self.center_mode) {
+            self.nara_fold
+                .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+            return;
+        }
+        self.nara_fold.reset_saved_right_panel();
+        self.restore_saved_fold_overview_override();
+        self.right_panel.open_live_surface();
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |this, cx| {
+                if !this.right_panel.live_surface_open
+                    || this.active_session_id != restore_session_id
+                    || this.backend.connection_generation() != restore_conn_gen
+                {
+                    return;
+                }
+                if !overview_rail::holds_conversation(this.center_mode)
+                    || this.active_right_panel() != ActiveRightPanel::LiveSurface
+                {
+                    let live_state = &this.live_surface_panel.read(cx).state;
+                    let keep_saved = !overview_rail::holds_conversation(this.center_mode)
+                        && this.active_right_panel() == ActiveRightPanel::None
+                        && !this.is_workflow_drawer_visible()
+                        && Self::live_surface_matches_context(
+                            live_state,
+                            &restore_session_id,
+                            restore_conn_gen,
+                        )
+                        && live_state.active_surface_id == restore_surface_id;
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    if keep_saved {
+                        this.nara_fold
+                            .retain_saved_right_panel(FoldableRightPanel::LiveSurface);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let slot = &this.right_panel;
+                let keep_slot = this.live_surface_panel.update(cx, |panel, cx| {
+                    let valid = Self::live_surface_matches_context(
+                        &panel.state,
+                        &restore_session_id,
+                        restore_conn_gen,
+                    );
+                    if valid
+                        && panel.state.active_surface_id == restore_surface_id
+                        && apply_slot_restore_if_owned(slot, &mut panel.state)
+                    {
+                        panel.sync_after_slot_restore(cx);
+                        true
+                    } else {
+                        valid
+                            && panel.state.mode
+                                == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                    }
+                });
+                if !keep_slot {
+                    this.right_panel.close_live_surface();
+                    this.sync_live_surface_slot_collapsed(cx);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn sync_nara_fold(
@@ -25605,7 +25723,15 @@ impl DeskApp {
         self.last_viewport_width = viewport_width;
         self.last_viewport_height = viewport_height;
         match transition {
-            ui_components::nara::NaraFoldTransition::None => {}
+            ui_components::nara::NaraFoldTransition::None => {
+                if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
+                    if self.nara_fold.saved_right_panel() == Some(FoldableRightPanel::LiveSurface) {
+                        self.restore_live_surface_from_fold(cx);
+                    } else {
+                        self.restore_saved_fold_overview_override();
+                    }
+                }
+            }
             ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
                 self.narrow_start_rail_expanded = false;
                 self.collapse_open_right_drawers_for_fold(true, overview_was_open, cx);
@@ -25628,49 +25754,7 @@ impl DeskApp {
                         }
                     }
                     FoldableRightPanel::LiveSurface => {
-                        let saved_overview = self.saved_fold_overview_override.take();
-                        if self.overview_override.is_none()
-                            && let Some((mode, open)) = saved_overview
-                            && overview_rail::overview_override_matches_mode(mode, self.center_mode)
-                        {
-                            self.overview_override = Some((mode, open));
-                        }
-                        if overview_rail::holds_conversation(self.center_mode)
-                            && can_restore_live_surface(&self.live_surface_panel.read(cx).state)
-                        {
-                            let restore_session_id = self.active_session_id.clone();
-                            let restore_conn_gen = self.backend.connection_generation();
-                            self.right_panel.open_live_surface();
-                            let app = cx.weak_entity();
-                            cx.defer(move |cx| {
-                                let _ = app.update(cx, |this, cx| {
-                                    if !this.right_panel.live_surface_open
-                                        || this.active_right_panel()
-                                            != ActiveRightPanel::LiveSurface
-                                        || this.active_session_id != restore_session_id
-                                        || this.backend.connection_generation() != restore_conn_gen
-                                    {
-                                        return;
-                                    }
-                                    let slot = &this.right_panel;
-                                    let keep_slot =
-                                        this.live_surface_panel.update(cx, |panel, cx| {
-                                            if apply_slot_restore_if_owned(slot, &mut panel.state) {
-                                                panel.sync_after_slot_restore(cx);
-                                                true
-                                            } else {
-                                                panel.state.mode
-                                                    == features::live_surface::state::LiveSurfacePanelMode::RightPanel
-                                                    && can_restore_live_surface(&panel.state)
-                                            }
-                                        });
-                                    if !keep_slot {
-                                        this.right_panel.close_live_surface();
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                        }
+                        self.restore_live_surface_from_fold(cx);
                     }
                     FoldableRightPanel::Workflow => {
                         if let Some(drawer) = self.saved_fold_workflow_drawer.take() {
@@ -25688,6 +25772,8 @@ impl DeskApp {
                     && to == ui_components::nara::NaraDesktopTier::Narrow
                 {
                     self.collapse_open_right_drawers_for_fold(false, overview_was_open, cx);
+                } else if to == ui_components::nara::NaraDesktopTier::Wide {
+                    self.restore_saved_fold_overview_override();
                 }
             }
         }
@@ -27282,7 +27368,9 @@ impl DeskApp {
         }
         if active_sid != parent_sid {
             self.sync_pm_work_task_read_only_lock(&active_sid, cx);
-            if !self.pm_work_tasks_state.is_past_attempt_session(&active_sid)
+            if !self
+                .pm_work_tasks_state
+                .is_past_attempt_session(&active_sid)
                 && let Some((dc, dp, dtid, dseq)) = self
                     .pm_work_tasks_state
                     .plan_active_detail_refresh(&active_sid)
@@ -27344,8 +27432,7 @@ impl DeskApp {
                 }),
                 on_retry: Arc::new(move |_, cx| {
                     app_retry.update(cx, |this, cx| {
-                        let Some(parent_sid) =
-                            this.pm_work_tasks_state.parent_session_id.clone()
+                        let Some(parent_sid) = this.pm_work_tasks_state.parent_session_id.clone()
                         else {
                             return;
                         };
@@ -27391,7 +27478,12 @@ impl DeskApp {
         Some(self.build_pm_work_task_list_panel(palette, cx))
     }
 
-    fn open_pm_work_task(&mut self, task_id: String, task_session_id: String, cx: &mut Context<Self>) {
+    fn open_pm_work_task(
+        &mut self,
+        task_id: String,
+        task_session_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if task_session_id.trim().is_empty() {
             return;
         }
@@ -27399,7 +27491,8 @@ impl DeskApp {
         self.pm_work_tasks_state.sheet_open = false;
         self.pm_work_tasks_state.more_menu_open = false;
         self.pm_work_tasks_state.action_error = None;
-        self.pm_work_tasks_state.reset_detail_sync_for_task(&task_id);
+        self.pm_work_tasks_state
+            .reset_detail_sync_for_task(&task_id);
         let selected_sid = task_session_id.clone();
         self.select_session(task_session_id, cx);
         if let Some((dc, dp, dtid, dseq)) = self
@@ -27421,14 +27514,16 @@ impl DeskApp {
         if attempt_session_id.trim().is_empty() {
             return;
         }
-        self.pm_work_tasks_state.active_past_attempt_session_id =
-            Some(attempt_session_id.clone());
+        self.pm_work_tasks_state.active_past_attempt_session_id = Some(attempt_session_id.clone());
         self.pm_work_tasks_state.sheet_open = false;
         self.pm_work_tasks_state.more_menu_open = false;
         self.select_session(attempt_session_id, cx);
         let label = self
             .display_lang
-            .text("지난 시도는 읽기 전용이에요.", "Past attempts are read-only.")
+            .text(
+                "지난 시도는 읽기 전용이에요.",
+                "Past attempts are read-only.",
+            )
             .to_string();
         self.thread_pane.update(cx, |pane, _| {
             pane.set_read_only_override(Some(label));
@@ -28641,8 +28736,7 @@ impl DeskApp {
                             Some(sid),
                         );
                         let busy = task_item.is_some_and(|t| {
-                            self.pm_work_tasks_state.busy_task_id.as_deref()
-                                == Some(t.id.as_str())
+                            self.pm_work_tasks_state.busy_task_id.as_deref() == Some(t.id.as_str())
                         });
                         let app_back = cx.entity();
                         let app_menu = cx.entity();
@@ -34983,8 +35077,8 @@ impl Render for DeskApp {
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
             .when(self.live_surface_resize_drag.is_some(), |root| {
-                root.on_mouse_move(
-                    cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                root.on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
                         let Some((start_x, start_w)) = this.live_surface_resize_drag else {
                             return;
                         };
@@ -35025,8 +35119,8 @@ impl Render for DeskApp {
                             this.live_surface_width_px = next_w;
                             cx.notify();
                         }
-                    }),
-                )
+                    },
+                ))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

@@ -1388,6 +1388,124 @@ pub fn run() {
                     }
                 }
 
+                let prev_center_mode = app
+                    .read_with(cx, |app, _| app.center_mode)
+                    .expect("read center mode before non-chat roundtrip");
+                let is_collapsed_pip = |app: &DeskApp, cx: &App| {
+                    app.nara_fold.tier() == NaraDesktopTier::Medium
+                        && !app.right_panel.live_surface_open
+                        && app.live_surface_panel.read(cx).state.mode == LiveSurfacePanelMode::Pip
+                };
+                let is_restored_mirror = |app: &DeskApp, cx: &App| {
+                    let st = &app.live_surface_panel.read(cx).state;
+                    app.right_panel.live_surface_open
+                        && st.mode == LiveSurfacePanelMode::RightPanel
+                        && st.connected
+                };
+                let assert_parked_pip =
+                    |app: &DeskApp, cx: &App, saved: Option<FoldableRightPanel>| {
+                        let st = &app.live_surface_panel.read(cx).state;
+                        assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
+                        assert!(!app.right_panel.live_surface_open);
+                        assert_eq!(app.active_right_panel(), ActiveRightPanel::None);
+                        assert_eq!(st.mode, LiveSurfacePanelMode::Pip);
+                        assert_eq!(app.nara_fold.saved_right_panel(), saved);
+                    };
+
+                for (label, away_mode, deferred_race) in [
+                    ("confirm-roundtrip", crate::CenterMode::Confirm, false),
+                    ("schedule-roundtrip", crate::CenterMode::Schedule, false),
+                    ("deferred-race", crate::CenterMode::Confirm, true),
+                ] {
+                    resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                    wait_until_app(cx, &app, &format!("collapsed before {label}"), is_collapsed_pip)
+                        .await;
+                    if deferred_race {
+                        app.update(cx, |app, cx| {
+                            app.sync_nara_fold(1440.0, 900.0, cx);
+                            assert!(app.right_panel.live_surface_open);
+                            app.center_mode = away_mode;
+                            cx.notify();
+                        })
+                        .expect("leave conversation before deferred restore runs");
+                        wait_until_app(cx, &app, "deferred restore cleared slot", |app, cx| {
+                            !app.right_panel.live_surface_open
+                                && app.live_surface_panel.read(cx).state.mode
+                                    == LiveSurfacePanelMode::Pip
+                        })
+                        .await;
+                    } else {
+                        app.update(cx, |app, cx| {
+                            app.center_mode = away_mode;
+                            cx.notify();
+                        })
+                        .expect("enter non-chat mode while collapsed");
+                    }
+                    resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                    app.read_with(cx, |app, cx| {
+                        assert_parked_pip(app, cx, Some(FoldableRightPanel::LiveSurface));
+                    })
+                    .expect("verify mirror stays pip while away on wide");
+                    app.update(cx, |app, cx| {
+                        app.center_mode = prev_center_mode;
+                        cx.notify();
+                    })
+                    .expect("return to conversation from non-chat mode");
+                    cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                        .expect("draw after returning to conversation");
+                    wait_until_app(cx, &app, &format!("restored after {label}"), is_restored_mirror)
+                        .await;
+                    app.read_with(cx, |app, cx| assert_mirror_fold(app, cx, true, true))
+                        .expect("verify mirror restored after away mode");
+                }
+
+                resize_window_and_draw(cx, window, 960.0, 720.0).await;
+                wait_until_app(cx, &app, "mirror collapsed before cap loss", is_collapsed_pip)
+                    .await;
+                app.update(cx, |app, cx| {
+                    app.center_mode = crate::CenterMode::Confirm;
+                    cx.notify();
+                })
+                .expect("enter confirm before capability loss");
+                resize_window_and_draw(cx, window, 1440.0, 900.0).await;
+                let saved_caps = app
+                    .update(cx, |app, cx| {
+                        let prev = app.live_surface_panel.update(cx, |panel, _| {
+                            panel.state.capabilities.take()
+                        });
+                        app.sync_nara_fold(1440.0, 900.0, cx);
+                        assert_eq!(app.nara_fold.saved_right_panel(), None);
+                        assert_eq!(
+                            app.saved_fold_overview_override,
+                            Some((prev_center_mode, true))
+                        );
+                        app.live_surface_panel.update(cx, |panel, _| {
+                            panel.state.capabilities = prev.clone();
+                        });
+                        app.center_mode = prev_center_mode;
+                        cx.notify();
+                        prev
+                    })
+                    .expect("drop capability while parked in confirm");
+                assert!(saved_caps.is_some());
+                cx.update_window(window, |_, win, cx| win.draw(cx).clear())
+                    .expect("draw after returning without ghost restore");
+                app.read_with(cx, |app, cx| {
+                    assert_parked_pip(app, cx, None);
+                    assert_eq!(app.overview_override, Some((prev_center_mode, true)));
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "미러 초안 유지");
+                })
+                .expect("verify no ghost restore and thread state preserved after cap loss");
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                    });
+                })
+                .expect("reopen mirror for dismiss check");
+                wait_until_app(cx, &app, "mirror reopened before dismiss", is_restored_mirror)
+                    .await;
+
                 resize_window_and_draw(cx, window, 960.0, 720.0).await;
                 wait_until_app(cx, &app, "mirror collapsed before dismiss", |app, cx| {
                     app.nara_fold.tier() == NaraDesktopTier::Medium
