@@ -98,16 +98,16 @@ impl DeskDb {
             let (conn, seeded) = template::open_in_memory(migrations_dir)?;
             let ready = if seeded {
                 configure_connection(&conn)?;
-                finish_connection(&conn, None)?
+                finish_connection(&conn, None, false)?
             } else {
-                init_connection(&conn, migrations_dir, None)?
+                init_connection_with_origin(&conn, migrations_dir, None, None, false)?
             };
             (conn, ready)
         };
         #[cfg(not(any(test, feature = "test-support")))]
         let (conn, personal_assist_ready) = {
             let conn = Connection::open_in_memory()?;
-            let ready = init_connection(&conn, migrations_dir, None)?;
+            let ready = init_connection_with_origin(&conn, migrations_dir, None, None, false)?;
             (conn, ready)
         };
         Ok(Self {
@@ -128,6 +128,24 @@ impl DeskDb {
 
     pub fn data_dir(&self) -> Option<&Path> {
         self.handle.data_dir()
+    }
+
+    pub fn notification_install_origin(&self) -> crate::settings::NotificationInstallOrigin {
+        self.with_read_conn(|conn| Ok(crate::write::notification_install_origin_on_conn(conn)))
+            .unwrap_or(crate::settings::NotificationInstallOrigin::ExistingOrUnknown)
+    }
+
+    pub fn try_read_settings_json_with_reply_style(
+        &self,
+        data_dir: &Path,
+        reply_style_enabled: bool,
+    ) -> Result<serde_json::Value, DbError> {
+        let origin = self.notification_install_origin();
+        crate::settings::try_read_settings_json_with_reply_style_for_origin(
+            data_dir,
+            reply_style_enabled,
+            origin,
+        )
     }
 
     pub fn db_path(&self) -> Option<&Path> {
@@ -317,6 +335,12 @@ fn open_connection_plain(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<(Connection, bool), DbError> {
+    let is_verified_new_install = matches!(
+        inspect_pre_open_db_state(db_path, data_dir),
+        PreOpenDbState::BrandNew
+    ) && are_existing_install_artifacts_absent(data_dir)
+        && af_desk_db_base::settings::probe_limit_resume_install_origin(false, false, data_dir)
+            == af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedNewInstall;
     if fs::symlink_metadata(db_path).is_ok() {
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -324,8 +348,13 @@ fn open_connection_plain(
         if has_existing_schema_before_migration(&conn)? {
             let origin_probe =
                 af_desk_db_base::settings::probe_limit_resume_install_origin(true, true, data_dir);
-            let ready =
-                init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe))?;
+            let ready = init_connection_with_origin(
+                &conn,
+                migrations_dir,
+                data_dir,
+                Some(origin_probe),
+                false,
+            )?;
             return Ok((conn, ready));
         }
     }
@@ -334,16 +363,28 @@ fn open_connection_plain(
         let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let ready = if seeded {
             configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?
+            finish_connection(&conn, data_dir, is_verified_new_install)?
         } else {
-            init_connection(&conn, migrations_dir, data_dir)?
+            init_connection_with_origin(
+                &conn,
+                migrations_dir,
+                data_dir,
+                None,
+                is_verified_new_install,
+            )?
         };
         Ok((conn, ready))
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
         let conn = Connection::open(db_path)?;
-        let ready = init_connection(&conn, migrations_dir, data_dir)?;
+        let ready = init_connection_with_origin(
+            &conn,
+            migrations_dir,
+            data_dir,
+            None,
+            is_verified_new_install,
+        )?;
         Ok((conn, ready))
     }
 }
@@ -354,6 +395,18 @@ fn all_sidecars_confirmed_absent(db_path: &Path) -> bool {
         name.push(suffix);
         fs::symlink_metadata(name).is_err_and(|err| err.kind() == ErrorKind::NotFound)
     })
+}
+
+fn are_existing_install_artifacts_absent(data_dir: Option<&Path>) -> bool {
+    let Some(dir) = data_dir else {
+        return false;
+    };
+    ["settings.json", "desk.db", "codeden.db"]
+        .iter()
+        .all(|filename| {
+            fs::symlink_metadata(dir.join(filename))
+                .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+        })
 }
 
 fn inspect_pre_open_db_state(db_path: &Path, data_dir: Option<&Path>) -> PreOpenDbState {
@@ -458,6 +511,7 @@ fn open_fresh_staged(
     migrations_dir: Option<&Path>,
     data_dir: &Path,
     origin_probe: af_desk_db_base::settings::LimitResumeInstallOrigin,
+    is_verified_new_install: bool,
 ) -> Result<Option<(Connection, bool)>, DbError> {
     let staged_path = staged_init_path(db_path, data_dir);
     let _cleanup = StagedDbCleanup {
@@ -470,17 +524,28 @@ fn open_fresh_staged(
         let ready = if seeded {
             configure_connection(&conn)?;
             record_seeded_install_origin(&conn, origin_probe)?;
-            finish_connection(&conn, Some(data_dir))?
+            finish_connection(&conn, Some(data_dir), is_verified_new_install)?
         } else {
-            init_connection_with_origin(&conn, migrations_dir, Some(data_dir), origin_init)?
+            init_connection_with_origin(
+                &conn,
+                migrations_dir,
+                Some(data_dir),
+                origin_init,
+                is_verified_new_install,
+            )?
         };
         (conn, ready)
     };
     #[cfg(not(any(test, feature = "test-support")))]
     let (staged_conn, personal_assist_ready) = {
         let conn = Connection::open(&staged_path)?;
-        let ready =
-            init_connection_with_origin(&conn, migrations_dir, Some(data_dir), origin_init)?;
+        let ready = init_connection_with_origin(
+            &conn,
+            migrations_dir,
+            Some(data_dir),
+            origin_init,
+            is_verified_new_install,
+        )?;
         (conn, ready)
     };
     verify_fresh_staged_install_origin(&staged_conn, origin_probe)?;
@@ -576,13 +641,14 @@ fn open_existing_with_install_origin(
         let ready = if seeded {
             configure_connection(&conn)?;
             record_seeded_install_origin(&conn, origin_probe)?;
-            finish_connection(&conn, data_dir)?
+            finish_connection(&conn, data_dir, false)?
         } else {
-            init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe))?
+            init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe), false)?
         };
         return Ok((conn, ready));
     }
-    let ready = init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe))?;
+    let ready =
+        init_connection_with_origin(&conn, migrations_dir, data_dir, Some(origin_probe), false)?;
     Ok((conn, ready))
 }
 
@@ -599,8 +665,16 @@ fn open_connection_with_install_origin(
                     false,
                     Some(dir),
                 );
-                if let Some(opened) = open_fresh_staged(db_path, migrations_dir, dir, origin_probe)?
-                {
+                let is_verified_new_install = origin_probe
+                    == af_desk_db_base::settings::LimitResumeInstallOrigin::VerifiedNewInstall
+                    && are_existing_install_artifacts_absent(Some(dir));
+                if let Some(opened) = open_fresh_staged(
+                    db_path,
+                    migrations_dir,
+                    dir,
+                    origin_probe,
+                    is_verified_new_install,
+                )? {
                     return Ok(opened);
                 }
             }
@@ -620,7 +694,7 @@ pub(crate) fn init_connection(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Result<bool, DbError> {
-    init_connection_with_origin(conn, migrations_dir, data_dir, None)
+    init_connection_with_origin(conn, migrations_dir, data_dir, None, false)
 }
 
 fn init_connection_with_origin(
@@ -628,12 +702,13 @@ fn init_connection_with_origin(
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
     install_origin: Option<af_desk_db_base::settings::LimitResumeInstallOrigin>,
+    is_verified_new_install: bool,
 ) -> Result<bool, DbError> {
     conn.busy_timeout(Duration::from_secs(5))?;
     reject_unknown_migrations(conn, migrations_dir)?;
     configure_connection(conn)?;
     migrate_directory_with_origin(conn, migrations_dir, install_origin)?;
-    finish_connection(conn, data_dir)
+    finish_connection(conn, data_dir, is_verified_new_install)
 }
 
 fn open_search_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -788,13 +863,18 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool, DbError> {
+fn finish_connection(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    is_verified_new_install: bool,
+) -> Result<bool, DbError> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     crate::subagent_stop::reconcile_subagent_stop_requests_on_boot(conn)?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;
     crate::write::ensure_policy_actor_tracking_since_on_conn(conn)?;
+    crate::write::ensure_notification_install_origin_on_conn(conn, is_verified_new_install)?;
     let _ = crate::write::prune_orphaned_queued_turn_provenance_on_conn(conn)?;
     let _ = crate::write::prune_orphaned_home_bound_turns_on_conn(conn)?;
     crate::qa_nodes_leases::rearm_qa_leases_on_conn(conn)?;
@@ -1913,6 +1993,58 @@ mod tests {
                 .expect("plain origin"),
             af_desk_db_base::settings::LimitResumeInstallOrigin::Unknown
         );
+    }
+
+    #[test]
+    fn legacy_sibling_db_and_uri_prevent_new_install_notification_origin() {
+        let migrations = crate::test_support::migrations_dir();
+        for legacy_name in ["desk.db", "codeden.db"] {
+            let root = template::PrivateDir::new().expect("temp dir");
+            let data_dir = root.0.join(format!("legacy-{legacy_name}"));
+            fs::create_dir_all(&data_dir).expect("mkdir data");
+            fs::write(data_dir.join(legacy_name), b"").expect("seed legacy db");
+            let db_path = data_dir.join("agentflow.db");
+            let db = DeskDb::open(&db_path, Some(&migrations)).expect("open db");
+            assert_eq!(
+                db.notification_install_origin(),
+                crate::settings::NotificationInstallOrigin::ExistingOrUnknown,
+                "{legacy_name}"
+            );
+            let view = db
+                .try_read_settings_json_with_reply_style(&data_dir, false)
+                .expect("read settings");
+            assert_eq!(
+                view["notifications"]["categories"]["turn_completed"],
+                serde_json::json!(true),
+                "{legacy_name}"
+            );
+            assert!(
+                view.pointer("/notifications/sound").is_none(),
+                "{legacy_name}"
+            );
+            db.close().expect("close db");
+            drop(db);
+
+            let plain_dir = root.0.join(format!("plain-{legacy_name}"));
+            fs::create_dir_all(&plain_dir).expect("mkdir plain data");
+            fs::write(plain_dir.join(legacy_name), b"").expect("seed plain legacy db");
+            let plain_db = DeskDb::open_without_install_origin_init(
+                &plain_dir.join("agentflow.db"),
+                Some(&migrations),
+            )
+            .expect("open plain db");
+            assert_eq!(
+                plain_db.notification_install_origin(),
+                crate::settings::NotificationInstallOrigin::ExistingOrUnknown,
+                "plain {legacy_name}"
+            );
+            plain_db.close().expect("close plain db");
+        }
+        let uri_root = template::PrivateDir::new().expect("temp dir");
+        assert!(matches!(
+            inspect_pre_open_db_state(Path::new("file:/tmp/agentflow.db"), Some(&uri_root.0)),
+            PreOpenDbState::Indeterminate
+        ));
     }
 
     #[test]

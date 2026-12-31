@@ -627,6 +627,7 @@ pub enum BackendMsg {
     NavigateSettingsGeneral,
     NavigateSettingsModels,
     NavigateSettingsUpdates,
+    NavigateSettingsIncidents,
     SyncSidebarUpdateNotice(Option<String>),
     NavigateConnections,
     NavigateAutomations,

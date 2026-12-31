@@ -73,6 +73,21 @@ import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
 
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
+const RIGHT_PANEL_SCROLL_CACHE_LIMIT = 64;
+const rightPanelScrollPositions = new Map<string, number>();
+
+function saveRightPanelScroll(key: string, scrollTop: number) {
+  if (rightPanelScrollPositions.has(key)) rightPanelScrollPositions.delete(key);
+  rightPanelScrollPositions.set(key, scrollTop);
+  if (rightPanelScrollPositions.size > RIGHT_PANEL_SCROLL_CACHE_LIMIT) {
+    const oldest = rightPanelScrollPositions.keys().next().value;
+    if (oldest !== undefined) rightPanelScrollPositions.delete(oldest);
+  }
+}
+
+function findPanelScrollContainers(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>("[data-panel-scroll]"));
+}
 
 function formatTabCount(count: number): string {
   return count > 99 ? "99+" : String(count);
@@ -647,16 +662,6 @@ export function RightPanel({
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
   const [browserOpen, setBrowserOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const observeBrowser = useCallback((node: HTMLDivElement | null) => {
-    bodyRef.current = node;
-    if (!node) return;
-    const sync = () => setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
-    sync();
-    const observer =
-      typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
-    observer?.observe(node, { childList: true, subtree: true });
-    return () => observer?.disconnect();
-  }, []);
   const workItemsQuery = useQuery({
     queryKey: sessionWorkItemsKey(sessionId),
     queryFn: () => listSessionWorkItems(sessionId),
@@ -787,6 +792,139 @@ export function RightPanel({
         : (tabs.find((item) => item.id === active)?.label ??
           (locale === "ko" ? "세부 정보" : "Details"));
 
+  const scrollKey = `${sessionId}:${active}`;
+  const skipScrollRestore = active === "thread" || active === "side-chat" || active === "browser";
+  const observeBrowser = useCallback(
+    (node: HTMLDivElement | null) => {
+      bodyRef.current = node;
+      if (!node) return;
+      const sync = () =>
+        setBrowserOpen(Boolean(node.querySelector('[data-testid="browser-panel"]')));
+      sync();
+      if (skipScrollRestore) {
+        const observer =
+          typeof MutationObserver !== "undefined" ? new MutationObserver(() => sync()) : null;
+        observer?.observe(node, { childList: true, subtree: true });
+        return () => observer?.disconnect();
+      }
+      const initialized = new WeakSet<HTMLElement>();
+      const pending = new Map<HTMLElement, { target: number; maxScroll: number }>();
+      const programmaticTop = new Map<HTMLElement, number>();
+      const keyFor = (el: HTMLElement) => {
+        const marker = el.getAttribute("data-panel-scroll");
+        return marker ? `${scrollKey}:${marker}` : null;
+      };
+      const applyToElement = (el: HTMLElement) => {
+        const key = keyFor(el);
+        if (!key) return;
+        const target = rightPanelScrollPositions.get(key) ?? 0;
+        if (!initialized.has(el)) {
+          initialized.add(el);
+          el.scrollTop = target;
+          programmaticTop.set(el, el.scrollTop);
+          if (target > 0 && Math.abs(el.scrollTop - target) > 1) {
+            pending.set(el, {
+              target,
+              maxScroll: Math.max(0, el.scrollHeight - el.clientHeight),
+            });
+          } else {
+            pending.delete(el);
+          }
+          return;
+        }
+        const entry = pending.get(el);
+        if (!entry) return;
+        const nextMax = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (nextMax <= entry.maxScroll && nextMax < entry.target) return;
+        el.scrollTop = entry.target;
+        programmaticTop.set(el, el.scrollTop);
+        if (Math.abs(el.scrollTop - entry.target) <= 1) {
+          pending.delete(el);
+        } else {
+          pending.set(el, { target: entry.target, maxScroll: nextMax });
+        }
+      };
+      const applyAll = () => {
+        for (const el of findPanelScrollContainers(node)) {
+          applyToElement(el);
+        }
+      };
+      const cancelPending = (event: Event) => {
+        const raw = event.target;
+        if (!(raw instanceof Element) || !node.contains(raw)) return;
+        const container = raw.closest<HTMLElement>("[data-panel-scroll]");
+        if (!container || !node.contains(container)) return;
+        if (event.type === "keydown") {
+          const key = (event as KeyboardEvent).key;
+          if (
+            key !== "ArrowDown" &&
+            key !== "ArrowUp" &&
+            key !== "PageDown" &&
+            key !== "PageUp" &&
+            key !== "Home" &&
+            key !== "End" &&
+            key !== " "
+          ) {
+            return;
+          }
+        }
+        pending.delete(container);
+      };
+      const onScroll = (event: Event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !node.contains(target)) return;
+        const key = keyFor(target);
+        if (!key) return;
+        const pendingEntry = pending.get(target);
+        const expected = programmaticTop.get(target);
+        if (pendingEntry) {
+          if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) return;
+          pending.delete(target);
+          programmaticTop.delete(target);
+          saveRightPanelScroll(key, target.scrollTop);
+          return;
+        }
+        if (expected !== undefined && Math.abs(target.scrollTop - expected) <= 1) {
+          programmaticTop.delete(target);
+          return;
+        }
+        programmaticTop.delete(target);
+        saveRightPanelScroll(key, target.scrollTop);
+      };
+      node.addEventListener("scroll", onScroll, { capture: true, passive: true });
+      node.addEventListener("wheel", cancelPending, { capture: true, passive: true });
+      node.addEventListener("pointerdown", cancelPending, { capture: true, passive: true });
+      node.addEventListener("touchstart", cancelPending, { capture: true, passive: true });
+      node.addEventListener("keydown", cancelPending, { capture: true });
+      applyAll();
+      let raf: number | null = null;
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(applyAll);
+      }
+      const observer =
+        typeof MutationObserver !== "undefined"
+          ? new MutationObserver(() => {
+              sync();
+              applyAll();
+            })
+          : null;
+      observer?.observe(node, { childList: true, subtree: true });
+      return () => {
+        node.removeEventListener("scroll", onScroll, true);
+        node.removeEventListener("wheel", cancelPending, true);
+        node.removeEventListener("pointerdown", cancelPending, true);
+        node.removeEventListener("touchstart", cancelPending, true);
+        node.removeEventListener("keydown", cancelPending, true);
+        if (raf !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(raf);
+        }
+        observer?.disconnect();
+      };
+    },
+    [scrollKey, skipScrollRestore],
+  );
+
+  const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
     : null;
@@ -807,38 +945,40 @@ export function RightPanel({
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"
       headerContent={
-        <div
-          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
-          role="tablist"
-        >
-          {showSideChat && (
-            <TabButton
-              active={active === "side-chat"}
-              onClick={() => selectTab("side-chat")}
-              icon={MessageSquareText}
-              label={t("sideChat.title")}
-            />
-          )}
-          {showChild && (
-            <TabButton
-              active={active === "thread"}
-              onClick={() => selectTab("thread")}
-              icon={Bot}
-              label={locale === "ko" ? "서브에이전트" : "Subagent"}
-            />
-          )}
-          {visibleTabs.map((item) => (
-            <TabButton
-              key={item.id}
-              active={active === item.id}
-              onClick={() => selectTab(item.id)}
-              icon={item.icon}
-              label={item.label}
-              count={item.count}
-              compact={typeof width === "number" && width < 470}
-            />
-          ))}
-        </div>
+        hasHeaderTabs ? (
+          <div
+            className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"
+            role="tablist"
+          >
+            {showSideChat && (
+              <TabButton
+                active={active === "side-chat"}
+                onClick={() => selectTab("side-chat")}
+                icon={MessageSquareText}
+                label={t("sideChat.title")}
+              />
+            )}
+            {showChild && (
+              <TabButton
+                active={active === "thread"}
+                onClick={() => selectTab("thread")}
+                icon={Bot}
+                label={locale === "ko" ? "서브에이전트" : "Subagent"}
+              />
+            )}
+            {visibleTabs.map((item) => (
+              <TabButton
+                key={item.id}
+                active={active === item.id}
+                onClick={() => selectTab(item.id)}
+                icon={item.icon}
+                label={item.label}
+                count={item.count}
+                compact={typeof width === "number" && width < 470}
+              />
+            ))}
+          </div>
+        ) : undefined
       }
       headerActions={
         active === "browser" && hasWorkbench && canPinPip && browserOpen ? (
@@ -871,7 +1011,10 @@ export function RightPanel({
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
           {active === "work-tasks" && pmWorkParentId && (
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
+            <div
+              data-panel-scroll="work-tasks"
+              className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin"
+            >
               <PmWorkTasksPanel
                 sessionId={pmWorkParentId}
                 activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}

@@ -78,6 +78,7 @@ export function ArtifactsPanel({ sessionId }: { sessionId: string }) {
   return (
     <div
       data-testid="artifacts-panel"
+      data-panel-scroll="artifacts"
       className="flex h-full min-h-0 flex-col overflow-y-auto p-[var(--s3u)] scroll-thin"
     >
       {query.isError ? (

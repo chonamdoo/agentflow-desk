@@ -1891,6 +1891,26 @@ fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
             "{label} must pin notify on verified new install first write"
         );
         assert_eq!(
+            persisted["notifications"]["toasts"],
+            json!(true),
+            "{label} must keep toasts on for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["browser"],
+            json!(false),
+            "{label} must keep browser off for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["sound"],
+            json!(false),
+            "{label} must keep sound off for verified new install"
+        );
+        assert_eq!(
+            persisted["notifications"]["categories"]["turn_completed"],
+            json!(false),
+            "{label} must keep turn_completed off for verified new install"
+        );
+        assert_eq!(
             db_new.resolve_effective_sessions_limit_policy(&dir_new),
             EffectiveSessionsLimitPolicy::Active {
                 auto_retry: true,
@@ -1950,6 +1970,7 @@ fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
             .get("limitResumeMode")
             .is_none()
     );
+    assert!(persisted_existing.get("notifications").is_none());
     assert_eq!(
         db_existing.resolve_effective_sessions_limit_policy(&dir_existing),
         EffectiveSessionsLimitPolicy::Active {
@@ -1959,4 +1980,266 @@ fn unrelated_settings_writers_enforce_install_origin_and_rollback_boundaries() {
         }
     );
     let _ = fs::remove_dir_all(&dir_existing);
+}
+
+#[test]
+fn turn_completed_category_install_origin_legacy_preservation_and_validation() {
+    let mig = migrations_dir();
+
+    let fresh_dir = temp_dir("turn-completed-fresh");
+    let fresh_db_path = fresh_dir.join("agentflow.db");
+    let fresh_db = DeskDb::open(&fresh_db_path, Some(&mig)).expect("open fresh db");
+    assert_eq!(
+        fresh_db.notification_install_origin(),
+        NotificationInstallOrigin::VerifiedNewInstall
+    );
+    let fresh_view = fresh_db
+        .try_read_settings_json_with_reply_style(&fresh_dir, false)
+        .expect("read fresh settings");
+    assert_eq!(
+        fresh_view["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    assert!(!fresh_dir.join("settings.json").exists());
+    let seeded = fresh_db
+        .seed_initial_provider_policy_before_clients(&fresh_dir)
+        .expect("seed settings as on server startup");
+    for view in [&fresh_view, &seeded.settings] {
+        assert_eq!(view["notifications"]["toasts"], json!(true));
+        assert_eq!(view["notifications"]["browser"], json!(false));
+        assert_eq!(view["notifications"]["sound"], json!(false));
+        assert_eq!(
+            view["notifications"]["categories"]["turn_completed"],
+            json!(false)
+        );
+    }
+
+    let after_theme = fresh_db
+        .patch_settings_json(&fresh_dir, &json!({ "theme": "dark" }))
+        .expect("patch theme on fresh install");
+    assert_eq!(
+        after_theme["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    let disk_after_theme: Value =
+        serde_json::from_slice(&fs::read(fresh_dir.join("settings.json")).expect("read disk"))
+            .expect("json");
+    assert_eq!(
+        disk_after_theme["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+
+    let after_legacy_client_patch = fresh_db
+        .patch_settings_json(
+            &fresh_dir,
+            &json!({
+                "notifications": {
+                    "categories": {
+                        "needs_you": true,
+                        "failure": false,
+                        "factory": false,
+                        "automation": true
+                    }
+                }
+            }),
+        )
+        .expect("legacy 4-key patch preserves explicit turn_completed false");
+    assert_eq!(
+        after_legacy_client_patch["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    assert_eq!(
+        after_legacy_client_patch["notifications"]["categories"]["needs_you"],
+        json!(true)
+    );
+    assert_eq!(
+        after_legacy_client_patch["notifications"]["categories"]["failure"],
+        json!(false)
+    );
+
+    for bad in [
+        json!({ "notifications": { "categories": { "turn_completed": null } } }),
+        json!({ "notifications": { "categories": { "turn_completed": "yes" } } }),
+        json!({ "notifications": { "categories": { "turn_completed": 1 } } }),
+    ] {
+        assert!(
+            matches!(
+                fresh_db.patch_settings_json(&fresh_dir, &bad),
+                Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                })
+            ),
+            "{bad}"
+        );
+    }
+
+    let flipped = fresh_db
+        .patch_settings_json(
+            &fresh_dir,
+            &json!({ "notifications": { "categories": { "turn_completed": true, "needs_you": false } } }),
+        )
+        .expect("enable turn_completed independently");
+    assert_eq!(
+        flipped["notifications"]["categories"]["turn_completed"],
+        json!(true)
+    );
+    assert_eq!(
+        flipped["notifications"]["categories"]["needs_you"],
+        json!(false)
+    );
+    drop(fresh_db);
+
+    let fresh_reopen_dir = temp_dir("turn-completed-fresh-restart");
+    let fresh_reopen_path = fresh_reopen_dir.join("agentflow.db");
+    let first = DeskDb::open(&fresh_reopen_path, Some(&mig)).expect("first open");
+    assert_eq!(
+        first.notification_install_origin(),
+        NotificationInstallOrigin::VerifiedNewInstall
+    );
+    first
+        .patch_settings_json(
+            &fresh_reopen_dir,
+            &json!({
+                "notifications":{"sound":true, "toasts":false,"browser":true}
+            }),
+        )
+        .expect("opt in on first device");
+    drop(first);
+    let second = DeskDb::open(&fresh_reopen_path, Some(&mig)).expect("restart open");
+    assert_eq!(
+        second.notification_install_origin(),
+        NotificationInstallOrigin::VerifiedNewInstall
+    );
+    let saved = second
+        .try_read_settings_json_with_reply_style(&fresh_reopen_dir, false)
+        .expect("second device reads the same server settings");
+    assert_eq!(saved["notifications"]["sound"], json!(true));
+    assert_eq!(saved["notifications"]["toasts"], json!(false));
+    assert_eq!(saved["notifications"]["browser"], json!(true));
+    assert_eq!(
+        second
+            .try_read_settings_json_with_reply_style(&fresh_reopen_dir, false)
+            .expect("read after restart")["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    drop(second);
+
+    let upgraded_no_file_dir = temp_dir("turn-completed-upgraded-no-file");
+    let upgraded_db_path = upgraded_no_file_dir.join("agentflow.db");
+    {
+        let seeded = DeskDb::open(&upgraded_db_path, Some(&mig)).expect("seed pre-upgrade db");
+        seeded
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key = ?1",
+                    [NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY],
+                )?;
+                Ok(())
+            })
+            .expect("simulate pre-upgrade db without origin flag");
+    }
+    let upgraded = DeskDb::open(&upgraded_db_path, Some(&mig)).expect("reopen upgraded db");
+    assert_eq!(
+        upgraded.notification_install_origin(),
+        NotificationInstallOrigin::ExistingOrUnknown
+    );
+    assert_eq!(
+        upgraded
+            .try_read_settings_json_with_reply_style(&upgraded_no_file_dir, false)
+            .expect("read upgraded")["notifications"]["categories"]["turn_completed"],
+        json!(true)
+    );
+    let upgraded_after_theme = upgraded
+        .patch_settings_json(&upgraded_no_file_dir, &json!({ "theme": "light" }))
+        .expect("theme patch on upgraded install");
+    assert_eq!(
+        upgraded_after_theme["notifications"]["categories"]["turn_completed"],
+        json!(true)
+    );
+    let upgraded_disk: Value = serde_json::from_slice(
+        &fs::read(upgraded_no_file_dir.join("settings.json")).expect("read upgraded disk"),
+    )
+    .expect("json");
+    assert!(upgraded_disk.pointer("/notifications/sound").is_none());
+    assert!(
+        upgraded_disk
+            .pointer("/notifications/categories/turn_completed")
+            .is_none()
+    );
+    let upgraded_needs_off = upgraded
+        .patch_settings_json(
+            &upgraded_no_file_dir,
+            &json!({ "notifications": { "categories": { "needs_you": false } } }),
+        )
+        .expect("legacy needs_you off");
+    assert_eq!(
+        upgraded_needs_off["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    drop(upgraded);
+
+    let legacy_off_dir = temp_dir("turn-completed-legacy-needs-off");
+    fs::write(
+        legacy_off_dir.join("settings.json"),
+        json!({
+            "version": 1,
+            "notifications": {
+                "categories": {
+                    "needs_you": false
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("seed legacy off settings");
+    let legacy_off_db =
+        DeskDb::open(&legacy_off_dir.join("agentflow.db"), Some(&mig)).expect("open legacy off");
+    assert_eq!(
+        legacy_off_db.notification_install_origin(),
+        NotificationInstallOrigin::ExistingOrUnknown
+    );
+    assert_eq!(
+        legacy_off_db
+            .try_read_settings_json_with_reply_style(&legacy_off_dir, false)
+            .expect("read legacy off")["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    let legacy_off_after_other = legacy_off_db
+        .patch_settings_json(
+            &legacy_off_dir,
+            &json!({ "notifications": { "categories": { "failure": false } } }),
+        )
+        .expect("unrelated category patch keeps explicit needs_you false");
+    assert_eq!(
+        legacy_off_after_other["notifications"]["categories"]["turn_completed"],
+        json!(false)
+    );
+    assert_eq!(
+        legacy_off_after_other["notifications"]["categories"]["needs_you"],
+        json!(false)
+    );
+    drop(legacy_off_db);
+
+    let mem_db = DeskDb::open_in_memory(Some(&mig)).expect("in-memory db");
+    assert_eq!(
+        mem_db.notification_install_origin(),
+        NotificationInstallOrigin::ExistingOrUnknown
+    );
+    assert!(resolve_notification_turn_completed_enabled(&json!({})));
+    assert!(resolve_notification_turn_completed_enabled(&json!({
+        "notifications": { "categories": { "turn_completed": "bad", "needs_you": true } }
+    })));
+    assert!(!resolve_notification_turn_completed_enabled(&json!({
+        "notifications": { "categories": { "turn_completed": "bad", "needs_you": false } }
+    })));
+
+    for dir in [
+        fresh_dir,
+        fresh_reopen_dir,
+        upgraded_no_file_dir,
+        legacy_off_dir,
+    ] {
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

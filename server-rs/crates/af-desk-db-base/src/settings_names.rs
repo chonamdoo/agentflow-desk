@@ -75,6 +75,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("notifications.categories.failure", Rule::Known),
     ("notifications.categories.factory", Rule::Known),
     ("notifications.categories.automation", Rule::Known),
+    ("notifications.categories.turn_completed", Rule::Known),
     ("voice.dictation.engine", Rule::Known),
     ("voice.dictation.language", Rule::Known),
     ("voice.dictation.pushToTalkShortcut", Rule::Known),

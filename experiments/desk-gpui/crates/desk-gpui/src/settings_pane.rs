@@ -20,10 +20,10 @@ use desk_protocol::{
     NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, PermissionProbeState,
     Project, ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
     RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
-    SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateAfReviewFloorRequest,
-    UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
-    VoiceInventoryResponse, is_limit_resume_split_available, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    SecretsListResponse, SettingsDocument, SetupStatusResponse, TokenSaverLevel,
+    UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
+    UpdateStatusResponse, VoiceInventoryResponse, is_limit_resume_split_available,
+    is_valid_http_endpoint_host,    validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
@@ -60,6 +60,8 @@ use crate::ui_components::{
     device_scope_summary, format_remote_device_name, render_device_scope_pill,
 };
 
+#[path = "settings_about.rs"]
+pub(crate) mod settings_about;
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
 #[path = "settings_permission_scope.rs"]
@@ -88,11 +90,12 @@ pub enum SettingsTab {
     Media,
     UpdatesNetwork,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
     /// Ordered tabs rendered in the Settings navigation bar.
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::General,
         SettingsTab::Models,
         SettingsTab::CodeReview,
@@ -100,6 +103,7 @@ impl SettingsTab {
         SettingsTab::Media,
         SettingsTab::UpdatesNetwork,
         SettingsTab::Shortcuts,
+        SettingsTab::About,
     ];
 
     pub fn label(self, lang: NaraDisplayLang) -> &'static str {
@@ -111,6 +115,7 @@ impl SettingsTab {
             Self::Media => UiCopyKey::SettingsTabMedia.text(lang),
             Self::UpdatesNetwork => UiCopyKey::SettingsTabUpdatesNetwork.text(lang),
             Self::Shortcuts => UiCopyKey::SettingsTabShortcuts.text(lang),
+            Self::About => UiCopyKey::SettingsTabAbout.text(lang),
         }
     }
 }
@@ -131,6 +136,7 @@ pub enum SettingsTextField {
     SecretValue,
     NetworkPassword,
     ProjectCodeScopeGlobs,
+    NoticesSearch,
 }
 
 #[derive(Clone, Copy)]
@@ -1545,6 +1551,11 @@ pub struct SettingsPane {
     personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
+    pub server_connected: bool,
+    pub server_switched_unverified: bool,
+    pub server_version_checked_at: Option<String>,
+    pub setup_status: Option<SetupStatusResponse>,
+    pub setup_status_error: Option<String>,
     pub raw_providers: Vec<PickerProvider>,
     one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
@@ -1559,6 +1570,8 @@ pub struct SettingsPane {
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
     pub(crate) privacy_state: settings_privacy::PrivacySettingsState,
+    pub(crate) about_state: settings_about::AboutSettingsState,
+    about_callbacks: settings_about::AboutNavigationCallbacks,
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
@@ -1632,6 +1645,11 @@ impl SettingsPane {
             personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
+            server_connected: false,
+            server_switched_unverified: false,
+            server_version_checked_at: None,
+            setup_status: None,
+            setup_status_error: None,
             raw_providers: Vec::new(),
             one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
@@ -1646,6 +1664,8 @@ impl SettingsPane {
             computer_status: None,
             computer_feedback: None,
             privacy_state: settings_privacy::PrivacySettingsState::default(),
+            about_state: settings_about::AboutSettingsState::default(),
+            about_callbacks: settings_about::AboutNavigationCallbacks::default(),
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
@@ -2142,11 +2162,58 @@ impl SettingsPane {
         let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
         self.permission_scope
             .set_raw_policy_settings_key(raw_policy_key);
-        if !server_version.trim().is_empty() {
-            self.server_version = server_version.trim().to_string();
+        self.server_connected = true;
+        self.server_switched_unverified = false;
+        let trimmed_server_version = server_version.trim();
+        if !trimmed_server_version.is_empty() {
+            self.server_version = trimmed_server_version.to_string();
+            self.server_version_checked_at = Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        } else {
+            self.server_version.clear();
+            self.server_version_checked_at = None;
         }
         self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
+    }
+
+    pub fn set_about_callbacks(&mut self, callbacks: settings_about::AboutNavigationCallbacks) {
+        self.about_callbacks = callbacks;
+    }
+
+    pub fn apply_setup_status(
+        &mut self,
+        status: Option<SetupStatusResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.setup_status = status;
+        if self.setup_status.is_some() {
+            self.setup_status_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_setup_status_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.setup_status = None;
+        self.setup_status_error = Some(error);
+        cx.notify();
+    }
+
+    pub fn mark_server_connection_lost(&mut self) {
+        self.server_connected = false;
+    }
+
+    pub fn step_back_about_subview(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_tab == SettingsTab::About
+            && self.about_state.subview == settings_about::AboutSubview::Notices
+        {
+            self.about_state.subview = settings_about::AboutSubview::Main;
+            self.end_field_editing(cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn sync_code_review_accounts(
@@ -2796,7 +2863,12 @@ impl SettingsPane {
     }
 
     pub fn reset_capabilities_for_connection(&mut self, cx: &mut Context<Self>) {
-        let had_any = self.capabilities.is_some();
+        let had_any = self.capabilities.is_some()
+            || !self.server_version.is_empty()
+            || self.setup_status.is_some()
+            || self.setup_status_error.is_some()
+            || !self.connected_devices.is_empty()
+            || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
         let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
         let had_pending = self.settings_sync.pending_patches > 0
@@ -2811,6 +2883,17 @@ impl SettingsPane {
         self.pending_patch_kinds.items.clear();
         self.language_sync.clear_pending();
         self.response_style_ui.pending_patch = false;
+        self.server_version.clear();
+        self.server_version_checked_at = None;
+        self.server_connected = false;
+        self.server_switched_unverified = true;
+        self.setup_status = None;
+        self.setup_status_error = None;
+        self.af_state = None;
+        self.computer_status = None;
+        self.connected_devices.clear();
+        self.network_status = None;
+        self.privacy_state.diagnostics_copy_confirm = false;
         self.updates = None;
         self.update_notes = None;
         self.pending_updates_recheck = false;
@@ -2930,6 +3013,10 @@ impl SettingsPane {
                 let _ = self.trigger_app_update_check(false, cx);
             }
             SettingsTab::Shortcuts => {}
+            SettingsTab::About => {
+                self.about_state
+                    .ensure_notices_loaded(&self.app_update.installed);
+            }
         }
     }
 
@@ -2957,6 +3044,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => Some(&self.secret_value_input),
             SettingsTextField::NetworkPassword => Some(&self.network_password_input),
             SettingsTextField::ProjectCodeScopeGlobs => Some(&self.project_code_scope_globs_input),
+            SettingsTextField::NoticesSearch => Some(&self.about_state.notices_search_input),
         }
     }
 
@@ -2983,6 +3071,7 @@ impl SettingsPane {
             SettingsTextField::ProjectCodeScopeGlobs => {
                 Some(&mut self.project_code_scope_globs_input)
             }
+            SettingsTextField::NoticesSearch => Some(&mut self.about_state.notices_search_input),
         }
     }
 
@@ -3179,6 +3268,7 @@ impl SettingsPane {
                     SettingsTextField::ProjectCodeScopeGlobs => {
                         self.submit_project_code_scope_globs(cx);
                     }
+                    SettingsTextField::NoticesSearch => {}
                 }
                 cx.stop_propagation();
             }
@@ -4212,6 +4302,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => &self.secret_value_input,
             SettingsTextField::NetworkPassword => &self.network_password_input,
             SettingsTextField::ProjectCodeScopeGlobs => &self.project_code_scope_globs_input,
+            SettingsTextField::NoticesSearch => &self.about_state.notices_search_input,
         }
     }
 
@@ -8294,19 +8385,32 @@ this.spawn_computer_action(cx, async move {
         ));
         col = col.child(cli_updates_entry);
 
-        let current_ver = self
-            .updates
-            .as_ref()
-            .and_then(|u| u.effective_current_version())
-            .map(ToOwned::to_owned)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if self.server_version.is_empty() {
-                    "0.1.0".to_string()
-                } else {
-                    self.server_version.clone()
-                }
-            });
+        let current_ver = if self.server_connected && !self.server_switched_unverified {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.effective_current_version())
+                .map(ToOwned::to_owned)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = self.server_version.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+        } else {
+            None
+        };
+        let current_ver_label = match current_ver.as_deref() {
+            Some(ver) => lang_format!(
+                lang,
+                "현재 서버 버전 v{ver}",
+                "Current server version v{ver}"
+            ),
+            None => lang
+                .text(
+                    "현재 서버 버전 확인 불가",
+                    "Current server version unavailable",
+                )
+                .to_string(),
+        };
         let avail = self
             .updates
             .as_ref()
@@ -8391,7 +8495,7 @@ this.spawn_computer_action(cx, async move {
         );
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
-            lang_format!(lang, "현재 버전 v{current_ver}", "Current version v{current_ver}"),
+            current_ver_label,
             Some(upd_desc),
             div()
                 .flex()
@@ -8714,6 +8818,7 @@ this.spawn_update_action(cx, async move {
             },
         ));
 
+        let is_remote = settings_privacy::is_remote_client_connection(self.client_slot.as_ref());
         let mut actions = div()
             .flex_shrink_0()
             .flex()
@@ -8729,7 +8834,7 @@ this.spawn_update_action(cx, async move {
                 cx,
             ));
 
-        if count > 0 {
+        if count > 0 && !is_remote {
             actions = actions.child(
                 div()
                     .id("settings-net-devices-revoke-all")
@@ -8860,26 +8965,28 @@ this.spawn_update_action(cx, async move {
                                 .child(subtitle),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("settings-revoke-device", ix))
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::MD))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(danger_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            (this.callbacks.on_revoke_network_device)(revoke_id.clone());
-                        }))
-                        .child(lang.text("연결 해제", "Disconnect")),
-                );
+                .when(!is_remote, |row| {
+                    row.child(
+                        div()
+                            .id(("settings-revoke-device", ix))
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                (this.callbacks.on_revoke_network_device)(revoke_id.clone());
+                            }))
+                            .child(lang.text("연결 해제", "Disconnect")),
+                    )
+                });
             list = list.child(row);
         }
         card.child(list)
@@ -9153,6 +9260,7 @@ this.spawn_update_action(cx, async move {
                 self.render_updates_network_tab(palette, is_focused, caret_visible, cx)
             }
             SettingsTab::Shortcuts => self.render_shortcuts_tab(palette, cx),
+            SettingsTab::About => self.render_about_tab(palette, is_focused, caret_visible, cx),
         };
 
         let inline_guide = if self.render_inline_guide_modal && self.app_update.guide_open {
@@ -10374,7 +10482,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {
-        assert_eq!(SettingsTab::ALL.len(), 7);
+        assert_eq!(SettingsTab::ALL.len(), 8);
         for group in ShortcutGroup::ALL {
             assert!(
                 SHORTCUT_ENTRIES.iter().any(|entry| entry.group == group),

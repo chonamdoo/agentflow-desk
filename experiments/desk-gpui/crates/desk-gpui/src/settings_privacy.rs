@@ -4,8 +4,40 @@ use desk_protocol::PermissionProbeState;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrivacySettingsState {
     pub(crate) diagnostics_preview_open: bool,
+    pub(crate) diagnostics_copy_confirm: bool,
     pub(crate) permissions_expanded: bool,
     pub(crate) copy_feedback: Option<(String, bool)>,
+}
+
+impl PrivacySettingsState {
+    pub(crate) fn request_copy_confirm(&mut self) {
+        self.diagnostics_copy_confirm = true;
+        self.copy_feedback = None;
+    }
+
+    pub(crate) fn cancel_copy_confirm(&mut self, lang: NaraDisplayLang) {
+        self.diagnostics_copy_confirm = false;
+        self.copy_feedback = Some((
+            lang.text(
+                "복사를 취소했습니다. 복사 0건 · 외부 전송 0건.",
+                "Copy cancelled. 0 copies · 0 external transfers.",
+            )
+            .to_string(),
+            false,
+        ));
+    }
+
+    pub(crate) fn complete_copy_confirm(&mut self, lang: NaraDisplayLang) {
+        self.diagnostics_copy_confirm = false;
+        self.copy_feedback = Some((
+            lang.text(
+                "미리보기 내용을 클립보드에 복사했습니다. 외부로 전송되지 않았습니다.",
+                "Copied preview to clipboard. Nothing was sent externally.",
+            )
+            .to_string(),
+            false,
+        ));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +306,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next_open = !this.privacy_state.diagnostics_preview_open;
                         this.privacy_state.diagnostics_preview_open = next_open;
+                        this.privacy_state.diagnostics_copy_confirm = false;
                         this.privacy_state.copy_feedback = None;
                         if next_open {
                             (this.callbacks.on_refresh_computer_status)();
@@ -284,16 +317,82 @@ impl SettingsPane {
                 )),
         ));
 
-        let mut privacy_card = privacy_card;
+        let mut privacy_card = privacy_card.child(Self::render_setting_row(
+            palette,
+            lang.text("개인정보 처리방침 주소", "Privacy policy URL"),
+            Some(
+                lang.text(
+                    "미확인 사유: 저장소에 공개 정책 주소가 없습니다. 담당 범위: 저장소 문서·배포 설정 확인 필요.",
+                    "Unverified: no public policy URL is configured in this repository. Owner scope: repository docs and release configuration.",
+                )
+                .to_string(),
+            ),
+            status_pill(
+                palette,
+                "!",
+                lang.text("미확인", "Unverified"),
+                StatusTone::Needs,
+            ),
+        ));
         if self.privacy_state.diagnostics_preview_open {
+            let effective_server_version =
+                if self.server_connected && !self.server_switched_unverified {
+                    self.server_version.as_str()
+                } else {
+                    ""
+                };
             let preview_text = build_redacted_diagnostics_preview(
-                &self.server_version,
+                effective_server_version,
                 self.computer_status.as_ref(),
                 self.capabilities.is_some(),
                 self.connected_devices.len(),
                 is_remote,
             );
             let copy_payload = preview_text.clone();
+            let copy_controls = if self.privacy_state.diagnostics_copy_confirm {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(Self::render_action_button(
+                        "privacy-diagnostics-copy-cancel",
+                        lang.text("취소", "Cancel"),
+                        false,
+                        palette,
+                        |this, _, cx| {
+                            let lang = this.display_lang;
+                            this.privacy_state.cancel_copy_confirm(lang);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_action_button(
+                        "privacy-diagnostics-copy-confirm",
+                        lang.text("복사 확인", "Confirm copy"),
+                        true,
+                        palette,
+                        move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                            let lang = this.display_lang;
+                            this.privacy_state.complete_copy_confirm(lang);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+            } else {
+                div().child(Self::render_action_button(
+                    "privacy-diagnostics-copy",
+                    lang.text("진단 내용 복사", "Copy preview"),
+                    false,
+                    palette,
+                    |this, _, cx| {
+                        this.privacy_state.request_copy_confirm();
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            };
             let preview_box = well_surface(palette)
                 .w_full()
                 .flex_shrink_0()
@@ -321,28 +420,7 @@ impl SettingsPane {
                             ),
                             StatusTone::Idle,
                         ))
-                        .child(Self::render_action_button(
-                            "privacy-diagnostics-copy",
-                            lang.text("진단 내용 복사", "Copy preview"),
-                            false,
-                            palette,
-                            move |this, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_payload.clone(),
-                                ));
-                                this.privacy_state.copy_feedback = Some((
-                                    this.display_lang
-                                        .text(
-                                            "미리보기 내용을 클립보드에 복사했습니다. 외부로 전송되지 않았습니다.",
-                                            "Copied preview to clipboard. Nothing was sent externally.",
-                                        )
-                                        .to_string(),
-                                    false,
-                                ));
-                                cx.notify();
-                            },
-                            cx,
-                        )),
+                        .child(copy_controls),
                 )
                 .child(
                     div()
@@ -679,5 +757,44 @@ mod tests {
         assert!(keywords.contains("기기 권한"));
         assert!(keywords.contains("진단"));
         assert!(keywords.contains("검색 범위"));
+    }
+
+    #[test]
+    fn privacy_diagnostics_copy_confirmation_cancel_keeps_zero_copies_and_redacts_markers() {
+        let mut state = PrivacySettingsState::default();
+        state.request_copy_confirm();
+        assert!(state.diagnostics_copy_confirm);
+        state.cancel_copy_confirm(NaraDisplayLang::Ko);
+        assert!(!state.diagnostics_copy_confirm);
+        let (msg, is_err) = state.copy_feedback.as_ref().expect("cancel feedback");
+        assert!(!is_err);
+        assert!(msg.contains("0건"));
+
+        let synthetic_status = ComputerStatusDto {
+            platform: "macos".to_string(),
+            helper_available: true,
+            helper_path: Some(
+                "/Users/SYNTHETIC_ACCOUNT_TOKEN/SYNTHETIC_CHAT_BODY/sk-synthetic-secret"
+                    .to_string(),
+            ),
+            permissions_verified: Some(true),
+            accessibility_state: PermissionProbeState::Granted,
+            screen_recording_state: PermissionProbeState::Denied,
+            ..Default::default()
+        };
+        let preview =
+            build_redacted_diagnostics_preview("0.7.15", Some(&synthetic_status), true, 2, false);
+        for synthetic_marker in [
+            "SYNTHETIC_ACCOUNT_TOKEN",
+            "SYNTHETIC_CHAT_BODY",
+            "sk-synthetic-secret",
+        ] {
+            assert!(!preview.contains(synthetic_marker));
+        }
+        let val: Value = serde_json::from_str(&preview).expect("valid json");
+        assert_eq!(val["serverVersion"], json!("0.7.15"));
+        assert_eq!(val["connectedDeviceCount"], json!(2));
+        assert_eq!(val["autoSent"], json!(false));
+        assert_eq!(val["redacted"], json!(true));
     }
 }

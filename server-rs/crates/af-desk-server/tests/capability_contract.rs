@@ -128,6 +128,7 @@ const EXPECTED_IDS: &[&str] = &[
     "live.chrome",
     "live.remote_control",
     "remote.encrypted",
+    "notifications.turn_completed_category",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -139,6 +140,7 @@ const ROUTE_LESS_AVAILABLE_IDS: &[&str] = &[
     "sessions.pr_feedback",
     "settings.utility_model",
     "projects.modes",
+    "notifications.turn_completed_category",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[

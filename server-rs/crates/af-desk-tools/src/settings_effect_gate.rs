@@ -1346,9 +1346,17 @@ fn normalize_attr(raw: &str) -> String {
 
 pub fn extract_persisted_settings_keys(settings_rs_src: &str) -> Result<BTreeSet<String>, String> {
     let prod = strip_rust_cfg_test(settings_rs_src);
-    let bytes = prod.as_bytes();
-    let fn_pos = find_fn_default_settings_json(&prod)
+    let fn_pos = find_settings_function(&prod, DEFAULT_SETTINGS_FN_NAME)
         .ok_or_else(|| format!("missing `{DEFAULT_SETTINGS_FN_NAME}`"))?;
+    let mut keys = extract_settings_keys_at(&prod, fn_pos)?;
+    if let Some(pos) = find_settings_function(&prod, "new_install_settings_json") {
+        keys.extend(extract_settings_keys_at(&prod, pos)?);
+    }
+    Ok(keys)
+}
+
+fn extract_settings_keys_at(prod: &str, fn_pos: usize) -> Result<BTreeSet<String>, String> {
+    let bytes = prod.as_bytes();
     let mut fn_brace = fn_pos;
     while fn_brace < bytes.len() {
         if let Some(next) = skip_rust_non_code(bytes, fn_brace) {
@@ -1381,12 +1389,12 @@ pub fn extract_persisted_settings_keys(settings_rs_src: &str) -> Result<BTreeSet
     let mut keys = BTreeSet::new();
     collect_json_object_keys(&body[json_pos + 1..json_end], "", &mut keys)?;
     if keys.is_empty() {
-        return Err(format!("no persisted keys in `{DEFAULT_SETTINGS_FN_NAME}`"));
+        return Err("no persisted settings keys".to_string());
     }
     Ok(keys)
 }
 
-fn find_fn_default_settings_json(src: &str) -> Option<usize> {
+fn find_settings_function(src: &str, name: &str) -> Option<usize> {
     let (bytes, mut pos) = (src.as_bytes(), 0usize);
     while pos < bytes.len() {
         if let Some(next) = skip_rust_non_code(bytes, pos) {
@@ -1399,7 +1407,7 @@ fn find_fn_default_settings_json(src: &str) -> Option<usize> {
                 let ns = skip_rust_ws_comments(bytes, end);
                 if ns < bytes.len() && id0(bytes[ns]) {
                     let ne = scan_ident_end(bytes, ns);
-                    if &src[ns..ne] == DEFAULT_SETTINGS_FN_NAME
+                    if &src[ns..ne] == name
                         && bytes.get(skip_rust_ws_comments(bytes, ne)) == Some(&b'(')
                     {
                         return Some(pos);

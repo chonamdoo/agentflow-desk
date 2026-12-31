@@ -346,12 +346,14 @@ export function HostServersSection({
 export function HostResourcesBar({
   rightOverviewVisible,
   inlineDockOpen,
+  liveMirrorActive = false,
   sessionId,
   currentProjectId,
   hasWorkbench,
 }: {
   rightOverviewVisible: boolean;
   inlineDockOpen: boolean;
+  liveMirrorActive?: boolean;
   sessionId: string | null;
   currentProjectId?: string;
   hasWorkbench: boolean;
@@ -387,7 +389,13 @@ export function HostResourcesBar({
     (Boolean(pressureKind) || showMobileServerTrigger);
 
   const handleOpenDetails = () => {
-    if (inlineDockOpen && sessionId && viewportWidth >= 1180) {
+    if (
+      inlineDockOpen &&
+      !liveMirrorActive &&
+      hasWorkbench &&
+      sessionId &&
+      viewportWidth >= 1180
+    ) {
       toggleRight(false, sessionId);
       return;
     }
