@@ -81,10 +81,11 @@ use crate::media_preview::{
     render_chat_image_gallery, render_chat_loopback_links,
 };
 use crate::model_picker::{
-    AccountFooter, ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelSelection,
-    PermissionFooter, PickerProvider, ResolvedModelSelection, format_picker_trigger_label_for_lang,
-    normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover_full,
+    AccountFooter, ModelPickerAccountPicker, ModelPickerHandlers, ModelPickerNaraExtras,
+    ModelPickerPopover, ModelSelection, PermissionFooter, PickerProvider, ResolvedModelSelection,
+    format_picker_trigger_label_for_lang, normalize_selection,
+    render_model_picker_anchored_overlay, render_model_picker_fallback_overlay,
+    render_model_picker_popover_full,
     render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
@@ -1534,6 +1535,7 @@ struct ThreadModelPickerController {
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
     lock_provider_for_session: bool,
+    preview_account: Option<(String, String)>,
 }
 
 impl ThreadModelPickerController {
@@ -1656,6 +1658,7 @@ impl ThreadModelPickerController {
     }
 
     fn toggle(&mut self) {
+        self.preview_account = None;
         if self.model_picker_open {
             self.model_picker_open = false;
         } else {
@@ -1675,6 +1678,7 @@ impl ThreadModelPickerController {
     }
 
     fn close(&mut self) -> bool {
+        self.preview_account = None;
         if self.model_picker_open {
             self.model_picker_open = false;
             true
@@ -1692,6 +1696,7 @@ impl ThreadModelPickerController {
     }
 
     fn select_option(&mut self, session_id: Option<String>, next: ModelSelection) {
+        self.preview_account = None;
         let Some(normalized) = normalize_selection(&self.picker_providers, &next, true) else {
             self.model_picker_open = false;
             return;
@@ -1718,6 +1723,14 @@ impl gpui::EventEmitter<ModelPickerSelectionUpdated> for ThreadPane {}
 pub(crate) struct ModelPickerResetToDefault;
 
 impl gpui::EventEmitter<ModelPickerResetToDefault> for ThreadPane {}
+
+pub(crate) struct ModelPickerAccountSelected {
+    pub provider_id: String,
+    pub account_id: String,
+    pub switch_provider: bool,
+}
+
+impl gpui::EventEmitter<ModelPickerAccountSelected> for ThreadPane {}
 
 fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
@@ -2813,6 +2826,8 @@ pub struct ThreadPane {
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
     active_account_label: Option<String>,
+    active_account_indicator: Option<crate::model_picker::AccountIndicator>,
+    picker_account_options: Vec<crate::model_picker::PickerAccountOption>,
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     model_picker_focus: FocusHandle,
@@ -3208,6 +3223,8 @@ impl ThreadPane {
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
             active_account_label: None,
+            active_account_indicator: None,
+            picker_account_options: Vec::new(),
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_focus: cx.focus_handle().tab_stop(true),
@@ -7188,6 +7205,42 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_active_account_details(
+        &mut self,
+        indicator: Option<crate::model_picker::AccountIndicator>,
+        picker_accounts: Vec<crate::model_picker::PickerAccountOption>,
+        cx: &mut Context<Self>,
+    ) {
+        let id_changed = self.active_account_indicator.as_ref().map(|i| {
+            (i.provider_id.as_str(), i.account_id.as_deref())
+        }) != indicator
+            .as_ref()
+            .map(|i| (i.provider_id.as_str(), i.account_id.as_deref()));
+        let indicator_changed = self.active_account_indicator != indicator;
+        let list_changed = self.picker_account_options != picker_accounts;
+        if !self.model_picker_account_interactive() {
+            self.model_picker.preview_account = None;
+        }
+        if indicator_changed || list_changed {
+            self.active_account_indicator = indicator;
+            self.picker_account_options = picker_accounts;
+            if id_changed {
+                let model = self
+                    .model_picker
+                    .model_selection
+                    .as_ref()
+                    .and_then(|s| s.model.clone())
+                    .unwrap_or_default();
+                self.invalidate_effort_target(&model);
+            }
+            cx.notify();
+        }
+    }
+
+    fn model_picker_account_interactive(&self) -> bool {
+        self.session_id.is_none() || self.new_task_draft
+    }
+
     pub(crate) fn close_composer_tools(&mut self) {
         self.composer_tools_open = false;
         crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
@@ -7204,8 +7257,12 @@ impl ThreadPane {
     }
 
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
-        if self.model_picker.close() {
+        let had_preview = self.model_picker.preview_account.is_some();
+        let closed = self.model_picker.close();
+        if closed {
             self.model_picker_search.clear();
+        }
+        if closed || had_preview {
             cx.notify();
         }
     }
@@ -7217,6 +7274,17 @@ impl ThreadPane {
     }
 
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
+        if let Some((preview_provider, preview_account_id)) =
+            self.model_picker.preview_account.take()
+            && self.model_picker_account_interactive()
+            && preview_provider.eq_ignore_ascii_case(&next.provider)
+        {
+            cx.emit(ModelPickerAccountSelected {
+                provider_id: preview_provider,
+                account_id: preview_account_id,
+                switch_provider: false,
+            });
+        }
         self.apply_model_selection(next, true, cx);
     }
 
@@ -7461,6 +7529,53 @@ impl ThreadPane {
                     cx.notify();
                 });
             });
+        let account_interactive = self.model_picker_account_interactive();
+        let account_picker = if account_interactive {
+            let pane_for_preview = cx.entity().clone();
+            let pane_for_apply = cx.entity().clone();
+            let pane_for_cancel = cx.entity().clone();
+            ModelPickerAccountPicker {
+                interactive: true,
+                preview_account: self.model_picker.preview_account.clone(),
+                on_preview_account: Some(Arc::new(move |pid, aid, _, app| {
+                    pane_for_preview.update(app, |this, cx| {
+                        if this.model_picker_account_interactive() {
+                            this.model_picker.preview_account = Some((pid, aid));
+                            cx.notify();
+                        }
+                    });
+                })),
+                on_apply_account: Some(Arc::new(move |_, app| {
+                    pane_for_apply.update(app, |this, cx| {
+                        if let Some((provider_id, account_id)) =
+                            this.model_picker.preview_account.take()
+                            && this.model_picker_account_interactive()
+                            && this.picker_account_options.iter().any(|opt| {
+                                opt.provider_id.eq_ignore_ascii_case(&provider_id)
+                                    && opt.account_id == account_id
+                            })
+                        {
+                            cx.emit(ModelPickerAccountSelected {
+                                provider_id,
+                                account_id,
+                                switch_provider: true,
+                            });
+                        }
+                        if this.model_picker.close() {
+                            this.model_picker_search.clear();
+                        }
+                        cx.notify();
+                    });
+                })),
+                on_cancel_account: Some(Arc::new(move |_, app| {
+                    pane_for_cancel.update(app, |this, cx| {
+                        this.close_model_picker(cx);
+                    });
+                })),
+            }
+        } else {
+            ModelPickerAccountPicker::default()
+        };
         render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "thread-model-popover",
@@ -7511,12 +7626,25 @@ impl ThreadPane {
                 read_only_unsupported_providers: Some(&read_only_unsupported_providers),
                 recipient_label: None,
                 on_switch_recipient: None,
+                active_account_indicator: self.active_account_indicator.as_ref(),
+                provider_accounts: &self.picker_account_options,
+                account_picker,
             },
         )
     }
 
     fn account_footer(&self, cx: &mut Context<Self>) -> Option<AccountFooter> {
-        let label = self.active_account_label.clone()?;
+        let label = if self
+            .active_account_indicator
+            .as_ref()
+            .is_some_and(|ind| ind.is_unknown)
+        {
+            self.display_lang
+                .text("계정 미확인", "Account unverified")
+                .to_string()
+        } else {
+            self.active_account_label.clone()?
+        };
         let on_switch = self.can_switch_account_new_session.then(|| {
             let pane = cx.entity().clone();
             let on_new = self.on_open_new_session.clone();
@@ -7526,7 +7654,11 @@ impl ThreadPane {
             });
             handler
         });
-        Some(AccountFooter { label, on_switch })
+        Some(AccountFooter {
+            label,
+            indicator: self.active_account_indicator.clone(),
+            on_switch,
+        })
     }
 
     fn resolve_permission_levels(
@@ -16093,9 +16225,18 @@ impl Render for ThreadPane {
                             } else {
                                 self.display_lang.text("자동", "Auto").to_string()
                             };
+                            let tooltip_label = match self
+                                .active_account_indicator
+                                .as_ref()
+                                .filter(|ind| ind.shows_badge())
+                                .and_then(|ind| ind.display_text(self.display_lang))
+                            {
+                                Some(text) => format!("{label} · {text}"),
+                                None => label.clone(),
+                            };
                             let resolved_hint = self
                                 .effective_resolved_model()
-                                .map(|r| r.scope_and_source_tooltip_ko(&label));
+                                .map(|r| r.scope_and_source_tooltip_ko(&tooltip_label));
                             let full_access = self.is_full_access_effective();
                             let pane_for_picker = cx.entity().clone();
                             let trigger_bounds = self.model_picker_trigger_bounds.clone();
@@ -16131,6 +16272,7 @@ impl Render for ThreadPane {
                                                 crate::composer_ux::ShortcutOs::current()
                                                     .effort_cycle_label()
                                             }),
+                                        account_indicator: self.active_account_indicator.clone(),
                                     },
                                     palette,
                                     trigger_bounds,

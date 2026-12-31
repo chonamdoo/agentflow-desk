@@ -335,6 +335,13 @@ pub enum MetaRequestTarget {
     LightboxSlide { lightbox_generation: u64 },
 }
 
+#[derive(Debug, Clone)]
+pub struct CreatedProviderAccountInfo {
+    pub id: String,
+    pub provider_kind: String,
+    pub auth_mode: desk_protocol::ProviderAccountAuthMode,
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -1494,7 +1501,7 @@ pub enum BackendMsg {
         connection: u64,
     },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
-    ProviderAccountCreated(u64, Result<(), String>),
+    ProviderAccountCreated(u64, Result<CreatedProviderAccountInfo, String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
@@ -7714,9 +7721,16 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.create_provider_account(&req).await {
-                Ok(_) => {
+                Ok(created) => {
                     let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(generation, Ok(())))
+                        .send(BackendMsg::ProviderAccountCreated(
+                            generation,
+                            Ok(CreatedProviderAccountInfo {
+                                id: created.account.id,
+                                provider_kind: created.account.provider_kind,
+                                auth_mode: created.account.auth_mode,
+                            }),
+                        ))
                         .await;
                 }
                 Err(err) => {
