@@ -769,6 +769,9 @@ export const enPages = {
   "composer.speed.label": "Speed: {level}",
   "composer.options": "Options",
   "composer.effort.default": "Default",
+  "composer.effort.missing":
+    "This model isn't in the provider's list any more. Pick another to set its effort.",
+  "composer.effort.empty": "This model has no effort levels.",
   "composer.model.defaultRecommended": "Default (recommended)",
   "composer.model.defaultWithName": "Default ({name})",
   "composer.model.defaultShort": "Default",
