@@ -1156,6 +1156,39 @@ fun AgentFlowAppShell(
         },
         onOpenLiveSurface = activeLiveSurfaceDeviceName?.let { openMirrorFromOverview },
     )
+    LaunchedEffect(
+        activeHost?.id,
+        activeHost?.baseUrl,
+        activeHost?.pairedAtEpochMs,
+        homeState.isHostOffline,
+        homeState.connectionLost,
+        homeState.authExpired,
+    ) {
+        if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
+            updatesViewModel.load(refresh = false)
+        }
+    }
+    val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
+    val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
+        hostUpdateStatus?.checkEnabled != false
+    val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
+        hostUpdatesModeEnabled &&
+        activeHost != null &&
+        !homeState.isHostOffline &&
+        !homeState.connectionLost &&
+        !homeState.authExpired &&
+        hostUpdatesState.overview.providerCliTools.any {
+            it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
+                !it.latestVersion.isNullOrBlank()
+        }
+    val hasConfirmedAppUpdate = !homeState.isHostOffline &&
+        appReleaseUpdateState.shouldShowHomeNotice &&
+        appReleaseUpdateState.availableRelease != null
+    val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
+        "확인된 새 버전 업데이트 있음"
+    } else {
+        null
+    }
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
@@ -1200,6 +1233,7 @@ fun AgentFlowAppShell(
                     },
                     onToggleSessionPin = toggleSessionPin,
                     pinEnabled = pinAllowed,
+                    updateNoticeLabel = updateNoticeLabel,
                 )
             }
         } else {
@@ -1232,39 +1266,6 @@ fun AgentFlowAppShell(
         },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
-            LaunchedEffect(
-                activeHost?.id,
-                activeHost?.baseUrl,
-                activeHost?.pairedAtEpochMs,
-                homeState.isHostOffline,
-                homeState.connectionLost,
-                homeState.authExpired,
-            ) {
-                if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
-                    updatesViewModel.load(refresh = false)
-                }
-            }
-            val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
-            val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
-                hostUpdateStatus?.checkEnabled != false
-            val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
-                hostUpdatesModeEnabled &&
-                activeHost != null &&
-                !homeState.isHostOffline &&
-                !homeState.connectionLost &&
-                !homeState.authExpired &&
-                hostUpdatesState.overview.providerCliTools.any {
-                    it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
-                        !it.latestVersion.isNullOrBlank()
-                }
-            val hasConfirmedAppUpdate = !homeState.isHostOffline &&
-                appReleaseUpdateState.shouldShowHomeNotice &&
-                appReleaseUpdateState.availableRelease != null
-            val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
-                "확인된 새 버전 업데이트 있음"
-            } else {
-                null
-            }
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
                 LocalTurnJumpBookmarkStore provides turnJumpBookmarkStore,
