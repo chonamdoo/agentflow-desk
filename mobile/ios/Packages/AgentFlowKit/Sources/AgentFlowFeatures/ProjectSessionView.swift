@@ -911,10 +911,14 @@ public struct ProjectSessionView: View {
     private func htmlArtifactsScope(state: ProjectSessionState, disconnected: Bool) -> SessionHtmlArtifactScope {
         let profile = connectionStore?.state.activeProfile
         let effectiveHostId = hostId ?? profile?.id
-        let liveKey = Self.liveAuthContextKey(
+        let allowedProjects = (connectionStore?.state.currentDeviceAllowedProjectIds ?? [])
+            .sorted()
+            .joined(separator: ",")
+        let baseKey = Self.liveAuthContextKey(
             propAuthContextKey: workItemsAuthContextKey,
             connectionState: connectionStore?.state
         )
+        let liveKey = allowedProjects.isEmpty ? baseKey : "\(baseKey ?? "")|projects:\(allowedProjects)"
         let isAuthorized = connectionStore.map {
             $0.state.activeProfile != nil && !$0.state.requiresRepair
         } ?? (sessionScope != nil && !workItemsIsExpired)
@@ -1665,6 +1669,9 @@ public struct ProjectSessionView: View {
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
+            if newPhase == .background {
+                htmlArtifactsModel.invalidateAll()
+            }
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
                 checkUsage.retryIfFailed()
                 workItemsRefreshToken &+= 1
@@ -3350,6 +3357,7 @@ public struct ProjectSessionView: View {
                     }
                 }
                 if !isDisconnected,
+                   store.state.sessionId == sessionId,
                    let htmlScope,
                    htmlScope.canLoad,
                    let workspace = connectionStore?.state.workspace {
@@ -3363,6 +3371,7 @@ public struct ProjectSessionView: View {
                         SessionHtmlArtifactCardsView(
                             artifacts: htmlArtifacts,
                             sessionId: sessionId,
+                            threadId: message.threadId,
                             itemId: message.id,
                             scope: htmlScope,
                             model: htmlArtifactsModel,

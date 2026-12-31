@@ -4,9 +4,11 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use super::content_filter::{is_valid_result_bytes, max_validated_bytes_for_ext};
 use super::workdir_scan::{
     ChangedFile, ExclusionGuard, OpenSourceError, artifact_kind_for_name, finish_sha256_hex,
     is_target_extension, media_type_for_name, normalize_relative_name, normalized_extension,
@@ -28,12 +30,65 @@ pub const MIN_FREE_DISK_BYTES: u64 = DISK_MIN_FREE_BYTES;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SESSION_SEGMENT_LEN: usize = 200;
+const MAX_VALIDATED_CANDIDATES_PER_TURN: usize = 200;
+const MAX_VALIDATED_READ_BYTES_PER_TURN: u64 = 48 * 1024 * 1024;
+const MAX_VALIDATED_SCAN_DURATION: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct ValidatedScanLimits {
+    max_candidates: usize,
+    max_bytes: u64,
+    max_duration: Duration,
+}
+
+const DEFAULT_VALIDATED_SCAN_LIMITS: ValidatedScanLimits = ValidatedScanLimits {
+    max_candidates: MAX_VALIDATED_CANDIDATES_PER_TURN,
+    max_bytes: MAX_VALIDATED_READ_BYTES_PER_TURN,
+    max_duration: MAX_VALIDATED_SCAN_DURATION,
+};
+
+struct ValidatedScanState {
+    limits: ValidatedScanLimits,
+    candidates: usize,
+    bytes_read: u64,
+    elapsed: Duration,
+}
+
+impl ValidatedScanState {
+    fn new(limits: ValidatedScanLimits) -> Self {
+        Self {
+            limits,
+            candidates: 0,
+            bytes_read: 0,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn begin_candidate(&mut self) -> Option<(u64, Duration)> {
+        let remaining_bytes = self.limits.max_bytes.saturating_sub(self.bytes_read);
+        let remaining_time = self.limits.max_duration.saturating_sub(self.elapsed);
+        if self.candidates >= self.limits.max_candidates
+            || remaining_bytes == 0
+            || remaining_time.is_zero()
+        {
+            return None;
+        }
+        self.candidates = self.candidates.saturating_add(1);
+        Some((remaining_bytes, remaining_time))
+    }
+
+    fn record_read(&mut self, len: u64, duration: Duration) {
+        self.bytes_read = self.bytes_read.saturating_add(len);
+        self.elapsed = self.elapsed.saturating_add(duration);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
     FileTooLarge,
     TurnFileCountLimit,
     TurnTotalSizeLimit,
+    ValidationScanLimit,
     LowDiskSpace,
     DiskSpaceCheckFailed,
     UnsafePath,
@@ -47,6 +102,9 @@ impl SkipReason {
             Self::FileTooLarge => "파일 하나가 20MB를 넘어서 담지 못했어요.",
             Self::TurnFileCountLimit => "한 턴에 담을 수 있는 20개를 넘어서 담지 못했어요.",
             Self::TurnTotalSizeLimit => "한 턴 전체 크기 200MB를 넘어서 담지 못했어요.",
+            Self::ValidationScanLimit => {
+                "차트·노트북 검사 한도(200개, 읽기 합 48 MiB, 2초)를 넘어서 확인하지 못했어요."
+            }
             Self::LowDiskSpace => "저장 공간이 2GB보다 적어서 담지 못했어요.",
             Self::DiskSpaceCheckFailed => "저장 공간 여유를 확인하지 못해서 담지 못했어요.",
             Self::UnsafePath => "복사 중 경로가 바뀌었거나 안전하지 않은 링크라서 담지 못했어요.",
@@ -181,6 +239,13 @@ pub async fn copy_changed_files_async(
 }
 
 pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchResult {
+    copy_changed_files_with_limits(req, DEFAULT_VALIDATED_SCAN_LIMITS)
+}
+
+fn copy_changed_files_with_limits(
+    req: CopyRequest<'_>,
+    validated_limits: ValidatedScanLimits,
+) -> CopyBatchResult {
     let CopyRequest {
         root_dir,
         data_dir,
@@ -211,6 +276,7 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
     let mut total_bytes: u64 = 0;
     let mut free_state: Option<Result<u64, (SkipReason, Option<String>)>> = None;
     let mut dir_state: Option<Result<Arc<PinnedDir>, (SkipReason, String)>> = None;
+    let mut validated_scan = ValidatedScanState::new(validated_limits);
 
     for (seq, change) in changes.iter().enumerate() {
         if is_cancelled() {
@@ -231,46 +297,80 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
             skip(&mut result, &name, SkipReason::InvalidPathOrSession, None);
             continue;
         };
-        let (mut src, expected_len, expected_sha) = match change.previous_sha256.as_deref() {
-            Some(prev_sha) => {
-                let (mut file, _open_len) =
-                    match open_source_nofollow(root_dir, &name, &guard, MAX_RESULT_FILE_BYTES) {
+        let max_validated_bytes = max_validated_bytes_for_ext(&ext);
+        let (source, expected_len) = match max_validated_bytes {
+            Some(max_bytes) => {
+                if change.previous_sha256.is_none() && change.size > max_bytes {
+                    continue;
+                }
+                let Some((remaining_bytes, remaining_time)) = validated_scan.begin_candidate()
+                else {
+                    skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                    continue;
+                };
+                let read_started = Instant::now();
+                let (mut file, open_len) =
+                    match open_source_nofollow(root_dir, &name, &guard, max_bytes) {
                         Ok(pair) => pair,
+                        Err(OpenSourceError::FileTooLarge) => {
+                            validated_scan.record_read(0, read_started.elapsed());
+                            continue;
+                        }
                         Err(err) => {
+                            validated_scan.record_read(0, read_started.elapsed());
                             let (r, d) = map_open_err(err);
                             skip(&mut result, &name, r, d);
                             continue;
                         }
                     };
-                let (actual_len, actual_sha) =
-                    match hash_file_bounded(&mut file, MAX_RESULT_FILE_BYTES) {
+                if open_len > remaining_bytes {
+                    validated_scan.record_read(0, read_started.elapsed());
+                    skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                    continue;
+                }
+                let read_cap = max_bytes.min(remaining_bytes);
+                let read_deadline = read_started + remaining_time;
+                let (bytes, read_len) =
+                    match read_file_bounded_until(&mut file, read_cap, Some(read_deadline)) {
                         Ok(pair) => pair,
-                        Err((r, d)) => {
-                            skip(&mut result, &name, r, d);
+                        Err(BoundedReadError::TooLarge(read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            if read_len <= max_bytes {
+                                skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                            }
+                            continue;
+                        }
+                        Err(BoundedReadError::TimedOut(read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            skip(&mut result, &name, SkipReason::ValidationScanLimit, None);
+                            continue;
+                        }
+                        Err(BoundedReadError::Io(e, read_len)) => {
+                            validated_scan.record_read(read_len, read_started.elapsed());
+                            skip(&mut result, &name, SkipReason::CopyError, Some(e));
                             continue;
                         }
                     };
-                if actual_sha == prev_sha {
+                let is_valid = is_valid_result_bytes(&ext, &bytes);
+                validated_scan.record_read(read_len, read_started.elapsed());
+                if !is_valid {
                     continue;
                 }
-                if let Err(e) = file.seek(SeekFrom::Start(0)) {
-                    skip(
-                        &mut result,
+                let sha = sha256_hex(&bytes);
+                if change.previous_sha256.as_deref() == Some(sha.as_str()) {
+                    continue;
+                }
+                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                (CopySource::Validated(bytes, sha), len)
+            }
+            None => match change.previous_sha256.as_deref() {
+                Some(prev_sha) => {
+                    let (mut file, _open_len) = match open_source_nofollow(
+                        root_dir,
                         &name,
-                        SkipReason::CopyError,
-                        Some(e.to_string()),
-                    );
-                    continue;
-                }
-                (file, actual_len, Some(actual_sha))
-            }
-            None => {
-                if let Some(r) = check_turn_quota(result.copied.len(), total_bytes, change.size) {
-                    skip(&mut result, &name, r, None);
-                    continue;
-                }
-                let (file, open_len) =
-                    match open_source_nofollow(root_dir, &name, &guard, MAX_RESULT_FILE_BYTES) {
+                        &guard,
+                        MAX_RESULT_FILE_BYTES,
+                    ) {
                         Ok(pair) => pair,
                         Err(err) => {
                             let (r, d) = map_open_err(err);
@@ -278,8 +378,50 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
                             continue;
                         }
                     };
-                (file, open_len, None)
-            }
+                    let (actual_len, actual_sha) =
+                        match hash_file_bounded(&mut file, MAX_RESULT_FILE_BYTES) {
+                            Ok(pair) => pair,
+                            Err((r, d)) => {
+                                skip(&mut result, &name, r, d);
+                                continue;
+                            }
+                        };
+                    if actual_sha == prev_sha {
+                        continue;
+                    }
+                    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                        skip(
+                            &mut result,
+                            &name,
+                            SkipReason::CopyError,
+                            Some(e.to_string()),
+                        );
+                        continue;
+                    }
+                    (CopySource::Stream(file, Some(actual_sha)), actual_len)
+                }
+                None => {
+                    if let Some(r) = check_turn_quota(result.copied.len(), total_bytes, change.size)
+                    {
+                        skip(&mut result, &name, r, None);
+                        continue;
+                    }
+                    let (file, open_len) = match open_source_nofollow(
+                        root_dir,
+                        &name,
+                        &guard,
+                        MAX_RESULT_FILE_BYTES,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let (r, d) = map_open_err(err);
+                            skip(&mut result, &name, r, d);
+                            continue;
+                        }
+                    };
+                    (CopySource::Stream(file, None), open_len)
+                }
+            },
         };
 
         if let Some(r) = check_turn_quota(result.copied.len(), total_bytes, expected_len) {
@@ -337,26 +479,45 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
                 continue;
             }
         };
-        let (bytes, sha256) = match copy_stream(&mut src, &mut tmp, total_bytes, free) {
-            Ok(pair) => pair,
-            Err((r, d)) => {
-                drop(tmp);
-                skip(&mut result, &name, r, d);
-                continue;
+        let (bytes, sha256) = match source {
+            CopySource::Validated(buf, sha) => {
+                if let Err(e) = tmp.write_all(&buf) {
+                    drop(tmp);
+                    skip(
+                        &mut result,
+                        &name,
+                        SkipReason::CopyError,
+                        Some(e.to_string()),
+                    );
+                    continue;
+                }
+                (u64::try_from(buf.len()).unwrap_or(u64::MAX), sha)
+            }
+            CopySource::Stream(mut src, expected_sha) => {
+                let (copied_len, copied_sha) =
+                    match copy_stream(&mut src, &mut tmp, total_bytes, free) {
+                        Ok(pair) => pair,
+                        Err((r, d)) => {
+                            drop(tmp);
+                            skip(&mut result, &name, r, d);
+                            continue;
+                        }
+                    };
+                if let Some(ref exp_sha) = expected_sha
+                    && &copied_sha != exp_sha
+                {
+                    drop(tmp);
+                    skip(
+                        &mut result,
+                        &name,
+                        SkipReason::CopyError,
+                        Some("source changed during copy".to_string()),
+                    );
+                    continue;
+                }
+                (copied_len, copied_sha)
             }
         };
-        if let Some(ref exp_sha) = expected_sha
-            && &sha256 != exp_sha
-        {
-            drop(tmp);
-            skip(
-                &mut result,
-                &name,
-                SkipReason::CopyError,
-                Some("source changed during copy".to_string()),
-            );
-            continue;
-        }
         let commit_meta = tmp
             .flush()
             .and_then(|()| tmp.sync_all())
@@ -422,7 +583,9 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
                     skip(&mut result, &name, SkipReason::UnsafePath, None);
                     continue;
                 }
-                match inspect_existing_result(&results_dir, &stored, MAX_RESULT_FILE_BYTES) {
+                let existing_max = max_validated_bytes.unwrap_or(MAX_RESULT_FILE_BYTES);
+                let validate_ext = max_validated_bytes.map(|_| ext.as_str());
+                match inspect_existing_result(&results_dir, &stored, existing_max, validate_ext) {
                     Ok((existing_len, existing_sha, ex_dev, ex_ino)) => {
                         if total_bytes.saturating_add(existing_len)
                             > MAX_RESULT_TOTAL_BYTES_PER_TURN
@@ -503,6 +666,7 @@ fn inspect_existing_result(
     results_dir: &PinnedDir,
     stored_name: &str,
     max_bytes: u64,
+    validate_ext: Option<&str>,
 ) -> Result<(u64, String, u64, u64), CopyFailure> {
     let mut file = match open_child_file_readonly_nofollow(results_dir, stored_name) {
         Ok(file) => file,
@@ -516,8 +680,75 @@ fn inspect_existing_result(
         return Err((SkipReason::UnsafePath, None));
     }
     let (dev, ino) = file_dev_ino(&meta);
-    let (len, sha) = hash_file_bounded(&mut file, max_bytes)?;
+    let (len, sha) = match validate_ext {
+        Some(ext) => {
+            let bytes = match read_file_bounded(&mut file, max_bytes) {
+                Ok(bytes) => bytes,
+                Err(BoundedReadError::TooLarge(_)) => return Err((SkipReason::UnsafePath, None)),
+                Err(BoundedReadError::TimedOut(_)) => return Err((SkipReason::CopyError, None)),
+                Err(BoundedReadError::Io(e, _)) => return Err((SkipReason::CopyError, Some(e))),
+            };
+            if !is_valid_result_bytes(ext, &bytes) {
+                return Err((SkipReason::UnsafePath, None));
+            }
+            (
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                sha256_hex(&bytes),
+            )
+        }
+        None => hash_file_bounded(&mut file, max_bytes)?,
+    };
     Ok((len, sha, dev, ino))
+}
+
+enum CopySource {
+    Validated(Vec<u8>, String),
+    Stream(File, Option<String>),
+}
+
+enum BoundedReadError {
+    TooLarge(u64),
+    TimedOut(u64),
+    Io(String, u64),
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    finish_sha256_hex(hasher)
+}
+
+fn read_file_bounded(file: &mut File, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
+    read_file_bounded_until(file, max_bytes, None).map(|(bytes, _)| bytes)
+}
+
+fn read_file_bounded_until(
+    file: &mut File,
+    max_bytes: u64,
+    deadline: Option<Instant>,
+) -> Result<(Vec<u8>, u64), BoundedReadError> {
+    let limit = usize::try_from(max_bytes).map_err(|_| BoundedReadError::TooLarge(0))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; COPY_CHUNK_BYTES];
+    let mut read_total: u64 = 0;
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(BoundedReadError::TimedOut(read_total));
+        }
+        let remaining = limit.saturating_sub(out.len());
+        let max_chunk = remaining.saturating_add(1).min(buf.len());
+        let n = match file.read(&mut buf[..max_chunk]) {
+            Ok(0) => return Ok((out, read_total)),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(BoundedReadError::Io(e.to_string(), read_total)),
+        };
+        read_total = read_total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if out.len().saturating_add(n) > limit {
+            return Err(BoundedReadError::TooLarge(read_total));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
 }
 
 fn hash_file_bounded(file: &mut File, max_bytes: u64) -> Result<(u64, String), CopyFailure> {
@@ -992,6 +1223,87 @@ mod tests {
         let committed = StagedCopyBatch::new(disarmed_res).disarm();
         drop(committed);
         assert!(disarmed_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_filters_chart_json_and_notebooks_and_rejects_general_or_protected_json() {
+        let base = temp_root("chart-notebook");
+        let (workdir, data_dir, home_dir) = (base.join("w"), base.join("d"), base.join("h"));
+        for d in [&workdir, &data_dir, &home_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let valid_chart = br#"{"schema":"nara.report.v1","title":"Poster","kpis":[{"label":"Total","value":184}]}"#;
+        let valid_nb = br#"{"nbformat":4,"cells":[{"cell_type":"code","source":["print(1)"],"outputs":[{"output_type":"display_data","data":{"text/html":["<script>x</script>"],"text/plain":["ok"]}}]}]}"#;
+        let settings_json = br#"{"theme":"dark","port":8080}"#;
+        let bad_chart = br#"{"schema":"nara.report.v1","title":""}"#;
+        let bad_nb = br#"{"nbformat":3,"cells":[]}"#;
+        fs::write(workdir.join("poster-channel-chart.json"), valid_chart).expect("chart");
+        fs::write(workdir.join("poster-analysis.ipynb"), valid_nb).expect("nb");
+        fs::write(workdir.join("settings.json"), settings_json).expect("settings");
+        fs::write(workdir.join("bad-chart.json"), bad_chart).expect("bad chart");
+        fs::write(workdir.join("bad.ipynb"), bad_nb).expect("bad nb");
+        fs::write(workdir.join("auth.json"), valid_chart).expect("auth");
+        fs::write(workdir.join("note.md"), b"# Keep").expect("md");
+        let root_pin = open_pinned_dir(&workdir).expect("pin");
+        let ok = DiskGuard::new();
+        ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
+        let changes = [
+            added("poster-channel-chart.json", valid_chart.len() as u64),
+            added("poster-analysis.ipynb", valid_nb.len() as u64),
+            added("settings.json", settings_json.len() as u64),
+            added("bad-chart.json", bad_chart.len() as u64),
+            added("bad.ipynb", bad_nb.len() as u64),
+            added("auth.json", valid_chart.len() as u64),
+            added("note.md", 6),
+        ];
+        let res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-json",
+            turn_key: "t1",
+            changes: &changes,
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        let copied_names: Vec<&str> = res.copied.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            copied_names,
+            vec![
+                "poster-channel-chart.json",
+                "poster-analysis.ipynb",
+                "note.md"
+            ]
+        );
+        assert_eq!(res.copied[0].media_type, "application/json");
+        assert_eq!(res.copied[0].kind, "file");
+        assert_eq!(res.copied[1].media_type, "application/x-ipynb+json");
+        assert_eq!(res.copied[1].kind, "file");
+        assert_eq!(res.skipped.len(), 1);
+        assert_eq!(res.skipped[0].name, "auth.json");
+        assert_eq!(res.skipped[0].reason, SkipReason::UnsafePath);
+
+        let tamper_dir = data_dir.join("artifacts/s-tamper/results");
+        fs::create_dir_all(&tamper_dir).expect("mkdir tamper");
+        let mut kh = Sha256::new();
+        kh.update(b"s-tamper\0t1\0poster-channel-chart.json");
+        let stored = format!("{}.json", finish_sha256_hex(kh));
+        fs::write(tamper_dir.join(&stored), settings_json).expect("write tampered");
+        let tamper_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-tamper",
+            turn_key: "t1",
+            changes: &[added("poster-channel-chart.json", valid_chart.len() as u64)],
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        assert!(tamper_res.copied.is_empty());
+        assert_eq!(tamper_res.skipped.len(), 1);
+        assert_eq!(tamper_res.skipped[0].reason, SkipReason::UnsafePath);
 
         let _ = fs::remove_dir_all(&base);
     }

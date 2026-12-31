@@ -2932,6 +2932,7 @@ public struct HtmlResultCardView: View {
     private let externalExpanded: Binding<Bool>?
     @State private var internalShowRaw = false
     @State private var internalExpanded = false
+    @State private var inlineRawHeight: CGFloat = 160
 
     public init(
         title: String,
@@ -2959,6 +2960,11 @@ public struct HtmlResultCardView: View {
         showRawBinding.wrappedValue
     }
 
+    private var resolvedTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "HTML 결과" : trimmed
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         cardBody(isExpanded: false, palette: palette)
@@ -2967,10 +2973,12 @@ public struct HtmlResultCardView: View {
                 NavigationStack {
                     ScrollView {
                         cardBody(isExpanded: true, palette: palette)
+                            .frame(maxWidth: 960)
+                            .frame(maxWidth: .infinity)
                             .padding(AgentFlowSpace.u4)
                     }
                     .screenBackground(palette)
-                    .navigationTitle(title.isEmpty ? "HTML 결과" : title)
+                    .navigationTitle(resolvedTitle)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -2985,10 +2993,12 @@ public struct HtmlResultCardView: View {
                 NavigationStack {
                     ScrollView {
                         cardBody(isExpanded: true, palette: palette)
+                            .frame(maxWidth: 960)
+                            .frame(maxWidth: .infinity)
                             .padding(AgentFlowSpace.u4)
                     }
                     .screenBackground(palette)
-                    .navigationTitle(title.isEmpty ? "HTML 결과" : title)
+                    .navigationTitle(resolvedTitle)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("닫기") { expandedBinding.wrappedValue = false }
@@ -3001,67 +3011,129 @@ public struct HtmlResultCardView: View {
     }
 
     @ViewBuilder
+    private func headerControls(isExpanded: Bool, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Button("미리 보기") { showRawBinding.wrappedValue = false }
+                .font(AgentFlowFont.xxs.weight(!showRaw ? .semibold : .regular))
+                .foregroundStyle(!showRaw ? palette.fg : palette.fg3)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u1)
+                .background(!showRaw ? palette.s2 : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier(isExpanded ? "html-result-expanded-preview" : "html-result-mode-preview")
+            Button("원문") { showRawBinding.wrappedValue = true }
+                .font(AgentFlowFont.xxs.weight(showRaw ? .semibold : .regular))
+                .foregroundStyle(showRaw ? palette.fg : palette.fg3)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u1)
+                .background(showRaw ? palette.s2 : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier(isExpanded ? "html-result-expanded-raw" : "html-result-mode-raw")
+            if !isExpanded {
+                Button {
+                    expandedBinding.wrappedValue = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .foregroundStyle(palette.fg3)
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityLabel("HTML 확대")
+                .accessibilityIdentifier("html-result-expand-button")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cardHeader(isExpanded: Bool, palette: AgentFlowPalette) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+                Text(verbatim: resolvedTitle)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 84, maxWidth: .infinity, alignment: .leading)
+                headerControls(isExpanded: isExpanded, palette: palette)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityHidden(true)
+                    Text(verbatim: resolvedTitle)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 0) {
+                    headerControls(isExpanded: isExpanded, palette: palette)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.vertical, AgentFlowSpace.u1_5)
+    }
+
+    @ViewBuilder
+    private func rawTextView(palette: AgentFlowPalette) -> some View {
+        if rawSource.isEmpty {
+            Text("표시할 원문이 없어요.")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u3)
+        } else {
+            Text(verbatim: rawSource)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(palette.fg)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u3)
+        }
+    }
+
+    @ViewBuilder
     private func cardBody(isExpanded: Bool, palette: AgentFlowPalette) -> some View {
         let stripped = htmlPreview?.strippedCount ?? 0
         let truncated = htmlPreview?.truncated ?? false
         let supported = (htmlPreview?.supported ?? false) && !(htmlPreview?.nodes.isEmpty ?? true)
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: AgentFlowSpace.u1_5) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .foregroundStyle(palette.fg3)
-                    .accessibilityHidden(true)
-                Text(title.isEmpty ? "HTML 결과" : title)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                Spacer(minLength: AgentFlowSpace.u1)
-                Button("미리 보기") { showRawBinding.wrappedValue = false }
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(!showRaw ? palette.fg : palette.fg3)
-                    .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, AgentFlowSpace.u1)
-                    .background(!showRaw ? palette.s2 : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier(isExpanded ? "html-result-expanded-preview" : "html-result-mode-preview")
-                Button("원문") { showRawBinding.wrappedValue = true }
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(showRaw ? palette.fg : palette.fg3)
-                    .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, AgentFlowSpace.u1)
-                    .background(showRaw ? palette.s2 : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityIdentifier(isExpanded ? "html-result-expanded-raw" : "html-result-mode-raw")
-                if !isExpanded {
-                    Button {
-                        expandedBinding.wrappedValue = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .foregroundStyle(palette.fg3)
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .accessibilityLabel("HTML 확대")
-                    .accessibilityIdentifier("html-result-expand-button")
-                }
-            }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u1_5)
+            cardHeader(isExpanded: isExpanded, palette: palette)
 
             Divider()
 
             if showRaw {
-                ScrollView([.vertical, .horizontal]) {
-                    Text(rawSource)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(palette.fg)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(AgentFlowSpace.u3)
+                if isExpanded {
+                    rawTextView(palette: palette)
+                        .accessibilityIdentifier("html-result-raw-expanded")
+                } else {
+                    ScrollView(.vertical) {
+                        rawTextView(palette: palette)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                let clamped = min(max(height, 44), 270)
+                                if abs(inlineRawHeight - clamped) > 0.5 {
+                                    inlineRawHeight = clamped
+                                }
+                            }
+                    }
+                    .frame(height: min(max(inlineRawHeight, 44), 270))
+                    .accessibilityIdentifier("html-result-raw")
                 }
-                .frame(maxHeight: isExpanded ? .infinity : 270)
-                .accessibilityIdentifier(isExpanded ? "html-result-raw-expanded" : "html-result-raw")
             } else {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if stripped > 0 {
@@ -3084,7 +3156,7 @@ public struct HtmlResultCardView: View {
                     }
                     if supported, let nodes = htmlPreview?.nodes {
                         ForEach(Array(nodes.enumerated()), id: \.offset) { _, node in
-                            nodeView(node, palette: palette)
+                            nodeView(node, isExpanded: isExpanded, palette: palette)
                         }
                     } else {
                         InlineNotice(
@@ -3102,38 +3174,44 @@ public struct HtmlResultCardView: View {
             }
         }
         .agentFlowCard()
+        .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous))
         .accessibilityIdentifier(isExpanded ? "html-result-card-expanded" : "html-result-card")
     }
 
     @ViewBuilder
-    private func nodeView(_ node: BotHtmlPreviewNode, palette: AgentFlowPalette) -> some View {
+    private func nodeView(_ node: BotHtmlPreviewNode, isExpanded: Bool, palette: AgentFlowPalette) -> some View {
         switch node {
         case .heading(let level, let text):
-            Text(text)
+            Text(verbatim: text)
                 .font(level <= 2 ? AgentFlowFont.title.weight(.semibold) : AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .paragraph(let text):
-            Text(text)
+            Text(verbatim: text)
                 .font(AgentFlowFont.ui)
                 .foregroundStyle(palette.fg2)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .quote(let text):
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                 Rectangle()
                     .fill(palette.line)
                     .frame(width: 2)
-                Text(text)
+                Text(verbatim: text)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .fixedSize(horizontal: false, vertical: true)
         case .code(let text):
             ScrollView(.horizontal) {
-                Text(text)
+                Text(verbatim: text)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(palette.fg)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: true, vertical: true)
                     .padding(AgentFlowSpace.u2_5)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3142,57 +3220,75 @@ public struct HtmlResultCardView: View {
         case .list(let ordered, let items):
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                    Text("\(ordered ? "\(idx + 1)." : "•") \(item)")
+                    Text(verbatim: "\(ordered ? "\(idx + 1)." : "•") \(item)")
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg2)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         case .table(let caption, let headers, let rows):
+            let numericColumns = NaraInlineReportTableLayout.numericColumnFlags(headers: headers, rows: rows)
+            let columnWidths = NaraInlineReportTableLayout.columnWidths(
+                headers: headers,
+                rows: rows,
+                numericColumns: numericColumns,
+                minWidth: 88,
+                maxWidth: isExpanded ? 280 : 220,
+                horizontalPadding: AgentFlowSpace.u5
+            )
+            let columnCount = columnWidths.count
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 if let caption, !caption.isEmpty {
-                    Text(caption)
+                    Text(verbatim: caption)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                ScrollView(.horizontal) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !headers.isEmpty {
-                            HStack(spacing: 0) {
-                                ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
-                                    Text(header)
-                                        .font(AgentFlowFont.xxs.weight(.semibold))
-                                        .foregroundStyle(palette.fg3)
-                                        .padding(.horizontal, AgentFlowSpace.u2_5)
-                                        .padding(.vertical, AgentFlowSpace.u2)
-                                        .frame(minWidth: 88, alignment: .leading)
+                if columnCount > 0 {
+                    ScrollView(.horizontal) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !headers.isEmpty {
+                                HStack(alignment: .top, spacing: 0) {
+                                    ForEach(0..<columnCount, id: \.self) { colIdx in
+                                        let header = colIdx < headers.count ? headers[colIdx] : ""
+                                        Text(verbatim: header)
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.fg3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.horizontal, AgentFlowSpace.u2_5)
+                                            .padding(.vertical, AgentFlowSpace.u2)
+                                            .frame(width: columnWidths[colIdx], alignment: .leading)
+                                    }
                                 }
-                            }
-                            .background(palette.s2)
-                            Divider()
-                        }
-                        ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                            HStack(spacing: 0) {
-                                ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                                    Text(cell)
-                                        .font(colIdx == 0 && !headers.isEmpty ? AgentFlowFont.ui.weight(.medium) : AgentFlowFont.ui)
-                                        .foregroundStyle(colIdx == 0 && !headers.isEmpty ? palette.fg : palette.fg2)
-                                        .padding(.horizontal, AgentFlowSpace.u2_5)
-                                        .padding(.vertical, AgentFlowSpace.u2)
-                                        .frame(minWidth: 88, alignment: .leading)
-                                }
-                            }
-                            if rowIdx < rows.count - 1 {
+                                .background(palette.s2)
                                 Divider()
+                            }
+                            ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                                HStack(alignment: .top, spacing: 0) {
+                                    ForEach(0..<columnCount, id: \.self) { colIdx in
+                                        let cell = colIdx < row.count ? row[colIdx] : ""
+                                        Text(verbatim: cell)
+                                            .font(colIdx == 0 && !headers.isEmpty ? AgentFlowFont.ui.weight(.medium) : AgentFlowFont.ui)
+                                            .foregroundStyle(colIdx == 0 && !headers.isEmpty ? palette.fg : palette.fg2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.horizontal, AgentFlowSpace.u2_5)
+                                            .padding(.vertical, AgentFlowSpace.u2)
+                                            .frame(width: columnWidths[colIdx], alignment: .leading)
+                                    }
+                                }
+                                if rowIdx < rows.count - 1 {
+                                    Divider()
+                                }
                             }
                         }
                     }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
+                            .stroke(palette.line, lineWidth: 1)
+                    )
+                    .accessibilityIdentifier("html-result-table-scroll")
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                        .stroke(palette.line, lineWidth: 1)
-                )
-                .accessibilityIdentifier("html-result-table-scroll")
             }
         case .divider:
             Divider()

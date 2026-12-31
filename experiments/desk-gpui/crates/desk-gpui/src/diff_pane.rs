@@ -330,6 +330,10 @@ pub struct DiffPane {
     pub file_error: Option<String>,
     pub file_viewer_state: crate::ui_components::file_viewer::FileViewerState,
     pub file_viewer_scroll: ScrollHandle,
+    file_viewer_find_input: Entity<crate::ui_components::file_viewer::FileViewerFindInput>,
+    last_viewer_find_scroll: Option<(u64, String, usize)>,
+    tracked_viewer_image: Option<Arc<gpui::RenderImage>>,
+    retired_viewer_images: Vec<Arc<gpui::RenderImage>>,
     pub md_preview: bool,
     pub only_changed: bool,
     pub follow_changes: bool,
@@ -391,6 +395,52 @@ pub struct DiffPane {
     diff_apply_count: u64,
 }
 
+fn inspector_file_view_state(
+    file_viewer_load_state: &crate::ui_components::file_viewer::FileViewerLoadState,
+    file_loading: bool,
+    has_loaded_file: bool,
+    has_file_error: bool,
+) -> PartState {
+    match file_viewer_load_state {
+        crate::ui_components::file_viewer::FileViewerLoadState::Idle => {
+            if has_file_error {
+                PartState::Failed
+            } else if file_loading && !has_loaded_file {
+                PartState::Loading
+            } else if !has_loaded_file {
+                PartState::Empty
+            } else {
+                PartState::Idle
+            }
+        }
+        crate::ui_components::file_viewer::FileViewerLoadState::Failed(_) => PartState::Failed,
+        _ => PartState::Idle,
+    }
+}
+
+fn should_clear_project_file_on_project_change(origin: Option<&FileOpenTarget>) -> bool {
+    matches!(origin, Some(FileOpenTarget::Project(_)))
+}
+
+fn take_replaced_viewer_image(
+    tracked: &mut Option<Arc<gpui::RenderImage>>,
+    current: Option<&Arc<gpui::RenderImage>>,
+) -> Option<Arc<gpui::RenderImage>> {
+    let changed = match (tracked.as_ref(), current) {
+        (Some(prev), Some(next)) => !Arc::ptr_eq(prev, next),
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if !changed {
+        return None;
+    }
+    let retired = tracked.take();
+    if let Some(next) = current {
+        *tracked = Some(Arc::clone(next));
+    }
+    retired
+}
+
 fn build_git_mutated_callback(
     scope_slot: Arc<Mutex<(DiffScopeChoice, Option<String>)>>,
     on_refresh_all: DiffRefreshAllHandler,
@@ -448,6 +498,12 @@ impl DiffPane {
                 },
             )
         });
+        let file_viewer_find_input = cx.new(|cx| {
+            crate::ui_components::file_viewer::FileViewerFindInput::new(
+                ThemePalette::for_mode(ThemeMode::Dark),
+                cx,
+            )
+        });
         let pane = Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -486,6 +542,10 @@ impl DiffPane {
             file_error: None,
             file_viewer_state: crate::ui_components::file_viewer::FileViewerState::new(true),
             file_viewer_scroll: ScrollHandle::new(),
+            file_viewer_find_input,
+            last_viewer_find_scroll: None,
+            tracked_viewer_image: None,
+            retired_viewer_images: Vec::new(),
             md_preview: true,
             only_changed: false,
             follow_changes: true,
@@ -551,6 +611,8 @@ impl DiffPane {
             if this.workbench_git_dirty {
                 this.sync_workbench_git(cx);
             }
+            this.sync_svg_preview_image();
+            this.release_retired_viewer_images(cx);
         })
         .detach();
         pane
@@ -597,6 +659,7 @@ impl DiffPane {
             self.file_loading = false;
             self.file_error = None;
             self.file_viewer_state.close();
+            self.sync_tracked_viewer_image();
             self.md_preview = true;
             self.expanded_dirs.clear();
             self.invalidate_tree_cache();
@@ -734,6 +797,7 @@ impl DiffPane {
         self.file_loading = false;
         self.file_error = None;
         self.file_viewer_state.close();
+        self.sync_tracked_viewer_image();
         self.md_preview = true;
         self.expanded_dirs.clear();
         self.invalidate_tree_cache();
@@ -799,6 +863,24 @@ impl DiffPane {
         self.workbench_git_dirty = true;
         self.invalidate_tree_cache();
         self.reconcile_follow_changes();
+    }
+
+    pub fn is_project_file_selected(&self) -> bool {
+        matches!(self.selected_file_origin, Some(FileOpenTarget::Project(_)))
+    }
+
+    pub fn apply_session_file_content(&mut self, path: &str, content: SessionFileContentResponse) {
+        if self.is_project_file_selected() {
+            return;
+        }
+        self.apply_file_content(path, content);
+    }
+
+    pub fn apply_session_file_error(&mut self, path: &str, error: String) {
+        if self.is_project_file_selected() {
+            return;
+        }
+        self.apply_file_error(path, error);
     }
 
     pub fn apply_file_content(&mut self, path: &str, content: SessionFileContentResponse) {
@@ -930,8 +1012,81 @@ impl DiffPane {
 
     pub fn clear_loaded_file_cache(&mut self) {
         self.loaded_file = None;
+        self.sync_tracked_viewer_image();
         self.reset_analysis();
         self.invalidate_viewer_lines_cache();
+    }
+
+    fn clear_open_file_fields(&mut self) {
+        self.selected_file_path = None;
+        self.selected_file_origin = None;
+        self.loaded_file = None;
+        self.invalidate_viewer_lines_cache();
+        self.file_loading = false;
+        self.file_error = None;
+        self.viewer_md_scroll.set_offset(Point::default());
+    }
+
+    fn sync_tracked_viewer_image(&mut self) {
+        if let Some(retired) = take_replaced_viewer_image(
+            &mut self.tracked_viewer_image,
+            self.file_viewer_state.decoded_image.as_ref(),
+        ) {
+            self.retired_viewer_images.push(retired);
+        }
+        self.retired_viewer_images
+            .extend(self.file_viewer_state.take_retired_viewer_images());
+    }
+
+    fn sync_svg_preview_image(&mut self) {
+        let should_decode = self.file_viewer_state.load_state
+            == crate::ui_components::file_viewer::FileViewerLoadState::Ready
+            && !self.file_viewer_state.svg_decode_attempted
+            && self.file_viewer_state.decoded_image.is_none()
+            && self.file_viewer_state.meta.as_ref().is_some_and(|m| {
+                m.viewer_kind == desk_protocol::file_viewer::ViewerKind::Svg
+                    && !crate::ui_components::file_viewer::is_executable_file(m)
+                    && m.previewable
+            });
+        if !should_decode {
+            return;
+        }
+        let Some(sanitized) = self
+            .file_viewer_state
+            .sanitized_preview
+            .as_deref()
+            .or(self.file_viewer_state.text_content.as_deref())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let raw_opt = self.file_viewer_state.text_content.clone();
+        self.file_viewer_state.svg_decode_attempted = true;
+        match crate::ui_components::file_viewer::decode_safe_svg_preview(
+            &sanitized,
+            raw_opt.as_deref(),
+        ) {
+            Ok(image) => {
+                self.file_viewer_state.decoded_image = Some(image);
+                self.file_viewer_state.svg_block_reason = None;
+            }
+            Err(reason) => {
+                self.file_viewer_state.decoded_image = None;
+                self.file_viewer_state.svg_block_reason = Some(reason);
+            }
+        }
+    }
+
+    pub(crate) fn release_retired_viewer_images(&mut self, cx: &mut Context<Self>) {
+        self.sync_tracked_viewer_image();
+        let retired = std::mem::take(&mut self.retired_viewer_images);
+        if !retired.is_empty() {
+            cx.defer(move |cx| {
+                for image in retired {
+                    cx.drop_image(image, None);
+                }
+            });
+        }
     }
 
     fn cached_tree_rows(&mut self, changed: &[ChangedFileSummary]) -> Arc<Vec<TreeRow>> {
@@ -1061,6 +1216,7 @@ impl DiffPane {
                 }
             }
         }
+        self.release_retired_viewer_images(cx);
         cx.notify();
     }
 
@@ -1071,16 +1227,11 @@ impl DiffPane {
         }
         self.reset_analysis();
         self.file_viewer_state.close();
+        self.release_retired_viewer_images(cx);
         if let Some(cb) = self.on_file_viewer_action.as_ref() {
             cb(crate::backend::BackendMsg::CloseMediaLightbox);
         }
-        self.selected_file_path = None;
-        self.selected_file_origin = None;
-        self.loaded_file = None;
-        self.invalidate_viewer_lines_cache();
-        self.file_loading = false;
-        self.file_error = None;
-        self.viewer_md_scroll.set_offset(Point::default());
+        self.clear_open_file_fields();
         cx.notify();
     }
 
@@ -1515,6 +1666,10 @@ impl DiffPane {
         if self.browser_project.as_deref() != project {
             self.clear_analysis();
             self.file_viewer_state.close();
+            if should_clear_project_file_on_project_change(self.selected_file_origin.as_ref()) {
+                self.clear_open_file_fields();
+            }
+            self.release_retired_viewer_images(cx);
             let (_, restored_draft) = self
                 .review
                 .set_session_context(self.session_id.as_deref(), project);
@@ -1758,6 +1913,7 @@ impl DiffPane {
                     }
                 }
             }
+            self.release_retired_viewer_images(cx);
         }
         cx.notify();
     }
@@ -3019,6 +3175,8 @@ fn split_file_path(path: &str) -> (Option<&str>, &str) {
 
 impl Render for DiffPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_svg_preview_image();
+        self.release_retired_viewer_images(cx);
         let lang = self.display_lang;
         if self.workbench_git_dirty {
             self.sync_workbench_git(cx);
@@ -4859,15 +5017,12 @@ impl DiffPane {
             );
         }
 
-        let view_state = if self.file_error.is_some() {
-            PartState::Failed
-        } else if self.file_loading && self.loaded_file.is_none() {
-            PartState::Loading
-        } else if self.loaded_file.is_none() {
-            PartState::Empty
-        } else {
-            PartState::Idle
-        };
+        let view_state = inspector_file_view_state(
+            &self.file_viewer_state.load_state,
+            self.file_loading,
+            self.loaded_file.is_some(),
+            self.file_error.is_some(),
+        );
 
         let header_trailing = back_button.into_any_element();
 
@@ -4976,6 +5131,49 @@ impl DiffPane {
                     }
                     let lines = self.cached_viewer_lines();
                     let line_count = lines.len();
+                    let use_project_code_find = self.file_viewer_state.load_state
+                        == crate::ui_components::file_viewer::FileViewerLoadState::Ready
+                        && self.file_viewer_state.meta.as_ref().is_some_and(|m| {
+                            m.viewer_kind == desk_protocol::file_viewer::ViewerKind::Code
+                                && !crate::ui_components::file_viewer::is_executable_file(m)
+                                && m.previewable
+                                && self
+                                    .loaded_file
+                                    .as_ref()
+                                    .is_some_and(|f| f.path == m.path && !f.binary)
+                        });
+                    let (find_matches, active_find_line) = if use_project_code_find
+                        && !self.file_viewer_state.find_query.trim().is_empty()
+                    {
+                        let text = self.file_viewer_state.text_content.as_deref().unwrap_or("");
+                        let matches = crate::ui_components::file_viewer::find_line_matches(
+                            text,
+                            &self.file_viewer_state.find_query,
+                        );
+                        let active = (!matches.is_empty()).then(|| {
+                            matches[self.file_viewer_state.find_match_idx % matches.len()]
+                        });
+                        (Arc::new(matches), active)
+                    } else {
+                        (Arc::new(Vec::new()), None)
+                    };
+                    if let Some(active_line) = active_find_line
+                        && line_count > 0
+                    {
+                        let key = (
+                            self.file_viewer_state.find_epoch,
+                            self.file_viewer_state.find_query.clone(),
+                            self.file_viewer_state.find_match_idx,
+                        );
+                        if self.last_viewer_find_scroll.as_ref() != Some(&key) {
+                            self.last_viewer_find_scroll = Some(key);
+                            let target_ix = active_line.saturating_sub(1).min(line_count - 1);
+                            self.viewer_lines_scroll
+                                .scroll_to_item_strict(target_ix, ScrollStrategy::Center);
+                        }
+                    } else {
+                        self.last_viewer_find_scroll = None;
+                    }
                     let viewer_scroll_base =
                         self.viewer_lines_scroll.0.borrow().base_handle.clone();
                     let lines_area =
@@ -4990,8 +5188,18 @@ impl DiffPane {
                                             let Some(line) = lines.get(ix) else {
                                                 continue;
                                             };
+                                            let line_no = ix + 1;
+                                            let is_active = active_find_line == Some(line_no);
+                                            let is_match = !is_active
+                                                && find_matches.binary_search(&line_no).is_ok();
                                             out.push(
-                                                render_code_line_row(ix, line.clone(), palette)
+                                                render_code_line_row(
+                                                    ix,
+                                                    line.clone(),
+                                                    palette,
+                                                    is_active,
+                                                    is_match,
+                                                )
                                                     .when(analysis_enabled, |row| {
                                                         row.cursor_pointer()
                                                             .hover(|s| s.bg(rgb(palette.s2)))
@@ -5025,13 +5233,37 @@ impl DiffPane {
         let fv_tab = fv_tx.clone();
         let fv_approve = fv_tx.clone();
         let fv_open_lb = fv_tx.clone();
+        let fv_expand = fv_tx.clone();
         let fv_copy = fv_tx.clone();
         let fv_export = fv_tx.clone();
         let fv_ql = fv_tx.clone();
         let fv_page_tbl = fv_tx.clone();
         let fv_page_code = fv_tx.clone();
+        let fv_find_change = fv_tx.clone();
+        let fv_find_step = fv_tx.clone();
+        let fv_find_step_bar = fv_tx.clone();
         let fv_retry = fv_tx.clone();
         let fv_close = fv_tx.clone();
+        let fv_epoch = self.file_viewer_state.find_epoch;
+        let fv_query = self.file_viewer_state.find_query.clone();
+        self.file_viewer_find_input.update(cx, |input, _| {
+            input.sync_state(
+                fv_epoch,
+                &fv_query,
+                palette,
+                self.display_lang,
+                Arc::new(move |epoch, query| {
+                    if let Some(cb) = &fv_find_change {
+                        cb(crate::backend::BackendMsg::FileViewerFindChanged { epoch, query });
+                    }
+                }),
+                Arc::new(move |epoch, delta| {
+                    if let Some(cb) = &fv_find_step {
+                        cb(crate::backend::BackendMsg::FileViewerFindStep { epoch, delta });
+                    }
+                }),
+            );
+        });
         let fallback_body = match &self.file_viewer_state.load_state {
             crate::ui_components::file_viewer::FileViewerLoadState::Idle => {
                 Some(viewer_body.into_any_element())
@@ -5058,6 +5290,7 @@ impl DiffPane {
             palette,
             self.display_lang,
             &self.file_viewer_scroll,
+            Some(self.file_viewer_find_input.clone().into_any_element()),
             crate::ui_components::file_viewer::FileViewerCallbacks {
                 on_select_tab: Arc::new(move |tab| {
                     if let Some(cb) = &fv_tab {
@@ -5076,6 +5309,11 @@ impl DiffPane {
                 on_open_lightbox: Arc::new(move || {
                     if let Some(cb) = &fv_open_lb {
                         cb(crate::backend::BackendMsg::FileViewerOpenActiveLightbox);
+                    }
+                }),
+                on_toggle_expand: Arc::new(move || {
+                    if let Some(cb) = &fv_expand {
+                        cb(crate::backend::BackendMsg::FileViewerToggleExpand);
                     }
                 }),
                 on_copy: Arc::new(move || {
@@ -5101,6 +5339,11 @@ impl DiffPane {
                 on_page_code: Arc::new(move |page| {
                     if let Some(cb) = &fv_page_code {
                         cb(crate::backend::BackendMsg::FileViewerPageCode(page));
+                    }
+                }),
+                on_find_step: Arc::new(move |epoch, delta| {
+                    if let Some(cb) = &fv_find_step_bar {
+                        cb(crate::backend::BackendMsg::FileViewerFindStep { epoch, delta });
                     }
                 }),
                 on_retry: Arc::new(move || {
@@ -5927,40 +6170,64 @@ fn render_code_line_row(
     ix: usize,
     line: SharedString,
     palette: &'static ThemePalette,
+    is_active: bool,
+    is_match: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    let mut row = div()
         .id(("viewer-line", ix))
         .h(px(code_view::ROW_HEIGHT))
         .w_full()
         .flex()
         .items_center()
         .font_family(MONO_FONT_FAMILY)
-        .text_size(px(type_scale::legacy::T12))
-        .child(
-            div()
-                .w(px(code_view::GUTTER_WIDTH))
-                .flex_shrink_0()
-                .h_full()
-                .pr(px(space::S2U))
-                .flex()
-                .items_center()
-                .justify_end()
-                .border_r_1()
-                .border_color(rgba(palette.line))
-                .bg(rgb(palette.s1))
-                .text_color(rgb(palette.fg4))
-                .child(format!("{}", ix + 1)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pl(px(space::S2_5U))
-                .pr(px(space::S2U))
-                .text_color(rgb(palette.fg2))
-                .whitespace_nowrap()
-                .child(line),
-        )
+        .text_size(px(type_scale::legacy::T12));
+    if is_active {
+        row = row
+            .bg(palette.tint_bg(palette.needs))
+            .border_l(px(border::FOCUS))
+            .border_color(palette.tint_border(palette.needs));
+    } else if is_match {
+        row = row.bg(rgb(palette.s2));
+    }
+    row.child(
+        div()
+            .w(px(code_view::GUTTER_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .pr(px(space::S2U))
+            .flex()
+            .items_center()
+            .justify_end()
+            .border_r_1()
+            .border_color(rgba(palette.line))
+            .bg(if is_active {
+                palette.tint_bg(palette.needs)
+            } else {
+                rgb(palette.s1)
+            })
+            .text_color(if is_active {
+                rgb(palette.needs)
+            } else if is_match {
+                rgb(palette.fg2)
+            } else {
+                rgb(palette.fg4)
+            })
+            .child(format!("{}", ix + 1)),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .pl(px(space::S2_5U))
+            .pr(px(space::S2U))
+            .text_color(if is_active || is_match {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .whitespace_nowrap()
+            .child(line),
+    )
 }
 
 pub(crate) fn render_markdown_preview(
@@ -7936,5 +8203,95 @@ mod tests {
                 .iter()
                 .any(|r| r.path == "packages/api/packages/api/src/lib.rs")
         );
+    }
+
+    #[test]
+    fn project_file_viewer_states_do_not_collapse_to_empty() {
+        use crate::ui_components::file_viewer::FileViewerLoadState;
+
+        assert_eq!(
+            inspector_file_view_state(&FileViewerLoadState::Idle, false, false, false),
+            PartState::Empty
+        );
+        assert_eq!(
+            inspector_file_view_state(&FileViewerLoadState::Idle, true, false, false),
+            PartState::Loading
+        );
+        assert_eq!(
+            inspector_file_view_state(&FileViewerLoadState::Idle, false, true, false),
+            PartState::Idle
+        );
+        assert_eq!(
+            inspector_file_view_state(&FileViewerLoadState::Idle, false, false, true),
+            PartState::Failed
+        );
+
+        for state in [
+            FileViewerLoadState::LoadingMeta,
+            FileViewerLoadState::LoadingBody,
+            FileViewerLoadState::AwaitingExecutableApproval,
+            FileViewerLoadState::Ready,
+            FileViewerLoadState::Revoked,
+            FileViewerLoadState::Conflict,
+        ] {
+            assert_eq!(
+                inspector_file_view_state(&state, false, false, false),
+                PartState::Idle,
+                "state {state:?} must pass through to render_file_viewer"
+            );
+        }
+
+        assert_eq!(
+            inspector_file_view_state(
+                &FileViewerLoadState::Failed("boom".to_string()),
+                false,
+                false,
+                false,
+            ),
+            PartState::Failed
+        );
+    }
+
+    #[test]
+    fn replaced_or_cleared_viewer_image_is_retired_for_drop() {
+        let img_a = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        let img_b = Arc::new(gpui::RenderImage::new([image::Frame::new(
+            image::RgbaImage::new(1, 1),
+        )]));
+        let weak_a = Arc::downgrade(&img_a);
+        let weak_b = Arc::downgrade(&img_b);
+        let mut tracked = None;
+
+        assert!(take_replaced_viewer_image(&mut tracked, Some(&img_a)).is_none());
+        assert!(take_replaced_viewer_image(&mut tracked, Some(&img_a)).is_none());
+
+        let retired_a = take_replaced_viewer_image(&mut tracked, Some(&img_b))
+            .expect("switching images must retire previous image");
+        assert!(Arc::ptr_eq(&retired_a, &img_a));
+        drop(img_a);
+        assert!(weak_a.upgrade().is_some());
+        drop(retired_a);
+        assert!(weak_a.upgrade().is_none());
+
+        let retired_b = take_replaced_viewer_image(&mut tracked, None)
+            .expect("clearing image must retire tracked image");
+        assert!(Arc::ptr_eq(&retired_b, &img_b));
+        drop(img_b);
+        drop(retired_b);
+        assert!(weak_b.upgrade().is_none());
+        assert!(tracked.is_none());
+    }
+
+    #[test]
+    fn project_switch_clears_only_project_file_origin() {
+        assert!(should_clear_project_file_on_project_change(Some(
+            &FileOpenTarget::Project("README.md".to_string())
+        )));
+        assert!(!should_clear_project_file_on_project_change(Some(
+            &FileOpenTarget::Session("src/lib.rs".to_string())
+        )));
+        assert!(!should_clear_project_file_on_project_change(None));
     }
 }

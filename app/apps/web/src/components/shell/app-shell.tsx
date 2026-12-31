@@ -39,7 +39,7 @@ import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { resolvePmWorkTasksParentId } from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
-import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
+import { isNarrowSingleScreenDock, resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
@@ -436,6 +436,7 @@ function Workspace() {
     keepRightInlineAfterMirror,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
+  const narrowFullScreenDock = isNarrowSingleScreenDock(viewportWidth, viewport.phone);
   const sideChatFallback =
     panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
       ? panel
@@ -696,7 +697,7 @@ function Workspace() {
               onCloseAutoFocus={(event) => focusParentAfterSheet(event, sideChatFallback)}
               className={cn(
                 "gap-0 p-0 data-[side=right]:sm:max-w-none",
-                viewport.phone
+                narrowFullScreenDock
                   ? "data-[side=right]:w-full"
                   : "data-[side=right]:w-[min(400px,85vw)]",
               )}
@@ -710,7 +711,7 @@ function Workspace() {
                   sessionId={panel}
                   width="100%"
                   fill
-                  mobileFullScreen={viewport.phone}
+                  mobileFullScreen={narrowFullScreenDock}
                   allowCloseButton
                   allowSessionTabs={hasSessionDock}
                 />

@@ -189,8 +189,8 @@ extension WorkspaceClient {
         itemId: String
     ) async throws -> SessionHtmlArtifactPreview {
         guard SessionHtmlArtifactPolicy.isTurnResultId(artifactId),
-              !sessionId.isEmpty,
-              !itemId.isEmpty else {
+              SessionHtmlArtifactPolicy.isStrictIdentifier(sessionId),
+              SessionHtmlArtifactPolicy.isStrictIdentifier(itemId) else {
             throw SessionHtmlArtifactPreviewError.invalidPayload
         }
         return try await execute { context in

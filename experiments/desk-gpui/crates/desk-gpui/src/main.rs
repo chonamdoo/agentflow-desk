@@ -3402,6 +3402,7 @@ pub struct DeskApp {
     overview_override: Option<(CenterMode, bool)>,
     running_servers_expanded: bool,
     overview_session_data: overview_rail::OverviewSessionData,
+    session_artifact_viewer: overview_rail::SessionArtifactViewer,
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
@@ -7266,6 +7267,15 @@ impl DeskApp {
             overview_override: None,
             running_servers_expanded: false,
             overview_session_data: Default::default(),
+            session_artifact_viewer: overview_rail::SessionArtifactViewer::new(
+                cx.focus_handle(),
+                cx.new(|cx| {
+                    ui_components::file_viewer::FileViewerFindInput::new(
+                        ThemePalette::for_mode(ThemeMode::Dark),
+                        cx,
+                    )
+                }),
+            ),
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
@@ -7907,6 +7917,8 @@ impl DeskApp {
         self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
         self.workflow_drawer.reset_for_session_transition();
+        self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -9379,6 +9391,8 @@ impl DeskApp {
         self.backend.clear_in_flight_file_viewer_galleries();
         self.media_lightbox.wipe_on_revocation();
         self.pending_media_lightbox_focus = false;
+        self.session_artifact_viewer.wipe_on_revocation();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.thread_pane.update(cx, |pane, cx| {
             pane.wipe_session_html();
             cx.notify();
@@ -9386,6 +9400,7 @@ impl DeskApp {
         self.diff_pane.update(cx, |pane, cx| {
             pane.file_viewer_state.wipe_on_revocation();
             pane.clear_loaded_file_cache();
+            pane.release_retired_viewer_images(cx);
             cx.notify();
         });
     }
@@ -9623,6 +9638,8 @@ impl DeskApp {
         self.diff_file_count = 0;
         self.overview_session_data.reset_for_session(None);
         self.workflow_drawer.reset_for_session_transition();
+        self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -11038,6 +11055,8 @@ impl DeskApp {
         self.diff_file_count = 0;
         self.overview_session_data.reset_for_session(None);
         self.workflow_drawer.reset_for_session_transition();
+        self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -12837,6 +12856,8 @@ impl DeskApp {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
                 self.overview_session_data.reset_for_session(None);
+                self.session_artifact_viewer.close();
+                self.session_artifact_viewer.release_retired_viewer_images(cx);
                 self.slash_commands_scope_key = None;
                 self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
                 self.thread_pane.update(cx, |pane, cx| {
@@ -14871,6 +14892,8 @@ impl DeskApp {
                         .list_af_compositions(generation, project_id.clone());
                 }
                 self.workflow_drawer.reset_for_session_transition();
+                self.session_artifact_viewer.close();
+                self.session_artifact_viewer.release_retired_viewer_images(cx);
                 self.diff_manual_override = None;
                 self.clear_saved_fold_panels();
                 self.nara_fold.on_thread_switch();
@@ -17134,6 +17157,7 @@ impl DeskApp {
                     )
                 };
                 if accept {
+                    self.file_content_gen.fetch_add(1, Ordering::Relaxed);
                     self.backend.load_file_viewer_meta(
                         project_id,
                         path,
@@ -17145,6 +17169,9 @@ impl DeskApp {
             BackendMsg::FileViewerSelectTab(tab) => {
                 let fetch_source = self.diff_pane.update(cx, |pane, cx| {
                     let req = pane.file_viewer_state.select_tab_source_request(tab);
+                    if let Some(row) = pane.file_viewer_state.sync_page_for_active_find_match() {
+                        pane.file_viewer_scroll.scroll_to_item(row);
+                    }
                     cx.notify();
                     req
                 });
@@ -17206,13 +17233,43 @@ impl DeskApp {
                     if text.is_some() {
                         pane.file_viewer_state.status_message =
                             Some("클립보드에 복사했어요".to_string());
-                        cx.notify();
+                        pane.file_viewer_state.error_message = None;
+                    } else {
+                        pane.file_viewer_state.status_message = None;
+                        pane.file_viewer_state.error_message =
+                            Some("복사할 텍스트 원문이 없어요".to_string());
                     }
+                    cx.notify();
                     text
                 });
                 if let Some(text) = copied {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+                cx.notify();
+            }
+            BackendMsg::FileViewerToggleExpand => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    let fv = &mut pane.file_viewer_state;
+                    if fv.expanded {
+                        fv.expanded = false;
+                        cx.notify();
+                    } else if fv.load_state == ui_components::file_viewer::FileViewerLoadState::Ready
+                        && fv.meta.as_ref().is_some_and(|m| {
+                            !ui_components::file_viewer::is_executable_file(m)
+                                && matches!(
+                                    m.viewer_kind,
+                                    desk_protocol::file_viewer::ViewerKind::Html
+                                        | desk_protocol::file_viewer::ViewerKind::Svg
+                                        | desk_protocol::file_viewer::ViewerKind::Markdown
+                                        | desk_protocol::file_viewer::ViewerKind::Csv
+                                        | desk_protocol::file_viewer::ViewerKind::Json
+                                )
+                        })
+                    {
+                        fv.expanded = true;
+                        cx.notify();
+                    }
+                });
                 cx.notify();
             }
             BackendMsg::FileViewerExport => {
@@ -17290,6 +17347,26 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::FileViewerFindChanged { epoch, query } => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    let (applied, scroll_row) =
+                        pane.file_viewer_state.apply_find_query(epoch, query);
+                    if applied {
+                        if let Some(row) = scroll_row {
+                            pane.file_viewer_scroll.scroll_to_item(row);
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+            BackendMsg::FileViewerFindStep { epoch, delta } => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    if let Some(row) = pane.file_viewer_state.step_find_match(epoch, delta) {
+                        pane.file_viewer_scroll.scroll_to_item(row);
+                        cx.notify();
+                    }
+                });
+            }
             BackendMsg::FileViewerRetry => {
                 let pending = self
                     .diff_pane
@@ -17345,6 +17422,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::FileViewerClose => {
+                self.file_content_gen.fetch_add(1, Ordering::Relaxed);
                 self.backend.clear_in_flight_file_viewer_galleries();
                 self.media_lightbox.close();
                 self.pending_media_lightbox_focus = false;
@@ -17357,6 +17435,9 @@ impl DeskApp {
             BackendMsg::FileViewerRevoked => {
                 self.wipe_file_viewer_on_revocation(cx);
                 cx.notify();
+            }
+            BackendMsg::SessionArtifactViewerAction(action) => {
+                self.handle_session_artifact_viewer_action(action, cx);
             }
             BackendMsg::FileViewerMetaLoaded {
                 project_id,
@@ -17667,12 +17748,14 @@ impl DeskApp {
                 result,
             } => {
                 let (rev, conflict, source_fetch) = self.diff_pane.update(cx, |pane, cx| {
+                    let was_current = generation == pane.file_viewer_state.request_generation;
                     let (rev, conflict) = pane.file_viewer_state.apply_preview_result(
                         generation,
                         &expected_etag,
                         result,
                     );
-                    let source_fetch = if rev == ui_components::file_viewer::RevocationAction::None
+                    let source_fetch = if was_current
+                        && rev == ui_components::file_viewer::RevocationAction::None
                         && conflict == ui_components::file_viewer::VersionConflictAction::None
                     {
                         pane.file_viewer_state.take_source_tab_raw_request()
@@ -18072,8 +18155,8 @@ impl DeskApp {
                 }
                 self.diff_pane.update(cx, |pane, cx| {
                     match result {
-                        Ok(content) => pane.apply_file_content(&path, content),
-                        Err(err) => pane.apply_file_error(&path, err),
+                        Ok(content) => pane.apply_session_file_content(&path, content),
+                        Err(err) => pane.apply_session_file_error(&path, err),
                     }
                     cx.notify();
                 });
@@ -26198,6 +26281,53 @@ impl DeskApp {
         }
     }
 
+    fn render_single_screen_right_drawer(
+        panel: gpui::AnyElement,
+        back_label: &'static str,
+        on_back: Arc<dyn Fn() + Send + Sync>,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        div().size_full().min_h_0().w_full().child(
+            div()
+                .id("fv-single-screen-drawer")
+                .size_full()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(palette.s1))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .border_b_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("fv-narrow-back")
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .cursor_pointer()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .on_click(move |_, _, _| on_back())
+                                .child(back_label),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().min_w_0().w_full().child(panel)),
+        )
+    }
+
     fn render_overlay_right_drawer(
         center: gpui::Div,
         panel: gpui::AnyElement,
@@ -32913,12 +33043,176 @@ impl DeskApp {
             }
         }
         if session_flow_detail_open || session_artifacts_detail_open {
+            if session_artifacts_detail_open
+                && self.session_artifact_viewer.is_visible()
+                && self.session_artifact_viewer.viewer_state.expanded
+            {
+                let action_tx = self.backend.ui_tx.clone();
+                let focus_handle = self.session_artifact_viewer.focus_handle.clone();
+                if self.session_artifact_viewer.is_attributed_html_ready()
+                    && !self.session_artifact_viewer.html_show_raw
+                {
+                    let title = self
+                        .session_artifact_viewer
+                        .active_artifact
+                        .as_ref()
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("HTML 결과");
+                    let raw_source = self
+                        .session_artifact_viewer
+                        .viewer_state
+                        .text_content
+                        .as_deref()
+                        .unwrap_or("");
+                    let tx_prev = action_tx.clone();
+                    let tx_raw = action_tx.clone();
+                    let tx_close = action_tx.clone();
+                    let tx_copy_bar = action_tx.clone();
+                    let tx_esc = action_tx;
+                    let card = session_html_view::render_html_result_card(
+                        session_html_view::HtmlResultCardIds::SessionArtifact(0),
+                        title,
+                        raw_source,
+                        self.session_artifact_viewer.html_preview.as_ref(),
+                        self.session_artifact_viewer.html_show_raw,
+                        true,
+                        palette,
+                        session_html_view::HtmlResultCardActions {
+                            on_show_preview: Box::new(move |_, _| {
+                                let _ = tx_prev.try_send(
+                                    BackendMsg::SessionArtifactViewerAction(
+                                        overview_rail::SessionArtifactViewerAction::SetHtmlRaw(
+                                            false,
+                                        ),
+                                    ),
+                                );
+                            }),
+                            on_show_raw: Box::new(move |_, _| {
+                                let _ = tx_raw.try_send(BackendMsg::SessionArtifactViewerAction(
+                                    overview_rail::SessionArtifactViewerAction::SetHtmlRaw(true),
+                                ));
+                            }),
+                            on_toggle_expand: Box::new(move |window, _| {
+                                focus_handle.focus(window);
+                                let _ = tx_close.try_send(
+                                    BackendMsg::SessionArtifactViewerAction(
+                                        overview_rail::SessionArtifactViewerAction::ToggleExpand,
+                                    ),
+                                );
+                            }),
+                            button_focuses: None,
+                        },
+                    );
+                    let wrapped_card = div()
+                        .id("session-artifact-html-expanded-content")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
+                        .child(overview_rail::render_session_artifact_html_copy_bar(
+                            "session-artifact-html-expanded-copy",
+                            &self.session_artifact_viewer,
+                            self.display_lang,
+                            palette,
+                            tx_copy_bar,
+                        ))
+                        .child(card);
+                    let esc_focus = self.session_artifact_viewer.focus_handle.clone();
+                    return div().size_full().min_h_0().min_w_0().child(
+                        session_html_view::render_html_result_expanded_overlay(
+                            session_html_view::HtmlResultCardIds::SessionArtifact(0),
+                            wrapped_card,
+                            palette,
+                            Some(self.session_artifact_viewer.focus_handle.clone()),
+                            Box::new(move |window, _| {
+                                esc_focus.focus(window);
+                                let _ = tx_esc.try_send(BackendMsg::SessionArtifactViewerAction(
+                                    overview_rail::SessionArtifactViewerAction::ToggleExpand,
+                                ));
+                            }),
+                        ),
+                    );
+                }
+                self.session_artifact_viewer.prepare_find_input(
+                    palette,
+                    self.display_lang,
+                    action_tx.clone(),
+                    cx,
+                );
+                let panel = overview_rail::render_session_artifact_viewer_drawer(
+                    &self.session_artifact_viewer,
+                    self.display_lang,
+                    palette,
+                    action_tx.clone(),
+                    cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                );
+                let esc_focus = focus_handle;
+                return div().size_full().min_h_0().min_w_0().child(
+                    div()
+                        .id("session-artifact-expanded-overlay")
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(palette.bg))
+                        .occlude()
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                esc_focus.focus(window);
+                                let _ = action_tx.try_send(
+                                    BackendMsg::SessionArtifactViewerAction(
+                                        overview_rail::SessionArtifactViewerAction::ToggleExpand,
+                                    ),
+                                );
+                            }
+                        })
+                        .child(panel),
+                );
+            }
             let panel = if session_flow_detail_open {
                 overview_rail::render_session_flow_detail_drawer(
                     &self.overview_session_data.flow_steps,
                     self.display_lang,
                     palette,
                     cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                )
+            } else if self.session_artifact_viewer.is_visible() {
+                self.session_artifact_viewer.prepare_find_input(
+                    palette,
+                    self.display_lang,
+                    self.backend.ui_tx.clone(),
+                    cx,
+                );
+                overview_rail::render_session_artifact_viewer_drawer(
+                    &self.session_artifact_viewer,
+                    self.display_lang,
+                    palette,
+                    self.backend.ui_tx.clone(),
+                    cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
@@ -32929,11 +33223,35 @@ impl DeskApp {
                     self.display_lang,
                     palette,
                     cx.listener(|this, _, _, cx| {
+                        this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
+                    cx.listener(|this, artifact: &desk_protocol::SessionArtifactRecord, window, cx| {
+                        this.open_session_artifact(artifact.clone(), window, cx);
+                    }),
                 )
             };
+            if session_artifacts_detail_open
+                && self.session_artifact_viewer.is_visible()
+                && viewport_width <= theme::nara_layout::BREAKPOINT_PHONE_MAX_PX
+            {
+                let back_tx = self.backend.ui_tx.clone();
+                let back_label = self
+                    .display_lang
+                    .text("← 대화로 돌아가기", "← Back to chat");
+                return Self::render_single_screen_right_drawer(
+                    panel.into_any_element(),
+                    back_label,
+                    Arc::new(move || {
+                        let _ = back_tx.try_send(BackendMsg::SessionArtifactViewerAction(
+                            overview_rail::SessionArtifactViewerAction::Close,
+                        ));
+                    }),
+                    palette,
+                );
+            }
             let width = available_workspace_width(
                 viewport_width,
                 self.workspace_rail_width(viewport_width),
@@ -32965,6 +33283,8 @@ impl DeskApp {
                 )
                 .child(center);
         } else {
+            self.session_artifact_viewer.close();
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
             self.workflow_drawer = WorkflowDrawer::Closed;
         }
 
@@ -32974,6 +33294,45 @@ impl DeskApp {
         let fold_tier =
             ui_components::nara::NaraDesktopTier::from_viewport(viewport_width, viewport_height);
         if show_diff_drawer {
+            if self.diff_pane.read(cx).file_viewer_state.expanded {
+                let esc_tx = self.backend.ui_tx.clone();
+                let focus_pane = self.diff_pane.clone();
+                return div().size_full().min_h_0().min_w_0().child(
+                    div()
+                        .id("fv-expanded-overlay")
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(palette.bg))
+                        .occlude()
+                        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                                focus_pane.read(cx).focus_handle.focus(window);
+                                let _ = esc_tx.try_send(BackendMsg::FileViewerToggleExpand);
+                            }
+                        })
+                        .child(self.diff_pane.clone()),
+                );
+            }
+            if viewport_width <= theme::nara_layout::BREAKPOINT_PHONE_MAX_PX {
+                let back_tx = self.backend.ui_tx.clone();
+                let back_label = self
+                    .diff_pane
+                    .read(cx)
+                    .display_lang
+                    .text("← 대화로 돌아가기", "← Back to chat");
+                return Self::render_single_screen_right_drawer(
+                    self.diff_pane.clone().into_any_element(),
+                    back_label,
+                    Arc::new(move || {
+                        let _ = back_tx.try_send(BackendMsg::ToggleDiffPane);
+                    }),
+                    palette,
+                );
+            }
             if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
                 return Self::render_overlay_right_drawer(
                     center,
@@ -35336,6 +35695,28 @@ impl Render for DeskApp {
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
                     this.show_target_switcher_menu = false;
                     this.remote_access.keeps_new_draft = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.diff_pane.read(cx).file_viewer_state.expanded
+                {
+                    this.diff_pane.update(cx, |pane, cx| {
+                        pane.file_viewer_state.expanded = false;
+                        pane.focus_handle.focus(window);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.session_artifact_viewer.is_visible()
+                    && this.session_artifact_viewer.viewer_state.expanded
+                {
+                    this.session_artifact_viewer.viewer_state.expanded = false;
+                    this.session_artifact_viewer.focus_handle.focus(window);
                     cx.stop_propagation();
                     cx.notify();
                     return;

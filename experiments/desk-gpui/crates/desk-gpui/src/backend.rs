@@ -1009,8 +1009,17 @@ pub enum BackendMsg {
     FileViewerQuickLook,
     FileViewerPageTable(usize),
     FileViewerPageCode(usize),
+    FileViewerFindChanged {
+        epoch: u64,
+        query: String,
+    },
+    FileViewerFindStep {
+        epoch: u64,
+        delta: isize,
+    },
     FileViewerRetry,
     FileViewerOpenActiveLightbox,
+    FileViewerToggleExpand,
     FileViewerClose,
     FileViewerMetaLoaded {
         project_id: String,
@@ -1048,6 +1057,7 @@ pub enum BackendMsg {
         result: Result<(String, String), desk_protocol::file_viewer::FileViewerClientError>,
     },
     FileViewerRevoked,
+    SessionArtifactViewerAction(crate::overview_rail::SessionArtifactViewerAction),
     OpenLiveSurfaceRightPanel,
     CloseLiveSurfaceRightPanel,
     SessionStarted(Result<StartSessionOutcome, String>),

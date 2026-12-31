@@ -17,6 +17,9 @@ use af_protocol::policy::{
 };
 use sha2::{Digest, Sha256};
 
+use super::content_filter::{
+    is_valid_result_bytes, max_validated_bytes_for_ext, max_validated_bytes_for_name,
+};
 use crate::artifact_security::{
     PinnedDir, file_dev_ino, is_eloop_error, is_forbidden_secret_filename, is_nlink_single,
     is_single_safe_component, open_child_dir_nofollow, open_child_file_readonly_nofollow,
@@ -40,8 +43,8 @@ const MAX_WALK_ENTRIES: usize = 100_000;
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "svg"];
 
 pub const TARGET_EXTENSIONS: &[&str] = &[
-    "md", "txt", "pdf", "html", "docx", "pptx", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp",
-    "gif", "svg", "mp3", "wav", "m4a", "mp4", "mov", "webm",
+    "md", "txt", "pdf", "html", "docx", "pptx", "csv", "tsv", "xlsx", "json", "ipynb", "png",
+    "jpg", "jpeg", "webp", "gif", "svg", "mp3", "wav", "m4a", "mp4", "mov", "webm",
 ];
 
 fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
@@ -96,6 +99,8 @@ pub fn media_type_for_name(rel_path: &str) -> String {
         Some("xlsx") => {
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string()
         }
+        Some("json") => "application/json".to_string(),
+        Some("ipynb") => "application/x-ipynb+json".to_string(),
         Some("png") => "image/png".to_string(),
         Some("jpg" | "jpeg") => "image/jpeg".to_string(),
         Some("webp") => "image/webp".to_string(),
@@ -411,6 +416,7 @@ pub fn capture_snapshot(workdir: &Path, data_dir: &Path) -> Result<WorkdirSnapsh
 
 pub fn diff_snapshots(before: &WorkdirSnapshot, after: &WorkdirSnapshot) -> Vec<ChangedFile> {
     let mut changed = Vec::new();
+    let mut deferred = Vec::new();
     for (name, after_entry) in &after.entries {
         match before.entries.get(name) {
             None => changed.push(ChangedFile {
@@ -428,18 +434,33 @@ pub fn diff_snapshots(before: &WorkdirSnapshot, after: &WorkdirSnapshot) -> Vec<
                 previous_sha256: None,
             }),
             Some(prev) => {
+                let mtime_changed = prev.mtime != after_entry.mtime;
                 if let Some(prev_sha) = prev.sha256.as_ref() {
-                    changed.push(ChangedFile {
+                    let entry = ChangedFile {
                         name: name.clone(),
                         size: after_entry.size,
                         mtime: after_entry.mtime,
                         kind: ChangeKind::Modified,
                         previous_sha256: Some(prev_sha.clone()),
+                    };
+                    if mtime_changed {
+                        changed.push(entry);
+                    } else {
+                        deferred.push(entry);
+                    }
+                } else if mtime_changed && max_validated_bytes_for_name(name).is_some() {
+                    changed.push(ChangedFile {
+                        name: name.clone(),
+                        size: after_entry.size,
+                        mtime: after_entry.mtime,
+                        kind: ChangeKind::Modified,
+                        previous_sha256: None,
                     });
                 }
             }
         }
     }
+    changed.extend(deferred);
     changed
 }
 
@@ -757,6 +778,9 @@ fn collect_from_git_paths(
         if st.is_symlink || !st.is_file || st.nlink > 1 {
             continue;
         }
+        if max_validated_bytes_for_name(&rel).is_some_and(|max_bytes| st.len > max_bytes) {
+            continue;
+        }
         if !root_dir.matches_live_path() {
             return Err(SnapshotError::InvalidWorkdir(
                 "workdir replaced during turn".to_string(),
@@ -869,6 +893,7 @@ fn collect_by_walk(
             } else if st.is_file
                 && st.nlink <= 1
                 && is_target_extension(&rel)
+                && max_validated_bytes_for_name(&rel).is_none_or(|max_bytes| st.len <= max_bytes)
                 && !guard.is_excluded_relative_path(Path::new(&rel))
             {
                 if !root_dir.matches_live_path() {
@@ -912,16 +937,27 @@ fn prehash_smallest_entries(
     guard: &ExclusionGuard,
     deadline: Instant,
 ) {
-    let mut ordered: Vec<(u64, String)> = entries
-        .iter()
-        .filter(|(_, entry)| entry.size <= MAX_PREHASH_FILE_BYTES)
-        .map(|(name, entry)| (entry.size, name.clone()))
-        .collect();
-    ordered.sort();
+    let mut regular: Vec<(u64, String)> = Vec::new();
+    let mut validated: Vec<(u64, String, String, u64)> = Vec::new();
+    for (name, entry) in &*entries {
+        match normalized_extension(name)
+            .and_then(|ext| max_validated_bytes_for_ext(&ext).map(|limit| (ext, limit)))
+        {
+            Some((ext, max_bytes)) if entry.size <= max_bytes => {
+                validated.push((entry.size, name.clone(), ext, max_bytes));
+            }
+            None if entry.size <= MAX_PREHASH_FILE_BYTES => {
+                regular.push((entry.size, name.clone()));
+            }
+            _ => {}
+        }
+    }
+    regular.sort();
+    validated.sort();
 
     let mut hashed_total: u64 = 0;
     let mut buf = [0u8; HASH_CHUNK_BYTES];
-    for (size, name) in ordered {
+    for (size, name) in regular {
         if Instant::now() >= deadline
             || hashed_total.saturating_add(size) > PREHASH_TOTAL_BUDGET_BYTES
         {
@@ -948,6 +984,7 @@ fn prehash_smallest_entries(
                     if next > MAX_PREHASH_FILE_BYTES
                         || hashed_total.saturating_add(next) > PREHASH_TOTAL_BUDGET_BYTES
                     {
+                        bytes_read = next;
                         break false;
                     }
                     hasher.update(&buf[..n]);
@@ -957,11 +994,60 @@ fn prehash_smallest_entries(
                 Err(_) => break false,
             }
         };
-        if ok && bytes_read == open_len {
-            hashed_total = hashed_total.saturating_add(bytes_read);
-            if let Some(entry) = entries.get_mut(&name) {
-                entry.sha256 = Some(finish_sha256_hex(hasher));
+        hashed_total = hashed_total.saturating_add(bytes_read);
+        if ok
+            && bytes_read == open_len
+            && let Some(entry) = entries.get_mut(&name)
+        {
+            entry.sha256 = Some(finish_sha256_hex(hasher));
+        }
+    }
+
+    for (size, name, ext, max_bytes) in validated {
+        if Instant::now() >= deadline
+            || hashed_total.saturating_add(size) > PREHASH_TOTAL_BUDGET_BYTES
+        {
+            break;
+        }
+        let Ok((mut file, open_len)) = open_source_nofollow(root_dir, &name, guard, max_bytes)
+        else {
+            continue;
+        };
+        if hashed_total.saturating_add(open_len) > PREHASH_TOTAL_BUDGET_BYTES {
+            continue;
+        }
+        let mut raw = Vec::with_capacity(usize::try_from(open_len).unwrap_or(0));
+        let mut bytes_read: u64 = 0;
+        let ok = loop {
+            if Instant::now() >= deadline {
+                return;
             }
+            match file.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    let next = bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    if next > max_bytes
+                        || hashed_total.saturating_add(next) > PREHASH_TOTAL_BUDGET_BYTES
+                    {
+                        bytes_read = next;
+                        break false;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    bytes_read = next;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break false,
+            }
+        };
+        hashed_total = hashed_total.saturating_add(bytes_read);
+        if ok
+            && bytes_read == open_len
+            && is_valid_result_bytes(&ext, &raw)
+            && let Some(entry) = entries.get_mut(&name)
+        {
+            let mut hasher = Sha256::new();
+            hasher.update(&raw);
+            entry.sha256 = Some(finish_sha256_hex(hasher));
         }
     }
 }
@@ -1124,6 +1210,43 @@ mod tests {
             .expect("walk should skip bad filename");
         assert!(entries.contains_key("good.md"));
         assert!(!entries.contains_key("bad\\name.md"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prehash_includes_valid_notebooks_skips_settings_and_walk_skips_oversized() {
+        let base = temp_dir("skip-prehash-json");
+        let workdir = base.join("wt");
+        let data = base.join("data");
+        fs::create_dir_all(&workdir).expect("mkdir wt");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(workdir.join("settings.json"), br#"{"a":1}"#).expect("write json");
+        fs::write(
+            workdir.join("notes.ipynb"),
+            br#"{"nbformat":4,"cells":[{"cell_type":"raw","source":"x"}]}"#,
+        )
+        .expect("write ipynb");
+        fs::write(workdir.join("doc.md"), b"ok").expect("write md");
+        let big = File::create(workdir.join("big.json")).expect("create big json");
+        big.set_len(super::super::content_filter::MAX_CHART_FILE_BYTES + 1)
+            .expect("len big json");
+        let root = Arc::new(open_pinned_dir(&workdir).expect("pin"));
+        let guard = ExclusionGuard::new(&data, None);
+        let mut entries =
+            collect_by_walk(&root, &guard, Instant::now() + Duration::from_secs(2)).expect("walk");
+        assert!(entries.contains_key("settings.json"));
+        assert!(entries.contains_key("notes.ipynb"));
+        assert!(entries.contains_key("doc.md"));
+        assert!(!entries.contains_key("big.json"));
+        prehash_smallest_entries(
+            &root,
+            &mut entries,
+            &guard,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(entries["doc.md"].sha256.is_some());
+        assert!(entries["settings.json"].sha256.is_none());
+        assert!(entries["notes.ipynb"].sha256.is_some());
         let _ = fs::remove_dir_all(&base);
     }
 }

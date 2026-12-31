@@ -10212,7 +10212,7 @@ impl ThreadPane {
                     .into_any_element()
                 }
                 crate::session_html_view::SessionHtmlLoadState::Failed { status } => {
-                    let retry = (*status != Some(413)).then(|| {
+                    let retry = (!matches!(*status, Some(403 | 410 | 413))).then(|| {
                         let target = pane_entity.clone();
                         let aid = artifact_id.clone();
                         Box::new(move |_: &mut Window, cx: &mut App| {

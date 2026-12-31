@@ -99,7 +99,15 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: FILE_VIEWER_SOURCES,
-        expect: Some(|| sv(&["README.md", "미리보기", "소스"])),
+        expect: Some(|| {
+            sv(&[
+                "README.md",
+                "미리보기",
+                "소스",
+                "AgentFlow Desk",
+                "!text:볼 것이 없어요.",
+            ])
+        }),
         min_nodes: None,
     },
 ];
@@ -246,12 +254,9 @@ fn file_viewer(fx: &mut FixtureCx) -> GalleryView {
             Some("/tmp/wt".into()),
         );
         p.open_file("README.md".into(), cx);
+        p.clear_loaded_file_cache();
+        p.file_loading = false;
         let markdown = "# AgentFlow Desk\n\n파일 뷰어 미리보기 예시입니다.\n";
-        let content: SessionFileContentResponse = serde_json::from_value(json!({
-            "path": "README.md", "content": markdown, "sizeBytes": markdown.len()
-        }))
-        .unwrap();
-        p.apply_file_content("README.md", content);
         p.file_viewer_state.project_id = Some("proj-demo".into());
         p.file_viewer_state.path = Some("README.md".into());
         p.file_viewer_state.active_etag = Some("\"etag-readme-1\"".into());
