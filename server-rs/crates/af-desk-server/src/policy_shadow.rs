@@ -1204,7 +1204,11 @@ impl SessionAutonomyCache {
             || self.running_turn_lookup_failed
     }
 
-    fn load(db: &DeskDb, sessions: &[SessionRecord]) -> Self {
+    fn load_with_host_login(
+        db: &DeskDb,
+        sessions: &[SessionRecord],
+        include_host_login: bool,
+    ) -> Self {
         let mut cache = Self::default();
         if sessions.is_empty() {
             return cache;
@@ -1327,8 +1331,23 @@ impl SessionAutonomyCache {
                 cache.running_turn_lookup_failed = true;
             }
         }
-        let mut flag_keys: Vec<String> =
-            Vec::with_capacity(auto_ids.len() + cache.running_turn_ids.len() * 2 + 1);
+        let mut host_login_keys = Vec::new();
+        if include_host_login {
+            let mut seen_login_keys = std::collections::HashSet::new();
+            for session in sessions {
+                if let Some(key) = host_login_flag_key(
+                    &session.id,
+                    &session.provider,
+                    session.account_id.as_deref(),
+                ) && seen_login_keys.insert(key.clone())
+                {
+                    host_login_keys.push(key);
+                }
+            }
+        }
+        let mut flag_keys: Vec<String> = Vec::with_capacity(
+            auto_ids.len() + cache.running_turn_ids.len() * 2 + host_login_keys.len() + 1,
+        );
         flag_keys.push(af_desk_db::write::POLICY_ACTOR_TRACKING_SINCE_KEY.to_string());
         for auto_id in &auto_ids {
             flag_keys.push(format!("{AUTOMATION_AUTONOMY_ACTOR_PREFIX}{auto_id}"));
@@ -1337,6 +1356,7 @@ impl SessionAutonomyCache {
             flag_keys.push(format!("{TURN_SENDER_PREFIX}{sid}:{turn_id}"));
             flag_keys.push(format!("{LAST_TURN_PROVENANCE_PREFIX}{sid}"));
         }
+        flag_keys.extend(host_login_keys);
         match db.list_policy_flags_by_keys(&flag_keys) {
             Ok(rows) => {
                 for (k, v) in rows {
@@ -1555,7 +1575,7 @@ pub fn populate_sessions_effective_autonomy_with_settings(
     if sessions.is_empty() {
         return;
     }
-    let cache = SessionAutonomyCache::load(db, sessions);
+    let cache = SessionAutonomyCache::load_with_host_login(db, sessions, false);
     let lookup = AutonomyLookup::Cache(&cache);
     for session in sessions {
         let turn_prov = resolve_running_turn_provenance_with(lookup, &session.id);
@@ -1595,6 +1615,88 @@ fn set_event_effective_autonomy(event: &mut af_desk_db::models::EventRecord, lev
     }
 }
 
+fn host_login_flag_key(
+    session_id: &str,
+    provider: &str,
+    account_id: Option<&str>,
+) -> Option<String> {
+    let provider = af_desk_db::settings::normalize_provider_id(provider);
+    if account_id.is_some() || session_id.trim().is_empty() || provider.is_empty() {
+        return None;
+    }
+    Some(af_desk_db::write_sessions::session_login_key(
+        session_id, provider,
+    ))
+}
+
+pub fn enrich_session_host_login_in_use_on_db(
+    db: &DeskDb,
+    session: &SessionRecord,
+    value: &mut Value,
+) {
+    let Some(key) =
+        host_login_flag_key(&session.id, &session.provider, session.account_id.as_deref())
+    else {
+        return;
+    };
+    let Ok(Some(raw)) = db.get_policy_flag(&key) else {
+        return;
+    };
+    if af_desk_db::write_sessions::is_explicit_host_login_flag(&raw)
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+    }
+}
+
+pub fn enrich_sessions_host_login_in_use_on_db<'a>(
+    db: &DeskDb,
+    sessions: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+    value: &mut Value,
+) {
+    let Some(rows) = value.as_array_mut() else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    let mut targets: Vec<(usize, &'a str, String)> = Vec::new();
+    for (idx, (id, provider, account_id)) in sessions.into_iter().enumerate() {
+        if let Some(key) = host_login_flag_key(id, provider, account_id) {
+            if seen.insert(key.clone()) {
+                keys.push(key.clone());
+            }
+            targets.push((idx, id, key));
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let Ok(found) = db.list_policy_flags_by_keys(&keys) else {
+        return;
+    };
+    let flags: std::collections::HashMap<String, String> = found.into_iter().collect();
+    for (idx, id, key) in targets {
+        if flags
+            .get(&key)
+            .is_some_and(|raw| af_desk_db::write_sessions::is_explicit_host_login_flag(raw))
+            && let Some(obj) = rows.get_mut(idx).and_then(Value::as_object_mut)
+            && obj.get("id").and_then(Value::as_str) == Some(id)
+        {
+            obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+        }
+    }
+}
+
+fn set_event_host_login_in_use(event: &mut af_desk_db::models::EventRecord) {
+    if let Some(obj) = event
+        .payload
+        .get_mut("session")
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+    }
+}
+
 pub fn enrich_session_events_effective_autonomy(
     db: &DeskDb,
     data_dir: &Path,
@@ -1604,7 +1706,7 @@ pub fn enrich_session_events_effective_autonomy(
     if is_replay {
         return;
     }
-    let mut targets: Vec<(usize, Option<String>, Option<SessionRecord>)> = Vec::new();
+    let mut targets: Vec<(usize, Option<String>, Option<SessionRecord>, bool)> = Vec::new();
     let mut unique_ids: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (idx, ev) in events.iter().enumerate() {
@@ -1620,21 +1722,27 @@ pub fn enrich_session_events_effective_autonomy(
                 (Some(p), None) => p,
                 (None, Some(e)) => e,
                 _ => {
-                    targets.push((idx, None, None));
+                    targets.push((idx, None, None, false));
                     continue;
                 }
             };
             if sid.is_empty() || sid.contains(char::is_whitespace) {
-                targets.push((idx, None, None));
+                targets.push((idx, None, None, false));
                 continue;
             }
+            let ev_account_explicit_null = session_val.get("accountId") == Some(&Value::Null);
             let parsed = serde_json::from_value::<SessionRecord>(session_val.clone())
                 .ok()
                 .filter(|snap| snap.id == sid);
             if parsed.is_some() && seen.insert(sid.to_string()) {
                 unique_ids.push(sid.to_string());
             }
-            targets.push((idx, Some(sid.to_string()), parsed));
+            targets.push((
+                idx,
+                Some(sid.to_string()),
+                parsed,
+                ev_account_explicit_null,
+            ));
         }
     }
     if targets.is_empty() {
@@ -1642,7 +1750,7 @@ pub fn enrich_session_events_effective_autonomy(
     }
     let read_only = AutonomyLevel::ReadOnly.as_str();
     let Some(settings) = load_settings_for_effective_autonomy(data_dir) else {
-        for (idx, _, _) in targets {
+        for (idx, _, _, _) in targets {
             set_event_effective_autonomy(&mut events[idx], read_only);
         }
         return;
@@ -1651,7 +1759,7 @@ pub fn enrich_session_events_effective_autonomy(
         std::collections::HashMap::new()
     } else {
         let Ok(rows) = db.list_active_sessions_for_permission_cap(&unique_ids) else {
-            for (idx, _, _) in targets {
+            for (idx, _, _, _) in targets {
                 set_event_effective_autonomy(&mut events[idx], read_only);
             }
             return;
@@ -1659,39 +1767,54 @@ pub fn enrich_session_events_effective_autonomy(
         rows.into_iter().map(|s| (s.id.clone(), s)).collect()
     };
     let mut eval_sessions: Vec<SessionRecord> = Vec::with_capacity(targets.len());
-    let mut resolved_idx: Vec<(usize, bool)> = Vec::with_capacity(targets.len());
-    for (ev_idx, sid, parsed) in targets {
+    let mut resolved_idx: Vec<(usize, bool, bool)> = Vec::with_capacity(targets.len());
+    for (ev_idx, sid, parsed, ev_account_explicit_null) in targets {
         match (sid.as_deref(), parsed) {
             (Some(sid_str), Some(mut snap)) => {
                 if let Some(db_row) = db_by_id.get(sid_str) {
+                    let host_login_eligible = ev_account_explicit_null
+                        && db_row.account_id.is_none()
+                        && snap.account_id.is_none()
+                        && af_desk_db::settings::normalize_provider_id(&db_row.provider)
+                            == af_desk_db::settings::normalize_provider_id(&snap.provider);
                     snap.start_meta = db_row.start_meta.clone();
-                    resolved_idx.push((ev_idx, true));
+                    resolved_idx.push((ev_idx, true, host_login_eligible));
                     eval_sessions.push(snap);
                 } else {
-                    resolved_idx.push((ev_idx, false));
+                    resolved_idx.push((ev_idx, false, false));
                 }
             }
             _ => {
-                resolved_idx.push((ev_idx, false));
+                resolved_idx.push((ev_idx, false, false));
             }
         }
     }
-    let cache = SessionAutonomyCache::load(db, &eval_sessions);
+    let cache = SessionAutonomyCache::load_with_host_login(db, &eval_sessions, true);
     if cache.has_lookup_failure() {
-        for (ev_idx, _) in resolved_idx {
+        for (ev_idx, _, _) in resolved_idx {
             set_event_effective_autonomy(&mut events[ev_idx], read_only);
         }
         return;
     }
     let lookup = AutonomyLookup::Cache(&cache);
     let mut eval_cursor = 0usize;
-    for (ev_idx, has_session) in resolved_idx {
+    for (ev_idx, has_session, host_login_eligible) in resolved_idx {
         let eff = if has_session {
             let sess = &eval_sessions[eval_cursor];
             eval_cursor += 1;
             let turn_prov = resolve_running_turn_provenance_with(lookup, &sess.id);
             let (autonomy, _) =
                 evaluate_session_autonomy_with(lookup, &settings, sess, None, turn_prov);
+            if host_login_eligible
+                && let Some(key) =
+                    host_login_flag_key(&sess.id, &sess.provider, sess.account_id.as_deref())
+                && cache
+                    .policy_flags
+                    .get(&key)
+                    .is_some_and(|raw| af_desk_db::write_sessions::is_explicit_host_login_flag(raw))
+            {
+                set_event_host_login_in_use(&mut events[ev_idx]);
+            }
             autonomy.as_str()
         } else {
             read_only

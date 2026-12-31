@@ -55,6 +55,7 @@ fn with_limit_resume(
     session: &SessionRecord,
 ) -> Result<Value, DbError> {
     let mut detail = serde_json::to_value(session)?;
+    crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, session, &mut detail);
     let views = crate::session_extensions::limit_session_views(db, data_dir, &session.id)?;
     detail["limitResume"] = views.limit_resume;
     if !views.limit_notification.is_null() {
@@ -141,7 +142,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             for session in &mut sessions {
                 registry.session(session);
             }
-            Ok(sessions)
+            let mut list = serde_json::to_value(&sessions)?;
+            crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+                db,
+                sessions
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
+                &mut list,
+            );
+            Ok(list)
         })
         .await;
         return Some(match res {
@@ -167,7 +176,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     registry.public_id(id);
                 }
             }
-            Ok(sessions)
+            let mut list = serde_json::to_value(&sessions)?;
+            crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+                db,
+                sessions
+                    .iter()
+                    .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
+                &mut list,
+            );
+            Ok(list)
         })
         .await;
         return Some(match res {

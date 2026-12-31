@@ -1225,9 +1225,17 @@ impl ChatTurnModel {
     }
 }
 
-fn session_login_key(session_id: &str, provider: &str) -> String {
+pub fn session_login_key(session_id: &str, provider: &str) -> String {
     let provider = crate::settings::normalize_provider_id(provider);
     format!("session_login:{session_id}:{provider}")
+}
+
+pub fn is_explicit_host_login_flag(raw: &str) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    obj.get("accountId") == Some(&Value::Null)
+        && obj.get("answered").and_then(Value::as_bool).is_some()
 }
 
 const UNKNOWN_SESSION_LOGIN: &str = "null";

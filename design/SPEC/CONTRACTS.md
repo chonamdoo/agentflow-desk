@@ -2055,6 +2055,7 @@ gates:
 
 - **계정 ID · 프로젝트 기본값 · 대화 확정 계정 분리 및 선택·전환 규칙 (`#1982`).**
   - **세 계층 분리:** ① **계정 ID(`accountId`)**는 등록 계정의 불변 식별자, ② **프로젝트 기본 계정(`projects.defaultAccounts.<provider>`, 소유자 전용 쓰기 `403 owner_required`)**은 프로젝트·프로바이더별 기본 `accountId`(없으면 `null`), ③ **대화 확정 계정(`sessions.accountId`)**은 대화 생성 또는 첫 턴 확정 시 고정되는 `accountId`다.
+  - **호스트 기본 로그인 사용 표시 (`#4849`, 표시 전용):** 세션 응답의 기존 `accountId`는 유지한다. 동일 `session`·`provider`(정규화 ID)의 유효한 `desk_flags` `session_login:{sessionId}:{provider}` 명시 레코드(`accountId` 명시 `null`, `answered` 불리언)가 있고 `sessions.account_id`가 없을 때만 선택 응답 필드 `hostLoginInUse: true`를 싣는다. 증거 없음·불명(`"null"`)·다른 제공자·삭제된 등록 계정·legacy `usage_ledger` `null`·`session_resume_account` 추론·잘못된 값·조회 실패·WS 재전송(`is_replay = true`)은 생략한다. 이 필드는 표시 전용으로 권한·전송·자동 전환과 무관하다.
   - **표지 전환기 적용 범위 (`providers.multi_account_login`):** 계약 변경과 서버·클라이언트 배포가 단계적으로 진행되는 동안 기존 설치와 구형 클라이언트가 깨지지 않도록 적용 시점을 다음 표로 고정한다.
 
     | 적용 시점 | 적용 항목 |

@@ -499,6 +499,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "runners": runners,
                 });
                 if let Some(obj) = body.as_object_mut() {
+                    if let Some(sessions_val) = obj.get_mut("sessions") {
+                        crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+                            db,
+                            sessions.iter().map(|s| {
+                                (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())
+                            }),
+                            sessions_val,
+                        );
+                    }
                     if let Some(af) = af_state {
                         obj.insert("af".to_string(), af);
                     }

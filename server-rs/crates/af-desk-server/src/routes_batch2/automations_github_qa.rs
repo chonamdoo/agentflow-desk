@@ -967,12 +967,29 @@ fn populate_triage_effective_autonomy(
         return;
     }
     let mut eff_by_id = std::collections::HashMap::new();
+    let mut host_login_ids = std::collections::HashSet::new();
     if let Ok(mut sessions) = db.list_sessions_for_permission_cap(&ids) {
         crate::policy_shadow::populate_sessions_effective_autonomy_on_db(
             db,
             data_dir,
             &mut sessions,
         );
+        let mut probe_rows =
+            Value::Array(sessions.iter().map(|s| json!({ "id": s.id })).collect());
+        crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+            db,
+            sessions
+                .iter()
+                .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
+            &mut probe_rows,
+        );
+        if let Some(rows) = probe_rows.as_array() {
+            for (session, row) in sessions.iter().zip(rows.iter()) {
+                if row.get("hostLoginInUse").and_then(Value::as_bool) == Some(true) {
+                    host_login_ids.insert(session.id.clone());
+                }
+            }
+        }
         for session in sessions {
             if let Some(eff) = session.effective_autonomy {
                 eff_by_id.insert(session.id, eff);
@@ -987,6 +1004,9 @@ fn populate_triage_effective_autonomy(
         });
         if let Some(obj) = result.pointer_mut(path).and_then(Value::as_object_mut) {
             obj.insert("effectiveAutonomy".to_string(), Value::String(eff));
+            if host_login_ids.contains(&sid) && obj.get("accountId") == Some(&Value::Null) {
+                obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+            }
         }
     }
 }
