@@ -742,7 +742,7 @@ fn fault_noun(word: &str) -> bool {
         })
 }
 
-fn diagnosis_action(clause: &str) -> bool {
+fn diagnosis_action(clause: &str, preceding_fault: &mut bool) -> bool {
     let words: Vec<_> = clause
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -788,7 +788,8 @@ fn diagnosis_action(clause: &str) -> bool {
             p[0].strip_suffix('인').is_some_and(fault_noun)
                 && (p[1].starts_with('것') || p[1].starts_with("듯"))
         });
-    if !fault {
+    let prior = std::mem::replace(preceding_fault, fault);
+    if !fault && !prior {
         return false;
     }
     if matches!(verb, Some("reproduce" | "investigate" | "diagnose"))
@@ -797,25 +798,19 @@ fn diagnosis_action(clause: &str) -> bool {
         return true;
     }
     if verb == Some("fix") {
-        return words.iter().enumerate().any(|(i, w)| {
-            fault_noun(w)
-                && !matches!(
-                    words.get(i + 1),
-                    Some(
-                        &("message"
-                            | "messages"
-                            | "text"
-                            | "label"
-                            | "report"
-                            | "icon"
-                            | "dialog"
-                            | "button"
-                            | "logging"
-                            | "log")
-                    )
-                )
-        });
+        let boundaries = [
+            "where", "when", "in", "on", "at", "from", "with", "before", "after", "while", "for",
+            "that", "if", "and", "please",
+        ];
+        return words
+            .iter()
+            .skip_while(|word| **word != "fix")
+            .skip(1)
+            .take_while(|word| !boundaries.contains(word))
+            .last()
+            .is_some_and(|w| fault_noun(w));
     }
+    let starts = |s: &str, prefixes: &[&str]| prefixes.iter().any(|prefix| s.starts_with(prefix));
     words.iter().enumerate().any(|(i, w)| {
         let after = &words[i + 1..];
         let next = after
@@ -824,29 +819,23 @@ fn diagnosis_action(clause: &str) -> bool {
             .first()
             .copied()
             .unwrap_or_default();
-        let starts =
-            |s: &str, prefixes: &[&str]| prefixes.iter().any(|prefix| s.starts_with(prefix));
-        (fault_noun(w) && starts(next, &["수정", "해결", "고쳐", "고치"]))
-            || starts(
-                w,
-                &["재현해", "재현하", "분석해", "분석하", "조사해", "파악해"],
-            )
-            || (starts(w, &["재현", "원인", "분석"])
-                && (after.is_empty()
-                    || starts(
-                        next,
-                        &[
-                            "찾",
-                            "분석",
-                            "확인",
-                            "파악",
-                            "조사",
-                            "해줘",
-                            "해주세요",
-                            "부탁",
-                            "알려",
-                        ],
-                    )))
+        if fault_noun(w) && starts(next, &["수정", "해결", "고쳐", "고치"]) {
+            return true;
+        }
+        if starts(
+            w,
+            &["재현해", "재현하", "분석해", "분석하", "조사해", "파악해"],
+        ) {
+            return true;
+        }
+        if starts(w, &["재현", "원인", "분석", "조사", "파악", "확인"]) {
+            return after.is_empty()
+                || starts(
+                    next,
+                    &["찾", "해줘", "해주세요", "부탁", "알려", "확인해", "파악해"],
+                );
+        }
+        false
     })
 }
 
@@ -870,26 +859,38 @@ fn requests_diagnosis(text: &str) -> TaskSkillRequest {
     if !mentions.iter().any(|term| text.contains(term)) {
         return TaskSkillRequest::Unspecified;
     }
+    let mut preceding_fault = false;
     let mut clauses = text
         .split(['\n', '.', '!', '?', ';', '。', ','])
-        .map(str::trim)
-        .filter(|clause| {
-            ![
-                "하지 말",
-                "하지 마",
-                "하지마",
-                "지 말고",
-                "말아",
-                "do not ",
-                "don't ",
-                "don’t ",
-                "never ",
-                "without ",
-            ]
-            .iter()
-            .any(|term| clause.contains(term))
-        });
-    if clauses.any(diagnosis_action) {
+        .map(|clause| {
+            let positive = clause
+                .rsplit_once("말고")
+                .map_or(clause, |(_, action)| action);
+            positive
+                .split_once("without ")
+                .map_or(positive, |(action, _)| action)
+                .trim()
+        })
+        .filter(|clause| !clause.is_empty());
+    if clauses.any(|clause| {
+        if [
+            "하지 말",
+            "하지 마",
+            "하지마",
+            "말아",
+            "do not ",
+            "don't ",
+            "don’t ",
+            "never ",
+        ]
+        .iter()
+        .any(|term| clause.contains(term))
+        {
+            preceding_fault = false;
+            return false;
+        }
+        diagnosis_action(clause, &mut preceding_fault)
+    }) {
         TaskSkillRequest::select(text, "diagnosing-bugs")
     } else {
         TaskSkillRequest::Other

@@ -4428,6 +4428,11 @@ async fn current_turn_routes_work_across_project_tasks() {
         "Add a steps to reproduce field to the bug report form",
         "장애인 이용 현황을 분석해줘",
         "Fix the error message typo",
+        "Fix the error page layout",
+        "Fix the error banner color",
+        "Fix the typo in the bug tracker docs",
+        "오류 원인 분석 대시보드를 구현해줘",
+        "오류 원인 확인 화면을 추가해줘",
         "오류 메시지 문구만 수정해줘",
         "디버깅 가이드의 제목만 바꿔줘",
     ] {
@@ -4452,6 +4457,9 @@ async fn current_turn_routes_work_across_project_tasks() {
         "로그인 버그 좀 고쳐줘",
         "Debug login flow",
         "Fix a crash when opening settings",
+        "로그인 시 오류가 발생해. 원인 찾아줘",
+        "코드는 수정하지 말고 로그인 오류 원인만 분석해줘",
+        "Fix the crash without changing the API",
     ] {
         assert_eq!(
             policy(&session, prompt).query_hint.as_deref(),
@@ -4539,66 +4547,99 @@ async fn current_turn_routes_work_across_project_tasks() {
         policy(&worker, edit).query_hint.as_deref(),
         Some("edit-manuscript")
     );
-    for (prompt, wanted, unwanted) in [
-        (
-            "버그 재현과 원인 분석을 해줘",
-            "diagnosing-bugs",
-            "android-debugging",
-        ),
-        ("고객 보고서 작성해줘", "write-for-work", "codebase-design"),
-        ("로그인 함수 구현해줘", "codebase-design", "write-for-work"),
-        (
-            "업무 메일을 다듬어 줘",
-            "write-for-work",
-            "backend-api-contract",
-        ),
-        ("메일 서버 구현해줘", "codebase-design", "write-for-work"),
-        (
-            "Reproduce the bug in checkout",
-            "diagnosing-bugs",
-            "android-debugging",
-        ),
-        (
-            "Draft a customer email",
-            "write-for-work",
-            "codebase-design",
-        ),
-        ("코드 리뷰해줘", "code-review", "write-for-work"),
-        (
-            "보고서 생성 API 구현해줘",
-            "codebase-design",
-            "write-for-work",
-        ),
-        ("원고를 교정해줘", "edit-manuscript", "codebase-design"),
-        ("db 스키마 설계해줘", "database-design", "write-for-work"),
-        (
-            "에러의 원인을 찾아줘",
-            "diagnosing-bugs",
-            "android-debugging",
-        ),
-    ] {
-        let turn = prepare_session_turn_context_for_permission(
-            &db,
-            &env.data_dir,
-            &session,
-            &session.cwd,
-            prompt,
-            ResolvedPermission::from_parts(
-                ToolProfile::WriteWorker,
-                TurnPermissionPolicy::Supervised,
-                false,
+    use af_desk_server::agent_instructions::SkillDeliveryChannel;
+    use af_desk_server::providers::SkillTransport;
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+    let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    for provider in SupportedProvider::ALL {
+        let (session, _) = db.create_session(
+            &json!({"projectId":project.id, "provider": provider.id(), "role":"worker", "cwd":env.workspace, "purpose":"고객 보고서 작성해줘"}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        ).unwrap();
+        for (prompt, wanted, unwanted) in [
+            (
+                "버그 재현과 원인 분석을 해줘",
+                "diagnosing-bugs",
+                "android-debugging",
             ),
-            None,
-        )
-        .await;
-        let ids: Vec<_> = turn
-            .skill_delivery_channels
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect();
-        assert!(
-            ids.contains(&wanted) && !ids.contains(&unwanted),
-            "{prompt} -> {ids:?}"
-        );
+            ("고객 보고서 작성해줘", "write-for-work", "codebase-design"),
+            ("로그인 함수 구현해줘", "codebase-design", "write-for-work"),
+            (
+                "업무 메일을 다듬어 줘",
+                "write-for-work",
+                "backend-api-contract",
+            ),
+            ("메일 서버 구현해줘", "codebase-design", "write-for-work"),
+            (
+                "Reproduce the bug in checkout",
+                "diagnosing-bugs",
+                "android-debugging",
+            ),
+            (
+                "Draft a customer email",
+                "write-for-work",
+                "codebase-design",
+            ),
+            ("코드 리뷰해줘", "code-review", "write-for-work"),
+            (
+                "보고서 생성 API 구현해줘",
+                "codebase-design",
+                "write-for-work",
+            ),
+            ("원고를 교정해줘", "edit-manuscript", "codebase-design"),
+            ("db 스키마 설계해줘", "database-design", "write-for-work"),
+            (
+                "에러의 원인을 찾아줘",
+                "diagnosing-bugs",
+                "android-debugging",
+            ),
+        ] {
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                prompt,
+                SkillMcpSessionOptions {
+                    permission: ResolvedPermission::from_parts(
+                        ToolProfile::WriteWorker,
+                        TurnPermissionPolicy::Supervised,
+                        false,
+                    ),
+                    af_bin_override: Some(fake_af.clone()),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+            let ids: Vec<_> = turn
+                .skill_delivery_channels
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect();
+            assert!(
+                ids.contains(&wanted) && !ids.contains(&unwanted),
+                "{provider:?} {prompt} -> {ids:?}"
+            );
+            let host = provider.skill_transport() == SkillTransport::Host;
+            assert_eq!(turn.skill_mcp.is_some(), !host, "{provider:?} {prompt}");
+            if host {
+                assert!(turn.staged_skills_dir.is_none());
+                assert!(
+                    turn.skill_delivery_channels
+                        .iter()
+                        .all(|(_, channel)| *channel == SkillDeliveryChannel::InlineBody)
+                );
+                let text = format!(
+                    "{} {}",
+                    turn.effective_prompt,
+                    turn.instructions.as_deref().unwrap_or_default()
+                );
+                assert!(!text.contains("<<<skill-mcp "));
+                assert!(text.contains(wanted));
+            }
+        }
     }
 }

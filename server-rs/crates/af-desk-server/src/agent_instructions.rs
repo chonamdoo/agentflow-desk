@@ -2566,7 +2566,6 @@ pub fn reset_session_skill_receipts(
     Ok(path)
 }
 
-/// Reads the skill-set fingerprint of the latest persisted `user_message` receipt batch for `session_id`, returning `None` when absent, reset, or pre-upgrade.
 pub fn previous_work_procedure(data_dir: &Path, session_id: &str) -> Option<&'static str> {
     let path = session_skill_receipts_path(data_dir, session_id);
     let raw = read_utf8_no_follow_ancestors(&path, MAX_SESSION_RECEIPT_LOG_READ_BYTES).ok()?;
@@ -2591,6 +2590,7 @@ pub fn previous_work_procedure(data_dir: &Path, session_id: &str) -> Option<&'st
     None
 }
 
+/// Reads the skill-set fingerprint of the latest persisted `user_message` receipt batch for `session_id`, returning `None` when absent, reset, or pre-upgrade.
 pub fn read_persisted_session_skill_fingerprint(
     data_dir: &Path,
     session_id: &str,
