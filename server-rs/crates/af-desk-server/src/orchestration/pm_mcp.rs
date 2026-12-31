@@ -1145,13 +1145,9 @@ impl PmShared {
             return Err((JSONRPC_INVALID_PARAMS, format!("Unknown tool: {name}")));
         }
         let schema_id = schema_id_for(name);
-        if self.closed.load(Ordering::Acquire) {
+        if let Err(err) = self.ensure_open() {
             return Ok(with_budget_meta(
-                err_tool_call_result(
-                    schema_id,
-                    "turn_ended",
-                    "This turn has already ended. Tool call rejected.",
-                ),
+                err_tool_call_result(schema_id, &err.code, &err.message),
                 self.turn.read_budget.budget_meta(),
             ));
         }
@@ -1186,6 +1182,16 @@ impl PmShared {
             PM_TOOL_PLAN_SLICES => self.plan_slices(args).await,
             _ => self.read_worker_digest(args).await,
         }
+    }
+
+    fn ensure_open(&self) -> Result<(), PmToolError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PmToolError::new(
+                "turn_ended",
+                "This turn has already ended. Tool call rejected.",
+            ));
+        }
+        Ok(())
     }
 
     fn reserve_read(&self) -> Result<(), PmToolError> {
@@ -1445,6 +1451,7 @@ impl PmShared {
         signals.frozen_untouched = true;
         signals.capacity_available = true;
 
+        self.ensure_open()?;
         let slice_id = Uuid::new_v4().to_string();
         let new_slice = NewPmSwarmSlice {
             slice_id: slice_id.clone(),
@@ -1483,6 +1490,10 @@ impl PmShared {
             });
         }
 
+        if let Err(err) = self.ensure_open() {
+            self.settle_unstarted(&slice_id, SliceState::Approved).await;
+            return Err(err);
+        }
         let claim_slice = slice_id.clone();
         let claim_turn = user_turn_id.clone();
         let claimed: Result<PmSwarmSlice, PmToolError> = self
@@ -1516,6 +1527,12 @@ impl PmShared {
         }
 
         if let Err(err) = self.db(move |db| db.recheck_estop_epoch(estop_epoch)).await {
+            self.settle_unstarted(&slice_id, SliceState::Submitting)
+                .await;
+            return Err(err);
+        }
+
+        if let Err(err) = self.ensure_open() {
             self.settle_unstarted(&slice_id, SliceState::Submitting)
                 .await;
             return Err(err);
@@ -1629,6 +1646,7 @@ impl PmShared {
                 ));
             }
         }
+        self.ensure_open()?;
         let message = redact_text(&message);
         let message_sha = af_redact::sha256_hex(message.as_bytes());
         let receipt = self
@@ -1998,6 +2016,7 @@ impl PmShared {
                 .collect();
             let project_id = self.turn.project_id.clone();
             let parent = work_tasks.then(|| self.turn.session_id.clone());
+            self.ensure_open()?;
             let (_, created) = self
                 .db(move |db| match parent {
                     Some(parent) => db.revise_pm_work_plan(
@@ -2063,6 +2082,7 @@ impl PmShared {
             .collect();
         let project_id = self.turn.project_id.clone();
         let parent = work_tasks.then(|| self.turn.session_id.clone());
+        self.ensure_open()?;
         let created = self
             .db(move |db| match parent {
                 Some(parent) => db.create_pm_work_plan(&draft.input(&parent, &project_id)),
