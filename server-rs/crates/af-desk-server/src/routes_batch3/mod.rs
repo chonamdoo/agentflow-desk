@@ -39,7 +39,7 @@ pub mod subagent_stop;
 pub mod voice;
 pub mod work_tasks;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
@@ -844,10 +844,16 @@ impl<'a> Batch3Context<'a> {
     }
 
     pub(crate) async fn chat_models(&self, accounts: &[Value]) -> Response<Full<Bytes>> {
-        let models = self
+        let mut models = self
             .model_discovery
             .subscription_models(self.data_dir, accounts, None)
             .await;
+        models.extend(allowed_custom_models(
+            self.data_dir,
+            accounts,
+            &models,
+            None,
+        ));
         json_response_opts(
             StatusCode::OK,
             &json!({ "models": models }),
@@ -946,16 +952,25 @@ impl<'a> Batch3Context<'a> {
                 .into_iter()
                 .filter(|option| expected_provider.is_none_or(|p| option.provider == p))
                 .collect();
-            let matched = if model.eq_ignore_ascii_case("default") && expected_provider.is_some() {
-                provider_options
+            let (matched, is_custom) = if model.eq_ignore_ascii_case("default")
+                && expected_provider.is_some()
+            {
+                let found = provider_options
                     .iter()
                     .find(|option| option.is_default)
                     .cloned()
-                    .or_else(|| provider_options.into_iter().next())
+                    .or_else(|| provider_options.into_iter().next());
+                (found, false)
+            } else if let Some(found) = provider_options.iter().find(|option| {
+                option.model == model || option.model_alias.as_deref() == Some(model)
+            }) {
+                (Some(found.clone()), false)
             } else {
-                provider_options.into_iter().find(|option| {
-                    option.model == model || option.model_alias.as_deref() == Some(model)
-                })
+                let found =
+                    allowed_custom_models(self.data_dir, &accounts, &provider_options, Some(model))
+                        .into_iter()
+                        .next();
+                (found, true)
             };
             let Some(selected) = matched else {
                 return Err(DbError::InvalidInput {
@@ -963,6 +978,17 @@ impl<'a> Batch3Context<'a> {
                     message: "This subscription model is unavailable".into(),
                 });
             };
+            if is_custom
+                && body.get("visualDecision").is_some()
+                && crate::http_primitives::is_owner_approval_actor(self.actor)
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_visual_decision",
+                    message:
+                        "Expected a matching decision mode, one image and a supported subscription model"
+                            .into(),
+                });
+            }
             let agy_class_b_disabled =
                 crate::providers::SupportedProvider::from_id(&selected.provider)
                     .is_ok_and(crate::providers::SupportedProvider::effort_gated_by_class_b)
@@ -1080,6 +1106,137 @@ impl<'a> Batch3Context<'a> {
     pub fn err(&self, status: StatusCode, code: &str, msg: &str) -> Response<Full<Bytes>> {
         json_error_opts(status, code, msg, self.csp_host, self.skip_csp)
     }
+}
+
+fn allowed_custom_models(
+    data_dir: &Path,
+    accounts: &[Value],
+    discovered: &[crate::model_discovery::SubscriptionModel],
+    only_model: Option<&str>,
+) -> Vec<crate::model_discovery::SubscriptionModel> {
+    if discovered.is_empty()
+        || only_model.is_some_and(|m| !af_desk_db::settings::is_valid_fallback_model_id(m))
+    {
+        return Vec::new();
+    }
+    let Ok(settings) = af_desk_db::settings::try_read_settings_json(data_dir) else {
+        return Vec::new();
+    };
+    let Some(custom_map) = settings
+        .pointer("/models/custom")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let disabled = af_desk_db::settings::disabled_providers_from_settings(&settings);
+    let mut seen_profiles: HashSet<(&str, &str)> = HashSet::new();
+    let mut out = Vec::new();
+    for first in discovered {
+        if !seen_profiles.insert((first.provider.as_str(), first.account_id.as_str())) {
+            continue;
+        }
+        let Ok(provider) = crate::providers::SupportedProvider::from_id(&first.provider) else {
+            continue;
+        };
+        let canonical = provider.id();
+        if canonical != first.provider
+            || crate::capability::Capability::for_direct_api_runtime(canonical).is_some()
+            || af_desk_db::settings::is_provider_disabled(canonical, &disabled)
+        {
+            continue;
+        }
+        let Some(entries) = custom_map.get(canonical).and_then(Value::as_array) else {
+            continue;
+        };
+        let account_label = match (
+            first.host_default,
+            accounts
+                .iter()
+                .find(|a| a["id"].as_str() == Some(first.account_id.as_str())),
+        ) {
+            (true, None) => provider.descriptor().display_name,
+            (false, Some(row))
+                if row["authMode"] == "subscription_cli"
+                    && row["enabled"] == true
+                    && row["archivedAt"].is_null()
+                    && row["providerKind"]
+                        .as_str()
+                        .and_then(|p| crate::providers::SupportedProvider::from_id(p).ok())
+                        == Some(provider) =>
+            {
+                row["label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(provider.descriptor().display_name)
+            }
+            _ => continue,
+        };
+        let mut input = crate::policy_shadow::build_model_resolution_input(
+            &settings,
+            canonical,
+            None,
+            (!first.host_default).then_some(first.account_id.as_str()),
+            true,
+            Vec::new(),
+        );
+        if input.allowlist.is_empty() {
+            continue;
+        }
+        let mut seen_models: HashSet<&str> = HashSet::new();
+        for entry in entries {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(model_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if only_model.is_some_and(|wanted| wanted != model_id)
+                || !af_desk_db::settings::is_valid_fallback_model_id(model_id)
+                || !seen_models.insert(model_id)
+                || discovered.iter().any(|opt| {
+                    opt.provider == first.provider
+                        && opt.account_id == first.account_id
+                        && (opt.model == model_id || opt.model_alias.as_deref() == Some(model_id))
+                })
+            {
+                continue;
+            }
+            let Some(requested) = crate::policy_shadow::normalize_requested_model(Some(model_id))
+            else {
+                continue;
+            };
+            input.requested_model = Some(requested);
+            if af_protocol::policy::resolve_model(&input).is_err() {
+                continue;
+            }
+            let display = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(model_id);
+            out.push(crate::model_discovery::SubscriptionModel {
+                host_default: first.host_default,
+                model_alias: None,
+                is_default: false,
+                account_id: first.account_id.clone(),
+                provider: canonical.to_string(),
+                provider_label: first.provider_label.clone(),
+                model: model_id.to_string(),
+                label: format!("{account_label} · {display}"),
+                efforts: Vec::new(),
+                default_effort: None,
+                service_tiers: Vec::new(),
+                supports_boxing: false,
+                supports_horizontal: false,
+            });
+            if only_model.is_some() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn validate_and_normalize_session_create_effort(
