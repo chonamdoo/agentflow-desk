@@ -7,8 +7,11 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewState
 import com.agentflow.mobile.core.model.ScheduleUpcomingItem
 import com.agentflow.mobile.domain.repository.BotOperationsRepository
+import com.agentflow.mobile.ui.screens.SchedulePreview
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.util.TimeZone
 import javax.inject.Inject
@@ -30,12 +33,14 @@ import kotlinx.coroutines.launch
 
 @Immutable
 data class SchedulesUiState(
+    val hostKey: String? = null,
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
-    val timezone: String = "Asia/Seoul",
+    val timezone: String = "",
     val routines: ImmutableList<BotRoutineSummary> = persistentListOf(),
     val upcoming: ImmutableList<ScheduleUpcomingItem> = persistentListOf(),
     val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
+    val previewState: SchedulePreviewState = SchedulePreviewState(),
     val quickInput: String = "",
     val quickSelectedBotId: String = "",
     val quickDeepDrill: Boolean = false,
@@ -66,10 +71,42 @@ class SchedulesViewModel @Inject constructor(
     private var refreshJob: Job? = null
     private var refreshGeneration: Long = 0L
     private var parseGeneration: Long = 0L
+    private var hostGeneration: Long = 0L
     private var hasLoadedOnce: Boolean = false
+    private val previewCoordinator = SchedulePreviewCoordinator(
+        botOperations = botOperations,
+        scope = viewModelScope,
+        onStateChanged = { next ->
+            mutableState.value = mutableState.value.copy(previewState = next)
+        },
+    )
 
     private fun localTzOffsetMinutes(): Int =
         TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+
+    fun bindHost(nextHostKey: String?) {
+        if (nextHostKey == mutableState.value.hostKey) return
+        hostGeneration += 1L
+        refreshGeneration += 1L
+        parseGeneration += 1L
+        refreshJob?.cancel()
+        refreshJob = null
+        hasLoadedOnce = false
+        previewCoordinator.onHostChanged()
+        mutableState.value = SchedulesUiState(hostKey = nextHostKey)
+    }
+
+    fun requestPreview(
+        request: SchedulePreviewRequest?,
+        forceRetry: Boolean = false,
+        debounceMs: Long = 250L,
+    ) {
+        previewCoordinator.request(request, forceRetry = forceRetry, debounceMs = debounceMs)
+    }
+
+    fun clearPreview() {
+        previewCoordinator.clear()
+    }
 
     fun onRealtimeEvent(event: DeskRealtimeEvent) {
         if (!hasLoadedOnce) return
@@ -86,15 +123,16 @@ class SchedulesViewModel @Inject constructor(
 
     fun refresh() {
         hasLoadedOnce = true
+        val reqHostGeneration = hostGeneration
         val generation = ++refreshGeneration
         refreshJob?.cancel()
         mutableState.value = mutableState.value.copy(isLoading = true, errorMessage = null)
         refreshJob = viewModelScope.launch {
             val result = botOperations.loadScheduleCalendar(localTzOffsetMinutes())
-            if (generation != refreshGeneration) return@launch
+            if (reqHostGeneration != hostGeneration || generation != refreshGeneration) return@launch
             result
                 .onSuccess { snapshot ->
-                    if (generation != refreshGeneration) return@onSuccess
+                    if (reqHostGeneration != hostGeneration || generation != refreshGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = null,
@@ -105,7 +143,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (generation != refreshGeneration) return@onFailure
+                    if (reqHostGeneration != hostGeneration || generation != refreshGeneration) return@onFailure
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         errorMessage = err.message ?: "스케줄을 불러오지 못했습니다",
@@ -151,6 +189,7 @@ class SchedulesViewModel @Inject constructor(
     fun parseQuickInput() {
         val text = mutableState.value.quickInput.trim()
         if (text.isEmpty() || mutableState.value.isParsingQuickInput) return
+        val reqHostGeneration = hostGeneration
         val generation = ++parseGeneration
         mutableState.value = mutableState.value.copy(
             isParsingQuickInput = true,
@@ -159,7 +198,7 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .onSuccess { draft ->
-                    if (generation != parseGeneration) return@onSuccess
+                    if (reqHostGeneration != hostGeneration || generation != parseGeneration) return@onSuccess
                     val latest = mutableState.value
                     if (latest.quickInput.trim() != text) return@onSuccess
                     val nextDeepDrill = if (latest.userToggledDeepDrill) {
@@ -178,7 +217,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (generation != parseGeneration) return@onFailure
+                    if (reqHostGeneration != hostGeneration || generation != parseGeneration) return@onFailure
                     val message = err.message ?: "스케줄 문장을 해석하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         isParsingQuickInput = false,
@@ -194,36 +233,62 @@ class SchedulesViewModel @Inject constructor(
         val text = cur.quickInput.trim()
         val targetBotId = cur.quickSelectedBotId.ifBlank { fallbackBotId }
         if (text.isEmpty() || targetBotId.isBlank() || cur.isSubmittingQuickCreate) return
+        val reqHostGeneration = hostGeneration
         mutableState.value = cur.copy(isSubmittingQuickCreate = true)
         viewModelScope.launch {
             val reusableDraft = cur.parsedDraft?.takeIf { cur.parsedSourceText == text }
             val parsed = reusableDraft ?: botOperations
                 .parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@launch
                     mutableState.value = mutableState.value.copy(isSubmittingQuickCreate = false)
                     effectChannel.trySend(err.message ?: "스케줄 문장을 해석하지 못했습니다")
                     return@launch
                 }
+            if (reqHostGeneration != hostGeneration) return@launch
             val latest = mutableState.value
             val effectiveDeepDrill = if (latest.userToggledDeepDrill) {
                 latest.quickDeepDrill
             } else {
                 parsed.deepDrill || latest.quickDeepDrill
             }
+            val parsedTz = parsed.timezone
+                ?.let(SchedulePreview::normalizeTimezone)
+                ?.takeIf(SchedulePreview::isValidIanaTimezone)
+            val calendarTz = SchedulePreview.normalizeTimezone(latest.timezone)
+                .takeIf(SchedulePreview::isValidIanaTimezone)
+            val resolvedTimezone = SchedulePreview.deviceDefaultIanaTimezone()
+                ?: parsedTz
+                ?: calendarTz
+            if (resolvedTimezone == null) {
+                val message = "알 수 없는 시간대입니다. '+ 새 일정'에서 지역을 직접 선택해 주세요."
+                mutableState.value = latest.copy(
+                    isSubmittingQuickCreate = false,
+                    parseErrorMessage = message,
+                )
+                effectChannel.trySend(message)
+                return@launch
+            }
             val spec = RoutineWriteSpec(
                 title = parsed.title.ifBlank { text.take(60) },
                 promptMd = parsed.promptMd.ifBlank { text },
                 scheduleMode = parsed.scheduleMode,
-                timeOfDay = parsed.timeOfDay,
+                timeOfDay = parsed.timeOfDay?.let { SchedulePreview.normalizeTimeOfDay(it) ?: it },
                 daysOfWeek = parsed.daysOfWeek.takeIf { it.isNotEmpty() },
                 dayOfMonth = parsed.dayOfMonth,
+                intervalMinutes = parsed.intervalMinutes,
+                intervalHours = parsed.intervalHours,
                 cron = parsed.cron,
-                timezone = parsed.timezone ?: latest.timezone,
+                timezone = resolvedTimezone,
+                timezoneRule = "local",
                 deepDrill = effectiveDeepDrill,
                 paused = true,
+                includeTimezoneRule = true,
             )
             botOperations.createRoutine(targetBotId, spec)
                 .onSuccess {
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         isSubmittingQuickCreate = false,
                         quickInput = "",
@@ -238,6 +303,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄을 만들지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         isSubmittingQuickCreate = false,
@@ -250,7 +316,12 @@ class SchedulesViewModel @Inject constructor(
 
     fun createRoutine(botId: String, spec: RoutineWriteSpec, onDone: () -> Unit = {}) {
         if (mutableState.value.isSavingEditor) return
-        val pausedSpec = spec.copy(paused = true)
+        val reqHostGeneration = hostGeneration
+        val pausedSpec = spec.copy(
+            paused = true,
+            timezoneRule = "local",
+            includeTimezoneRule = true,
+        )
         mutableState.value = mutableState.value.copy(
             isSavingEditor = true,
             editorErrorMessage = null,
@@ -258,7 +329,9 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.createRoutine(botId, pausedSpec)
                 .onSuccess {
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
                     parseGeneration += 1
+                    previewCoordinator.clear()
                     mutableState.value = mutableState.value.copy(
                         isSavingEditor = false,
                         editorErrorMessage = null,
@@ -276,6 +349,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄을 만들지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         isSavingEditor = false,
@@ -294,6 +368,7 @@ class SchedulesViewModel @Inject constructor(
         onDone: () -> Unit = {},
     ) {
         if (mutableState.value.isSavingEditor) return
+        val reqHostGeneration = hostGeneration
         mutableState.value = mutableState.value.copy(
             isSavingEditor = true,
             editorErrorMessage = null,
@@ -301,6 +376,8 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.updateRoutine(botId, routineId, spec)
                 .onSuccess {
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
+                    previewCoordinator.clear()
                     mutableState.value = mutableState.value.copy(
                         isSavingEditor = false,
                         editorErrorMessage = null,
@@ -311,11 +388,14 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄을 수정하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         isSavingEditor = false,
                         editorErrorMessage = message,
                         editorErrorSeq = mutableState.value.editorErrorSeq + 1,
+                        detailErrorRoutineId = if (!spec.includeMetadata) routineId else mutableState.value.detailErrorRoutineId,
+                        detailErrorMessage = if (!spec.includeMetadata) message else mutableState.value.detailErrorMessage,
                     )
                     effectChannel.trySend(message)
                 }
@@ -324,6 +404,7 @@ class SchedulesViewModel @Inject constructor(
 
     fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val reqHostGeneration = hostGeneration
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
             detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
@@ -332,6 +413,7 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.toggleRoutinePaused(botId, routineId, paused)
                 .onSuccess { updated ->
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
                     val nextList = mutableState.value.routines.map {
                         if (it.routineId == routineId && it.botId == botId) {
                             it.copy(
@@ -355,6 +437,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄 상태를 변경하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
@@ -368,6 +451,7 @@ class SchedulesViewModel @Inject constructor(
 
     fun deleteRoutine(botId: String, routineId: String, onDone: () -> Unit = {}) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val reqHostGeneration = hostGeneration
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
             detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
@@ -376,6 +460,7 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.deleteRoutine(botId, routineId)
                 .onSuccess {
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         routines = mutableState.value.routines.filterNot { it.routineId == routineId && it.botId == botId }.toImmutableList(),
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
@@ -386,6 +471,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄을 삭제하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
@@ -399,6 +485,7 @@ class SchedulesViewModel @Inject constructor(
 
     fun runRoutineNow(botId: String, routineId: String) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val reqHostGeneration = hostGeneration
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
             detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
@@ -407,6 +494,7 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.runRoutineNow(botId, routineId)
                 .onSuccess {
+                    if (reqHostGeneration != hostGeneration) return@onSuccess
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
                     )
@@ -415,6 +503,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (reqHostGeneration != hostGeneration) return@onFailure
                     val message = err.message ?: "스케줄을 지금 실행하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),

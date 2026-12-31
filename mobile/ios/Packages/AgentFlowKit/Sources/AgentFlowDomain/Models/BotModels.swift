@@ -943,10 +943,13 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
     public let cron: String?
     public let timeOfDay: String?
     public let timezone: String?
+    public let timezoneRule: String?
     public let scheduleMode: String?
     public let scheduleSummary: String?
     public let daysOfWeek: [Int]
     public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
     public let deepDrill: Bool
     public let nextRunAtMs: Int64?
     public let consecutiveErrors: Int
@@ -966,10 +969,13 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
         cron: String? = nil,
         timeOfDay: String? = nil,
         timezone: String? = nil,
+        timezoneRule: String? = nil,
         scheduleMode: String? = nil,
         scheduleSummary: String? = nil,
         daysOfWeek: [Int] = [],
         dayOfMonth: Int? = nil,
+        intervalMinutes: Int? = nil,
+        intervalHours: Int? = nil,
         deepDrill: Bool = false,
         nextRunAtMs: Int64? = nil,
         consecutiveErrors: Int = 0,
@@ -986,14 +992,34 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
         self.cron = cron
         self.timeOfDay = timeOfDay
         self.timezone = timezone
+        self.timezoneRule = timezoneRule
         self.scheduleMode = scheduleMode
         self.scheduleSummary = scheduleSummary
         self.daysOfWeek = daysOfWeek
         self.dayOfMonth = dayOfMonth
+        self.intervalMinutes = intervalMinutes
+        self.intervalHours = intervalHours
         self.deepDrill = deepDrill
         self.nextRunAtMs = nextRunAtMs
         self.consecutiveErrors = consecutiveErrors
         self.needsYouCardId = needsYouCardId
+    }
+
+    public var isExplicitLocalTimezoneRule: Bool {
+        timezoneRule?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "local"
+    }
+
+    public var effectiveTimezoneRule: String {
+        isExplicitLocalTimezoneRule ? "local" : "legacy"
+    }
+
+    public var timezoneRuleLabelKo: String {
+        isExplicitLocalTimezoneRule ? "지역 시간대" : "기존 규칙"
+    }
+
+    public var isTimedSchedule: Bool {
+        let mode = (scheduleMode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mode != "off" && mode != "first_chat"
     }
 
     public var isPaused: Bool {
@@ -1039,10 +1065,13 @@ public struct BotRoutineSummary: Identifiable, Codable, Sendable, Equatable, Has
             cron: cron,
             timeOfDay: timeOfDay,
             timezone: timezone,
+            timezoneRule: timezoneRule,
             scheduleMode: scheduleMode,
             scheduleSummary: scheduleSummary,
             daysOfWeek: daysOfWeek,
             dayOfMonth: dayOfMonth,
+            intervalMinutes: intervalMinutes,
+            intervalHours: intervalHours,
             deepDrill: deepDrill,
             nextRunAtMs: nextRunAtMs,
             consecutiveErrors: consecutiveErrors,
@@ -1163,12 +1192,16 @@ public struct RoutineWriteSpec: Sendable, Equatable {
     public let timeOfDay: String?
     public let daysOfWeek: [Int]?
     public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
     public let cron: String?
     public let timezone: String
+    public let timezoneRule: String?
     public let deepDrill: Bool
     public let paused: Bool?
     public let omitScheduleFields: Bool
     public let omitTimezone: Bool
+    public let omitTimezoneRule: Bool
     public let omitDeepDrill: Bool
 
     public init(
@@ -1178,12 +1211,16 @@ public struct RoutineWriteSpec: Sendable, Equatable {
         timeOfDay: String? = "09:00",
         daysOfWeek: [Int]? = nil,
         dayOfMonth: Int? = nil,
+        intervalMinutes: Int? = nil,
+        intervalHours: Int? = nil,
         cron: String? = nil,
         timezone: String = "Asia/Seoul",
+        timezoneRule: String? = nil,
         deepDrill: Bool = false,
         paused: Bool? = false,
         omitScheduleFields: Bool = false,
         omitTimezone: Bool = false,
+        omitTimezoneRule: Bool = false,
         omitDeepDrill: Bool = false
     ) {
         self.title = title
@@ -1192,12 +1229,16 @@ public struct RoutineWriteSpec: Sendable, Equatable {
         self.timeOfDay = timeOfDay
         self.daysOfWeek = daysOfWeek
         self.dayOfMonth = dayOfMonth
+        self.intervalMinutes = intervalMinutes
+        self.intervalHours = intervalHours
         self.cron = cron
         self.timezone = timezone
+        self.timezoneRule = timezoneRule
         self.deepDrill = deepDrill
         self.paused = paused
         self.omitScheduleFields = omitScheduleFields
         self.omitTimezone = omitTimezone
+        self.omitTimezoneRule = omitTimezoneRule
         self.omitDeepDrill = omitDeepDrill
     }
 }

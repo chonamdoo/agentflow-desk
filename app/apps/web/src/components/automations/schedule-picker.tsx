@@ -1,6 +1,6 @@
 import type { AutomationTrigger } from "@codeden/contracts";
 import { CalendarClock } from "lucide-react";
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -9,7 +9,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { formatAt, timezones } from "@/lib/cron";
+import {
+  canonicalizeTimezoneAlias,
+  describeCron,
+  formatAt,
+  timezones,
+  zoneObservesDst,
+} from "@/lib/cron";
 import { useI18n } from "@/lib/i18n";
 import {
   DAY_NAMES,
@@ -23,6 +29,14 @@ import {
   switchKind,
   toCron,
 } from "@/lib/schedule";
+import {
+  buildLocalPreviewRequest,
+  dstTransitionNote,
+  type SchedulePreviewBuildResult,
+  schedulePreviewStatusNotice,
+  timezoneRuleOptions,
+  useSchedulePreview,
+} from "@/lib/schedule-preview";
 import { cn } from "@/lib/utils";
 import { Field } from "./form-bits";
 
@@ -233,13 +247,20 @@ export function SchedulePicker({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
+  showTimezoneRule = false,
+  previewTargetKey,
 }: {
   trigger: CronTrigger;
   onChange: (t: CronTrigger) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
+  showTimezoneRule?: boolean;
+  previewTargetKey?: string;
 }) {
   const { lang, t } = useI18n();
+  const ko = lang === "ko";
   const id = useId();
   // Custom stays custom while editing, even when the cron happens to match a human choice.
   const [custom, setCustom] = useState(() => fromCron(trigger.expression).kind === "custom");
@@ -251,7 +272,51 @@ export function SchedulePicker({
     onChange({ ...trigger, expression: next.kind === "custom" ? next.expression : toCron(next) });
   };
   const tz = trigger.timezone || projectTimezone;
-  const preview = schedulePreview(trigger.expression, tz, 3, undefined, lang);
+  const canonicalTz = canonicalizeTimezoneAlias(tz);
+  const isLocal = trigger.timezoneRule === "local";
+  const localPreviewRequest = useMemo<SchedulePreviewBuildResult>(
+    () =>
+      isLocal
+        ? buildLocalPreviewRequest(
+            { scheduleMode: "custom", timezone: tz, cron: trigger.expression },
+            lang,
+          )
+        : { ok: false, message: "" },
+    [isLocal, lang, trigger.expression, tz],
+  );
+  const serverPreview = useSchedulePreview({
+    enabled: isLocal,
+    request: localPreviewRequest,
+    targetKey: previewTargetKey ?? "automation-schedule",
+  });
+  const legacyPreview = useMemo(
+    () => (isLocal ? null : schedulePreview(trigger.expression, tz, 3, undefined, lang, "legacy")),
+    [isLocal, lang, trigger.expression, tz],
+  );
+  const localSummary = useMemo(
+    () => (isLocal ? describeCron(trigger.expression, lang) : ""),
+    [isLocal, lang, trigger.expression],
+  );
+  const localNotice =
+    isLocal && serverPreview.status !== "ready"
+      ? schedulePreviewStatusNotice(serverPreview, lang)
+      : null;
+  const localIsError = localNotice?.tone === "error";
+  const localIsWarn = localNotice?.tone === "warn";
+  const localNextText =
+    isLocal && serverPreview.status === "ready"
+      ? serverPreview.response.nextRunsMs.length > 0
+        ? t("automations.schedule.next", {
+            runs: serverPreview.response.nextRunsMs
+              .map((ms) => formatAt(new Date(ms), lang, canonicalTz))
+              .join("  ·  "),
+          })
+        : ko
+          ? "다음 실행: 예정된 실행 시각 없음"
+          : "Next: no upcoming runs"
+      : localNotice?.text;
+  const previewIsError = isLocal ? localIsError : Boolean(legacyPreview?.error);
+  const showDstNote = isLocal && localPreviewRequest.ok && zoneObservesDst(canonicalTz);
   return (
     <div className="space-y-3" data-testid="schedule-picker">
       <div className="flex flex-wrap items-center gap-2">
@@ -280,7 +345,12 @@ export function SchedulePicker({
           value={trigger.timezone ?? ""}
           placeholder={projectTimezone}
           disabled={disabled}
-          onChange={(e) => onChange({ ...trigger, timezone: e.target.value.trim() || undefined })}
+          onChange={(e) =>
+            onChange({
+              ...trigger,
+              timezone: canonicalizeTimezoneAlias(e.target.value) || undefined,
+            })
+          }
           className="h-8 t-ui"
         />
         <datalist id={`${id}-tzs`}>
@@ -289,28 +359,91 @@ export function SchedulePicker({
           ))}
         </datalist>
       </Field>
+      {showDstNote ? <p className="t-2xs ink3">{dstTransitionNote(lang)}</p> : null}
+      {isLocal && !trigger.timezone?.trim() && projectTimezoneUnset ? (
+        <p className="t-2xs ink3" data-testid="schedule-timezone-fallback-note">
+          {lang === "en"
+            ? `No project timezone set. Preview uses browser timezone (${canonicalTz}); saving stores this timezone (unsaved runs follow the server timezone).`
+            : `프로젝트 시간대가 없습니다. 미리보기는 브라우저 시간대(${canonicalTz}) 기준이며, 저장 시 이 시간대가 함께 저장됩니다(저장 전 기존 실행은 서버 시간대 기준).`}
+        </p>
+      ) : null}
+      {showTimezoneRule && trigger.timezoneRule !== "local" ? (
+        <p className="t-2xs ink3">
+          {lang === "en"
+            ? "Legacy rule active. Actual runs follow the previous server rule until switched."
+            : "기존 규칙 유지 중. 전환 전까지 실제 실행은 이전 서버 규칙을 따릅니다."}
+        </p>
+      ) : null}
+      {showTimezoneRule ? (
+        <Field
+          label={lang === "en" ? "Timezone rule" : "시간대 계산 규칙"}
+          help={
+            lang === "en"
+              ? "Switching resets the execution cursor without replaying missed runs."
+              : "바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다."
+          }
+          className="max-w-xs"
+        >
+          <Pick<"legacy" | "local">
+            label={lang === "en" ? "Timezone rule" : "시간대 계산 규칙"}
+            value={trigger.timezoneRule ?? "legacy"}
+            disabled={disabled}
+            className="w-full"
+            options={timezoneRuleOptions(lang)}
+            onChange={(timezoneRule) => onChange({ ...trigger, timezoneRule })}
+          />
+        </Field>
+      ) : null}
       <div
         className={cn(
           "well flex items-start gap-2.5 px-3 py-2 t-2xs",
-          preview.error &&
+          previewIsError &&
             "shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)]",
         )}
         data-testid="cron-preview"
+        role={previewIsError ? "alert" : isLocal ? "status" : undefined}
       >
         <CalendarClock
           className={cn(
             "mt-px size-3.5 shrink-0",
-            preview.error ? "text-[var(--failed)]" : "text-[var(--ember)]",
+            previewIsError
+              ? "text-[var(--failed)]"
+              : localIsWarn
+                ? "text-[var(--needs,var(--status-waiting))]"
+                : "text-[var(--ember)]",
           )}
         />
-        {preview.error ? (
+        {isLocal ? (
+          localIsError || localIsWarn ? (
+            <span
+              className={
+                localIsError ? "text-[var(--failed)]" : "text-[var(--needs,var(--status-waiting))]"
+              }
+            >
+              {serverPreview.status === "invalid"
+                ? t("automations.schedule.invalid", { error: localNotice?.text ?? "" })
+                : localNotice?.text}
+            </span>
+          ) : (
+            <span className="min-w-0">
+              <span className="font-medium text-fg" data-testid="schedule-summary">
+                {localSummary}
+              </span>
+              <span className="ink3"> · {canonicalTz}</span>
+              {choice.kind === "custom" && (
+                <code className="ml-1.5 font-mono ink3">{trigger.expression}</code>
+              )}
+              <span className="mt-1 block ink3">{localNextText}</span>
+            </span>
+          )
+        ) : legacyPreview?.error ? (
           <span className="text-[var(--failed)]">
-            {t("automations.schedule.invalid", { error: preview.error })}
+            {t("automations.schedule.invalid", { error: legacyPreview.error })}
           </span>
         ) : (
           <span className="min-w-0">
             <span className="font-medium text-fg" data-testid="schedule-summary">
-              {preview.summary}
+              {legacyPreview?.summary}
             </span>
             <span className="ink3"> · {tz}</span>
             {choice.kind === "custom" && (
@@ -318,7 +451,7 @@ export function SchedulePicker({
             )}
             <span className="mt-1 block ink3">
               {t("automations.schedule.next", {
-                runs: preview.next.map((d) => formatAt(d, lang, tz)).join("  ·  "),
+                runs: (legacyPreview?.next ?? []).map((d) => formatAt(d, lang, tz)).join("  ·  "),
               })}
             </span>
           </span>

@@ -132,6 +132,8 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewState
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
@@ -514,6 +516,9 @@ fun BotThreadScreen(
     onDeleteRoutine: (String) -> Unit = {},
     onDeleteRoutineWithDone: ((String, () -> Unit) -> Unit)? = null,
     onRunRoutineNow: (String) -> Unit = {},
+    schedulePreviewState: SchedulePreviewState = SchedulePreviewState(),
+    onRequestSchedulePreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
+    onClearSchedulePreview: () -> Unit = {},
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
     qaRequests: ImmutableList<QaRequest> = persistentListOf(),
     isMutatingQa: Boolean = false,
@@ -780,6 +785,9 @@ fun BotThreadScreen(
             onDeleteRoutine = onDeleteRoutine,
             onDeleteRoutineWithDone = onDeleteRoutineWithDone,
             onRunRoutineNow = onRunRoutineNow,
+            schedulePreviewState = schedulePreviewState,
+            onRequestSchedulePreview = onRequestSchedulePreview,
+            onClearSchedulePreview = onClearSchedulePreview,
             routineErrorRoutineId = live.routineErrorRoutineId,
             routineErrorMessage = live.routineErrorMessage,
             routineErrorSeq = live.routineErrorSeq,
@@ -980,6 +988,9 @@ private fun BotThreadMessageList(
     onDeleteRoutine: (String) -> Unit = {},
     onDeleteRoutineWithDone: ((String, () -> Unit) -> Unit)? = null,
     onRunRoutineNow: (String) -> Unit = {},
+    schedulePreviewState: SchedulePreviewState = SchedulePreviewState(),
+    onRequestSchedulePreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
+    onClearSchedulePreview: () -> Unit = {},
     routineErrorRoutineId: String? = null,
     routineErrorMessage: String? = null,
     routineErrorSeq: Int = 0,
@@ -1029,11 +1040,16 @@ private fun BotThreadMessageList(
         routines.firstOrNull { it.botId == botId && it.routineId == routineId }
     }
     val deviceTimezone = remember {
-        SchedulePreview.deviceDefaultTimezone()
+        SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
     }
     LaunchedEffect(routines, selectedRoutineKey) {
         if (selectedRoutineKey != null && selectedRoutine == null) {
             selectedRoutineKey = null
+        }
+    }
+    LaunchedEffect(showCreateRoutineSheet, selectedRoutineKey, editingRoutineSnapshot) {
+        if (!showCreateRoutineSheet && selectedRoutineKey == null && editingRoutineSnapshot == null) {
+            onClearSchedulePreview()
         }
     }
     LaunchedEffect(estopActive, hostMode, scope) {
@@ -1555,6 +1571,7 @@ private fun BotThreadMessageList(
             canToggle = canToggle,
             canManage = canManageBotRoutines,
             canRunNow = canRunBotRoutineNow,
+            canPreview = MobileScope.isMobileOwner(scope),
             isBusy = routine.routineId in busyRoutineIds,
             blockedReason = routineToggleBlockedReason(
                 scope = scope,
@@ -1563,6 +1580,30 @@ private fun BotThreadMessageList(
                 currentlyPaused = routine.paused,
             ),
             errorMessage = routineErrorMessage?.takeIf { routineErrorRoutineId == routine.routineId },
+            previewState = schedulePreviewState,
+            onRequestPreview = onRequestSchedulePreview,
+            onClearPreview = onClearSchedulePreview,
+            onSwitchTimezoneRule = { nextRule ->
+                val switchingToLocal = nextRule == "local"
+                val canonicalTz = SchedulePreview.normalizeTimezone(routine.timezone)
+                if (!switchingToLocal || SchedulePreview.isValidIanaTimezone(canonicalTz)) {
+                    onUpdateRoutine(
+                        routine.routineId,
+                        RoutineWriteSpec(
+                            title = routine.title,
+                            promptMd = routine.promptMd.orEmpty(),
+                            timezone = if (switchingToLocal) canonicalTz else "",
+                            timezoneRule = nextRule,
+                            includePaused = false,
+                            includeSchedule = false,
+                            includeTimezone = switchingToLocal,
+                            includeTimezoneRule = true,
+                            includeDeepDrill = false,
+                            includeMetadata = false,
+                        ),
+                    ) {}
+                }
+            },
             onOpenBot = { selectedRoutineKey = null },
             onToggle = {
                 if (routine.paused) {
@@ -1593,12 +1634,28 @@ private fun BotThreadMessageList(
             defaultTimezone = deviceTimezone,
             nowMs = nowMs,
             canManage = canManageBotRoutines,
+            canPreview = MobileScope.isMobileOwner(scope),
+            previewState = schedulePreviewState,
+            onRequestPreview = onRequestSchedulePreview,
+            onClearPreview = onClearSchedulePreview,
             permissionMessage = manageBlockedReason,
             errorMessage = visibleEditorError,
             sessionKey = "bot-create-$createRoutineSessionSeq-${bot.botId}",
-            onDismiss = { showCreateRoutineSheet = false },
+            onDismiss = {
+                onClearSchedulePreview()
+                showCreateRoutineSheet = false
+            },
             onSubmit = { _, spec ->
-                onCreateRoutine(spec.copy(paused = true)) { showCreateRoutineSheet = false }
+                onCreateRoutine(
+                    spec.copy(
+                        paused = true,
+                        timezoneRule = "local",
+                        includeTimezoneRule = true,
+                    ),
+                ) {
+                    onClearSchedulePreview()
+                    showCreateRoutineSheet = false
+                }
             },
         )
     }
@@ -1615,12 +1672,20 @@ private fun BotThreadMessageList(
                 defaultTimezone = deviceTimezone,
                 nowMs = nowMs,
                 canManage = canManageBotRoutines,
+                canPreview = MobileScope.isMobileOwner(scope),
+                previewState = schedulePreviewState,
+                onRequestPreview = onRequestSchedulePreview,
+                onClearPreview = onClearSchedulePreview,
                 permissionMessage = manageBlockedReason,
                 errorMessage = visibleEditorError,
                 sessionKey = "bot-edit-$editRoutineSessionSeq-${routine.botId}-${routine.routineId}",
-                onDismiss = { editingRoutineSnapshot = null },
+                onDismiss = {
+                    onClearSchedulePreview()
+                    editingRoutineSnapshot = null
+                },
                 onSubmit = { _, spec ->
                     onUpdateRoutine(routine.routineId, spec.copy(includePaused = false)) {
+                        onClearSchedulePreview()
                         editingRoutineSnapshot = null
                     }
                 },

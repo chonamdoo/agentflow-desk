@@ -10,6 +10,8 @@ import com.agentflow.mobile.core.model.BotDetailSummary
 import com.agentflow.mobile.core.model.BotIntegrationSummary
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewResult
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.ScheduleCalendarSnapshot
 import com.agentflow.mobile.core.model.BotRoutineSummary
@@ -492,6 +494,10 @@ interface BotOperationsRepository {
         text: String,
         tzOffsetMinutes: Int = 540,
     ): Result<ParsedScheduleDraft>
+    suspend fun previewSchedule(
+        request: SchedulePreviewRequest,
+    ): Result<SchedulePreviewResult> =
+        Result.failure(UnsupportedOperationException("previewSchedule not supported"))
     suspend fun createRoutine(botId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary>
     suspend fun updateRoutine(
         botId: String,

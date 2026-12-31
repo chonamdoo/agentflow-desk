@@ -63,6 +63,7 @@ export const ScheduleCalendarRoutineSchema = z.object({
   cron: z.string().nullish(),
   scheduleSummary: z.string(),
   timezone: z.string(),
+  timezoneRule: z.enum(["legacy", "local"]).nullish(),
   paused: z.boolean(),
   state: z.string(),
   deepDrill: z.boolean().nullish(),

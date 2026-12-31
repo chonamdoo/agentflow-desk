@@ -8413,6 +8413,7 @@ async fn handle_bot_subroute(
                 )? {
                     return Err(agy_ro_conflict(&err));
                 }
+                crate::timezone::validate_routine_timezone_input(&body)?;
                 db.create_bot_routine(&bid, &body)
             })
             .await;
@@ -8536,7 +8537,55 @@ async fn handle_bot_subroute(
                 }
                 let bid = bot_id.clone();
                 let rid_for_resp = rid.clone();
-                let res = run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
+                let res = run_db(ctx.db, move |db| {
+                    let touches_tz = body.get("timezone").is_some_and(|v| !v.is_null());
+                    let patch_rule = match body.as_object() {
+                        Some(obj) => crate::timezone::parse_timezone_rule_field(obj).map_err(
+                            |(code, message)| af_desk_db::DbError::InvalidInput { code, message },
+                        )?,
+                        None => None,
+                    };
+                    let switches_to_local = patch_rule
+                        == Some(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL);
+                    if touches_tz || switches_to_local {
+                        let existing_meta = db
+                            .list_bot_routines(&bid)?
+                            .into_iter()
+                            .find(|r| {
+                                let r_id = r.get("routineId").and_then(Value::as_str);
+                                let scoped = if rid.starts_with(&format!("{bid}:")) {
+                                    rid.clone()
+                                } else {
+                                    format!("{bid}:{rid}")
+                                };
+                                r_id == Some(rid.as_str()) || r_id == Some(scoped.as_str())
+                            })
+                            .and_then(|r| r.get("meta").cloned());
+                        if let Some(meta) = existing_meta {
+                            let effective_rule = patch_rule.unwrap_or_else(|| {
+                                af_desk_db::workflow_routine_webhook::resolve_routine_timezone_rule(
+                                    &meta,
+                                )
+                            });
+                            if effective_rule
+                                == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
+                            {
+                                let tz_val = body
+                                    .get("timezone")
+                                    .filter(|v| !v.is_null())
+                                    .or_else(|| meta.get("timezone"));
+                                crate::timezone::validate_local_timezone_value(tz_val).map_err(
+                                    |(code, message)| af_desk_db::DbError::InvalidInput {
+                                        code,
+                                        message,
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                    db.patch_bot_routine(&bid, &rid, &body)
+                })
+                .await;
                 return Some(match res {
                     Ok(routine) => {
                         crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;

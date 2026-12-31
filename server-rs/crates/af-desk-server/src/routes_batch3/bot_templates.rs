@@ -782,6 +782,10 @@ async fn persist_preview_resp(
         .and_then(|w| agents.iter().find(|a| a.slug == w))
         .unwrap_or(&agents[0])
         .clone();
+    for routine in chosen.routines.iter().take(32) {
+        crate::timezone::validate_routine_timezone_input(routine)
+            .map_err(|err| db_fail(err, b1))?;
+    }
     let blockers: Vec<String> = findings
         .iter()
         .filter(|f| f["severity"] == "blocker")
@@ -1301,20 +1305,20 @@ async fn handle_pack_commit(
         origin_template_id: jstr(&body, &["originTemplateId"])
             .filter(|id| {
                 default_template_skills(id).is_empty()
-                    || !CATALOG
-                        .templates
-                        .iter()
-                        .any(|tpl| {
-                            tpl.listing["templateId"]
-                                .as_str()
-                                .is_some_and(|tid| tid.replace('_', "-") == id.replace('_', "-"))
-                        })
+                    || !CATALOG.templates.iter().any(|tpl| {
+                        tpl.listing["templateId"]
+                            .as_str()
+                            .is_some_and(|tid| tid.replace('_', "-") == id.replace('_', "-"))
+                    })
             })
             .map(str::to_string),
     };
     let bots_root = default_bots_root(ctx);
     run_db(ctx.db, move |db| {
-        let (result, approved_template) = db.commit_owner_install_pack_with_template(&commit_in)?;
+        let (result, approved_template) = db.commit_owner_install_pack_checked(
+            &commit_in,
+            crate::timezone::validate_routine_timezone_input,
+        )?;
         if let Some(origin) = approved_template.as_deref()
             && let Some(id) = result["botId"].as_str()
             && let Err(err) = ensure_default_skills_for_bot(db, &bots_root, id, "", Some(origin))

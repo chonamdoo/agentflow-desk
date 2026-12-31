@@ -1,11 +1,42 @@
 import type { RoutineSafeDryRunResult } from "@codeden/contracts";
 import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { cronError, localTimezone, nextRuns, timezoneOffsetMinutes } from "@/lib/cron";
+import {
+  canonicalizeTimezoneAlias,
+  cronError,
+  localTimezone,
+  nextRuns,
+  timezoneOffsetMinutes,
+  toIntlTimeZone,
+  zoneObservesDst,
+} from "@/lib/cron";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
+import {
+  buildLocalPreviewRequest,
+  dstTransitionNote,
+  isValidLocalIanaTimezone,
+  LOCAL_MAX_INTERVAL_HOURS,
+  LOCAL_MAX_INTERVAL_MINUTES,
+  type LocalPreviewDraftInput,
+  parseStrictTimeOfDay,
+  type SchedulePreviewBuildResult,
+  type SchedulePreviewNotice,
+  type SchedulePreviewState,
+  schedulePreviewStatusNotice,
+  scheduleValidationMessage,
+  timezoneRuleOptions,
+  useSchedulePreview,
+} from "@/lib/schedule-preview";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import {
@@ -34,6 +65,7 @@ export interface RoutineEditorItem {
   readonly promptMd?: string;
   readonly scheduleMode?: RoutineScheduleMode;
   readonly timezone?: string;
+  readonly timezoneRule?: "legacy" | "local";
   readonly timeOfDay?: string;
   readonly daysOfWeek?: readonly string[];
   readonly dayOfMonth?: number;
@@ -90,42 +122,45 @@ const WEEKDAY_TO_CRON: Record<string, string> = {
 const COMMON_TIMEZONES = [
   "Asia/Seoul",
   "UTC",
-  "America/Los_Angeles",
   "America/New_York",
   "Europe/London",
+  "Asia/Kolkata",
+  "America/Los_Angeles",
   "Asia/Tokyo",
 ] as const;
 
-const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
-const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
-
-const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
-const MAX_INTERVAL_HOURS = 365 * 24;
-
-function toIntlTimeZone(tz: string): string | null {
-  const trimmed = tz.trim();
-  if (!trimmed) return null;
-  const offsetMatch = UTC_OFFSET_RE.exec(trimmed);
-  if (offsetMatch) {
-    const hours = Number.parseInt(offsetMatch[2] ?? "0", 10);
-    const mins = Number.parseInt(offsetMatch[3] ?? "0", 10);
-    const total = hours * 60 + mins;
-    if (mins > 59 || total > 14 * 60) return null;
-    const candidate = `${offsetMatch[1]}${offsetMatch[2]}:${offsetMatch[3]}`;
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
-      return candidate;
-    } catch {
-      return null;
+function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
+  if (lang === "en") {
+    switch (tz) {
+      case "Asia/Seoul":
+        return "Korea Time (Seoul)";
+      case "America/New_York":
+        return "US Eastern (New York)";
+      case "Europe/London":
+        return "UK (London)";
+      case "Asia/Kolkata":
+        return "India (Kolkata)";
+      default:
+        return tz;
     }
   }
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
-    return trimmed;
-  } catch {
-    return null;
+  switch (tz) {
+    case "Asia/Seoul":
+      return "한국 시간(서울)";
+    case "America/New_York":
+      return "미국 동부(뉴욕)";
+    case "Europe/London":
+      return "영국(런던)";
+    case "Asia/Kolkata":
+      return "인도(콜카타)";
+    default:
+      return tz;
   }
 }
+
+const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
+const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
+const MAX_INTERVAL_HOURS = 365 * 24;
 
 function isValidTimezone(tz: string): boolean {
   return toIntlTimeZone(tz) !== null;
@@ -135,9 +170,10 @@ export function normalizeRoutineTimezone(
   raw: string | null | undefined,
   fallback: string = localTimezone(),
 ): string {
-  const trimmed = raw?.trim() ?? "";
+  const trimmed = canonicalizeTimezoneAlias(raw ?? "");
   if (trimmed && isValidTimezone(trimmed)) return trimmed;
-  return isValidTimezone(fallback) ? fallback : "UTC";
+  const normFallback = canonicalizeTimezoneAlias(fallback);
+  return isValidTimezone(normFallback) ? normFallback : "UTC";
 }
 
 function nextIntervalRuns(
@@ -145,10 +181,12 @@ function nextIntervalRuns(
   timezone: string,
   count: number,
   after: Date = new Date(),
+  useFixedAnchor = false,
 ): Date[] {
   const stepMs = Math.max(1, Math.trunc(stepMinutes)) * 60_000;
   const intlTz = toIntlTimeZone(timezone) ?? "UTC";
-  const offsetMs = timezoneOffsetMinutes(intlTz, after) * 60_000;
+  const offsetAnchor = useFixedAnchor ? new Date(0) : after;
+  const offsetMs = timezoneOffsetMinutes(intlTz, offsetAnchor) * 60_000;
   const startMs = after.getTime() + 1;
   const shiftedStart = startMs + offsetMs;
   const rem = ((shiftedStart % stepMs) + stepMs) % stepMs;
@@ -186,17 +224,6 @@ export function formatRoutineNextRun(
   }).format(new Date(timestampMs));
 }
 
-function parseStrictTimeOfDay(
-  raw: string,
-): { readonly hour: number; readonly minute: number } | null {
-  const m = STRICT_TIME_RE.exec(raw.trim());
-  if (!m) return null;
-  return {
-    hour: Number.parseInt(m[1] ?? "0", 10),
-    minute: Number.parseInt(m[2] ?? "0", 10),
-  };
-}
-
 function computePreviewCron(opts: {
   scheduleMode: RoutineScheduleMode;
   timeOfDay: string;
@@ -230,9 +257,82 @@ function computePreviewCron(opts: {
   return `${parsed.minute} ${parsed.hour} * * ${dows.join(",")}`;
 }
 
+function toLocalPreviewInput(opts: {
+  scheduleMode: RoutineScheduleMode;
+  timezone: string;
+  timeOfDay: string;
+  daysOfWeek: readonly string[];
+  dayOfMonth: number;
+  intervalUnit: "minutes" | "hours";
+  intervalValue: number;
+  customCron: string;
+}): LocalPreviewDraftInput {
+  switch (opts.scheduleMode) {
+    case "off":
+      return { scheduleMode: "off" };
+    case "first_chat":
+      return { scheduleMode: "first_chat" };
+    case "daily":
+      return { scheduleMode: "daily", timezone: opts.timezone, timeOfDay: opts.timeOfDay };
+    case "weekly":
+      return {
+        scheduleMode: "weekly",
+        timezone: opts.timezone,
+        timeOfDay: opts.timeOfDay,
+        daysOfWeek: opts.daysOfWeek,
+      };
+    case "monthly":
+      return {
+        scheduleMode: "monthly",
+        timezone: opts.timezone,
+        timeOfDay: opts.timeOfDay,
+        dayOfMonth: opts.dayOfMonth,
+      };
+    case "interval":
+      return {
+        scheduleMode: "interval",
+        timezone: opts.timezone,
+        intervalUnit: opts.intervalUnit,
+        intervalValue: opts.intervalValue,
+      };
+    case "custom":
+      return { scheduleMode: "custom", timezone: opts.timezone, cron: opts.customCron };
+  }
+}
+
+function renderLocalPreviewText(
+  state: SchedulePreviewState,
+  timezone: string,
+  lang: "ko" | "en",
+): SchedulePreviewNotice {
+  const ko = lang === "ko";
+  if (state.status !== "ready") {
+    return schedulePreviewStatusNotice(
+      state,
+      lang,
+      ko ? "다음 3회: 서버에서 계산 중..." : "Next 3 runs: calculating on server...",
+    );
+  }
+  if (state.response.nextRunsMs.length === 0) {
+    return {
+      text: ko ? "다음 3회: 예정된 실행 시각 없음" : "Next 3 runs: no upcoming runs",
+      tone: "muted",
+    };
+  }
+  const formatted = state.response.nextRunsMs
+    .map((ms) => formatRoutineNextRun(ms, timezone, lang))
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    text: ko ? `다음 3회: ${formatted}` : `Next 3 runs: ${formatted}`,
+    tone: "muted",
+  };
+}
+
 export interface RoutineDraftFormProps {
   readonly mode: "create" | "edit";
   readonly initialRoutine?: RoutineEditorItem | null;
+  readonly previewTargetKey?: string;
   readonly workflowOptions?: ReadonlyArray<{ readonly workflowId: string; readonly name: string }>;
   readonly headerSlot?: ReactNode;
   readonly submitLabel: string;
@@ -247,6 +347,7 @@ export interface RoutineDraftFormProps {
 export function RoutineDraftForm({
   mode,
   initialRoutine = null,
+  previewTargetKey,
   workflowOptions = [],
   headerSlot,
   submitLabel,
@@ -281,11 +382,20 @@ export function RoutineDraftForm({
       mode === "edit"
         ? (initialRoutine?.missedPolicy ?? "skip")
         : initialRoutine?.missedPolicy || defaultMissedPolicy;
+    const rawTimezone = initialRoutine?.timezone?.trim() ?? "";
+    const baselineTimezone =
+      mode === "edit" && rawTimezone !== "" && !isValidTimezone(rawTimezone)
+        ? rawTimezone
+        : normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz);
     return {
       title: initialRoutine?.name ?? "",
       promptMd: initialRoutine?.promptMd ?? "",
       mode: resolvedMode,
-      timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+      timezone: baselineTimezone,
+      rawTimezone,
+      timezoneRule: (initialRoutine?.timezoneRule ?? (mode === "create" ? "local" : "legacy")) as
+        | "legacy"
+        | "local",
       timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
       daysOfWeek:
         initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
@@ -310,6 +420,9 @@ export function RoutineDraftForm({
   const [promptDraft, setPromptDraft] = useState(baseline.promptMd);
   const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(baseline.mode);
   const [timezoneDraft, setTimezoneDraft] = useState(baseline.timezone);
+  const [timezoneRuleDraft, setTimezoneRuleDraft] = useState<"legacy" | "local">(
+    baseline.timezoneRule,
+  );
   const [timeDraft, setTimeDraft] = useState(baseline.timeOfDay);
   const [daysOfWeek, setDaysOfWeek] = useState<string[]>(baseline.daysOfWeek);
   const [dayOfMonth, setDayOfMonth] = useState(baseline.dayOfMonth);
@@ -357,6 +470,7 @@ export function RoutineDraftForm({
       ? Boolean(promptDraft.trim())
       : promptDraft.trim() !== baseline.promptMd.trim();
   const missedPolicyChanged = mode === "create" || effectiveMissedPolicy !== baseline.missedPolicy;
+  const timezoneRuleChanged = mode === "create" || timezoneRuleDraft !== baseline.timezoneRule;
   const overlapPolicyChanged = mode === "create" || overlapPolicy !== baseline.overlapPolicy;
   const workflowChanged =
     mode === "create" || (workflowId.trim() || null) !== (baseline.workflowId.trim() || null);
@@ -371,31 +485,101 @@ export function RoutineDraftForm({
     customCron,
   });
 
-  const tzValid = intlTimeZone !== null;
+  const timezoneChanged = mode === "create" || timezoneDraft !== baseline.timezone;
+  const rawTimezonePreserved =
+    mode === "edit" &&
+    !timezoneChanged &&
+    baseline.rawTimezone !== "" &&
+    !isValidTimezone(baseline.rawTimezone);
+  const omitTimezone =
+    mode === "edit" &&
+    !timezoneChanged &&
+    !timezoneRuleChanged &&
+    (timezoneRuleDraft === "local" || rawTimezonePreserved);
+  const needsPreview = scheduleMode !== "off" && scheduleMode !== "first_chat";
+  const isLocalPreview = needsPreview && timezoneRuleDraft === "local";
+  const needsLocalValidation = isLocalPreview && (scheduleChanged || timezoneRuleChanged);
+  const needsLocalTzValidation = isLocalPreview && (timezoneChanged || timezoneRuleChanged);
+  const localTzValid = isValidLocalIanaTimezone(timezoneDraft);
+  const tzValid = needsLocalTzValidation
+    ? localTzValid
+    : rawTimezonePreserved
+      ? true
+      : intlTimeZone !== null;
   const intervalMinutesTotal =
     scheduleMode === "interval"
       ? intervalUnit === "minutes"
         ? Math.trunc(intervalValue)
         : Math.trunc(intervalValue) * 60
       : 0;
-  const intervalMax = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+  const intervalMax = isLocalPreview
+    ? intervalUnit === "minutes"
+      ? LOCAL_MAX_INTERVAL_MINUTES
+      : LOCAL_MAX_INTERVAL_HOURS
+    : intervalUnit === "minutes"
+      ? MAX_INTERVAL_MINUTES
+      : MAX_INTERVAL_HOURS;
   const intervalValid =
     scheduleMode === "interval" &&
     Number.isInteger(intervalValue) &&
     intervalValue >= 1 &&
     intervalValue <= intervalMax;
-  const nextPreviewRuns = useMemo(() => {
-    if (!intlTimeZone) return [];
+  const localPreviewRequest = useMemo<SchedulePreviewBuildResult>(
+    () =>
+      isLocalPreview
+        ? buildLocalPreviewRequest(
+            toLocalPreviewInput({
+              scheduleMode,
+              timezone: timezoneDraft,
+              timeOfDay: timeDraft,
+              daysOfWeek,
+              dayOfMonth,
+              intervalUnit,
+              intervalValue,
+              customCron,
+            }),
+            lang,
+          )
+        : { ok: false, message: "" },
+    [
+      customCron,
+      dayOfMonth,
+      daysOfWeek,
+      intervalUnit,
+      intervalValue,
+      isLocalPreview,
+      lang,
+      scheduleMode,
+      timeDraft,
+      timezoneDraft,
+    ],
+  );
+  const serverPreview = useSchedulePreview({
+    enabled: isLocalPreview,
+    request: localPreviewRequest,
+    targetKey: previewTargetKey ?? `${mode}:${initialRoutine?.routineId ?? "new"}`,
+  });
+  const legacyPreviewRuns = useMemo(() => {
+    if (isLocalPreview || !needsPreview || !intlTimeZone) return [];
     if (scheduleMode === "interval") {
       if (!intervalValid) return [];
-      return nextIntervalRuns(intervalMinutesTotal, intlTimeZone, 3);
+      return nextIntervalRuns(intervalMinutesTotal, intlTimeZone, 3, undefined, false);
     }
     if (!previewCron) return [];
     return nextRuns(previewCron, intlTimeZone, 3);
-  }, [intervalMinutesTotal, intervalValid, intlTimeZone, previewCron, scheduleMode]);
+  }, [
+    intervalMinutesTotal,
+    intervalValid,
+    intlTimeZone,
+    isLocalPreview,
+    needsPreview,
+    previewCron,
+    scheduleMode,
+  ]);
 
   const tzChoices = useMemo(() => {
-    const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
+    const canonicalDefault = canonicalizeTimezoneAlias(defaultTz);
+    const set = new Set<string>([canonicalDefault, ...COMMON_TIMEZONES]);
     if (timezoneDraft) set.add(timezoneDraft);
     return [...set];
   }, [defaultTz, timezoneDraft]);
@@ -432,31 +616,33 @@ export function RoutineDraftForm({
       return { error: "스케줄 이름을 입력해 주세요." as const };
     }
     if (!tzValid) {
-      return { error: "유효한 시간대를 선택해 주세요." as const };
+      return { error: scheduleValidationMessage("timezone", "ko") };
+    }
+    if (
+      scheduleMode === "interval" &&
+      (needsLocalValidation || scheduleChanged) &&
+      !intervalValid
+    ) {
+      return { error: scheduleValidationMessage("interval", "ko", intervalMax) };
     }
     if (scheduleChanged) {
       if (scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly") {
         if (!parseStrictTimeOfDay(timeDraft)) {
-          return { error: "실행 시각을 HH:MM 형식(00:00~23:59)으로 입력해 주세요." as const };
+          return { error: scheduleValidationMessage("timeOfDay", "ko") };
         }
       }
       if (scheduleMode === "weekly" && daysOfWeek.length === 0) {
-        return { error: "실행 요일을 하나 이상 선택해 주세요." as const };
+        return { error: scheduleValidationMessage("daysOfWeek", "ko") };
       }
       if (scheduleMode === "monthly" && (dayOfMonth < 1 || dayOfMonth > 31)) {
-        return { error: "매월 일자는 1~31 사이로 입력해 주세요." as const };
-      }
-      if (scheduleMode === "interval") {
-        const max = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
-        if (!Number.isInteger(intervalValue) || intervalValue < 1 || intervalValue > max) {
-          return { error: `반복 간격은 1~${max} 사이 정수로 입력해 주세요.` as const };
-        }
+        return { error: scheduleValidationMessage("dayOfMonth", "ko") };
       }
       if (scheduleMode === "custom") {
+        const cronCheckTz = rawTimezonePreserved ? "UTC" : intlTimeZone;
         if (
           !customCron.trim() ||
-          !intlTimeZone ||
-          cronError(customCron.trim(), intlTimeZone) !== null
+          !cronCheckTz ||
+          cronError(customCron.trim(), cronCheckTz) !== null
         ) {
           return { error: "Cron 표현식을 확인해 주세요." as const };
         }
@@ -475,7 +661,7 @@ export function RoutineDraftForm({
       ...(scheduleChanged
         ? {
             scheduleMode,
-            timezone: timezoneDraft,
+            ...(omitTimezone ? {} : { timezone: timezoneDraft }),
             ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
               ? { timeOfDay: timeDraft.trim() }
               : {}),
@@ -490,6 +676,14 @@ export function RoutineDraftForm({
           }
         : {}),
       ...(missedPolicyChanged ? { missedPolicy: effectiveMissedPolicy } : {}),
+      ...(timezoneRuleChanged
+        ? {
+            timezoneRule: timezoneRuleDraft,
+            ...(timezoneRuleDraft === "local" && !scheduleChanged
+              ? { timezone: timezoneDraft }
+              : {}),
+          }
+        : {}),
       ...(overlapPolicyChanged ? { overlapPolicy } : {}),
       ...(quietChanged
         ? {
@@ -523,7 +717,9 @@ export function RoutineDraftForm({
   };
 
   const shownError = localError ?? externalError;
-  const needsPreview = scheduleMode !== "off" && scheduleMode !== "first_chat";
+  const localPreviewView = isLocalPreview
+    ? renderLocalPreviewText(serverPreview, timezoneDraft, lang)
+    : null;
 
   return (
     <>
@@ -583,12 +779,61 @@ export function RoutineDraftForm({
             >
               {tzChoices.map((tz) => (
                 <option key={tz} value={tz}>
-                  {tz}
+                  {timezoneDisplayLabel(tz, lang)}
                 </option>
               ))}
             </select>
           </label>
         </div>
+
+        {mode === "edit" && needsPreview ? (
+          <div className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">시간대 계산 규칙</span>
+            <Select
+              value={timezoneRuleDraft}
+              disabled={writeLocked || busy}
+              onValueChange={(value) => setTimezoneRuleDraft(value as "legacy" | "local")}
+            >
+              <SelectTrigger
+                data-testid="routine-timezone-rule-select"
+                aria-label="시간대 계산 규칙"
+                className="h-8 w-full text-[length:var(--t-2xs)]"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {timezoneRuleOptions("ko").map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+              바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다.
+            </span>
+          </div>
+        ) : null}
+
+        {needsPreview &&
+        timezoneRuleDraft === "local" &&
+        intlTimeZone &&
+        zoneObservesDst(intlTimeZone) ? (
+          <div
+            data-testid="routine-dst-note"
+            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+          >
+            {dstTransitionNote(lang)}
+          </div>
+        ) : null}
+
+        {needsPreview && mode === "edit" && timezoneRuleDraft === "legacy" ? (
+          <div className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
+            {lang === "en"
+              ? `Legacy rule active (stored timezone: ${baseline.rawTimezone || "unset"}). Actual runs follow the server legacy offset until switched.`
+              : `기존 규칙 유지 중(저장 시간대: ${baseline.rawTimezone || "미지정"}). 전환 전까지 실제 실행은 서버 기존 시차를 따릅니다.`}
+          </div>
+        ) : null}
 
         {scheduleMode === "interval" ? (
           <div className="grid grid-cols-2 gap-2">
@@ -597,7 +842,7 @@ export function RoutineDraftForm({
               <input
                 type="number"
                 min={1}
-                max={intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS}
+                max={intervalMax}
                 data-testid="routine-interval-value"
                 value={intervalValue}
                 onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value) || 1))}
@@ -693,6 +938,7 @@ export function RoutineDraftForm({
         {needsPreview ? (
           <div
             data-testid="routine-next-runs-preview"
+            role={localPreviewView?.tone === "error" ? "alert" : "status"}
             className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
           >
             <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
@@ -700,15 +946,29 @@ export function RoutineDraftForm({
                 ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
                 : `Cron: ${previewCron ?? "-"}`}
             </div>
-            <div>
-              다음 3회:{" "}
-              {nextPreviewRuns.length > 0
-                ? nextPreviewRuns
-                    .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
-                    .filter(Boolean)
-                    .join(" · ")
-                : "표현식을 확인해 주세요"}
-            </div>
+            {localPreviewView ? (
+              <div
+                className={
+                  localPreviewView.tone === "error"
+                    ? "text-[var(--failed,var(--status-failed))]"
+                    : localPreviewView.tone === "warn"
+                      ? "text-[var(--needs,var(--status-waiting))]"
+                      : undefined
+                }
+              >
+                {localPreviewView.text}
+              </div>
+            ) : (
+              <div>
+                다음 3회:{" "}
+                {legacyPreviewRuns.length > 0
+                  ? legacyPreviewRuns
+                      .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
+                      .filter(Boolean)
+                      .join(" · ")
+                  : "표현식을 확인해 주세요"}
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -1099,6 +1359,7 @@ export function RoutineEditor({
           <RoutineDraftForm
             key={`create:${creatorSeq}`}
             mode="create"
+            previewTargetKey={`create:${botId}:${creatorSeq}`}
             workflowOptions={workflowOptions}
             submitLabel="스케줄 추가"
             busy={busyKeys.has("__create__")}
@@ -1144,6 +1405,14 @@ export function RoutineEditor({
                   >
                     {isPaused ? "멈춤" : "활성"}
                   </ToneBadge>
+                  {routine.scheduleMode !== "off" && routine.scheduleMode !== "first_chat" ? (
+                    <span
+                      data-testid={`routine-detail-timezone-rule-${routine.routineId}`}
+                      className="text-[length:var(--t-2xs)] text-muted-foreground"
+                    >
+                      {routine.timezoneRule === "local" ? "지역 시간대" : "기존 규칙"}
+                    </span>
+                  ) : null}
                 </div>
                 {routine.cron ? (
                   <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
@@ -1271,6 +1540,7 @@ export function RoutineEditor({
               <RoutineDraftForm
                 key={`edit:${routine.routineId}`}
                 mode="edit"
+                previewTargetKey={`edit:${botId}:${routine.routineId}`}
                 initialRoutine={routine}
                 workflowOptions={workflowOptions}
                 submitLabel="저장"

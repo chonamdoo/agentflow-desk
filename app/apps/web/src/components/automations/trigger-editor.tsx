@@ -109,19 +109,26 @@ export function TriggerEditor({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
   allowCron = true,
+  showTimezoneRule = false,
+  previewTargetKey,
 }: {
   trigger: AutomationTrigger;
   onChange: (t: AutomationTrigger) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
   /** Triage runs on issue events only. */
   allowCron?: boolean;
+  showTimezoneRule?: boolean;
+  previewTargetKey?: string;
 }) {
   const { t } = useI18n();
   const switchTo = (type: AutomationTrigger["type"]) => {
     if (type === trigger.type) return;
-    if (type === "cron") onChange({ type: "cron", expression: "0 9 * * 1-5" });
+    if (type === "cron")
+      onChange({ type: "cron", expression: "0 9 * * 1-5", timezoneRule: "local" });
     else if (type === "event") onChange({ type: "event", event: "pr.checks_failed" });
     else onChange({ type: "manual" });
   };
@@ -160,6 +167,9 @@ export function TriggerEditor({
           onChange={onChange}
           disabled={disabled}
           projectTimezone={projectTimezone}
+          projectTimezoneUnset={projectTimezoneUnset}
+          showTimezoneRule={showTimezoneRule}
+          previewTargetKey={previewTargetKey}
         />
       )}
       {trigger.type === "event" && (

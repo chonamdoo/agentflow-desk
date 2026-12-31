@@ -10,6 +10,9 @@ import com.agentflow.mobile.core.network.dto.BotCapabilityDto
 import com.agentflow.mobile.core.network.dto.BotDetailResponseDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.SchedulePreviewException
+import com.agentflow.mobile.core.model.SchedulePreviewFailureKind
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
 import com.agentflow.mobile.core.network.dto.BotRoutineDto
 import com.agentflow.mobile.core.network.dto.CreateBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
@@ -33,6 +36,8 @@ import com.agentflow.mobile.core.network.dto.PatchBotRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewRequestDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewResponseDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
 import com.agentflow.mobile.core.network.dto.WorkflowDefinitionDto
@@ -580,7 +585,140 @@ class BotParityMappersAndReposTest {
         assertEquals(null, capturedPatch?.dayOfMonth)
         assertEquals(null, capturedPatch?.cron)
         assertEquals(null, capturedPatch?.timezone)
+        assertEquals(null, capturedPatch?.timezoneRule)
+        assertEquals(null, capturedPatch?.intervalMinutes)
+        assertEquals(null, capturedPatch?.intervalHours)
         assertEquals(null, capturedPatch?.deepDrill)
+
+        val legacyMapped = DeskMappers.mapBotRoutine(
+            BotRoutineDto(routineId = "rt-leg", botId = "bot-1", title = "기존"),
+            "bot-1",
+        )
+        assertEquals(null, legacyMapped.timezoneRule)
+        assertEquals("legacy", legacyMapped.resolvedTimezoneRule)
+        assertFalse(legacyMapped.isLocalTimezoneRule)
+
+        ops.updateRoutine(
+            botId = "bot-1",
+            routineId = "rt-1",
+            spec = RoutineWriteSpec(
+                title = "무시됨",
+                promptMd = "무시됨",
+                timezoneRule = "local",
+                includePaused = false,
+                includeSchedule = false,
+                includeTimezone = false,
+                includeTimezoneRule = true,
+                includeDeepDrill = false,
+                includeMetadata = false,
+            ),
+        ).getOrThrow()
+        assertEquals("local", capturedPatch?.timezoneRule)
+        assertEquals(null, capturedPatch?.title)
+        assertEquals(null, capturedPatch?.promptMd)
+        assertEquals(null, capturedPatch?.paused)
+
+        val capturedPreview = mutableListOf<SchedulePreviewRequestDto>()
+        var previewStatus = 200
+        var previewBody = SchedulePreviewResponseDto(
+            timezoneRule = "local",
+            timezone = "Asia/Seoul",
+            nextRunsMs = listOf(1_000L, 2_000L, 3_000L),
+        )
+        var previewThrowsIo = false
+        val previewApi = object : StubApiService() {
+            override suspend fun previewSchedule(
+                request: SchedulePreviewRequestDto,
+            ): Response<SchedulePreviewResponseDto> {
+                capturedPreview += request
+                if (previewThrowsIo) throw java.io.IOException("network down")
+                return if (previewStatus == 200) {
+                    Response.success(previewBody)
+                } else {
+                    Response.error(
+                        previewStatus,
+                        """{"error":{"code":"not_found"}}""".toResponseBody("application/json".toMediaType()),
+                    )
+                }
+            }
+        }
+        val previewOps = BotOperationsRepositoryImpl(hostRepo, previewApi)
+        val okDaily = previewOps.previewSchedule(
+            SchedulePreviewRequest(
+                timezone = "Asia/Seoul",
+                scheduleMode = "daily",
+                timeOfDay = "09:00",
+                daysOfWeek = listOf("1"),
+                dayOfMonth = 15,
+                intervalMinutes = 30,
+                cron = "0 9 * * *",
+            ),
+        ).getOrThrow()
+        assertEquals(listOf(1_000L, 2_000L, 3_000L), okDaily.nextRunsMs)
+        assertEquals("09:00", capturedPreview.last().timeOfDay)
+        assertEquals(null, capturedPreview.last().daysOfWeek)
+        assertEquals(null, capturedPreview.last().dayOfMonth)
+        assertEquals(null, capturedPreview.last().intervalMinutes)
+        assertEquals(null, capturedPreview.last().cron)
+
+        previewBody = SchedulePreviewResponseDto(
+            timezoneRule = "local",
+            timezone = "Asia/Kolkata",
+            nextRunsMs = listOf(5_000L),
+        )
+        previewOps.previewSchedule(
+            SchedulePreviewRequest(
+                timezone = "Asia/Kolkata",
+                scheduleMode = "weekly",
+                timeOfDay = "09:00",
+                daysOfWeek = listOf("3", "1", "7"),
+            ),
+        ).getOrThrow()
+        assertEquals(listOf("3", "1", "0"), capturedPreview.last().daysOfWeek)
+
+        previewBody = SchedulePreviewResponseDto(
+            timezoneRule = "local",
+            timezone = "UTC",
+            nextRunsMs = listOf(5_000L, 4_000L),
+        )
+        val badOrder = previewOps.previewSchedule(
+            SchedulePreviewRequest(timezone = "UTC", scheduleMode = "custom", cron = "*/15 2 * * *"),
+        ).exceptionOrNull() as SchedulePreviewException
+        assertEquals(SchedulePreviewFailureKind.INVALID, badOrder.kind)
+
+        previewStatus = 404
+        val oldServer = previewOps.previewSchedule(
+            SchedulePreviewRequest(timezone = "UTC", scheduleMode = "interval", intervalMinutes = 30),
+        ).exceptionOrNull() as SchedulePreviewException
+        assertEquals(SchedulePreviewFailureKind.UNSUPPORTED, oldServer.kind)
+        assertEquals(30, capturedPreview.last().intervalMinutes)
+        assertEquals(null, capturedPreview.last().intervalHours)
+
+        previewStatus = 200
+        previewThrowsIo = true
+        val offline = previewOps.previewSchedule(
+            SchedulePreviewRequest(timezone = "UTC", scheduleMode = "custom", cron = "0 9 * * *"),
+        ).exceptionOrNull() as SchedulePreviewException
+        assertEquals(SchedulePreviewFailureKind.OFFLINE, offline.kind)
+
+        val readonlyRepo = FakeHostRepository().also {
+            it.activeProfile.value = it.activeProfile.value?.copy(scope = "mobile:readonly")
+        }
+        val readonlyOps = BotOperationsRepositoryImpl(readonlyRepo, previewApi)
+        val beforeCalls = capturedPreview.size
+        val forbidden = readonlyOps.previewSchedule(
+            SchedulePreviewRequest(timezone = "UTC", scheduleMode = "custom", cron = "0 9 * * *"),
+        ).exceptionOrNull() as SchedulePreviewException
+        assertEquals(SchedulePreviewFailureKind.FORBIDDEN, forbidden.kind)
+        assertEquals(beforeCalls, capturedPreview.size)
+
+        listOf("UTC+05:30", "+01:00", "CET", "KST", "Etc/GMT-9").forEach { fixedTz ->
+            val rejected = previewOps.previewSchedule(
+                SchedulePreviewRequest(timezone = fixedTz, scheduleMode = "daily", timeOfDay = "09:00"),
+            ).exceptionOrNull() as SchedulePreviewException
+            assertEquals(SchedulePreviewFailureKind.INVALID, rejected.kind)
+        }
+        assertEquals(beforeCalls, capturedPreview.size)
     }
 
     @Test

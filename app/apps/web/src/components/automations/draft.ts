@@ -11,6 +11,7 @@ import {
 import type { CreateAutomationInput } from "@/lib/api/automations-api";
 import { cronError } from "@/lib/cron";
 import { t } from "@/lib/i18n";
+import { buildLocalPreviewRequest } from "@/lib/schedule-preview";
 import { actionText } from "./action-editor";
 
 /** What the automation editor edits: everything but the id, switch and history. */
@@ -31,7 +32,7 @@ export function blankDraft(autonomy: AutonomyLevel): AutomationDraft {
     name: "",
     description: null,
     target: "project",
-    trigger: { type: "cron", expression: "0 9 * * 1-5" },
+    trigger: { type: "cron", expression: "0 9 * * 1-5", timezoneRule: "local" },
     action: { type: "start_session", prompt: "", autonomy },
     guards: AutomationGuards.parse({}),
   };
@@ -41,11 +42,15 @@ export function blankDraft(autonomy: AutonomyLevel): AutomationDraft {
 export function draftFromTemplate(t: AutomationTemplate, autonomy: AutonomyLevel): AutomationDraft {
   const action =
     t.action.type === "start_session" && !t.action.autonomy ? { ...t.action, autonomy } : t.action;
+  const trigger =
+    t.trigger.type === "cron" && !t.trigger.timezoneRule
+      ? { ...t.trigger, timezoneRule: "local" as const }
+      : t.trigger;
   return {
     name: t.name,
     description: t.description,
     target: "project",
-    trigger: t.trigger,
+    trigger,
     action,
     guards: t.guards,
     workKey: t.workKey,
@@ -102,13 +107,41 @@ export function draftFromAutomation(a: Automation): AutomationDraft {
   };
 }
 
+export function isCronTriggerUnchanged(
+  current: Automation["trigger"],
+  baseline?: Automation["trigger"],
+): boolean {
+  if (!baseline || current.type !== "cron" || baseline.type !== "cron") return false;
+  return (
+    current.expression.trim() === baseline.expression.trim() &&
+    (current.timezone ?? "").trim() === (baseline.timezone ?? "").trim() &&
+    (current.timezoneRule ?? "legacy") === (baseline.timezoneRule ?? "legacy")
+  );
+}
+
 /** Why the draft cannot be saved yet, in plain words; empty when it can. */
-export function draftProblems(d: AutomationDraft, timezone: string): string[] {
+export function draftProblems(
+  d: AutomationDraft,
+  timezone: string,
+  baselineTrigger?: Automation["trigger"],
+): string[] {
   const out: string[] = [];
   if (!d.name.trim()) out.push(t("automations.problem.name"));
-  if (d.trigger.type === "cron") {
+  if (d.trigger.type === "cron" && !isCronTriggerUnchanged(d.trigger, baselineTrigger)) {
     const tz = d.trigger.timezone || timezone;
-    if (cronError(d.trigger.expression.trim(), tz)) out.push(t("automations.problem.schedule"));
+    if (d.trigger.timezoneRule === "local") {
+      if (
+        !buildLocalPreviewRequest(
+          { scheduleMode: "custom", timezone: tz, cron: d.trigger.expression },
+          "ko",
+        ).ok ||
+        cronError(d.trigger.expression.trim(), "UTC") !== null
+      ) {
+        out.push(t("automations.problem.schedule"));
+      }
+    } else if (cronError(d.trigger.expression.trim(), tz)) {
+      out.push(t("automations.problem.schedule"));
+    }
   }
   if (d.action.type !== "triage" && !actionText(d.action).trim()) {
     out.push(

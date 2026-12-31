@@ -71,6 +71,8 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
+import com.agentflow.mobile.core.model.SchedulePreviewState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
@@ -89,6 +91,7 @@ private val supportedModes = listOf(
     "weekdays" to "평일",
     "weekly" to "매주",
     "monthly" to "매월",
+    "interval" to "간격",
     "custom" to "직접 cron",
 )
 
@@ -125,6 +128,8 @@ fun SchedulesScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDeleteRoutineWithDone: ((String, String, () -> Unit) -> Unit)? = null,
+    onRequestPreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
+    onClearPreview: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     val canManage = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
@@ -136,7 +141,7 @@ fun SchedulesScreen(
     var showCreateSheet by remember { mutableStateOf(false) }
     var createSessionSeq by remember { mutableIntStateOf(0) }
     var createBotSnapshot by remember { mutableStateOf("") }
-    var createTimezoneSnapshot by remember { mutableStateOf("Asia/Seoul") }
+    var createTimezoneSnapshot by remember { mutableStateOf(SchedulePreview.deviceDefaultIanaTimezone().orEmpty()) }
     var selectedRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var editingRoutineSnapshot by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var editSessionSeq by remember { mutableIntStateOf(0) }
@@ -144,6 +149,22 @@ fun SchedulesScreen(
     var pendingDeleteKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingRunKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingPauseKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    LaunchedEffect(state.hostKey) {
+        showCreateSheet = false
+        selectedRoutineKey = null
+        editingRoutineSnapshot = null
+        pendingDeleteKey = null
+        pendingRunKey = null
+        pendingPauseKey = null
+        onClearPreview()
+    }
+
+    LaunchedEffect(showCreateSheet, selectedRoutineKey, editingRoutineSnapshot) {
+        if (!showCreateSheet && selectedRoutineKey == null && editingRoutineSnapshot == null) {
+            onClearPreview()
+        }
+    }
 
     val selectedRoutine = selectedRoutineKey?.let { (botId, routineId) ->
         state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
@@ -191,7 +212,7 @@ fun SchedulesScreen(
                                     editorErrorBaseline = state.editorErrorSeq
                                     createSessionSeq += 1
                                     createBotSnapshot = defaultBotId
-                                    createTimezoneSnapshot = state.timezone
+                                    createTimezoneSnapshot = SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
                                     showCreateSheet = true
                                 },
                                 modifier = Modifier.testTag("schedules-add-button"),
@@ -322,7 +343,7 @@ fun SchedulesScreen(
                             editorErrorBaseline = state.editorErrorSeq
                             createSessionSeq += 1
                             createBotSnapshot = defaultBotId
-                            createTimezoneSnapshot = state.timezone
+                            createTimezoneSnapshot = SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
                             showCreateSheet = true
                         } else {
                             onRefresh()
@@ -378,9 +399,35 @@ fun SchedulesScreen(
             canToggle = canToggle,
             canManage = canManage,
             canRunNow = canRunNow,
+            canPreview = isOwner,
             isBusy = isBusy,
             blockedReason = toggleBlockedReason,
             errorMessage = state.detailErrorMessage?.takeIf { state.detailErrorRoutineId == routine.routineId },
+            previewState = state.previewState,
+            onRequestPreview = onRequestPreview,
+            onClearPreview = onClearPreview,
+            onSwitchTimezoneRule = { nextRule ->
+                val switchingToLocal = nextRule == "local"
+                val canonicalTz = SchedulePreview.normalizeTimezone(routine.timezone)
+                if (!switchingToLocal || SchedulePreview.isValidIanaTimezone(canonicalTz)) {
+                    onUpdateRoutine(
+                        routine.botId,
+                        routine.routineId,
+                        RoutineWriteSpec(
+                            title = routine.title,
+                            promptMd = routine.promptMd.orEmpty(),
+                            timezone = if (switchingToLocal) canonicalTz else "",
+                            timezoneRule = nextRule,
+                            includePaused = false,
+                            includeSchedule = false,
+                            includeTimezone = switchingToLocal,
+                            includeTimezoneRule = true,
+                            includeDeepDrill = false,
+                            includeMetadata = false,
+                        ),
+                    ) {}
+                }
+            },
             onOpenBot = {
                 selectedRoutineKey = null
                 onOpenBot(routine.botId)
@@ -415,6 +462,10 @@ fun SchedulesScreen(
             defaultTimezone = createTimezoneSnapshot,
             nowMs = nowMs,
             canManage = canManage,
+            canPreview = isOwner,
+            previewState = state.previewState,
+            onRequestPreview = onRequestPreview,
+            onClearPreview = onClearPreview,
             permissionMessage = manageBlockedReason,
             errorMessage = visibleEditorError,
             quickInput = state.quickInput,
@@ -425,10 +476,23 @@ fun SchedulesScreen(
             onQuickInputChange = onQuickInputChange,
             onParseQuickInput = onParseQuickInput,
             sessionKey = "create-$createSessionSeq",
-            onDismiss = { showCreateSheet = false },
+            onDismiss = {
+                onClearPreview()
+                showCreateSheet = false
+            },
             onSubmit = { botId, spec ->
                 onSelectQuickBot(botId)
-                onCreateRoutine(botId, spec.copy(paused = true)) { showCreateSheet = false }
+                onCreateRoutine(
+                    botId,
+                    spec.copy(
+                        paused = true,
+                        timezoneRule = "local",
+                        includeTimezoneRule = true,
+                    ),
+                ) {
+                    onClearPreview()
+                    showCreateSheet = false
+                }
             },
         )
     }
@@ -445,12 +509,20 @@ fun SchedulesScreen(
             defaultTimezone = state.timezone,
             nowMs = nowMs,
             canManage = canManage,
+            canPreview = isOwner,
+            previewState = state.previewState,
+            onRequestPreview = onRequestPreview,
+            onClearPreview = onClearPreview,
             permissionMessage = manageBlockedReason,
             errorMessage = visibleEditorError,
             sessionKey = "edit-$editSessionSeq-${routine.botId}-${routine.routineId}",
-            onDismiss = { editingRoutineSnapshot = null },
+            onDismiss = {
+                onClearPreview()
+                editingRoutineSnapshot = null
+            },
             onSubmit = { botId, spec ->
                 onUpdateRoutine(botId, routine.routineId, spec.copy(includePaused = false)) {
+                    onClearPreview()
                     editingRoutineSnapshot = null
                 }
             },
@@ -554,14 +626,25 @@ internal fun RoutineDetailSheet(
     onRunNow: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
+    canPreview: Boolean = canManage,
+    previewState: SchedulePreviewState = SchedulePreviewState(),
+    onRequestPreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
+    onClearPreview: () -> Unit = {},
+    onSwitchTimezoneRule: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val explicitTimezone = routine.timezone?.trim()?.takeIf { it.isNotEmpty() }
-    val resolvedPreviewZone = explicitTimezone?.takeIf { SchedulePreview.isValidTimezone(it) }
-        ?: if (explicitTimezone == null) defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) } else null
-    val effectiveTimezone = resolvedPreviewZone ?: "Asia/Seoul"
+    val canonicalTimezone = explicitTimezone?.let(SchedulePreview::normalizeTimezone).orEmpty()
+    var localSwitchError by remember(routine.routineId, routine.timezone, routine.timezoneRule) {
+        mutableStateOf<String?>(null)
+    }
     val modeKey = routine.scheduleMode?.trim().orEmpty()
+    val isNonTimed = modeKey == "off" || modeKey == "first_chat"
+    val isLocalRule = routine.isLocalTimezoneRule
+    val resolvedPreviewZone = canonicalTimezone.takeIf {
+        it.isNotEmpty() && if (isLocalRule) SchedulePreview.isValidIanaTimezone(it) else SchedulePreview.isValidTimezone(it)
+    }
     val effectiveCron = SchedulePreview.resolveEffectiveCron(
         mode = modeKey,
         timeOfDay = routine.timeOfDay,
@@ -569,25 +652,80 @@ internal fun RoutineDetailSheet(
         dayOfMonth = routine.dayOfMonth,
         cron = routine.cron,
     )
-    val previewRuns = remember(effectiveCron, resolvedPreviewZone, nowMs) {
-        if (effectiveCron != null && resolvedPreviewZone != null) {
-            SchedulePreview.nextOccurrences(effectiveCron, resolvedPreviewZone, 3, nowMs)
+    val previewRequest = remember(
+        routine.routineId,
+        isNonTimed,
+        isLocalRule,
+        canPreview,
+        resolvedPreviewZone,
+        modeKey,
+        routine.timeOfDay,
+        routine.daysOfWeek,
+        routine.dayOfMonth,
+        routine.intervalMinutes,
+        routine.intervalHours,
+        effectiveCron,
+    ) {
+        if (isNonTimed || !isLocalRule || !canPreview || resolvedPreviewZone == null) {
+            null
         } else {
-            emptyList()
+            SchedulePreview.buildPreviewRequest(
+                timezoneRule = "local",
+                timezone = resolvedPreviewZone,
+                scheduleMode = modeKey.ifEmpty { if (effectiveCron != null) "custom" else "" },
+                timeOfDay = SchedulePreview.normalizeTimeOfDay(routine.timeOfDay)
+                    ?: SchedulePreview.parseCronFixedTime(effectiveCron),
+                daysOfWeek = routine.daysOfWeek,
+                dayOfMonth = routine.dayOfMonth ?: SchedulePreview.parseCronFixedDayOfMonth(effectiveCron),
+                intervalMinutes = routine.intervalMinutes,
+                intervalHours = routine.intervalHours,
+                cron = if (modeKey == "custom" || modeKey.isEmpty()) effectiveCron else null,
+            )
+        }
+    }
+    LaunchedEffect(previewRequest, isLocalRule, isNonTimed, routine.routineId) {
+        if (previewRequest != null) {
+            onRequestPreview(previewRequest, false)
+        } else {
+            onClearPreview()
+        }
+    }
+    val dstNote = remember(isNonTimed, isLocalRule, resolvedPreviewZone, nowMs) {
+        if (!isNonTimed && isLocalRule && resolvedPreviewZone != null) {
+            SchedulePreview.dstNoteFor(resolvedPreviewZone, java.time.Instant.ofEpochMilli(nowMs))
+        } else {
+            null
         }
     }
     val timezoneLabel = when {
-        explicitTimezone != null -> "시간대 · $explicitTimezone"
-        resolvedPreviewZone != null -> "시간대 · 미지정 (서버 기준 $resolvedPreviewZone)"
-        else -> "시간대 · 서버 기본"
+        explicitTimezone != null -> {
+            val label = SchedulePreview.timezoneLabel(explicitTimezone)
+            if (label != explicitTimezone) {
+                "시간대 · $label (서버 값 $explicitTimezone)"
+            } else {
+                "시간대 · $explicitTimezone"
+            }
+        }
+        isLocalRule -> "시간대 · 미지정"
+        else -> "시간대 · 미지정 (기존 규칙 · 서버 기본)"
     }
     val scheduleText = routine.scheduleSummary?.takeIf { it.isNotBlank() }
         ?: when (modeKey) {
             "off" -> "수동 실행"
             "first_chat" -> "첫 대화 시 실행"
-            "interval" -> "반복 간격"
+            "interval" -> when {
+                routine.intervalHours != null -> "${routine.intervalHours}시간마다"
+                routine.intervalMinutes != null -> "${routine.intervalMinutes}분마다"
+                else -> "반복 간격"
+            }
             else -> effectiveCron?.let { "일정 · $it" } ?: "수동 · 대기"
         }
+    val matchesPreview = previewRequest != null && previewState.requestKey == previewRequest.cacheKey()
+    val previewRuns = if (matchesPreview && !previewState.isLoading && previewState.errorMessage == null) {
+        previewState.nextRunsMs
+    } else {
+        emptyList()
+    }
 
     AgentFlowModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -637,41 +775,133 @@ internal fun RoutineDetailSheet(
             DsCard {
                 Text("반복 일정", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 Text(scheduleText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
-                Text(
-                    timezoneLabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                )
-                if (effectiveCron != null) {
+                if (!isNonTimed) {
                     Text(
-                        "Cron: $effectiveCron",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        timezoneLabel,
+                        style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "계산 규칙",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                        StatusPill(
+                            text = if (isLocalRule) "지역 시간대" else "기존 규칙",
+                            tone = if (isLocalRule) StatusTone.RUNNING else StatusTone.IDLE,
+                            modifier = Modifier.testTag("routine-detail-timezone-rule"),
+                        )
+                    }
+                    if (effectiveCron != null && modeKey != "interval") {
+                        Text(
+                            "Cron: $effectiveCron",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = tokens.fg3,
+                        )
+                    }
+                    if (onSwitchTimezoneRule != null && canManage) {
+                        SecondaryActionButton(
+                            label = if (isLocalRule) "기존 규칙으로 되돌리기" else "지역 시간대로 전환",
+                            onClick = {
+                                val nextRule = if (isLocalRule) "legacy" else "local"
+                                if (nextRule == "local" && explicitTimezone == null) {
+                                    localSwitchError = "시간대가 지정되지 않아 전환할 수 없습니다. 편집에서 지역을 먼저 선택해 주세요."
+                                } else if (nextRule == "local" && !SchedulePreview.isValidIanaTimezone(canonicalTimezone)) {
+                                    localSwitchError = "알 수 없는 시간대입니다. 편집에서 지역을 먼저 선택해 주세요."
+                                } else {
+                                    localSwitchError = null
+                                    onSwitchTimezoneRule(nextRule)
+                                }
+                            },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("routine-detail-timezone-rule-switch"),
+                        )
+                    }
+                }
+            }
+            if (dstNote != null) {
+                Box(modifier = Modifier.testTag("routine-dst-note")) {
+                    NoticeBox(
+                        title = "서머타임 전환 예외",
+                        body = dstNote,
+                        tone = NoticeTone.INFO,
                     )
                 }
             }
-            Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
-                NoticeBox(
-                    title = if (routine.paused) "일시정지 상태 · 다음 3회 예정" else "다음 3회 예정",
-                    body = when {
-                        modeKey == "off" -> "수동 실행 전용 일정입니다."
-                        modeKey == "first_chat" -> "첫 대화 시 실행되는 일정입니다."
-                        modeKey == "interval" ->
-                            "반복 간격 일정입니다. 서버에서 계산한 다음 예정 시각을 확인하세요."
-                        explicitTimezone != null && resolvedPreviewZone == null ->
-                            "시간대($explicitTimezone)는 서버에서 지원하지 않아 미리보기를 표시하지 않습니다. 기존 원문은 유지됩니다."
-                        previewRuns.isNotEmpty() -> {
-                            val formatted = SchedulePreview.formatNextRuns(previewRuns, effectiveTimezone)
-                            if (routine.paused) {
-                                "다시 켜면 실행될 시각: $formatted"
-                            } else {
-                                formatted
+            if (!isNonTimed) {
+                val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
+                Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
+                    NoticeBox(
+                        title = when {
+                            !isLocalRule -> "기존 규칙 · 자동 미리보기 미사용"
+                            routine.paused -> "일시정지 상태 · 다음 3회 예정"
+                            else -> "다음 3회 예정"
+                        },
+                        body = when {
+                            !isLocalRule -> buildString {
+                                append("기존 원문과 실행 이력, 다음 실행 커서를 그대로 유지합니다. 지역 시간대로 전환할 때만 놓친 실행을 다시 돌리지 않고 다음 시각부터 맞춥니다.")
+                                routine.nextRunAtEpochMs?.let { nextMs ->
+                                    append("\n서버 저장 예정 시각: ")
+                                    append(UiFormat.lastSeenLabel(nowMs, nextMs))
+                                }
                             }
-                        }
-                        else -> "자동 실행 예정 시각을 계산할 수 없습니다. 편집에서 일정 형식을 확인해 주세요."
-                    },
-                    tone = if (routine.paused) NoticeTone.WARN else NoticeTone.INFO,
-                )
+                            !canPreview -> "보기만 권한에서는 다음 3회 미리보기를 조회할 수 없습니다."
+                            explicitTimezone == null ->
+                                "시간대가 지정되지 않아 다음 3회 미리보기를 조회할 수 없습니다. 편집에서 시간대를 선택해 주세요."
+                            resolvedPreviewZone == null ->
+                                "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요. 기존 원문은 유지됩니다."
+                            previewRequest == null ->
+                                "자동 실행 예정 시각을 계산할 수 없습니다. 편집에서 일정 형식을 확인해 주세요."
+                            previewState.isLoading || !matchesPreview ->
+                                "다음 3회 시각을 서버에서 계산하는 중입니다…"
+                            hasPreviewFailure ->
+                                previewState.errorMessage.orEmpty()
+                            previewRuns.isEmpty() ->
+                                "예정된 다음 실행 시각이 없습니다."
+                            else -> {
+                                val formatted = SchedulePreview.formatServerNextRuns(
+                                    previewRuns,
+                                    previewState.timezone ?: resolvedPreviewZone,
+                                )
+                                if (routine.paused) {
+                                    "다시 켜면 실행될 시각:\n$formatted"
+                                } else {
+                                    formatted
+                                }
+                            }
+                        },
+                        tone = if (hasPreviewFailure || routine.paused) NoticeTone.WARN else NoticeTone.INFO,
+                    )
+                }
+                if (
+                    hasPreviewFailure &&
+                    !previewState.isForbidden &&
+                    !previewState.isUnsupported
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextAction(
+                            label = "미리보기 다시 시도",
+                            onClick = { onRequestPreview(previewRequest, true) },
+                        )
+                    }
+                }
+            } else {
+                Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
+                    NoticeBox(
+                        title = "실행 방식",
+                        body = if (modeKey == "off") "수동 실행 전용 일정입니다." else "첫 대화 시 실행되는 일정입니다.",
+                        tone = NoticeTone.INFO,
+                    )
+                }
             }
             if (!routine.promptMd.isNullOrBlank()) {
                 DsCard {
@@ -697,10 +927,11 @@ internal fun RoutineDetailSheet(
                     tone = NoticeTone.WARN,
                 )
             }
-            if (errorMessage != null) {
+            val visibleErrorMessage = errorMessage ?: localSwitchError
+            if (visibleErrorMessage != null) {
                 NoticeBox(
                     title = "요청을 처리하지 못했습니다",
-                    body = errorMessage,
+                    body = visibleErrorMessage,
                     tone = NoticeTone.WARN,
                 )
             }
@@ -962,9 +1193,13 @@ fun RoutineEditorSheet(
     isSaving: Boolean,
     onDismiss: () -> Unit,
     onSubmit: (String, RoutineWriteSpec) -> Unit,
-    defaultTimezone: String = "Asia/Seoul",
+    defaultTimezone: String = SchedulePreview.deviceDefaultIanaTimezone().orEmpty(),
     nowMs: Long = System.currentTimeMillis(),
     canManage: Boolean = true,
+    canPreview: Boolean = canManage,
+    previewState: SchedulePreviewState = SchedulePreviewState(),
+    onRequestPreview: (SchedulePreviewRequest?, Boolean) -> Unit = { _, _ -> },
+    onClearPreview: () -> Unit = {},
     permissionMessage: String? = null,
     errorMessage: String? = null,
     quickInput: String = "",
@@ -984,9 +1219,15 @@ fun RoutineEditorSheet(
             initialModeRaw.isEmpty() &&
             initialRoutine.cron.isNullOrBlank()
     }
+    val isIncompleteIntervalInitial = remember(sessionKey) {
+        initialRoutine != null &&
+            initialModeRaw == "interval" &&
+            initialRoutine.intervalMinutes == null &&
+            initialRoutine.intervalHours == null
+    }
     val isUnsupportedInitialMode = remember(sessionKey) {
         initialRoutine != null &&
-            (isUnknownInitialMode || (initialModeRaw.isNotEmpty() && supportedModes.none { it.first == initialModeRaw }))
+            (isUnknownInitialMode || isIncompleteIntervalInitial || (initialModeRaw.isNotEmpty() && supportedModes.none { it.first == initialModeRaw }))
     }
     val isEmptyWeeklyInitial = remember(sessionKey) {
         initialRoutine != null &&
@@ -1001,18 +1242,21 @@ fun RoutineEditorSheet(
             else -> "daily"
         }
     }
+    val deviceDefaultTz = remember(sessionKey) {
+        SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
+    }
     val initialTzRaw = remember(sessionKey) { initialRoutine?.timezone?.trim().orEmpty() }
     val initialTz = remember(sessionKey) {
         when {
             initialRoutine != null && initialTzRaw.isNotEmpty() -> initialTzRaw
             initialRoutine != null && initialTzRaw.isEmpty() -> ""
-            else -> defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
-                ?: SchedulePreview.deviceDefaultTimezone()
+            else -> SchedulePreview.normalizeTimezone(defaultTimezone)
+                .takeIf { it.isNotEmpty() && SchedulePreview.isValidIanaTimezone(it) }
+                ?: deviceDefaultTz
         }
     }
-    val previewFallbackTz = remember(sessionKey) {
-        defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
-            ?: SchedulePreview.deviceDefaultTimezone()
+    val initialRule = remember(sessionKey) {
+        if (initialRoutine == null) "local" else initialRoutine.resolvedTimezoneRule
     }
     val timezoneChoices = remember(sessionKey) {
         SchedulePreview.availableTimezones(initialRoutine?.timezone, defaultTimezone)
@@ -1032,6 +1276,12 @@ fun RoutineEditorSheet(
         )
     }
     var cron by remember(sessionKey) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
+    var intervalUnit by remember(sessionKey) {
+        mutableStateOf(if (initialRoutine?.intervalHours != null) "hours" else "minutes")
+    }
+    var intervalValueText by remember(sessionKey) {
+        mutableStateOf((initialRoutine?.intervalHours ?: initialRoutine?.intervalMinutes ?: 30).toString())
+    }
     var selectedWeekdays by remember(sessionKey) {
         val initial = initialRoutine?.daysOfWeek?.filter { it in 0..7 }?.map { if (it == 7) 0 else it }?.toSet().orEmpty()
         mutableStateOf(initial)
@@ -1047,6 +1297,8 @@ fun RoutineEditorSheet(
     }
     var timezone by remember(sessionKey) { mutableStateOf(initialTz) }
     var timezoneModified by remember(sessionKey) { mutableStateOf(false) }
+    var timezoneRule by remember(sessionKey) { mutableStateOf(initialRule) }
+    var timezoneRuleModified by remember(sessionKey) { mutableStateOf(false) }
     var deepDrill by remember(sessionKey) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
     var deepDrillModified by remember(sessionKey) { mutableStateOf(false) }
     var promptMd by remember(sessionKey) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
@@ -1063,17 +1315,20 @@ fun RoutineEditorSheet(
                 !parsedDraft.cron.isNullOrBlank() -> "custom"
                 else -> scheduleMode
             }
-            parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let { timeOfDay = it }
+            parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let {
+                timeOfDay = SchedulePreview.normalizeTimeOfDay(it) ?: it
+            }
             val draftDays = parsedDraft.daysOfWeek.filter { it in 0..7 }.map { if (it == 7) 0 else it }.toSet()
             if (draftDays.isNotEmpty()) selectedWeekdays = draftDays
             parsedDraft.dayOfMonth?.takeIf { it in 1..31 }?.let { dayOfMonthText = it.toString() }
+            if (parsedDraft.intervalHours != null) {
+                intervalUnit = "hours"
+                intervalValueText = parsedDraft.intervalHours.toString()
+            } else if (parsedDraft.intervalMinutes != null) {
+                intervalUnit = "minutes"
+                intervalValueText = parsedDraft.intervalMinutes.toString()
+            }
             parsedDraft.cron?.takeIf { it.isNotBlank() }?.let { cron = it }
-            parsedDraft.timezone
-                ?.takeIf { it.isNotBlank() && SchedulePreview.isValidTimezone(it) }
-                ?.let {
-                    timezone = it
-                    timezoneModified = true
-                }
             deepDrill = parsedDraft.deepDrill
             deepDrillModified = true
             scheduleModified = true
@@ -1083,6 +1338,8 @@ fun RoutineEditorSheet(
     }
 
     val preserveExistingSchedule = (isUnsupportedInitialMode || isEmptyWeeklyInitial) && !scheduleModified
+    val isNonTimedMode = scheduleMode == "off" || scheduleMode == "first_chat"
+    val isLocalRule = timezoneRule == "local"
     val effectiveDays = when (scheduleMode) {
         "weekly" -> selectedWeekdays.sorted()
         "weekdays" -> listOf(1, 2, 3, 4, 5)
@@ -1090,8 +1347,21 @@ fun RoutineEditorSheet(
     }
     val parsedDayOfMonth = SchedulePreview.parseDayOfMonth(dayOfMonthText)
     val effectiveDom = if (scheduleMode == "monthly") parsedDayOfMonth else null
+    val parsedIntervalValue = intervalValueText.trim().toIntOrNull()
+    val effectiveIntervalMinutes = if (scheduleMode == "interval" && intervalUnit == "minutes") {
+        parsedIntervalValue?.takeIf { it in 1..1440 }
+    } else {
+        null
+    }
+    val effectiveIntervalHours = if (scheduleMode == "interval" && intervalUnit == "hours") {
+        parsedIntervalValue?.takeIf { it in 1..24 }
+    } else {
+        null
+    }
     val effectiveCron = if (scheduleMode == "custom") {
         cron.trim().ifBlank { null }
+    } else if (scheduleMode == "interval") {
+        null
     } else if (preserveExistingSchedule) {
         if (initialModeRaw == "weekly") {
             initialRoutine?.cron?.takeIf { it.isNotBlank() }
@@ -1101,34 +1371,102 @@ fun RoutineEditorSheet(
     } else {
         SchedulePreview.buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
     }
-    val previewZone = timezone.takeIf { it.isNotEmpty() && SchedulePreview.isValidTimezone(it) }
-        ?: if (timezone.isEmpty()) previewFallbackTz else null
+    val canonicalTimezone = SchedulePreview.normalizeTimezone(timezone)
+    val previewZone = canonicalTimezone.takeIf {
+        it.isNotEmpty() && if (isLocalRule) SchedulePreview.isValidIanaTimezone(it) else SchedulePreview.isValidTimezone(it)
+    }
     val scheduleValidationError = when {
-        preserveExistingSchedule -> null
-        scheduleModified && timezone.isNotEmpty() && !SchedulePreview.isValidTimezone(timezone) ->
+        preserveExistingSchedule -> {
+            if (isLocalRule && timezoneRuleModified && !isNonTimedMode && previewZone == null) {
+                "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+            } else {
+                null
+            }
+        }
+        isNonTimedMode -> null
+        isLocalRule && (initialRoutine == null || timezoneModified || scheduleModified || timezoneRuleModified) && previewZone == null ->
+            "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+        scheduleModified && canonicalTimezone.isNotEmpty() && previewZone == null ->
             "일정 시간을 변경하려면 서버가 지원하는 시간대를 선택해 주세요."
-        timezoneModified && !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
-        initialRoutine == null && !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
-        scheduleMode == "monthly" && parsedDayOfMonth == null -> "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요."
-        scheduleMode == "weekly" && selectedWeekdays.isEmpty() -> "실행 요일을 하나 이상 선택해 주세요."
+        timezoneModified && previewZone == null ->
+            "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+        scheduleMode == "monthly" && parsedDayOfMonth == null ->
+            "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요."
+        scheduleMode == "weekly" && selectedWeekdays.isEmpty() ->
+            "실행 요일을 하나 이상 선택해 주세요."
+        scheduleMode == "interval" && intervalUnit == "minutes" && effectiveIntervalMinutes == null ->
+            "반복 간격(분)은 1부터 1440 사이 숫자로 입력해 주세요."
+        scheduleMode == "interval" && intervalUnit == "hours" && effectiveIntervalHours == null ->
+            "반복 간격(시간)은 1부터 24 사이 숫자로 입력해 주세요."
         scheduleMode == "custom" && (effectiveCron == null || SchedulePreview.parseCron(effectiveCron) == null) ->
-            "5필드 Cron 식을 확인해 주세요 (예: 0 9 * * *)."
-        scheduleMode != "custom" && !SchedulePreview.isValidTimeOfDay(timeOfDay) ->
+            "표현식을 확인해 주세요"
+        scheduleMode != "custom" && scheduleMode != "interval" && !SchedulePreview.isValidTimeOfDay(timeOfDay) ->
             "실행 시각은 HH:MM(00:00~23:59) 형식으로 입력해 주세요."
         else -> null
     }
-    val previewOccurrences = remember(effectiveCron, previewZone, nowMs, scheduleValidationError) {
-        if (scheduleValidationError != null || effectiveCron == null || previewZone == null) {
-            emptyList()
+    val previewRequest = remember(
+        preserveExistingSchedule,
+        isNonTimedMode,
+        isLocalRule,
+        scheduleValidationError,
+        canPreview,
+        previewZone,
+        scheduleMode,
+        timeOfDay,
+        effectiveDays,
+        effectiveDom,
+        effectiveIntervalMinutes,
+        effectiveIntervalHours,
+        effectiveCron,
+    ) {
+        if (
+            preserveExistingSchedule ||
+            isNonTimedMode ||
+            !isLocalRule ||
+            scheduleValidationError != null ||
+            !canPreview ||
+            previewZone == null
+        ) {
+            null
         } else {
-            SchedulePreview.nextOccurrences(effectiveCron, previewZone, 3, nowMs)
+            SchedulePreview.buildPreviewRequest(
+                timezoneRule = "local",
+                timezone = previewZone,
+                scheduleMode = scheduleMode,
+                timeOfDay = timeOfDay,
+                daysOfWeek = effectiveDays,
+                dayOfMonth = effectiveDom,
+                intervalMinutes = effectiveIntervalMinutes,
+                intervalHours = effectiveIntervalHours,
+                cron = effectiveCron,
+            )
         }
     }
-    val allTimezones = remember(timezoneChoices, timezone) {
-        if (timezone in timezoneChoices || !SchedulePreview.isValidTimezone(timezone)) {
+    LaunchedEffect(previewRequest, sessionKey) {
+        if (previewRequest != null) {
+            onRequestPreview(previewRequest, false)
+        } else {
+            onClearPreview()
+        }
+    }
+    val matchesPreview = previewRequest != null && previewState.requestKey == previewRequest.cacheKey()
+    val previewOccurrences = if (matchesPreview && !previewState.isLoading && previewState.errorMessage == null) {
+        previewState.nextRunsMs
+    } else {
+        emptyList()
+    }
+    val dstNote = remember(preserveExistingSchedule, isNonTimedMode, isLocalRule, previewZone, nowMs) {
+        if (!preserveExistingSchedule && !isNonTimedMode && isLocalRule && previewZone != null) {
+            SchedulePreview.dstNoteFor(previewZone, java.time.Instant.ofEpochMilli(nowMs))
+        } else {
+            null
+        }
+    }
+    val allTimezones = remember(timezoneChoices, canonicalTimezone) {
+        if (canonicalTimezone in timezoneChoices || !SchedulePreview.isValidIanaTimezone(canonicalTimezone)) {
             timezoneChoices
         } else {
-            listOf(timezone) + timezoneChoices
+            listOf(canonicalTimezone) + timezoneChoices
         }
     }
 
@@ -1342,7 +1680,45 @@ fun RoutineEditorSheet(
                         .testTag("routine-day-of-month-input"),
                 )
             }
-            if (!preserveExistingSchedule && scheduleMode == "custom") {
+            if (!preserveExistingSchedule && scheduleMode == "interval") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = intervalValueText,
+                        onValueChange = { raw ->
+                            scheduleModified = true
+                            intervalValueText = raw.filter(Char::isDigit).take(4)
+                        },
+                        label = { Text(if (intervalUnit == "hours") "간격 (1~24시간)" else "간격 (1~1440분)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("routine-interval-value"),
+                    )
+                    ScheduleChoiceChip(
+                        label = "분",
+                        selected = intervalUnit == "minutes",
+                        onClick = {
+                            scheduleModified = true
+                            intervalUnit = "minutes"
+                        },
+                        modifier = Modifier.testTag("routine-interval-unit-minutes"),
+                    )
+                    ScheduleChoiceChip(
+                        label = "시간",
+                        selected = intervalUnit == "hours",
+                        onClick = {
+                            scheduleModified = true
+                            intervalUnit = "hours"
+                        },
+                        modifier = Modifier.testTag("routine-interval-unit-hours"),
+                    )
+                }
+            } else if (!preserveExistingSchedule && scheduleMode == "custom") {
                 OutlinedTextField(
                     value = cron,
                     onValueChange = {
@@ -1356,7 +1732,7 @@ fun RoutineEditorSheet(
                         .fillMaxWidth()
                         .testTag("routine-cron-input"),
                 )
-            } else if (!preserveExistingSchedule) {
+            } else if (!preserveExistingSchedule && !isNonTimedMode) {
                 OutlinedTextField(
                     value = timeOfDay,
                     onValueChange = {
@@ -1371,59 +1747,141 @@ fun RoutineEditorSheet(
                         .testTag("routine-time-input"),
                 )
             }
-            Text("시간대", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-            ) {
-                allTimezones.forEach { tz ->
-                    ScheduleChoiceChip(
-                        label = tz,
-                        selected = timezone == tz,
-                        onClick = {
-                            timezone = tz
-                            timezoneModified = true
+            if (!isNonTimedMode) {
+                Text("시간대", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    allTimezones.forEach { tz ->
+                        ScheduleChoiceChip(
+                            label = SchedulePreview.timezoneLabel(tz),
+                            selected = canonicalTimezone == tz,
+                            onClick = {
+                                timezone = tz
+                                timezoneModified = true
+                            },
+                            modifier = Modifier.testTag("routine-tz-$tz"),
+                        )
+                    }
+                }
+                if (previewZone != null) {
+                    val isDeviceDefault = initialRoutine == null && !timezoneModified && previewZone == deviceDefaultTz
+                    Text(
+                        text = buildString {
+                            append(if (isDeviceDefault) "기기 기본 제안: " else "선택한 시간대: ")
+                            append("${SchedulePreview.timezoneLabel(previewZone)} (서버 값 $previewZone)")
+                            if (initialRoutine == null && previewZone != "Asia/Seoul") {
+                                append("\n한국 시간(서울)을 쓰려면 맨 위 '한국 시간(서울)'을 선택하세요.")
+                            }
                         },
-                        modifier = Modifier.testTag("routine-tz-$tz"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
                     )
                 }
+                if (initialRoutine != null && !timezoneModified && timezone.isEmpty()) {
+                    Text(
+                        text = "시간대 미지정 — 직접 선택하지 않으면 서버 기본 시간대를 유지합니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                } else if (initialRoutine != null && !timezoneModified && !SchedulePreview.isValidIanaTimezone(timezone)) {
+                    Text(
+                        text = if (SchedulePreview.isValidTimezone(timezone)) {
+                            "기존 시간대($timezone)는 고정 시차·구형 형식입니다. 직접 선택하지 않으면 원문을 유지합니다."
+                        } else {
+                            "기존 시간대($timezone)는 서버 지원 목록 밖입니다. 직접 선택하지 않으면 원문을 유지합니다."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                }
+                if (initialRoutine != null) {
+                    Text("계산 규칙", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    ) {
+                        ScheduleChoiceChip(
+                            label = "기존 규칙",
+                            selected = !isLocalRule,
+                            onClick = {
+                                timezoneRule = "legacy"
+                                timezoneRuleModified = true
+                            },
+                            modifier = Modifier.testTag("routine-timezone-rule-legacy"),
+                        )
+                        ScheduleChoiceChip(
+                            label = "지역 시간대",
+                            selected = isLocalRule,
+                            onClick = {
+                                timezoneRule = "local"
+                                timezoneRuleModified = true
+                            },
+                            modifier = Modifier.testTag("routine-timezone-rule-local"),
+                        )
+                    }
+                    if (!isLocalRule) {
+                        Text(
+                            text = "기존 원문과 실행 이력, 다음 실행 커서를 유지합니다. 지역 시간대로 바꿀 때만 놓친 실행을 다시 돌리지 않고 다음 시각부터 맞춥니다.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+                if (dstNote != null) {
+                    Box(modifier = Modifier.testTag("routine-dst-note")) {
+                        NoticeBox(
+                            title = "서머타임 전환 예외",
+                            body = dstNote,
+                            tone = NoticeTone.INFO,
+                        )
+                    }
+                }
             }
-            if (initialRoutine != null && !timezoneModified && timezone.isEmpty()) {
-                Text(
-                    text = "시간대 미지정 — 직접 선택하지 않으면 서버 기본 시간대를 유지합니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                )
-            } else if (initialRoutine != null && !timezoneModified && !SchedulePreview.isValidTimezone(timezone)) {
-                Text(
-                    text = "기존 시간대($timezone)는 서버 지원 목록 밖입니다. 직접 선택하지 않으면 원문을 유지합니다.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                )
-            }
-            Box(modifier = Modifier.testTag("routine-next-runs-preview")) {
-                NoticeBox(
-                    title = if (effectiveCron != null) "다음 3회 미리보기 · $effectiveCron" else "다음 3회 미리보기",
-                    body = when {
-                        preserveExistingSchedule && initialModeRaw == "off" -> "수동 실행 전용 일정입니다."
-                        preserveExistingSchedule && initialModeRaw == "first_chat" -> "첫 대화 시 실행되는 일정입니다."
-                        preserveExistingSchedule && previewOccurrences.isEmpty() ->
-                            "기존 반복 설정을 유지합니다. 저장 후 일정 상세에서 확인할 수 있습니다."
-                        scheduleValidationError != null -> scheduleValidationError
-                        previewZone == null ->
-                            "시간대($timezone)는 서버에서 지원하지 않아 미리보기를 표시하지 않습니다."
-                        previewOccurrences.isNotEmpty() ->
-                            "${SchedulePreview.formatNextRuns(previewOccurrences, previewZone)} ($previewZone)"
-                        else -> "예정 시각을 계산할 수 없습니다. 일정 표현식을 확인해 주세요."
-                    },
-                    tone = when {
-                        scheduleValidationError != null -> NoticeTone.WARN
-                        preserveExistingSchedule || previewZone == null -> NoticeTone.INFO
-                        previewOccurrences.isEmpty() -> NoticeTone.WARN
-                        else -> NoticeTone.INFO
-                    },
-                )
+            if (!isNonTimedMode) {
+                val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
+                Box(modifier = Modifier.testTag("routine-next-runs-preview")) {
+                    NoticeBox(
+                        title = if (effectiveCron != null && scheduleMode != "interval") "다음 3회 미리보기 · $effectiveCron" else "다음 3회 미리보기",
+                        body = when {
+                            preserveExistingSchedule ->
+                                "기존 반복 설정을 유지합니다. 저장 후 일정 상세에서 확인할 수 있습니다."
+                            !isLocalRule ->
+                                "기존 규칙(legacy)을 유지합니다. 지역 시간대로 전환할 때만 다음 3회 미리보기를 서버에서 계산합니다."
+                            scheduleValidationError != null -> scheduleValidationError
+                            !canPreview -> "보기만 권한에서는 다음 3회 미리보기를 조회할 수 없습니다."
+                            previewRequest == null -> "예정 시각을 계산할 수 없습니다. 일정 표현식을 확인해 주세요."
+                            previewState.isLoading || !matchesPreview -> "다음 3회 시각을 서버에서 계산하는 중입니다…"
+                            hasPreviewFailure -> previewState.errorMessage.orEmpty()
+                            previewOccurrences.isEmpty() -> "예정된 다음 실행 시각이 없습니다."
+                            else -> {
+                                val resolvedZone = previewState.timezone ?: previewZone.orEmpty()
+                                "${SchedulePreview.formatServerNextRuns(previewOccurrences, resolvedZone)}\n($resolvedZone)"
+                            }
+                        },
+                        tone = when {
+                            scheduleValidationError != null || hasPreviewFailure -> NoticeTone.WARN
+                            else -> NoticeTone.INFO
+                        },
+                    )
+                }
+                if (
+                    hasPreviewFailure &&
+                    !previewState.isForbidden &&
+                    !previewState.isUnsupported
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextAction(
+                            label = "미리보기 다시 시도",
+                            onClick = { onRequestPreview(previewRequest, true) },
+                        )
+                    }
+                }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1490,24 +1948,35 @@ fun RoutineEditorSheet(
                     onClick = {
                         val isCreate = initialRoutine == null
                         val includeSchedule = isCreate || scheduleModified
-                        val includeTimezone = isCreate || timezoneModified
+                        val switchingToLocal = !isCreate && timezoneRuleModified && isLocalRule
+                        val includeTimezone = isCreate || timezoneModified || (switchingToLocal && !isNonTimedMode && previewZone != null)
+                        val includeTimezoneRule = isCreate || timezoneRuleModified
                         val includeDeepDrill = isCreate || deepDrillModified
+                        val savedTimezone = if (includeTimezone) canonicalTimezone else initialTzRaw
                         onSubmit(
                             selectedBotId,
                             RoutineWriteSpec(
                                 title = title.trim().ifBlank { promptMd.trim().take(48).ifBlank { "예약 스케줄" } },
                                 promptMd = promptMd.trim().ifBlank { title.trim() },
                                 scheduleMode = if (includeSchedule) scheduleMode else initialModeRaw,
-                                timeOfDay = if (includeSchedule && scheduleMode != "custom") timeOfDay.trim() else null,
+                                timeOfDay = if (includeSchedule && scheduleMode != "custom" && scheduleMode != "interval" && !isNonTimedMode) {
+                                    SchedulePreview.normalizeTimeOfDay(timeOfDay) ?: timeOfDay.trim()
+                                } else {
+                                    null
+                                },
                                 daysOfWeek = if (includeSchedule) effectiveDays else null,
                                 dayOfMonth = if (includeSchedule) effectiveDom else null,
+                                intervalMinutes = if (includeSchedule) effectiveIntervalMinutes else null,
+                                intervalHours = if (includeSchedule) effectiveIntervalHours else null,
                                 cron = if (includeSchedule) effectiveCron else initialRoutine?.cron,
-                                timezone = if (includeTimezone) timezone else initialTzRaw,
+                                timezone = savedTimezone,
+                                timezoneRule = if (isCreate) "local" else if (includeTimezoneRule) timezoneRule else initialRoutine.timezoneRule,
                                 deepDrill = if (includeDeepDrill) deepDrill else initialRoutine.deepDrill,
                                 paused = if (isCreate) true else initialRoutine.paused,
                                 includePaused = isCreate,
                                 includeSchedule = includeSchedule,
                                 includeTimezone = includeTimezone,
+                                includeTimezoneRule = includeTimezoneRule,
                                 includeDeepDrill = includeDeepDrill,
                             ),
                         )

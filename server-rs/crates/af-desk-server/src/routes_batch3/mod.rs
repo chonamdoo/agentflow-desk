@@ -1420,6 +1420,9 @@ async fn try_handle_batch3_with_headers_inner(
         })
         .await;
     }
+    if trimmed == "/schedules/preview" {
+        return crate::schedule::handle_preview_schedule_route(method, &ctx.route_request());
+    }
     if trimmed == "/schedules/parse" {
         return crate::schedule::handle_parse_schedule_route(method, &ctx.route_request()).await;
     }

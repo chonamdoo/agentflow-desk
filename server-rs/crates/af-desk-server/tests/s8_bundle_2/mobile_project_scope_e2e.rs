@@ -1194,6 +1194,7 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
         "/api/oncall",
         "/api/runner",
         "/api/schedules/parse",
+        "/api/schedules/preview",
         "/api/stt",
         "/api/tts",
         "/api/utility/speech-summary",

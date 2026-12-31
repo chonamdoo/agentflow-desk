@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isValidIanaTimeZone } from "./bots/schemas";
 
 export const BOT_TEMPLATE_CATEGORIES = [
   { id: "all", labelKo: "전체" },
@@ -216,6 +217,7 @@ export const RoutineSafeDryRunDetailSchema = z.strictObject({
   scheduleSummary: z.string().min(1).max(4_000),
   cron: z.string().min(1).nullable(),
   timezone: z.string().min(1),
+  timezoneRule: z.enum(["legacy", "local"]).optional(),
   nextRunAtMs: z.number().int().nonnegative().nullable(),
   nextScheduledSlotMs: z.number().int().nonnegative().nullable(),
   nextRunLabel: z.string().min(1).nullable(),
@@ -254,6 +256,93 @@ export const ParsedScheduleSchema = z.object({
   relativeMinutes: z.number().int().nullable(),
 });
 export type ParsedSchedule = z.infer<typeof ParsedScheduleSchema>;
+
+const FIXED_OFFSET_TIMEZONE_RE = /^[+-]\d{2}:\d{2}$/;
+
+export const SchedulePreviewTimezoneSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (tz) => !FIXED_OFFSET_TIMEZONE_RE.test(tz) && isValidIanaTimeZone(tz),
+    "invalid IANA timezone",
+  );
+
+export const SchedulePreviewTimeOfDaySchema = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
+
+export const SchedulePreviewDayOfWeekSchema = z.enum([
+  "sun",
+  "mon",
+  "tue",
+  "wed",
+  "thu",
+  "fri",
+  "sat",
+  "0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+]);
+
+export const SchedulePreviewCronSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine((val) => val.split(/\s+/).length === 5, "cron must have 5 fields");
+
+const previewTimezone = {
+  timezoneRule: z.literal("local"),
+  timezone: SchedulePreviewTimezoneSchema,
+};
+
+export const SchedulePreviewRequestSchema = z.union([
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.enum(["daily", "weekdays"]),
+    timeOfDay: SchedulePreviewTimeOfDaySchema,
+  }),
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.literal("weekly"),
+    timeOfDay: SchedulePreviewTimeOfDaySchema,
+    daysOfWeek: z.array(SchedulePreviewDayOfWeekSchema).min(1).max(7),
+  }),
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.literal("monthly"),
+    timeOfDay: SchedulePreviewTimeOfDaySchema,
+    dayOfMonth: z.number().int().min(1).max(31),
+  }),
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.literal("interval"),
+    intervalMinutes: z.number().int().min(1).max(1_440),
+  }),
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.literal("interval"),
+    intervalHours: z.number().int().min(1).max(24),
+  }),
+  z.strictObject({
+    ...previewTimezone,
+    scheduleMode: z.literal("custom"),
+    cron: SchedulePreviewCronSchema,
+  }),
+]);
+export type SchedulePreviewRequest = z.infer<typeof SchedulePreviewRequestSchema>;
+
+export const SchedulePreviewResponseSchema = z
+  .strictObject({
+    ...previewTimezone,
+    nextRunsMs: z.array(z.number().int().nonnegative().max(8_640_000_000_000_000)).max(3)
+      .refine((runs) => runs.every((run, i) => i === 0 || run > (runs[i - 1] ?? 0)), "nextRunsMs must be strictly ascending"),
+  });
+export type SchedulePreviewResponse = z.infer<typeof SchedulePreviewResponseSchema>;
 
 export const BotDraftSuggestedTriggerSchema = z.strictObject({
   label: z.string().min(1).max(160),

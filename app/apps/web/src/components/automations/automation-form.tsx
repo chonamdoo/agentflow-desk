@@ -69,18 +69,22 @@ export function AutomationForm({
   onChange,
   disabled,
   projectTimezone,
+  projectTimezoneUnset = false,
   defaultAutonomy,
   docKey,
   defaultWorkKey,
+  showTimezoneRule = false,
 }: {
   draft: AutomationDraft;
   onChange: (d: AutomationDraft) => void;
   disabled?: boolean;
   projectTimezone: string;
+  projectTimezoneUnset?: boolean;
   defaultAutonomy: AutonomyLevel;
   /** Recreates the prompt editor when a different automation is loaded. */
   docKey: string;
   defaultWorkKey: string;
+  showTimezoneRule?: boolean;
 }) {
   const { t } = useI18n();
   const id = useId();
@@ -130,7 +134,10 @@ export function AutomationForm({
           onChange={(trigger) => set({ trigger })}
           disabled={disabled}
           projectTimezone={projectTimezone}
+          projectTimezoneUnset={projectTimezoneUnset}
           allowCron={action.type !== "triage"}
+          showTimezoneRule={showTimezoneRule}
+          previewTargetKey={docKey}
         />
       </EditorSection>
 

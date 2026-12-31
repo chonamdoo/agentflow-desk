@@ -1965,8 +1965,26 @@ pub fn resolve_routine_schedule_mode(meta: &Value) -> String {
     "off".to_string()
 }
 
+pub const TIMEZONE_RULE_LEGACY: &str = "legacy";
+pub const TIMEZONE_RULE_LOCAL: &str = "local";
+
+pub fn parse_timezone_rule(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        TIMEZONE_RULE_LEGACY => Some(TIMEZONE_RULE_LEGACY),
+        TIMEZONE_RULE_LOCAL => Some(TIMEZONE_RULE_LOCAL),
+        _ => None,
+    }
+}
+
+pub fn resolve_routine_timezone_rule(meta: &Value) -> &'static str {
+    meta.get("timezoneRule")
+        .and_then(Value::as_str)
+        .and_then(parse_timezone_rule)
+        .unwrap_or(TIMEZONE_RULE_LEGACY)
+}
+
 pub fn routine_schedule_version(meta: &Value) -> i64 {
-    let key = json!({
+    let mut key = json!({
         "mode": resolve_routine_schedule_mode(meta),
         "cron": meta.get("cron"),
         "timeOfDay": meta.get("timeOfDay"),
@@ -1976,6 +1994,11 @@ pub fn routine_schedule_version(meta: &Value) -> i64 {
         "timezone": meta.get("timezone"),
         "missedPolicy": meta.get("missedPolicy"),
     });
+    if resolve_routine_timezone_rule(meta) == TIMEZONE_RULE_LOCAL
+        && let Some(obj) = key.as_object_mut()
+    {
+        obj.insert("timezoneRule".to_string(), json!(TIMEZONE_RULE_LOCAL));
+    }
     let hex = sha256_lower_hex(serde_json::to_string(&key).unwrap_or_default().as_bytes());
     let prefix = &hex[..16];
     let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;

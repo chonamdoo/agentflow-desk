@@ -2522,6 +2522,7 @@ pub(crate) fn create_bot_routine_on_tx(
     meta.remove("routineId");
     meta.remove("paused");
     normalize_routine_meta_fields(&mut meta);
+    validate_and_normalize_timezone_rule(&mut meta, true)?;
     validate_routine_precheck_meta(&meta)?;
     let watermark_json = serde_json::to_string(&json!({ "routineMeta": Value::Object(meta) }))?;
     let pipeline_state = if paused { "paused" } else { "enabled" };
@@ -8093,6 +8094,10 @@ impl BotsDb<'_> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .map(str::to_ascii_lowercase);
+                let prev_timezone_rule =
+                    crate::workflow_routine_webhook::resolve_routine_timezone_rule(&Value::Object(
+                        meta.clone(),
+                    ));
                 let mut reset_first_chat_state = false;
                 let mut paused_patched = false;
                 if let Some(patch_obj) = patch.as_object() {
@@ -8110,7 +8115,13 @@ impl BotsDb<'_> {
                         if v.is_null()
                             && matches!(
                                 k.as_str(),
-                                "title" | "promptMd" | "cron" | "scheduleMode" | "deepDrill" | "timezone"
+                                "title"
+                                    | "promptMd"
+                                    | "cron"
+                                    | "scheduleMode"
+                                    | "deepDrill"
+                                    | "timezone"
+                                    | "timezoneRule"
                             )
                         {
                             continue;
@@ -8139,6 +8150,12 @@ impl BotsDb<'_> {
                         }
                     }
                     normalize_routine_meta_fields(&mut meta);
+                    if patch_obj
+                        .get("timezoneRule")
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        validate_and_normalize_timezone_rule(&mut meta, false)?;
+                    }
                     if let Some(dd) = patch_obj.get("deepDrill").and_then(Value::as_bool) {
                         if dd {
                             meta.insert(
@@ -8189,6 +8206,14 @@ impl BotsDb<'_> {
                     .get("precheckConfigRev")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                let next_timezone_rule =
+                    crate::workflow_routine_webhook::resolve_routine_timezone_rule(&Value::Object(
+                        meta.clone(),
+                    ));
+                let timezone_rule_switched = next_timezone_rule != prev_timezone_rule;
+                if timezone_rule_switched {
+                    meta.insert("timezoneRuleChangedAtMs".to_string(), json!(now));
+                }
                 let next_schedule_version =
                     crate::workflow_routine_webhook::routine_schedule_version(&Value::Object(
                         meta.clone(),
@@ -8221,7 +8246,24 @@ impl BotsDb<'_> {
                         params![bid, resolved, next_wm, i64::from(new_disabled), now],
                     )?;
                 }
-                if new_disabled != prev_disabled {
+                if timezone_rule_switched {
+                    let init_status = if new_disabled { "disabled" } else { "idle" };
+                    tx.execute(
+                        "INSERT INTO routine_wake_cursors \
+                         (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+                          last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?4) \
+                         ON CONFLICT(bot_id, routine_id) DO UPDATE SET \
+                             schedule_version = excluded.schedule_version, \
+                             evaluated_through_ms = MAX(routine_wake_cursors.evaluated_through_ms, excluded.evaluated_through_ms), \
+                             last_claimed_slot_ms = NULL, \
+                             pending_slot_ms = NULL, \
+                             claimed_run_id = NULL, \
+                             status = excluded.status, \
+                             updated_at = MAX(routine_wake_cursors.updated_at, excluded.updated_at)",
+                        params![bid, resolved, next_schedule_version, now, init_status],
+                    )?;
+                } else if new_disabled != prev_disabled {
                     crate::workflow_routine_webhook::sync_routine_cursor_pause_state_on_tx(
                         tx,
                         &bid,
@@ -11782,6 +11824,42 @@ fn validate_routine_precheck_meta(
         timeout_secs,
         rev: 0,
     }))
+}
+
+fn validate_and_normalize_timezone_rule(
+    meta: &mut serde_json::Map<String, Value>,
+    default_local: bool,
+) -> Result<(), DbError> {
+    match meta.get("timezoneRule") {
+        None | Some(Value::Null) => {
+            if default_local {
+                meta.insert(
+                    "timezoneRule".to_string(),
+                    Value::String(crate::workflow_routine_webhook::TIMEZONE_RULE_LOCAL.to_string()),
+                );
+            } else {
+                meta.remove("timezoneRule");
+            }
+            Ok(())
+        }
+        Some(Value::String(raw)) => {
+            let Some(normalized) = crate::workflow_routine_webhook::parse_timezone_rule(raw) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_timezone_rule",
+                    message: "timezoneRule must be 'legacy' or 'local'".to_string(),
+                });
+            };
+            meta.insert(
+                "timezoneRule".to_string(),
+                Value::String(normalized.to_string()),
+            );
+            Ok(())
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "invalid_timezone_rule",
+            message: "timezoneRule must be 'legacy' or 'local'".to_string(),
+        }),
+    }
 }
 
 fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {

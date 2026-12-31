@@ -60,6 +60,8 @@ import com.agentflow.mobile.core.network.dto.CreateBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.DeleteBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.ParseScheduleRequestDto
 import com.agentflow.mobile.core.network.dto.ParseScheduleResponseDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewRequestDto
+import com.agentflow.mobile.core.network.dto.SchedulePreviewResponseDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineRequestDto
 import com.agentflow.mobile.core.network.dto.PatchBotRoutineResponseDto
 import com.agentflow.mobile.core.network.dto.RunBotRoutineRequestDto
@@ -682,6 +684,11 @@ interface AgentFlowApiService {
     suspend fun parseSchedule(
         @Body request: ParseScheduleRequestDto,
     ): Response<ParseScheduleResponseDto>
+
+    @POST("/api/schedules/preview")
+    suspend fun previewSchedule(
+        @Body request: SchedulePreviewRequestDto,
+    ): Response<SchedulePreviewResponseDto>
 
     @POST("/api/bots/{botId}/routines")
     suspend fun createBotRoutine(

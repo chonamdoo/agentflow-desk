@@ -15912,12 +15912,31 @@ fn format_archive_session_error(err: &DeskError) -> String {
 
 /// Maps automation/schedule API errors (including `invalid_datetime`) to plain Korean validation copy.
 pub fn format_automation_api_error_ko(err: &DeskError) -> String {
+    if err.is_read_only_device() {
+        return "보기 전용 기기에서는 예약을 변경할 수 없습니다.".to_string();
+    }
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
         DeskError::Transport(_) => {
             "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
         }
         DeskError::HttpStatus { status, message } => {
+            if let Some(code) = err.api_error_code() {
+                match code.as_str() {
+                    "invalid_timezone" => {
+                        return "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+                            .to_string();
+                    }
+                    "invalid_timezone_rule" => {
+                        return "시간대 계산 규칙 값이 올바르지 않습니다.".to_string();
+                    }
+                    "invalid_schedule_text" => {
+                        return "언제 할지 읽지 못했어요. ‘평일 아침 9시’처럼 적어 주세요."
+                            .to_string();
+                    }
+                    _ => {}
+                }
+            }
             let lower = message.to_ascii_lowercase();
             if lower.contains("invalid_datetime") {
                 return "올바른 날짜 또는 시간 형식이 아닙니다. 실존하는 날짜와 00:00~23:59 범위의 시각을 입력해 주세요."
@@ -15926,6 +15945,9 @@ pub fn format_automation_api_error_ko(err: &DeskError) -> String {
             if lower.contains("host_boot_hold") {
                 return "호스트 재개 대기 중에는 스케줄을 변경하거나 실행할 수 없습니다."
                     .to_string();
+            }
+            if err.is_forbidden() {
+                return "권한이 없어 예약 설정 요청을 처리하지 못했습니다.".to_string();
             }
             format!("예약 설정 요청을 처리하지 못했습니다 (HTTP {status}).")
         }

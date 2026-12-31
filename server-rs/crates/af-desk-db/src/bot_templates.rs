@@ -42,4 +42,13 @@ impl DeskDb {
     ) -> Result<(Value, Option<String>), DbError> {
         self.bots().commit_owner_install_pack_with_template(input)
     }
+
+    pub fn commit_owner_install_pack_checked(
+        &self,
+        input: &CommitPackInstallInput,
+        validate_routine: impl Fn(&Value) -> Result<(), DbError>,
+    ) -> Result<(Value, Option<String>), DbError> {
+        self.bots()
+            .commit_owner_install_pack_checked(input, validate_routine)
+    }
 }

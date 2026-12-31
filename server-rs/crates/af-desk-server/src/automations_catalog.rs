@@ -502,7 +502,13 @@ pub fn upcoming_for_automations(
                     .and_then(|pid| project_tz.get(pid).and_then(|t| t.as_deref()))
             });
             let want = if has_skip { 2 } else { 1 };
-            let timestamps = parsed.expand_in_range_tz(start_ms, end_ms, tz_name, want);
+            let is_local = jstr(&auto.trigger, "timezoneRule")
+                .is_some_and(|s| s.eq_ignore_ascii_case("local"));
+            let timestamps = if is_local {
+                parsed.expand_in_range_tz_local(start_ms, end_ms, tz_name, want)
+            } else {
+                parsed.expand_in_range_tz(start_ms, end_ms, tz_name, want)
+            };
 
             for (idx, ts) in timestamps.into_iter().enumerate() {
                 let Some(at) = chrono::DateTime::from_timestamp_millis(ts)

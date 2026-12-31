@@ -576,6 +576,7 @@ export interface BotRoutineMutationInput {
   readonly cron?: string;
   readonly cronExpr?: string;
   readonly timezone?: string;
+  readonly timezoneRule?: "legacy" | "local";
   readonly scheduleMode?: RoutineScheduleMode;
   readonly timeOfDay?: string;
   readonly daysOfWeek?: readonly string[];
@@ -606,6 +607,7 @@ export async function createBotRoutine(
     readonly paused: boolean;
     readonly cron: string | null;
     readonly timezone: string;
+    readonly timezoneRule?: "legacy" | "local" | null;
   };
 }> {
   const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines`, {

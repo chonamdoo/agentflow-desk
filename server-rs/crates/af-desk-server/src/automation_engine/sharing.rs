@@ -182,7 +182,7 @@ fn document(auto: &AutomationRecord, token: &str) -> Result<(String, String), Db
     }
     let trigger = normalize_trigger_for_contract(&auto.trigger);
     lines.push("trigger:".to_owned());
-    for key in ["type", "expression", "timezone", "event"] {
+    for key in ["type", "expression", "timezone", "timezoneRule", "event"] {
         if let Some(s) = jstr(&trigger, key) {
             lines.push(format!("  {key}: {}", scalar(&scrub_template(s, token))));
         }

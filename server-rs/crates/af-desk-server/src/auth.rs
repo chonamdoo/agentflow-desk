@@ -2592,6 +2592,11 @@ mod cds_denied_path_tests {
         ));
         assert!(is_cds_denied_path(
             &Method::POST,
+            "/api/schedules/preview",
+            "mobile:readonly"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
             "/api/bots/bot-1/routines",
             "mobile:readonly"
         ));
@@ -2613,6 +2618,11 @@ mod cds_denied_path_tests {
         assert!(!is_cds_denied_path(
             &Method::POST,
             "/api/schedules/parse",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/schedules/preview",
             "mobile:standard"
         ));
         assert!(!is_cds_denied_path(

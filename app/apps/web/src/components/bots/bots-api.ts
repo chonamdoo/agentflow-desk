@@ -297,6 +297,7 @@ function mapApiRoutineToEditorItem(r: BotApiRoutineRow) {
         }
       : {}),
     ...(r.timezone ? { timezone: r.timezone } : {}),
+    ...(r.timezoneRule ? { timezoneRule: r.timezoneRule } : {}),
     ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
     ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: normalizeDaysOfWeek(r.daysOfWeek) } : {}),
     ...(typeof r.dayOfMonth === "number" ? { dayOfMonth: r.dayOfMonth } : {}),
@@ -353,6 +354,7 @@ export interface BotApiRoutineRow {
     | "first_chat"
     | null;
   readonly timezone?: string | null;
+  readonly timezoneRule?: "legacy" | "local" | null;
   readonly timeOfDay?: string | null;
   readonly daysOfWeek?: readonly (string | number)[] | null;
   readonly dayOfMonth?: number | null;
