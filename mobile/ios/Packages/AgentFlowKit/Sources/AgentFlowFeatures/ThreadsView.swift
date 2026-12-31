@@ -714,6 +714,7 @@ public struct BotLiveRunView: View {
     @State private var selectedModel: ComposerModel?
     @State private var lastSubmittedModel: ComposerModel?
     @State private var lastSubmittedPrompt: String?
+    @State private var lastSubmittedQuote: PendingSentBotQuote?
     @State private var lastSubmittedAttachments: [ChatAttachmentDraft] = []
     @State private var deleteAlertPresented = false
     @State private var pauseConfirmPresented = false
@@ -1041,7 +1042,13 @@ public struct BotLiveRunView: View {
                 onUpdateDraft(nextSnapshot)
             }
         }
+        clearLastSubmission()
+    }
+
+    private func clearLastSubmission() {
         lastSubmittedPrompt = nil
+        lastSubmittedQuote = nil
+        lastSubmittedModel = nil
         lastSubmittedAttachments = []
         attachmentError = nil
     }
@@ -1704,6 +1711,7 @@ public struct BotLiveRunView: View {
                             )
                         }
                         attachmentError = nil
+                        lastSubmittedQuote = pendingSentBotQuotesByBotId[botId]
                         lastSubmittedPrompt = submittedPrompt
                         lastSubmittedAttachments = pendingAttachments
                         runStartedAt = Date()
@@ -1718,6 +1726,7 @@ public struct BotLiveRunView: View {
         }
         .screenBackground(palette)
         .onChange(of: botId) { _, nextBotId in
+            clearLastSubmission()
             syncedDraftBotId = nextBotId
             draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
             attachments = storedDraft.attachments
@@ -1774,6 +1783,7 @@ public struct BotLiveRunView: View {
         .onChange(of: requiresRepair) { _, revoked in
             guard revoked else { return }
             composerQuotesByBotId.removeAll()
+            clearLastSubmission()
             pendingSentBotQuotesByBotId.removeAll()
             activeBotSelectionByMessageId.removeAll()
             keyboardBotMenuMessageId = nil
@@ -2336,10 +2346,15 @@ public struct BotLiveRunView: View {
         guard canCompose && !sending else {
             return nil
         }
+        if let quote = lastSubmittedQuote,
+           quote.id != botId || composerQuotesByBotId[botId] != quote.quote {
+            return nil
+        }
         return {
             runStartedAt = Date()
             lastEventAt = Date()
             if let prompt = lastSubmittedPrompt {
+                pendingSentBotQuotesByBotId[botId] = lastSubmittedQuote
                 onSendPrompt(prompt, lastSubmittedModel, lastSubmittedAttachments, deepDrill)
             } else {
                 viewModel.reconnect()

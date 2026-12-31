@@ -1015,7 +1015,7 @@ fun NaraAnswerActionSurface(
             }
             .pointerInput(messageId) {
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
                     touchCoordinator.clearSuppression()
                     val selectionActiveAtDown = currentSelectionActive || touchCoordinator.hasActiveSelection()
                     val waitResult = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
