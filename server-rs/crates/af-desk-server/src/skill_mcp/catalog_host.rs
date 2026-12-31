@@ -621,6 +621,40 @@ fn accept_loop(
 }
 
 #[cfg(unix)]
+impl ParsedRpcRequest {
+    fn op_kind(&self) -> ProductSkillCatalogOpKind {
+        match self {
+            Self::List { .. } => ProductSkillCatalogOpKind::List,
+            Self::Read { .. } => ProductSkillCatalogOpKind::Read,
+            Self::Delivered { .. } => ProductSkillCatalogOpKind::Delivered,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ParseRpcError {
+    op: ProductSkillCatalogOpKind,
+    reason: &'static str,
+}
+
+#[cfg(unix)]
+enum ReadLineResult {
+    Line(Vec<u8>),
+    Empty,
+    Invalid,
+}
+
+#[cfg(unix)]
+fn parse_op_kind(raw: &str) -> Option<ProductSkillCatalogOpKind> {
+    match raw {
+        "list" => Some(ProductSkillCatalogOpKind::List),
+        "read" => Some(ProductSkillCatalogOpKind::Read),
+        "delivered" => Some(ProductSkillCatalogOpKind::Delivered),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
 fn handle_client_stream(
     stream: &mut std::os::unix::net::UnixStream,
     catalog: &ProductSkillCatalogState,
@@ -635,15 +669,33 @@ fn handle_client_stream(
         let _ = write_reply(stream, false);
         return;
     }
-    let Some(line) = read_ndjson_line(stream) else {
-        let _ = write_reply(stream, false);
-        return;
+    let line = match read_ndjson_line(stream) {
+        ReadLineResult::Line(line) => line,
+        ReadLineResult::Empty => {
+            let _ = write_reply(stream, false);
+            return;
+        }
+        ReadLineResult::Invalid => {
+            catalog.record_denied(
+                ProductSkillCatalogOpKind::Read,
+                None,
+                None,
+                "invalid_request",
+            );
+            let _ = write_reply(stream, false);
+            return;
+        }
     };
-    let Ok(req) = parse_rpc_request(&line) else {
-        let _ = write_reply(stream, false);
-        return;
+    let req = match parse_rpc_request(&line) {
+        Ok(req) => req,
+        Err(err) => {
+            catalog.record_denied(err.op, None, None, err.reason);
+            let _ = write_reply(stream, false);
+            return;
+        }
     };
     if !catalog.can_send_reply() {
+        catalog.record_denied(req.op_kind(), None, None, "revoked");
         let _ = write_reply(stream, false);
         return;
     }
@@ -692,23 +744,35 @@ fn handle_client_stream(
 }
 
 #[cfg(unix)]
-fn read_ndjson_line(stream: &mut std::os::unix::net::UnixStream) -> Option<Vec<u8>> {
+fn read_ndjson_line(stream: &mut std::os::unix::net::UnixStream) -> ReadLineResult {
     use std::io::{BufRead, BufReader, Read};
 
     let mut reader = BufReader::new((&*stream).take(HOST_RPC_MAX_REQUEST_BYTES as u64 + 1));
     let mut buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut buf).ok()?;
-    if n == 0 || n > HOST_RPC_MAX_REQUEST_BYTES || buf.last() != Some(&b'\n') {
-        return None;
+    let n = match reader.read_until(b'\n', &mut buf) {
+        Ok(n) => n,
+        Err(_) => {
+            return if buf.is_empty() {
+                ReadLineResult::Empty
+            } else {
+                ReadLineResult::Invalid
+            };
+        }
+    };
+    if n == 0 {
+        return ReadLineResult::Empty;
+    }
+    if n > HOST_RPC_MAX_REQUEST_BYTES || buf.last() != Some(&b'\n') {
+        return ReadLineResult::Invalid;
     }
     if !reader.buffer().is_empty() {
-        return None;
+        return ReadLineResult::Invalid;
     }
     buf.pop();
     if buf.is_empty() {
-        return None;
+        return ReadLineResult::Invalid;
     }
-    Some(buf)
+    ReadLineResult::Line(buf)
 }
 
 #[cfg(unix)]
@@ -720,44 +784,56 @@ fn write_reply(stream: &mut std::os::unix::net::UnixStream, ok: bool) -> bool {
 }
 
 #[cfg(unix)]
-fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, &'static str> {
+fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, ParseRpcError> {
+    let parse_err = |op, reason| ParseRpcError { op, reason };
+    let default_op = ProductSkillCatalogOpKind::Read;
     if line.contains(&b'\r') || line.contains(&0) {
-        return Err("invalid_request");
+        return Err(parse_err(default_op, "invalid_request"));
     }
-    let text = std::str::from_utf8(line).map_err(|_| "invalid_request")?;
-    let value: Value = serde_json::from_str(text).map_err(|_| "invalid_request")?;
-    let obj = value.as_object().ok_or("invalid_request")?;
+    let text = std::str::from_utf8(line).map_err(|_| parse_err(default_op, "invalid_request"))?;
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| parse_err(default_op, "invalid_request"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| parse_err(default_op, "invalid_request"))?;
+    let raw_op = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .and_then(parse_op_kind);
+    let op = raw_op.unwrap_or(default_op);
     let grant = obj
         .get("grant")
         .and_then(Value::as_str)
         .filter(|s| is_lower_hex(s, 64))
-        .ok_or("invalid_request")?
+        .ok_or_else(|| parse_err(op, "invalid_request"))?
         .to_owned();
-    let op = obj
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or("invalid_request")?;
+    let Some(op) = raw_op else {
+        return Err(parse_err(default_op, "invalid_request"));
+    };
     match op {
-        "list" => {
+        ProductSkillCatalogOpKind::List => {
             if obj.len() != 4 {
-                return Err("invalid_request");
+                return Err(parse_err(op, "invalid_request"));
             }
-            let cursor = match obj.get("cursor").ok_or("invalid_request")? {
+            let cursor = match obj
+                .get("cursor")
+                .ok_or_else(|| parse_err(op, "invalid_request"))?
+            {
                 Value::Null => None,
                 Value::String(raw) => {
                     if raw.is_empty() || raw.chars().any(char::is_whitespace) {
-                        return Err("invalid_cursor");
+                        return Err(parse_err(op, "invalid_cursor"));
                     }
                     Some(raw.clone())
                 }
-                _ => return Err("invalid_cursor"),
+                _ => return Err(parse_err(op, "invalid_cursor")),
             };
             let limit = obj
                 .get("limit")
                 .and_then(Value::as_u64)
-                .ok_or("invalid_request")?;
+                .ok_or_else(|| parse_err(op, "invalid_request"))?;
             if limit != SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE as u64 {
-                return Err("invalid_page_size");
+                return Err(parse_err(op, "invalid_page_size"));
             }
             Ok(ParsedRpcRequest::List {
                 grant,
@@ -765,43 +841,43 @@ fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, &'static str> {
                 limit: SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE,
             })
         }
-        "read" => {
+        ProductSkillCatalogOpKind::Read => {
             if obj.len() != 4 {
-                return Err("invalid_request");
+                return Err(parse_err(op, "invalid_request"));
             }
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| is_valid_skill_mcp_name(s))
-                .ok_or("unknown_skill")?
+                .ok_or_else(|| parse_err(op, "unknown_skill"))?
                 .to_owned();
             let rel = obj
                 .get("rel")
                 .and_then(Value::as_str)
                 .filter(|s| is_safe_skill_rel_path(s))
-                .ok_or("unknown_file")?
+                .ok_or_else(|| parse_err(op, "unknown_file"))?
                 .to_owned();
             Ok(ParsedRpcRequest::Read { grant, name, rel })
         }
-        "delivered" => {
+        ProductSkillCatalogOpKind::Delivered => {
             if obj.len() != 4 {
-                return Err("invalid_request");
+                return Err(parse_err(op, "invalid_request"));
             }
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)
                 .filter(|s| is_valid_skill_mcp_name(s))
-                .ok_or("unknown_skill")?
+                .ok_or_else(|| parse_err(op, "unknown_skill"))?
                 .to_owned();
             let rel = obj
                 .get("rel")
                 .and_then(Value::as_str)
                 .filter(|s| is_safe_skill_rel_path(s))
-                .ok_or("unknown_file")?
+                .ok_or_else(|| parse_err(op, "unknown_file"))?
                 .to_owned();
             Ok(ParsedRpcRequest::Delivered { grant, name, rel })
         }
-        _ => Err("invalid_request"),
+        ProductSkillCatalogOpKind::Revoked => Err(parse_err(default_op, "invalid_request")),
     }
 }
 

@@ -2577,9 +2577,7 @@ impl ProductSkillCatalogState {
     #[cfg(unix)]
     pub(super) fn record_list_allowed(&self) {
         if let Ok(mut state) = self.read_state.lock() {
-            if self.is_shutdown() || state.revoked {
-                return;
-            }
+            let unobservable = self.is_shutdown() || state.revoked;
             state.push_event(ProductSkillCatalogEvent {
                 op: ProductSkillCatalogOpKind::List,
                 outcome: ProductSkillCatalogOutcome::Allowed,
@@ -2591,8 +2589,8 @@ impl ProductSkillCatalogState {
                 sha256: None,
                 approval_version: None,
                 truncated: false,
-                unobservable: false,
-                reason: None,
+                unobservable,
+                reason: unobservable.then_some("revoked"),
             });
         }
     }
