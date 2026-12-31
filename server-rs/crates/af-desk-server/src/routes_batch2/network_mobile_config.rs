@@ -1533,9 +1533,17 @@ async fn handle_agent_config(
             proj_dir.as_deref(),
             pid_opt.as_deref(),
         );
+        let mut payload = json!({"skills":skills});
+        if let (Some(pid), Some(root)) = (pid_opt, proj_dir)
+            && crate::personal_access::is_install_owner(ctx)
+        {
+            let settings = af_desk_db::read_settings_json(ctx.data_dir);
+            payload["projectTrust"] =
+                crate::agent_instructions::project_skill_trust::catalog(&settings, &pid, &root);
+        }
         return Some(json_response_opts(
             StatusCode::OK,
-            &json!({ "skills": skills }),
+            &payload,
             ctx.csp_host,
             ctx.skip_csp,
         ));
