@@ -268,10 +268,14 @@ pub fn is_sensitive_account_name(raw: &str) -> bool {
         || text.contains(":\\")
         || [
             "sk-", "bearer ", "bearer\t", "basic ", "basic\t", "ghp_", "gho_", "ghu_", "ghs_",
-            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "aiza", "ya29.",
+            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "ya29.",
         ]
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .filter_map(|prefix| lower.strip_prefix(prefix))
+        .any(|value| value.len() >= 12 && value.is_ascii() && !value.contains(' '))
+        || lower
+            .strip_prefix("aiza")
+            .is_some_and(|value| value.len() >= 16 && value.is_ascii() && !value.contains(' '))
 }
 
 pub fn effective_account_display_name(

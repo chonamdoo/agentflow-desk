@@ -16690,11 +16690,24 @@ impl DeskApp {
                     return;
                 };
                 if let Some(sid) = created {
-                    if self.new_task_draft_mode
+                    let unchanged_start = self.new_task_draft_mode
                         && !self.show_new_session_modal
                         && self.is_workflow_chat()
-                        && self.thread_pane.read(cx).unchanged_start(&intent)
+                        && self.thread_pane.read(cx).unchanged_start(&intent);
+                    if let Some(start) = &intent.content.start
+                        && let (Some(provider), Some(account_id)) =
+                            (&start.provider, &start.account_id)
                     {
+                        let key = (
+                            start.project_id.clone(),
+                            self.provider_registry.normalize_or_raw(provider),
+                        );
+                        let mut drafts = self.draft_accounts_slot.lock().expect("draft_accounts");
+                        if drafts.get(&key) == Some(account_id) {
+                            drafts.remove(&key);
+                        }
+                    }
+                    if unchanged_start {
                         self.new_task_draft_mode = false;
                         let started_project_id = self
                             .draft_project_slot
