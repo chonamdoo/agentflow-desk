@@ -23,6 +23,7 @@ Review the current change against the approved design, product contracts and evi
 
 - After round 1, inspect **only the new commits/diff** since the last reviewed head to verify requested fixes and check for new regressions.
 - Do not re-audit untouched pre-existing code.
+- 같은 검사에서 같은 원인으로 두 번째 실패하면 다음 수정 전에 두 실패의 공통 전제와 최소 반례를 적는다. 서로 다른 원인의 실패는 같은 반복으로 묶지 않고 구분한다. 이 확인은 §1의 3회 상한과 사람 판단 경계 안에서 수행한다.
 
 ## 3. Finding Quality & Format
 
@@ -193,9 +194,9 @@ Every PR answers the four items below before merge. Real screen display, Behavio
 | Item | Required evidence when it applies | `N/A` is allowed only when |
 |---|---|---|
 | Real screen display | Screenshot or measurement captured from the real build for every touched surface (Web, Mac GPUI, Android, iOS), including both themes and the narrowest supported width for layout changes | No client file changes and no user-visible state, text, or list content changes |
-| Behavior | Real-server journey or E2E output from §8 that drives the changed user path end to end | The change is docs, process, or tooling only |
-| Permissions | Positive and negative case for every touched auth, credential, token, capability, TCC, or bot write-scope path (for example `401` clear, `403` deny, `snapshot.capabilities` hidden or disabled) | No auth, credential, capability, or write-scope path changes |
-| Related-path regression | The matching rows of [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md) plus the tests of every caller or consumer of the changed contract, route, store, or shared token | Never; list the searched callers even when the result is "none" |
+| Behavior | Real-server journey or E2E output from §8 that drives the changed user path end to end. 다단계 경로는 저장·선택·전달·실제 작업자·표시 각각의 확인 결과와 미검증 범위를 구분한다. 설정 저장을 전달로, 목록 노출을 본문 읽기로 단정하지 않는다. | The change is docs, process, or tooling only |
+| Permissions | Positive and negative case for every touched auth, credential, token, capability, TCC, or bot write-scope path (for example `401` clear, `403` deny, `snapshot.capabilities` hidden or disabled). 권한 축소·거부 조건에서 소비자가 실제로 받은 값(거부·오류·누락·대체값)을 기대 동작과 실제 결함에 대조한다. | No auth, credential, capability, or write-scope path changes |
+| Related-path regression | The matching rows of [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md) plus the tests of every caller or consumer of the changed contract, route, store, or shared token. 구버전·미지원 소비자도 실제로 받은 값과 실제 결함을 대조한다. | Never; list the searched callers even when the result is "none" |
 
 Evidence rules:
 
