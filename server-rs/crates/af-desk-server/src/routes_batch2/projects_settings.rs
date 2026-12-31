@@ -651,7 +651,12 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body);
+        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
+        let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body)
+            || af_desk_db::settings::touches_project_skill_approval_removal(
+                &body,
+                Some(&persisted_settings_for_gate),
+            );
         let changes_reply_style = body.get("personalAssist").is_some();
         let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
             && ctx.actor.starts_with("desktop_owner:");
@@ -700,7 +705,6 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
@@ -799,32 +803,20 @@ pub async fn handle(
             let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(projects) = body.get("projects").and_then(Value::as_object) {
-                let touches_skills = projects.values().any(|entry| {
-                    entry
-                        .get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
-                        .is_some()
-                        || entry
-                            .get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_VERSION_KEY)
-                            .is_some()
-                });
-                let persisted = if touches_skills {
-                    Some(af_desk_db::settings::try_read_persisted_settings_json(
+                if af_desk_db::settings::touches_project_skill_approvals(&body) {
+                    let base = af_desk_db::settings::try_read_persisted_settings_json(
                         &data_dir_for_write,
-                    )?)
-                } else {
-                    None
-                };
+                    )?;
+                    af_desk_db::settings::validate_project_skill_approval_patch_against_base(
+                        &base, &body,
+                    )?;
+                }
                 for (pid, entry) in projects {
                     let Some(list) = entry.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
                     else {
                         continue;
                     };
                     let project = db.get_project(pid)?;
-                    if let Some(base) = persisted.as_ref() {
-                        af_desk_db::settings::validate_project_skill_approval_entry_against_base(
-                            base, pid, entry,
-                        )?;
-                    }
                     if project.archived_at.is_some()
                         && list.as_array().is_none_or(|items| !items.is_empty())
                     {

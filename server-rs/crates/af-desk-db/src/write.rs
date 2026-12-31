@@ -1020,6 +1020,10 @@ impl DeskDb {
         let persisted_for_gate = try_read_persisted_settings_json(data_dir).ok();
         if !is_owner
             && (opt_in_touch.touches_owner_approval()
+                || crate::settings::touches_project_skill_approval_removal(
+                    patch,
+                    persisted_for_gate.as_ref(),
+                )
                 || crate::settings::patch_touches_owner_account_failover_opt_in(
                     patch,
                     persisted_for_gate.as_ref(),
@@ -6609,6 +6613,50 @@ fn provider_allowlist_group(
     (provider.to_string(), entries)
 }
 
+fn validate_project_skill_approval_targets_on_conn(
+    tx: &rusqlite::Connection,
+    patch: &Value,
+    skill_approval_versions: &[(String, u64)],
+) -> Result<(), DbError> {
+    let Some(patch_projects) = patch.get("projects").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (pid, _) in skill_approval_versions {
+        let has_approvals = patch_projects
+            .get(pid)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(crate::settings::PROJECT_APPROVED_SKILLS_KEY))
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        if !has_approvals {
+            continue;
+        }
+        let archived_at: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match archived_at {
+            None => {
+                return Err(DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                });
+            }
+            Some(Some(_)) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Refresh the project skills and approve the current files.".to_owned(),
+                });
+            }
+            Some(None) => {}
+        }
+    }
+    Ok(())
+}
+
 fn apply_settings_patch_on_conn(
     tx: &rusqlite::Connection,
     data_dir: &Path,
@@ -6661,6 +6709,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
     }
     let skill_approval_versions =
         crate::settings::validate_project_skill_approval_patch_against_base(&base, patch)?;
+    validate_project_skill_approval_targets_on_conn(tx, patch, &skill_approval_versions)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);

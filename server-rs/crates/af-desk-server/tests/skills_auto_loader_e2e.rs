@@ -4541,6 +4541,17 @@ async fn project_skill_consent_binds_registered_source_and_content() {
     let trust = &body["projectTrust"];
     assert_eq!(trust["version"], json!(0), "{trust}");
     assert_eq!(
+        trust["issues"],
+        json!([{"code":"reserved","source":".agent-flow/skills"}]),
+        "{trust}"
+    );
+    assert!(!trust["issues"].to_string().contains("write-for-work"));
+    assert!(
+        !trust["issues"]
+            .to_string()
+            .contains("code-generation-discipline")
+    );
+    assert_eq!(
         trust["candidates"].as_array().map(Vec::len),
         Some(1),
         "{trust}"
@@ -4707,13 +4718,25 @@ async fn project_skill_consent_binds_registered_source_and_content() {
 async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     use af_desk_server::agent_instructions::discover_loaded_session_config_with_context;
     use af_desk_server::agent_instructions::project_skill_trust::{
-        PatchValidationError, ScanError, scan_report, validate_patch,
+        PatchValidationError, ScanError, catalog, scan_report, validate_patch,
     };
 
     let env = TempEnv::new("fm-safe");
     env.write_workspace(
         ".claude/skills/folded-ok/SKILL.md",
-        "---\nmetadata:\n  name: spoof-name\n  description: spoof-desc\nnotes: |\n  name: nested-block\n  description: nested-block-desc\nname: \"folded-ok\" # inline\ndescription: >-\n  First folded line\n  second folded line.\n\n  Second paragraph.\n---\nBODY_MARKER_FOLDED\n",
+        "---\nmetadata:\n  name: spoof-name\n  description: spoof-desc\nnotes: |\n  name: nested-block\n  description: nested-block-desc\nquoted_note: \"x\nname: spoof-quoted\ndescription: spoof-quoted-desc\n\"\nflow_note: [\nname: spoof-flow,\ndescription: spoof-flow-desc\n]\nname: \"folded-ok\"  # inline\ndescription: >-  \n  First folded line\n  second folded line.\n\n  Second paragraph.\n---\nBODY_MARKER_FOLDED\n",
+    );
+    env.write_workspace(
+        ".claude/skills/tab-dup/SKILL.md",
+        "---\nname:\tbad\nname: tab-dup\ndescription: tab-dup-desc\n---\nBODY_MARKER_TAB_DUP\n",
+    );
+    env.write_workspace(
+        ".claude/skills/My_Skill/SKILL.md",
+        "---\nname: My_Skill\ndescription: invalid-worker-name\n---\nBODY_MARKER_BAD_NAME\n",
+    );
+    env.write_workspace(
+        ".claude/skills/-bad/SKILL.md",
+        "---\nname: -bad\ndescription: leading-hyphen\n---\nBODY_MARKER_LEADING_HYPHEN\n",
     );
     env.write_workspace(
         ".claude/skills/literal-ok/SKILL.md",
@@ -4771,6 +4794,9 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         "SECRET_UNCLOSED_BODY",
         "spoof-name",
         "spoof-desc",
+        "spoof-quoted",
+        "spoof-flow",
+        "tab-dup-desc",
         "nested-block",
         "\\u001b",
         "\\u202e",
@@ -4785,6 +4811,7 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
 
     let trust = &body["projectTrust"];
     assert!(trust.as_object().is_some_and(|m| m.len() == 4));
+    assert!(trust.get("issues").is_none(), "{trust}");
     assert_eq!(trust["version"], json!(0));
     let trust_version = trust["version"].as_u64().expect("trust version");
     let candidates = trust["candidates"].as_array().expect("candidates");
@@ -4803,7 +4830,7 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     assert_eq!(find_cand("empty-block")["description"], "");
     assert!(!candidates.iter().any(|c| matches!(
         c["approval"]["slug"].as_str(),
-        Some("unclosed-fm" | "ctrl-desc")
+        Some("unclosed-fm" | "ctrl-desc" | "tab-dup" | "My_Skill" | "-bad")
     )));
 
     let skills = body["skills"].as_array().expect("skills");
@@ -4818,6 +4845,7 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     assert!(find_skill("empty-block").get("description").is_none());
     assert!(find_skill("unclosed-fm").get("description").is_none());
     assert!(find_skill("ctrl-desc").get("description").is_none());
+    assert!(find_skill("tab-dup").get("description").is_none());
 
     let home = env.root.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -4847,6 +4875,69 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     assert!(empty_report.candidates.is_empty());
     assert!(empty_report.collisions.is_empty());
     assert!(empty_report.reserved_matches.is_empty());
+    let empty_catalog = catalog(&json!({}), "empty", &empty_ws);
+    assert_eq!(empty_catalog["candidates"], json!([]));
+    assert!(empty_catalog.get("issues").is_none(), "{empty_catalog}");
+
+    let corrupt_saved = json!({
+        "projects": {
+            "empty": {
+                "approvedSkills": [{
+                    "slug": "../bad",
+                    "source": ".claude/skills",
+                    "sha256": format!("sha256:{}", "a".repeat(64)),
+                    "scope": "b".repeat(64)
+                }]
+            }
+        }
+    });
+    let corrupt_catalog = catalog(&corrupt_saved, "empty", &empty_ws);
+    assert_eq!(corrupt_catalog["saved"], json!([]));
+    assert_eq!(
+        validate_patch(
+            "empty",
+            &empty_ws,
+            &corrupt_saved["projects"]["empty"]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_entry_ws = env.root.join("sym-entry-ws");
+        let outside_dir = env.root.join("outside-skill");
+        fs::create_dir_all(sym_entry_ws.join(".claude/skills")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_dir,
+            sym_entry_ws.join(".claude/skills/sym-only"),
+        )
+        .unwrap();
+        let sym_entry_report = scan_report("sym-entry", &sym_entry_ws).expect("sym entry scan");
+        assert!(sym_entry_report.candidates.is_empty());
+        assert!(
+            sym_entry_report
+                .collisions
+                .iter()
+                .any(|c| c.slug_key == "sym-only" && c.source == ".claude/skills")
+        );
+        let sym_entry_catalog = catalog(&json!({}), "sym-entry", &sym_entry_ws);
+        assert_eq!(
+            sym_entry_catalog["issues"],
+            json!([{"code":"collision","source":".claude/skills"}])
+        );
+
+        let sym_root_ws = env.root.join("sym-root-ws");
+        fs::create_dir_all(sym_root_ws.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_root_ws.join(".claude/skills")).unwrap();
+        assert_eq!(
+            scan_report("sym-root", &sym_root_ws).err(),
+            Some(ScanError::RootUnavailable)
+        );
+        let sym_root_catalog = catalog(&json!({}), "sym-root", &sym_root_ws);
+        assert_eq!(sym_root_catalog["candidates"], json!([]));
+        assert_eq!(sym_root_catalog["issues"], json!([{"code":"unavailable"}]));
+    }
 
     let folded_approval = find_cand("folded-ok")["approval"].clone();
     env.write_workspace(
@@ -4869,6 +4960,26 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     assert_eq!(
         validate_patch(pid, &env.workspace, &json!([folded_approval])),
         Err(PatchValidationError::Collision)
+    );
+    let (st, collision_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        collision_body["projectTrust"]["issues"],
+        json!([{"code":"collision","source":".agent-flow/skills"}]),
+        "{collision_body}"
+    );
+    let collision_issues = collision_body["projectTrust"]["issues"].to_string();
+    assert!(!collision_issues.contains("folded-ok"), "{collision_issues}");
+    assert!(
+        !collision_issues.contains("COLLISION_BODY"),
+        "{collision_issues}"
+    );
+    assert!(
+        !collision_body["projectTrust"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["approval"]["slug"] == "folded-ok")
     );
     let (st, err_body) = http_req(
         port,
@@ -4906,6 +5017,11 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     let (st, overflow_body) = http_req(port, Method::GET, &url, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(overflow_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        overflow_body["projectTrust"]["issues"],
+        json!([{"code":"directory_limit","source":".agent-flow/skills","limit":128}]),
+        "{overflow_body}"
+    );
     let (st, overflow_err) = http_req(
         port,
         Method::PATCH,
@@ -4915,6 +5031,16 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(overflow_err.to_string().contains("128"), "{overflow_err}");
+
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let (st, unavailable_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unavailable_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        unavailable_body["projectTrust"]["issues"],
+        json!([{"code":"unavailable"}]),
+        "{unavailable_body}"
+    );
 
     srv.shutdown().await;
 }

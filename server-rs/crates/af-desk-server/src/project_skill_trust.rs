@@ -86,6 +86,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         .map(|r| r.id.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     let mut shadowed_keys = BTreeSet::new();
+    let mut standalone_symlinks = BTreeMap::new();
     let mut sources = BTreeMap::new();
     let mut handles = BTreeMap::new();
     let dirs = project_skill_dirs()
@@ -94,13 +95,20 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         .chain([SHARED_PROJECT_SKILLS_DIR])
         .collect::<BTreeSet<_>>();
     for dir in dirs {
-        let Ok(handle) = dir.split('/').try_fold(
+        let open_result = dir.split('/').try_fold(
             project
                 .try_clone_cloexec()
                 .map_err(|_| ScanError::RootUnavailable)?,
             |parent, segment| parent.open_child_dir_no_follow(segment),
-        ) else {
-            continue;
+        );
+        let handle = match open_result {
+            Ok(handle) => handle,
+            Err(af_skill_bundle::SkillBundleError::Io(io_err))
+                if io_err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(_) => return Err(ScanError::RootUnavailable),
         };
         let (entries, overflow) = handle
             .read_dir_entries_no_follow(MAX_FILES)
@@ -115,8 +123,11 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
         for entry in entries {
             let key = entry.name.to_ascii_lowercase();
             if sources.contains_key(&key) || entry.kind != DirEntryKind::Directory {
-                shadowed_keys.insert(key);
-            } else if crate::slash_skill::is_safe_skill_slug(&entry.name) {
+                shadowed_keys.insert(key.clone());
+                if entry.kind == DirEntryKind::Symlink {
+                    standalone_symlinks.entry(key).or_insert(dir);
+                }
+            } else if af_skill_bundle::skill_md::is_valid_skill_name(&entry.name) {
                 sources.insert(key, (dir, entry.name));
             }
         }
@@ -162,6 +173,14 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Result<ScanRe
             candidates.push(Candidate { approval, skill });
         }
     }
+    for (key, dir) in standalone_symlinks {
+        if !collisions.iter().any(|c| c.slug_key == key) {
+            collisions.push(CollisionEntry {
+                slug_key: key,
+                source: dir,
+            });
+        }
+    }
     Ok(ScanReport {
         candidates,
         collisions,
@@ -173,11 +192,29 @@ pub fn scan_report(pid: &str, root: &Path) -> Result<ScanReport, ScanError> {
     scan(pid, root, None)
 }
 
+fn is_lower_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_approval(item: &Approval) -> bool {
+    af_skill_bundle::skill_md::is_valid_skill_name(&item.slug)
+        && SkillSource::from_dir(&item.source).is_some()
+        && item
+            .sha256
+            .strip_prefix("sha256:")
+            .is_some_and(is_lower_hex_64)
+        && is_lower_hex_64(&item.scope)
+}
+
 fn parse(value: &Value) -> Option<Vec<Approval>> {
     if value.as_array()?.len() > MAX_APPROVALS {
         return None;
     }
-    serde_json::from_value(value.clone()).ok()
+    let list: Vec<Approval> = serde_json::from_value(value.clone()).ok()?;
+    list.iter().all(is_valid_approval).then_some(list)
 }
 
 pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
@@ -230,12 +267,42 @@ pub fn valid_patch(pid: &str, root: &Path, value: &Value) -> bool {
     validate_patch(pid, root, value).is_ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+enum SkillSource {
+    #[serde(rename = ".agent-flow/skills")]
+    Shared,
+    #[serde(rename = ".agents/skills")]
+    Agents,
+    #[serde(rename = ".claude/skills")]
+    ClaudeDir,
+}
+
+impl SkillSource {
+    fn from_dir(dir: &str) -> Option<Self> {
+        match dir {
+            SHARED_PROJECT_SKILLS_DIR => Some(Self::Shared),
+            ".agents/skills" => Some(Self::Agents),
+            ".claude/skills" => Some(Self::ClaudeDir),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum CatalogIssue {
+    DirectoryLimit { source: SkillSource, limit: usize },
+    Collision { source: SkillSource },
+    Reserved { source: SkillSource },
+    Unavailable,
+}
+
 pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
     let saved = af_desk_db::settings::read_project_settings_entry(settings, pid)
         .and_then(|p| p.get("approvedSkills"))
         .and_then(parse)
         .unwrap_or_default();
-    let candidates = match scan(pid, root, None) {
+    let (candidates, issues) = match scan(pid, root, None) {
         Ok(report) => {
             if !report.collisions.is_empty() || !report.reserved_matches.is_empty() {
                 eprintln!(
@@ -244,7 +311,20 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
                     report.reserved_matches.len()
                 );
             }
-            report
+            let mut issue_set = BTreeSet::new();
+            for entry in &report.collisions {
+                issue_set.insert(match SkillSource::from_dir(entry.source) {
+                    Some(source) => CatalogIssue::Collision { source },
+                    None => CatalogIssue::Unavailable,
+                });
+            }
+            for entry in &report.reserved_matches {
+                issue_set.insert(match SkillSource::from_dir(entry.source) {
+                    Some(source) => CatalogIssue::Reserved { source },
+                    None => CatalogIssue::Unavailable,
+                });
+            }
+            let candidates = report
                 .candidates
                 .into_iter()
                 .map(|item| {
@@ -254,16 +334,26 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
                         "approved":saved.contains(&item.approval)
                     })
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (candidates, issue_set.into_iter().collect::<Vec<_>>())
         }
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
             eprintln!(
                 "project_skill_trust: directory {source} exceeded {limit}-entry limit for project {pid}; failing closed"
             );
-            Vec::new()
+            let issue = match SkillSource::from_dir(source) {
+                Some(source) => CatalogIssue::DirectoryLimit { source, limit },
+                None => CatalogIssue::Unavailable,
+            };
+            (Vec::new(), vec![issue])
         }
-        Err(ScanError::RootUnavailable) => Vec::new(),
+        Err(ScanError::RootUnavailable) => (Vec::new(), vec![CatalogIssue::Unavailable]),
     };
     let version = af_desk_db::settings::read_project_skill_approval_version(settings, pid);
-    json!({"candidates":candidates,"saved":saved,"limit":MAX_APPROVALS,"version":version})
+    let mut payload =
+        json!({"candidates":candidates,"saved":saved,"limit":MAX_APPROVALS,"version":version});
+    if !issues.is_empty() {
+        payload["issues"] = json!(issues);
+    }
+    payload
 }

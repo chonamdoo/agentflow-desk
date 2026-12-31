@@ -818,6 +818,31 @@ pub fn touches_project_skill_approvals(patch: &Value) -> bool {
         })
 }
 
+pub fn touches_project_skill_approval_removal(patch: &Value, persisted: Option<&Value>) -> bool {
+    let Some(persisted_projects) = persisted
+        .and_then(|root| root.get("projects"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    let Some(patch_projects) = patch.get("projects") else {
+        return false;
+    };
+    if patch_projects.is_null() {
+        return persisted_projects
+            .values()
+            .any(has_project_skill_approval_state);
+    }
+    patch_projects.as_object().is_some_and(|map| {
+        map.iter().any(|(pid, entry)| {
+            entry.is_null()
+                && persisted_projects
+                    .get(pid)
+                    .is_some_and(has_project_skill_approval_state)
+        })
+    })
+}
+
 pub fn validate_project_skill_approval_entry_against_base(
     base: &Value,
     pid: &str,
@@ -858,15 +883,23 @@ pub fn validate_project_skill_approval_entry_against_base(
             "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
         )));
     };
-    let current = base
+    let current = match base
         .get("projects")
         .and_then(Value::as_object)
         .and_then(|projects| projects.get(pid))
         .and_then(Value::as_object)
         .and_then(|saved| saved.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
-        .and_then(Value::as_u64)
-        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
-        .unwrap_or(0);
+    {
+        None => 0,
+        Some(val) => val
+            .as_u64()
+            .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
+            .ok_or_else(|| {
+                invalid_settings_patch(format!(
+                    "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
+                ))
+            })?,
+    };
     if expected != current {
         return Err(DbError::Conflict {
             code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
@@ -2155,9 +2188,10 @@ fn validate_project_override_entry(
             )));
         }
     }
-    if obj
-        .get(PROJECT_APPROVED_SKILLS_VERSION_KEY)
-        .is_some_and(|v| !is_valid_project_skill_approval_version(v))
+    if is_patch
+        && obj
+            .get(PROJECT_APPROVED_SKILLS_VERSION_KEY)
+            .is_some_and(|v| !is_valid_project_skill_approval_version(v))
     {
         return Err(invalid_settings_patch(format!(
             "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
@@ -3480,24 +3514,6 @@ pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbErro
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Invalid persisted selfImprovement settings",
-        )
-        .into());
-    }
-    if parsed
-        .get("projects")
-        .and_then(Value::as_object)
-        .is_some_and(|projects| {
-            projects.values().any(|entry| {
-                entry
-                    .as_object()
-                    .and_then(|obj| obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
-                    .is_some_and(|v| !is_valid_project_skill_approval_version(v))
-            })
-        })
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Invalid persisted project skill approval version",
         )
         .into());
     }

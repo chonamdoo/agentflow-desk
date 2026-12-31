@@ -59,6 +59,41 @@ export const ProjectSkillApproval = z
   .strict();
 export type ProjectSkillApproval = z.infer<typeof ProjectSkillApproval>;
 
+export const ProjectSkillSource = z.enum([
+  ".agent-flow/skills",
+  ".agents/skills",
+  ".claude/skills",
+]);
+export type ProjectSkillSource = z.infer<typeof ProjectSkillSource>;
+
+export const ProjectSkillTrustIssue = z.discriminatedUnion("code", [
+  z
+    .object({
+      code: z.literal("directory_limit"),
+      source: ProjectSkillSource,
+      limit: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("collision"),
+      source: ProjectSkillSource,
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("reserved"),
+      source: ProjectSkillSource,
+    })
+    .strict(),
+  z
+    .object({
+      code: z.literal("unavailable"),
+    })
+    .strict(),
+]);
+export type ProjectSkillTrustIssue = z.infer<typeof ProjectSkillTrustIssue>;
+
 export const ProjectSkillTrust = z.object({
   candidates: z.array(
     z.object({
@@ -69,7 +104,8 @@ export const ProjectSkillTrust = z.object({
   ),
   saved: z.array(ProjectSkillApproval),
   limit: z.number().int().positive(),
-  version: z.number().int().nonnegative(),
+  version: z.number().int().nonnegative().optional(),
+  issues: z.array(ProjectSkillTrustIssue).optional(),
 });
 export type ProjectSkillTrust = z.infer<typeof ProjectSkillTrust>;
 
