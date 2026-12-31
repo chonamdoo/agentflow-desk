@@ -88,6 +88,7 @@ export function useDictation({
   draftKey,
   epoch,
   enabled,
+  allowStart = true,
   onText,
   language,
   engine: override,
@@ -96,6 +97,7 @@ export function useDictation({
   draftKey: string;
   epoch: number;
   enabled: boolean;
+  allowStart?: boolean;
   onText: (text: string, previous: string) => boolean;
   language?: string | null;
   engine?: SpeechToText;
@@ -140,6 +142,7 @@ export function useDictation({
   const start = () => {
     if (
       !enabled ||
+      !allowStart ||
       !draftKey ||
       epoch !== getComposerDraftAuthEpoch() ||
       !engine.supported ||
@@ -244,7 +247,7 @@ export function useDictation({
         handlers.current.cancel();
         return;
       }
-      if (!enabled || !engine.supported) return;
+      if (!enabled || !allowStart || !engine.supported) return;
       if (pushToTalk && matchesCombo(e, pushToTalk) && !typingWins(e)) {
         e.preventDefault();
         if (!e.repeat && phaseRef.current === "idle") {
@@ -275,7 +278,7 @@ export function useDictation({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [combo, pushToTalk, engine.supported, enabled]);
+  }, [combo, pushToTalk, engine.supported, enabled, allowStart]);
 
   useLayoutEffect(() => {
     if (!enabled || epoch !== getComposerDraftAuthEpoch()) return;
