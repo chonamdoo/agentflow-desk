@@ -1,5 +1,7 @@
 import type { BotTemplateListingV1 } from "@codeden/contracts";
+import { X } from "lucide-react";
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
 import { BotAvatar, BotCharacter, deriveBotCharacterState } from "./bot-character";
 import {
   AF_BTN_ACTION,
@@ -208,9 +210,9 @@ export function BotTemplatesModal({
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
+        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
       >
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
+        <header className="flex flex-wrap items-center justify-between gap-2 pb-3">
           <div>
             <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">봇 고르기</h2>
             <p className="text-xs text-muted-foreground">
@@ -235,9 +237,9 @@ export function BotTemplatesModal({
             >
               + 빈 봇
             </button>
-            <button type="button" onClick={onClose} className={AF_BTN_SECONDARY}>
-              닫기
-            </button>
+            <Button type="button" variant="ghost" size="icon" aria-label="닫기" onClick={onClose}>
+              <X className="size-4" />
+            </Button>
           </div>
         </header>
 
@@ -660,7 +662,7 @@ export function BotTemplatesModal({
                       </div>
                     </div>
 
-                    <div className="flex flex-col gap-2 border-t border-[var(--line,var(--border))] pt-3">
+                    <div className="flex flex-col gap-2 pt-3">
                       {errorMsg ? (
                         <p
                           role="alert"

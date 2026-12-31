@@ -566,7 +566,7 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-popover p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] bg-popover p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
         style={{ boxShadow: "inset 0 1px 0 var(--hl-2), var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
@@ -1185,7 +1185,7 @@ export function ConnectWizardModal({
           </>
         )}
 
-        <div className="flex items-center justify-between border-t border-[var(--line,var(--border))] pt-3">
+        <div className="flex items-center justify-between pt-3">
           <div className="flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
             <Lock className="size-3.5" />
             <span>암호화 금고 보호</span>

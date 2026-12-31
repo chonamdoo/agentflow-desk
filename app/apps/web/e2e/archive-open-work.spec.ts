@@ -82,11 +82,12 @@ async function openProjectInSidebar(
     const state = { expandedProjects: { [id]: true } };
     localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
   }, projectId);
-  await page.goto(`${server.url}/projects/${projectId}`);
   if (waitForSidebar) {
+    await page.goto(`${server.url}/projects/${projectId}`);
     await expect(page.locator("aside").first()).toBeVisible();
   } else {
-    await expect(page.locator("header button").first()).toBeVisible();
+    await page.goto(`${server.url}/projects`);
+    await page.getByTestId("mobile-nav-button").click();
   }
 }
 
@@ -185,19 +186,14 @@ test("archive and project removal dialogs show open PM work tasks against real s
     expect(viewRes.json.schema).toBe("desk-work-tasks/1");
     expect(viewRes.json.tasks.some((t) => t.id === sliceId)).toBe(true);
 
-    const mobileCtx = await browser.newContext({ viewport: { width: 320, height: 740 } });
+    const mobileCtx = await browser.newContext({ hasTouch: true, viewport: { width: 320, height: 740 } });
     const mobilePage = await mobileCtx.newPage();
     await openProjectInSidebar(mobilePage, server, projectId, false);
-    const menuBtn = mobilePage
-      .locator('button[aria-label*="사이드바"], button[aria-label*="메뉴"], header button')
-      .first();
-    await menuBtn.click();
     const mobileNav = mobilePage.getByTestId("mobile-nav");
     await expect(mobileNav).toBeVisible();
     const mobileGroup = mobileNav.locator(`[data-project-id="${projectId}"]`);
     await expect(mobileGroup).toBeVisible();
-    await mobileGroup.hover();
-    await mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`).click({ force: true });
+    await mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`).tap();
 
     const mobileDialog = mobilePage.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(mobileDialog).toBeVisible();
@@ -221,7 +217,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     const mobilePmDelete = mobileGroup.getByTestId(`sidebar-project-task-delete-${wtSessionId}`);
     await expect(mobilePmDelete).toBeVisible();
-    await mobilePmDelete.click({ force: true });
+    await mobilePmDelete.tap();
     const mobileSessionDialog = mobilePage.getByTestId(`delete-task-dialog-${wtSessionId}`);
     await expect(mobileSessionDialog).toBeVisible();
     await expect(mobileSessionDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(

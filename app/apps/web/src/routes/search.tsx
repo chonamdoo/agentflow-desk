@@ -53,7 +53,7 @@ import {
   useTranscriptSearchPages,
 } from "@/lib/search";
 import { isSessionPinned } from "@/lib/session-filter";
-import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
+import { dialogTextStyle, shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -1041,10 +1041,10 @@ export function TranscriptSearchDialog({
       }}
     >
       <DialogContent
-        className="gap-0 overflow-x-hidden rounded-[var(--r-lg)] border border-line bg-bg p-0 pb-0 ring-0 sm:max-w-[min(var(--search-width),calc(100%-2rem))]"
+        className="gap-0 overflow-x-hidden rounded-[var(--r-lg)] bg-popover p-0 pb-0 ring-0 sm:max-w-[min(var(--search-width),calc(100%-2rem))]"
         style={
           {
-            ...glassDialogStyle(theme),
+            ...dialogTextStyle,
             "--search-width": `${sizes.width}px`,
             "--search-label": `${sizes.label}px`,
             "--search-field-weight": sizes.fieldWeight,
@@ -1065,7 +1065,7 @@ export function TranscriptSearchDialog({
           trigger.current?.focus();
         }}
       >
-        <DialogHeader className="flex-row items-center justify-between border-b border-line bg-s1 px-[var(--s5u)] py-[var(--s3_5u)]">
+        <DialogHeader className="flex-row items-center justify-between px-[var(--s5u)] py-[var(--s3_5u)]">
           <DialogTitle className="text-base font-bold">{t("search.dialogTitle")}</DialogTitle>
           <DialogClose asChild>
             <Button

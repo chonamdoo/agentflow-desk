@@ -132,7 +132,7 @@ export function ArchiveOpenWorkList({
         <div
           role="alert"
           data-testid={`${testId}-check-error`}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-destructive/40 bg-destructive/5 px-2.5 py-2 text-destructive"
+          className="flex flex-wrap items-center justify-between gap-2 py-2 text-destructive"
         >
           <span className="font-medium">남은 작업을 확인하지 못했어요.</span>
           {onRetryCheck && (
