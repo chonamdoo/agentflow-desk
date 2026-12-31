@@ -417,7 +417,7 @@ export function AddAccountDialog({
               {nameHint}
             </span>
           </div>
-          {!isLocalOnly && (
+          {effectiveProvider && !isLocalOnly && (
             <label className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">인증 방식</span>
               <select
@@ -455,7 +455,7 @@ export function AddAccountDialog({
                 공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
               </p>
             )}
-          {resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
+          {effectiveProvider && resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
             <label htmlFor="add-account-apikey" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">API 키</span>
               <Input

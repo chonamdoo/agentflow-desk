@@ -4,15 +4,15 @@ import {
   type ProviderAccountWithStatus,
   type Session,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
   isAccountUnconfirmed,
-  switchAccount,
   useAccountRecovery,
+  useAccountSwitch,
 } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
@@ -131,7 +131,6 @@ export function UsageLimitCard({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
   const archived = useProjectArchived(session?.projectId);
@@ -201,34 +200,30 @@ export function UsageLimitCard({
 
   const opensNew = isCapabilityAvailable(capabilities, "providers.multi_account_login");
 
-  const start = useMutation({
-    scope: { id: `session-options-${sessionId}` },
-    mutationKey: ["session-account", sessionId],
-    networkMode: "always",
-    retry: false,
-    mutationFn: (accountId: string) => {
-      if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return switchAccount(client, queryClient, sessionId, accountId);
+  const start = useAccountSwitch<{ readonly opensNew: boolean; readonly lang: typeof lang }>({
+    sessionId,
+    beforeSwitch: (meta) => {
+      if (isClientDisconnected()) throw createOfflineApiError(meta.lang);
     },
-    onSuccess: (updated) => {
-      if (updated.id === sessionId) {
-        toast.success(t("limit.switched"));
-        return;
-      }
-      toast.success(t("limit.started"), { description: t("limit.startedHint") });
-      void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
+    onNewSession: () => ({
+      title: t("limit.started"),
+      description: t("limit.startedHint"),
+    }),
+    onSameSession: () => {
+      toast.success(t("limit.switched"));
     },
-    onError: (e) =>
+    onError: (e, targetSessionId, meta) => {
       toast.error(
         t(
-          isAccountUnconfirmed(queryClient, sessionId)
+          isAccountUnconfirmed(queryClient, targetSessionId)
             ? "limit.unconfirmed"
-            : opensNew
+            : meta.opensNew
               ? "limit.startError"
               : "limit.switchError",
         ),
         { description: e.message },
-      ),
+      );
+    },
   });
 
   const provider = session?.provider ?? "";
@@ -436,7 +431,7 @@ export function UsageLimitCard({
               <Button
                 className="pointer-coarse:min-h-11"
                 disabled={offline || busy}
-                onClick={() => start.mutate(target.account.id)}
+                onClick={() => start.start(target.account.id, { opensNew, lang })}
               >
                 {t(opensNew ? "limit.start" : "limit.switch")}
               </Button>

@@ -274,6 +274,7 @@ export const providers: ProviderInfo[] = [
     displayName: "Claude Code",
     capabilities: {
       ...caps,
+      officialLogin: true,
       liveAutonomy: true,
       mcpStatus: true,
       hookRuns: true,

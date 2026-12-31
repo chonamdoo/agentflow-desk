@@ -1595,6 +1595,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "limit.started": "다른 계정으로 새 대화를 시작했어요",
   "limit.startedHint":
     "이전 대화 내용은 넘어가지 않았어요. 이전 대화는 그대로 남아 있고, 바뀐 파일은 같은 폴더에 있어요.",
+  "limit.startedKeptHint":
+    "현재 화면은 그대로 두었어요. 새 대화와 기존 초안은 보존했고, 필요할 때 열 수 있어요.",
+  "limit.open": "열기",
   "limit.startError": "새 대화를 시작하지 못했어요",
   "limit.otherAccountHere":
     "기다리지 않으려면 이 대화의 계정을 바꾸세요. 대화는 여기서 이어지고, 멈춘 요청은 바꾼 뒤에 직접 다시 보내야 해요.",
