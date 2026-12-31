@@ -194,7 +194,7 @@ pub(crate) fn build_redacted_diagnostics_preview(
     let platform = computer_status
         .map(|s| s.platform.as_str())
         .filter(|p| !p.trim().is_empty())
-        .unwrap_or(if IS_MACOS { "macos" } else { "unknown" });
+        .unwrap_or("unknown");
     let ax_state = computer_status
         .map(ComputerStatusDto::effective_accessibility_state)
         .unwrap_or(PermissionProbeState::Unverifiable);

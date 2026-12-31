@@ -1944,6 +1944,7 @@ impl SettingsPane {
             + Send
             + 'static,
     {
+        let connection_generation = self.app_update.connection_generation;
         let (tx, rx) = async_channel::bounded(1);
         runtime.spawn(async move {
             let outcome = work.await;
@@ -1952,6 +1953,9 @@ impl SettingsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((status_opt, res)) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
+                    if view.app_update.connection_generation != connection_generation {
+                        return;
+                    }
                     if let Some(status) = status_opt {
                         view.apply_computer_status(Ok(status), cx);
                     }
