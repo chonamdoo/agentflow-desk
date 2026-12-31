@@ -710,14 +710,14 @@ struct UnifiedChatComposer: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-container")
 
-            if canUseVoice {
+            if !isInputDisabled {
                 Text(VoiceProcessingLocationNotice.text(for: locale))
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: ComposerLayoutMetrics.maxWidth, alignment: .leading)
                     .padding(.horizontal, AgentFlowSpace.u2)
-                    .accessibilityIdentifier("composer-voice-processing-location")
+                    .accessibilityIdentifier("composer-inline-voice-processing-location")
             }
 
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {

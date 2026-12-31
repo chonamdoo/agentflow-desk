@@ -907,7 +907,7 @@ internal fun UnifiedChatComposer(
             }
             }
         }
-        if (showVoiceButton && enabled && !isSending) {
+        if (showVoiceButton && enabled) {
             Text(
                 text = stringResource(R.string.voice_processing_location_android),
                 style = MaterialTheme.typography.labelSmall,
@@ -916,7 +916,7 @@ internal fun UnifiedChatComposer(
                     .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
                     .fillMaxWidth()
                     .padding(horizontal = AgentFlowSpacing.s2u)
-                    .testTag("composer-voice-processing-location"),
+                    .testTag("composer-inline-voice-processing-location"),
             )
         }
         footerSlot?.invoke()
