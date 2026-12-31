@@ -36,6 +36,7 @@ pub struct LiveSurfaceViewState {
     pub mode: LiveSurfacePanelMode,
     pub dismissed: bool,
     pub connected: bool,
+    pub stream_reconnecting: bool,
     pub state: LiveSurfaceState,
     pub kind: LiveSurfaceKind,
     pub generation: u64,
@@ -68,6 +69,7 @@ impl Default for LiveSurfaceViewState {
             mode: LiveSurfacePanelMode::Hidden,
             dismissed: false,
             connected: false,
+            stream_reconnecting: false,
             state: LiveSurfaceState::Starting,
             kind: LiveSurfaceKind::Unknown,
             generation: 0,
@@ -326,7 +328,10 @@ impl LiveSurfaceViewState {
         }
         let is_stale_epoch = summary.control_epoch < self.control_epoch;
         self.kind = summary.kind;
-        if !self.connected || summary.state != LiveSurfaceState::Starting {
+        if !self.connected
+            || (summary.state != LiveSurfaceState::Starting
+                && !(self.stream_reconnecting && summary.state == LiveSurfaceState::Live))
+        {
             self.state = summary.state;
         }
         self.generation = self.generation.max(summary.generation);
@@ -369,6 +374,7 @@ impl LiveSurfaceViewState {
 
     pub fn reset_stream_fields(&mut self) {
         self.connected = false;
+        self.stream_reconnecting = false;
         self.state = LiveSurfaceState::Starting;
         self.kind = LiveSurfaceKind::Unknown;
         self.generation = 0;
@@ -455,6 +461,7 @@ impl LiveSurfaceViewState {
     pub fn promote_live_on_frame(&mut self) {
         if self.connected
             && !self.is_blocked_display()
+            && !self.stream_reconnecting
             && matches!(
                 self.state,
                 LiveSurfaceState::Starting | LiveSurfaceState::Reconnecting
@@ -477,6 +484,7 @@ impl LiveSurfaceViewState {
         match event {
             LiveSurfaceServerMessage::Ready(ev) => {
                 self.connected = true;
+                self.stream_reconnecting = ev.state == LiveSurfaceState::Reconnecting;
                 self.pending_claim_request = false;
                 self.holds_local_control_lease = false;
                 self.kind = ev.kind;
@@ -491,6 +499,7 @@ impl LiveSurfaceViewState {
             }
             LiveSurfaceServerMessage::State(ev) => {
                 self.state = ev.state;
+                self.stream_reconnecting = ev.state == LiveSurfaceState::Reconnecting;
                 self.generation = ev.generation;
                 let next_reason = ev.reason_code.or_else(|| {
                     ev.pause_reason
@@ -578,6 +587,7 @@ impl LiveSurfaceViewState {
                     || ev.code == "session_revoked"
                 {
                     self.connected = false;
+                    self.stream_reconnecting = false;
                     self.can_control = false;
                     self.holds_local_control_lease = false;
                     self.confirm_delete_surface_id = None;
@@ -614,6 +624,7 @@ impl LiveSurfaceViewState {
             }
             LiveSurfaceServerMessage::Ended(ev) => {
                 self.connected = false;
+                self.stream_reconnecting = false;
                 self.state = LiveSurfaceState::Ended;
                 self.generation = ev.generation;
                 self.holds_local_control_lease = false;

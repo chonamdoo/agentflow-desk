@@ -1441,7 +1441,11 @@ public final class LiveSurfaceMirrorViewModel {
                 }
             } else if state == .reconnecting {
                 if surfaceId == activeSurfaceId {
-                    clearFrameAndPendingState()
+                    latestFrameData = nil
+                    pendingTextInputId = nil
+                    releasingTextInputId = nil
+                    clearPendingControlClaim()
+                    isShowingTextInput = false
                     textInputDraft = ""
                 }
             } else if state == .paused {

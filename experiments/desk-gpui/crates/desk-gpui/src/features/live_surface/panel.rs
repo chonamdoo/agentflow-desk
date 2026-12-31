@@ -587,6 +587,7 @@ impl LiveSurfacePanel {
             stream.close();
         }
         self.state.connected = false;
+        self.state.stream_reconnecting = false;
         self.state.holds_local_control_lease = false;
         self.state.pending_claim_request = false;
         self.state.dropped_frames = 0;
@@ -874,6 +875,7 @@ impl LiveSurfacePanel {
         self.clear_frame(cx);
         self.clear_device_input_and_confirm(cx);
         self.state.connected = false;
+        self.state.stream_reconnecting = false;
         self.state.holds_local_control_lease = false;
         self.state.pending_claim_request = false;
         if self.state.state != LiveSurfaceState::Ended {
@@ -968,7 +970,10 @@ impl LiveSurfacePanel {
                 }
             }
             LiveSurfaceStreamEvent::Frame { header, payload } => {
-                if self.state.is_blocked_display() || header.generation < self.state.generation {
+                if self.state.is_blocked_display()
+                    || self.state.stream_reconnecting
+                    || header.generation < self.state.generation
+                {
                     if let Some(stream) = &self.stream {
                         let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
                     }
@@ -1040,6 +1045,7 @@ impl LiveSurfacePanel {
                 };
                 if !panel.state.connected
                     || panel.state.is_blocked_display()
+                    || panel.state.stream_reconnecting
                     || decoded.generation < panel.state.generation
                 {
                     drop_frame_images(decoded, cx);
