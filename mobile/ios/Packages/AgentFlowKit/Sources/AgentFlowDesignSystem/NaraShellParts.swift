@@ -606,7 +606,7 @@ public struct NaraAlert: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+        let content = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text(model.title)
                 .font(AgentFlowFont.title)
                 .foregroundStyle(palette.fg)
@@ -628,6 +628,15 @@ public struct NaraAlert: View {
         }
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
+
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView(.vertical) {
+                content
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous))
+        }
         .naraDialogSurface(scheme: colorScheme)
     }
 }
