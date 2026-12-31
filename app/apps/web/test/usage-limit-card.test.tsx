@@ -75,8 +75,20 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => live.navigate,
-  Link: ({ children, to }: { children: ReactNode; to?: string }) => (
-    <a href={to ?? "/settings/general"}>{children}</a>
+  Link: ({
+    children,
+    to,
+    "data-testid": testId,
+    className,
+  }: {
+    children: ReactNode;
+    to?: string;
+    "data-testid"?: string;
+    className?: string;
+  }) => (
+    <a href={to ?? "/settings/general"} data-testid={testId} className={className}>
+      {children}
+    </a>
   ),
 }));
 vi.mock("@/lib/capabilities", async (original) => ({

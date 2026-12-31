@@ -59,7 +59,6 @@ import { syncSessionQueries, withSnapshotProjectId } from "./archived-sessions";
 import { invalidateAutomations, isAutomationEvent, isScheduleCalendarEvent } from "./automations";
 import { BOTS_STATUS_KEY } from "./bots-status-key";
 import { isCapabilityAvailable } from "./capabilities";
-import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
 import { isActive } from "./format";

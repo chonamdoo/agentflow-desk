@@ -20031,7 +20031,11 @@ impl ThreadPane {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(d_fg)
                     .on_click(cx.listener(move |this, _, _, _| {
-                        (this.on_stop_session)(stop_sid.clone());
+                        if this.session_id.as_deref() == Some(stop_sid.as_str())
+                            && this.displayed_session_id == this.session_id
+                        {
+                            (this.on_stop_session)();
+                        }
                     }))
                     .child(icon_svg(IconName::Stop, 12.0, Hsla::from(d_fg)))
                     .child(lang.text("실행 중단", "Stop run")),

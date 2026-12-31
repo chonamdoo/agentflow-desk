@@ -362,8 +362,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");
@@ -394,8 +394,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       enabled.client,
     );
-    await enabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await enabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       const values = Array.from(select.options).map((o) => o.value);
@@ -425,8 +425,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-edit-btn-rt-missing-policy"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");
@@ -890,6 +890,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         <UtilitySettings />
       </>,
       disabled.client,
+      { withRouter: true },
     );
     await disabled.waitLoaded();
     expect(screen.queryByTestId("settings-pr-feedback-row")).toBeNull();
@@ -1133,7 +1134,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
 
     useLocaleStore.getState().setLanguage("ko");
     const koDisabled = makeClientWithPr9Capabilities(false);
-    renderWithClient(<GeneralSettings />, koDisabled.client);
+    renderWithClient(<GeneralSettings />, koDisabled.client, { withRouter: true });
     await koDisabled.waitLoaded();
     const disabledHelp = await screen.findByTestId("settings-followups-auto-help");
     expect(disabledHelp.textContent).toContain(
@@ -1193,9 +1194,10 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         "sessions.limit_reset_notify": { state: "available" },
       },
     });
-    const origMissingSnapshot = missingField.client.getSnapshot.bind(missingField.client);
-    vi.spyOn(missingField.client, "getSnapshot").mockImplementation(async () => {
-      const snap = await origMissingSnapshot();
+    const prevMissingSnapshot = missingField.getSnapshotSpy.getMockImplementation();
+    missingField.getSnapshotSpy.mockImplementation(async () => {
+      if (!prevMissingSnapshot) throw new Error("missing base snapshot mock");
+      const snap = await prevMissingSnapshot();
       const { limitResumeMode: _omitted, ...restSessions } = snap.settings.sessions;
       return {
         ...snap,
@@ -1205,6 +1207,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const missingFieldView = renderWithClient(<GeneralSettings />, missingField.client, {
       withRouter: true,
     });
+    await missingField.waitLoaded();
     expect(await screen.findByTestId("limit-policy-legacy")).toBeTruthy();
     expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
     missingFieldView.unmount();
@@ -1235,7 +1238,9 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     );
     await waitFor(() => expect(screen.getByTestId("limit-policy-auto-warning")).toBeTruthy());
 
-    fireEvent.click(screen.getByTestId("limit-policy-transient-switch"));
+    const transientSwitch = screen.getByTestId<HTMLButtonElement>("limit-policy-transient-switch");
+    await waitFor(() => expect(transientSwitch.disabled).toBe(false));
+    fireEvent.click(transientSwitch);
     await waitFor(() =>
       expect(splitUpdate).toHaveBeenCalledWith({
         sessions: { autoRetry: false, limitResumeMode: "auto_resume" },
@@ -1246,7 +1251,9 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     splitUpdate.mockRejectedValueOnce(
       new ApiRequestError(403, "owner_required", "owner required"),
     );
-    fireEvent.click(screen.getByTestId("limit-policy-choice-manual"));
+    const manualChoice = screen.getByTestId<HTMLButtonElement>("limit-policy-choice-manual");
+    await waitFor(() => expect(manualChoice.disabled).toBe(false));
+    fireEvent.click(manualChoice);
     await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
     expect(
       screen.getByTestId("limit-policy-choice-auto_resume").getAttribute("aria-pressed"),

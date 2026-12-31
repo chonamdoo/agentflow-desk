@@ -5103,8 +5103,8 @@ this.spawn_computer_action(cx, async move {
                                     div()
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .text_size(px(type_scale::XS))
-                                        .line_height(px(type_scale::LH_XS))
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(title),
@@ -5226,8 +5226,8 @@ this.spawn_computer_action(cx, async move {
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_size(px(type_scale::XS))
-                                            .line_height(px(type_scale::LH_XS))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(ui_lang.text(
@@ -5315,8 +5315,8 @@ this.spawn_computer_action(cx, async move {
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_size(px(type_scale::XS))
-                                            .line_height(px(type_scale::LH_XS))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.fg))
                                             .child(ui_lang.text(
