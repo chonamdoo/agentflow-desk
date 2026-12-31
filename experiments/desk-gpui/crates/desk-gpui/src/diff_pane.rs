@@ -331,6 +331,7 @@ pub struct DiffPane {
     pub file_viewer_state: crate::ui_components::file_viewer::FileViewerState,
     pub file_viewer_scroll: ScrollHandle,
     file_viewer_find_input: Entity<crate::ui_components::file_viewer::FileViewerFindInput>,
+    last_viewer_find_scroll: Option<(u64, String, usize)>,
     tracked_viewer_image: Option<Arc<gpui::RenderImage>>,
     retired_viewer_images: Vec<Arc<gpui::RenderImage>>,
     pub md_preview: bool,
@@ -542,6 +543,7 @@ impl DiffPane {
             file_viewer_state: crate::ui_components::file_viewer::FileViewerState::new(true),
             file_viewer_scroll: ScrollHandle::new(),
             file_viewer_find_input,
+            last_viewer_find_scroll: None,
             tracked_viewer_image: None,
             retired_viewer_images: Vec::new(),
             md_preview: true,
@@ -5127,6 +5129,49 @@ impl DiffPane {
                     }
                     let lines = self.cached_viewer_lines();
                     let line_count = lines.len();
+                    let use_project_code_find = self.file_viewer_state.load_state
+                        == crate::ui_components::file_viewer::FileViewerLoadState::Ready
+                        && self.file_viewer_state.meta.as_ref().is_some_and(|m| {
+                            m.viewer_kind == desk_protocol::file_viewer::ViewerKind::Code
+                                && !crate::ui_components::file_viewer::is_executable_file(m)
+                                && m.previewable
+                                && self
+                                    .loaded_file
+                                    .as_ref()
+                                    .is_some_and(|f| f.path == m.path && !f.binary)
+                        });
+                    let (find_matches, active_find_line) = if use_project_code_find
+                        && !self.file_viewer_state.find_query.trim().is_empty()
+                    {
+                        let text = self.file_viewer_state.text_content.as_deref().unwrap_or("");
+                        let matches = crate::ui_components::file_viewer::find_line_matches(
+                            text,
+                            &self.file_viewer_state.find_query,
+                        );
+                        let active = (!matches.is_empty()).then(|| {
+                            matches[self.file_viewer_state.find_match_idx % matches.len()]
+                        });
+                        (Arc::new(matches), active)
+                    } else {
+                        (Arc::new(Vec::new()), None)
+                    };
+                    if let Some(active_line) = active_find_line
+                        && line_count > 0
+                    {
+                        let key = (
+                            self.file_viewer_state.find_epoch,
+                            self.file_viewer_state.find_query.clone(),
+                            self.file_viewer_state.find_match_idx,
+                        );
+                        if self.last_viewer_find_scroll.as_ref() != Some(&key) {
+                            self.last_viewer_find_scroll = Some(key);
+                            let target_ix = active_line.saturating_sub(1).min(line_count - 1);
+                            self.viewer_lines_scroll
+                                .scroll_to_item_strict(target_ix, ScrollStrategy::Center);
+                        }
+                    } else {
+                        self.last_viewer_find_scroll = None;
+                    }
                     let viewer_scroll_base =
                         self.viewer_lines_scroll.0.borrow().base_handle.clone();
                     let lines_area =
@@ -5141,8 +5186,18 @@ impl DiffPane {
                                             let Some(line) = lines.get(ix) else {
                                                 continue;
                                             };
+                                            let line_no = ix + 1;
+                                            let is_active = active_find_line == Some(line_no);
+                                            let is_match = !is_active
+                                                && find_matches.binary_search(&line_no).is_ok();
                                             out.push(
-                                                render_code_line_row(ix, line.clone(), palette)
+                                                render_code_line_row(
+                                                    ix,
+                                                    line.clone(),
+                                                    palette,
+                                                    is_active,
+                                                    is_match,
+                                                )
                                                     .when(analysis_enabled, |row| {
                                                         row.cursor_pointer()
                                                             .hover(|s| s.bg(rgb(palette.s2)))
@@ -6113,40 +6168,64 @@ fn render_code_line_row(
     ix: usize,
     line: SharedString,
     palette: &'static ThemePalette,
+    is_active: bool,
+    is_match: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    let mut row = div()
         .id(("viewer-line", ix))
         .h(px(code_view::ROW_HEIGHT))
         .w_full()
         .flex()
         .items_center()
         .font_family(MONO_FONT_FAMILY)
-        .text_size(px(type_scale::legacy::T12))
-        .child(
-            div()
-                .w(px(code_view::GUTTER_WIDTH))
-                .flex_shrink_0()
-                .h_full()
-                .pr(px(space::S2U))
-                .flex()
-                .items_center()
-                .justify_end()
-                .border_r_1()
-                .border_color(rgba(palette.line))
-                .bg(rgb(palette.s1))
-                .text_color(rgb(palette.fg4))
-                .child(format!("{}", ix + 1)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pl(px(space::S2_5U))
-                .pr(px(space::S2U))
-                .text_color(rgb(palette.fg2))
-                .whitespace_nowrap()
-                .child(line),
-        )
+        .text_size(px(type_scale::legacy::T12));
+    if is_active {
+        row = row
+            .bg(palette.tint_bg(palette.needs))
+            .border_l(px(border::FOCUS))
+            .border_color(palette.tint_border(palette.needs));
+    } else if is_match {
+        row = row.bg(rgb(palette.s2));
+    }
+    row.child(
+        div()
+            .w(px(code_view::GUTTER_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .pr(px(space::S2U))
+            .flex()
+            .items_center()
+            .justify_end()
+            .border_r_1()
+            .border_color(rgba(palette.line))
+            .bg(if is_active {
+                palette.tint_bg(palette.needs)
+            } else {
+                rgb(palette.s1)
+            })
+            .text_color(if is_active {
+                rgb(palette.needs)
+            } else if is_match {
+                rgb(palette.fg2)
+            } else {
+                rgb(palette.fg4)
+            })
+            .child(format!("{}", ix + 1)),
+    )
+    .child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .pl(px(space::S2_5U))
+            .pr(px(space::S2U))
+            .text_color(if is_active || is_match {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .whitespace_nowrap()
+            .child(line),
+    )
 }
 
 pub(crate) fn render_markdown_preview(

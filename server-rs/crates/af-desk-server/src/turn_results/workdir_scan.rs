@@ -17,7 +17,9 @@ use af_protocol::policy::{
 };
 use sha2::{Digest, Sha256};
 
-use super::content_filter::{max_validated_bytes_for_name, requires_content_validation};
+use super::content_filter::{
+    is_valid_result_bytes, max_validated_bytes_for_ext, max_validated_bytes_for_name,
+};
 use crate::artifact_security::{
     PinnedDir, file_dev_ino, is_eloop_error, is_forbidden_secret_filename, is_nlink_single,
     is_single_safe_component, open_child_dir_nofollow, open_child_file_readonly_nofollow,
@@ -919,18 +921,27 @@ fn prehash_smallest_entries(
     guard: &ExclusionGuard,
     deadline: Instant,
 ) {
-    let mut ordered: Vec<(u64, String)> = entries
-        .iter()
-        .filter(|(name, entry)| {
-            !requires_content_validation(name) && entry.size <= MAX_PREHASH_FILE_BYTES
-        })
-        .map(|(name, entry)| (entry.size, name.clone()))
-        .collect();
-    ordered.sort();
+    let mut regular: Vec<(u64, String)> = Vec::new();
+    let mut validated: Vec<(u64, String, String, u64)> = Vec::new();
+    for (name, entry) in &*entries {
+        match normalized_extension(name)
+            .and_then(|ext| max_validated_bytes_for_ext(&ext).map(|limit| (ext, limit)))
+        {
+            Some((ext, max_bytes)) if entry.size <= max_bytes => {
+                validated.push((entry.size, name.clone(), ext, max_bytes));
+            }
+            None if entry.size <= MAX_PREHASH_FILE_BYTES => {
+                regular.push((entry.size, name.clone()));
+            }
+            _ => {}
+        }
+    }
+    regular.sort();
+    validated.sort();
 
     let mut hashed_total: u64 = 0;
     let mut buf = [0u8; HASH_CHUNK_BYTES];
-    for (size, name) in ordered {
+    for (size, name) in regular {
         if Instant::now() >= deadline
             || hashed_total.saturating_add(size) > PREHASH_TOTAL_BUDGET_BYTES
         {
@@ -957,6 +968,7 @@ fn prehash_smallest_entries(
                     if next > MAX_PREHASH_FILE_BYTES
                         || hashed_total.saturating_add(next) > PREHASH_TOTAL_BUDGET_BYTES
                     {
+                        bytes_read = next;
                         break false;
                     }
                     hasher.update(&buf[..n]);
@@ -966,11 +978,60 @@ fn prehash_smallest_entries(
                 Err(_) => break false,
             }
         };
-        if ok && bytes_read == open_len {
-            hashed_total = hashed_total.saturating_add(bytes_read);
-            if let Some(entry) = entries.get_mut(&name) {
-                entry.sha256 = Some(finish_sha256_hex(hasher));
+        hashed_total = hashed_total.saturating_add(bytes_read);
+        if ok
+            && bytes_read == open_len
+            && let Some(entry) = entries.get_mut(&name)
+        {
+            entry.sha256 = Some(finish_sha256_hex(hasher));
+        }
+    }
+
+    for (size, name, ext, max_bytes) in validated {
+        if Instant::now() >= deadline
+            || hashed_total.saturating_add(size) > PREHASH_TOTAL_BUDGET_BYTES
+        {
+            break;
+        }
+        let Ok((mut file, open_len)) = open_source_nofollow(root_dir, &name, guard, max_bytes)
+        else {
+            continue;
+        };
+        if hashed_total.saturating_add(open_len) > PREHASH_TOTAL_BUDGET_BYTES {
+            continue;
+        }
+        let mut raw = Vec::with_capacity(usize::try_from(open_len).unwrap_or(0));
+        let mut bytes_read: u64 = 0;
+        let ok = loop {
+            if Instant::now() >= deadline {
+                return;
             }
+            match file.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    let next = bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    if next > max_bytes
+                        || hashed_total.saturating_add(next) > PREHASH_TOTAL_BUDGET_BYTES
+                    {
+                        bytes_read = next;
+                        break false;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    bytes_read = next;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break false,
+            }
+        };
+        hashed_total = hashed_total.saturating_add(bytes_read);
+        if ok
+            && bytes_read == open_len
+            && is_valid_result_bytes(&ext, &raw)
+            && let Some(entry) = entries.get_mut(&name)
+        {
+            let mut hasher = Sha256::new();
+            hasher.update(&raw);
+            entry.sha256 = Some(finish_sha256_hex(hasher));
         }
     }
 }
@@ -1137,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn prehash_skips_content_validated_json_and_ipynb_and_walk_skips_oversized() {
+    fn prehash_includes_valid_notebooks_skips_settings_and_walk_skips_oversized() {
         let base = temp_dir("skip-prehash-json");
         let workdir = base.join("wt");
         let data = base.join("data");
@@ -1169,7 +1230,7 @@ mod tests {
         );
         assert!(entries["doc.md"].sha256.is_some());
         assert!(entries["settings.json"].sha256.is_none());
-        assert!(entries["notes.ipynb"].sha256.is_none());
+        assert!(entries["notes.ipynb"].sha256.is_some());
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -7865,6 +7865,7 @@ impl DeskApp {
         self.project_tab = ProjectTab::Chat;
         self.workflow_drawer.reset_for_session_transition();
         self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -9338,6 +9339,7 @@ impl DeskApp {
         self.media_lightbox.wipe_on_revocation();
         self.pending_media_lightbox_focus = false;
         self.session_artifact_viewer.wipe_on_revocation();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.thread_pane.update(cx, |pane, cx| {
             pane.wipe_session_html();
             cx.notify();
@@ -9583,6 +9585,7 @@ impl DeskApp {
         self.overview_session_data.reset_for_session(None);
         self.workflow_drawer.reset_for_session_transition();
         self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10999,6 +11002,7 @@ impl DeskApp {
         self.overview_session_data.reset_for_session(None);
         self.workflow_drawer.reset_for_session_transition();
         self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -12759,6 +12763,7 @@ impl DeskApp {
                 self.workflow_drawer = Default::default();
                 self.overview_session_data.reset_for_session(None);
                 self.session_artifact_viewer.close();
+                self.session_artifact_viewer.release_retired_viewer_images(cx);
                 self.slash_commands_scope_key = None;
                 self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
                 self.thread_pane.update(cx, |pane, cx| {
@@ -14794,6 +14799,7 @@ impl DeskApp {
                 }
                 self.workflow_drawer.reset_for_session_transition();
                 self.session_artifact_viewer.close();
+                self.session_artifact_viewer.release_retired_viewer_images(cx);
                 self.diff_manual_override = None;
                 self.clear_saved_fold_panels();
                 self.nara_fold.on_thread_switch();
@@ -32813,6 +32819,7 @@ impl DeskApp {
                     let tx_prev = action_tx.clone();
                     let tx_raw = action_tx.clone();
                     let tx_close = action_tx.clone();
+                    let tx_copy_bar = action_tx.clone();
                     let tx_esc = action_tx;
                     let card = session_html_view::render_html_result_card(
                         session_html_view::HtmlResultCardIds::SessionArtifact(0),
@@ -32848,11 +32855,25 @@ impl DeskApp {
                             button_focuses: None,
                         },
                     );
+                    let wrapped_card = div()
+                        .id("session-artifact-html-expanded-content")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
+                        .child(overview_rail::render_session_artifact_html_copy_bar(
+                            "session-artifact-html-expanded-copy",
+                            &self.session_artifact_viewer,
+                            self.display_lang,
+                            palette,
+                            tx_copy_bar,
+                        ))
+                        .child(card);
                     let esc_focus = self.session_artifact_viewer.focus_handle.clone();
                     return div().size_full().min_h_0().min_w_0().child(
                         session_html_view::render_html_result_expanded_overlay(
                             session_html_view::HtmlResultCardIds::SessionArtifact(0),
-                            card,
+                            wrapped_card,
                             palette,
                             Some(self.session_artifact_viewer.focus_handle.clone()),
                             Box::new(move |window, _| {
@@ -32877,10 +32898,12 @@ impl DeskApp {
                     action_tx.clone(),
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         cx.notify();
                     }),
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
@@ -32917,6 +32940,7 @@ impl DeskApp {
                     palette,
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
@@ -32935,10 +32959,12 @@ impl DeskApp {
                     self.backend.ui_tx.clone(),
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         cx.notify();
                     }),
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
@@ -32950,6 +32976,7 @@ impl DeskApp {
                     palette,
                     cx.listener(|this, _, _, cx| {
                         this.session_artifact_viewer.close();
+                        this.session_artifact_viewer.release_retired_viewer_images(cx);
                         this.workflow_drawer = WorkflowDrawer::Closed;
                         cx.notify();
                     }),
@@ -33009,6 +33036,7 @@ impl DeskApp {
                 .child(center);
         } else {
             self.session_artifact_viewer.close();
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
             self.workflow_drawer = WorkflowDrawer::Closed;
         }
 
@@ -35431,6 +35459,16 @@ impl Render for DeskApp {
                         pane.focus_handle.focus(window);
                         cx.notify();
                     });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.session_artifact_viewer.is_visible()
+                    && this.session_artifact_viewer.viewer_state.expanded
+                {
+                    this.session_artifact_viewer.viewer_state.expanded = false;
+                    this.session_artifact_viewer.focus_handle.focus(window);
                     cx.stop_propagation();
                     cx.notify();
                     return;

@@ -1263,6 +1263,7 @@ export function FileViewer({
       supportsExpandDialog(displayKind),
   );
   const isExpanded = Boolean(canExpand && meta && expandedPath === meta.path);
+  if (expandedPath !== null && !isExpanded) setExpandedPath(null);
   const isCopied = Boolean(meta && copiedPath === meta.path);
   const showGallery = status === "idle" && galleryItems !== undefined;
 

@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -29,6 +30,59 @@ pub const MIN_FREE_DISK_BYTES: u64 = DISK_MIN_FREE_BYTES;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SESSION_SEGMENT_LEN: usize = 200;
+const MAX_VALIDATED_CANDIDATES_PER_TURN: usize = 200;
+const MAX_VALIDATED_READ_BYTES_PER_TURN: u64 = 48 * 1024 * 1024;
+const MAX_VALIDATED_SCAN_DURATION: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct ValidatedScanLimits {
+    max_candidates: usize,
+    max_bytes: u64,
+    max_duration: Duration,
+}
+
+const DEFAULT_VALIDATED_SCAN_LIMITS: ValidatedScanLimits = ValidatedScanLimits {
+    max_candidates: MAX_VALIDATED_CANDIDATES_PER_TURN,
+    max_bytes: MAX_VALIDATED_READ_BYTES_PER_TURN,
+    max_duration: MAX_VALIDATED_SCAN_DURATION,
+};
+
+struct ValidatedScanState {
+    limits: ValidatedScanLimits,
+    candidates: usize,
+    bytes_read: u64,
+    deadline: Option<Instant>,
+}
+
+impl ValidatedScanState {
+    fn new(limits: ValidatedScanLimits) -> Self {
+        Self {
+            limits,
+            candidates: 0,
+            bytes_read: 0,
+            deadline: None,
+        }
+    }
+
+    fn begin_candidate(&mut self) -> Option<(u64, Instant)> {
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + self.limits.max_duration);
+        let remaining_bytes = self.limits.max_bytes.saturating_sub(self.bytes_read);
+        if self.candidates >= self.limits.max_candidates
+            || remaining_bytes == 0
+            || Instant::now() >= deadline
+        {
+            return None;
+        }
+        self.candidates = self.candidates.saturating_add(1);
+        Some((remaining_bytes, deadline))
+    }
+
+    fn record_read(&mut self, len: u64) {
+        self.bytes_read = self.bytes_read.saturating_add(len);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
@@ -182,6 +236,13 @@ pub async fn copy_changed_files_async(
 }
 
 pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchResult {
+    copy_changed_files_with_limits(req, DEFAULT_VALIDATED_SCAN_LIMITS)
+}
+
+fn copy_changed_files_with_limits(
+    req: CopyRequest<'_>,
+    validated_limits: ValidatedScanLimits,
+) -> CopyBatchResult {
     let CopyRequest {
         root_dir,
         data_dir,
@@ -212,6 +273,7 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
     let mut total_bytes: u64 = 0;
     let mut free_state: Option<Result<u64, (SkipReason, Option<String>)>> = None;
     let mut dir_state: Option<Result<Arc<PinnedDir>, (SkipReason, String)>> = None;
+    let mut validated_scan = ValidatedScanState::new(validated_limits);
 
     for (seq, change) in changes.iter().enumerate() {
         if is_cancelled() {
@@ -238,7 +300,10 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
                 if change.previous_sha256.is_none() && change.size > max_bytes {
                     continue;
                 }
-                let (mut file, _open_len) =
+                let Some((remaining_bytes, deadline)) = validated_scan.begin_candidate() else {
+                    continue;
+                };
+                let (mut file, open_len) =
                     match open_source_nofollow(root_dir, &name, &guard, max_bytes) {
                         Ok(pair) => pair,
                         Err(OpenSourceError::FileTooLarge) => continue,
@@ -248,10 +313,25 @@ pub(crate) fn copy_changed_files_with_root(req: CopyRequest<'_>) -> CopyBatchRes
                             continue;
                         }
                     };
-                let bytes = match read_file_bounded(&mut file, max_bytes) {
-                    Ok(bytes) => bytes,
-                    Err(BoundedReadError::TooLarge) => continue,
-                    Err(BoundedReadError::Io(e)) => {
+                if open_len > remaining_bytes {
+                    continue;
+                }
+                let read_cap = max_bytes.min(remaining_bytes);
+                let bytes = match read_file_bounded_until(&mut file, read_cap, Some(deadline)) {
+                    Ok((bytes, read_len)) => {
+                        validated_scan.record_read(read_len);
+                        bytes
+                    }
+                    Err(BoundedReadError::TooLarge(read_len)) => {
+                        validated_scan.record_read(read_len);
+                        continue;
+                    }
+                    Err(BoundedReadError::TimedOut(read_len)) => {
+                        validated_scan.record_read(read_len);
+                        continue;
+                    }
+                    Err(BoundedReadError::Io(e, read_len)) => {
+                        validated_scan.record_read(read_len);
                         skip(&mut result, &name, SkipReason::CopyError, Some(e));
                         continue;
                     }
@@ -587,8 +667,9 @@ fn inspect_existing_result(
         Some(ext) => {
             let bytes = match read_file_bounded(&mut file, max_bytes) {
                 Ok(bytes) => bytes,
-                Err(BoundedReadError::TooLarge) => return Err((SkipReason::UnsafePath, None)),
-                Err(BoundedReadError::Io(e)) => return Err((SkipReason::CopyError, Some(e))),
+                Err(BoundedReadError::TooLarge(_)) => return Err((SkipReason::UnsafePath, None)),
+                Err(BoundedReadError::TimedOut(_)) => return Err((SkipReason::CopyError, None)),
+                Err(BoundedReadError::Io(e, _)) => return Err((SkipReason::CopyError, Some(e))),
             };
             if !is_valid_result_bytes(ext, &bytes) {
                 return Err((SkipReason::UnsafePath, None));
@@ -609,8 +690,9 @@ enum CopySource {
 }
 
 enum BoundedReadError {
-    TooLarge,
-    Io(String),
+    TooLarge(u64),
+    TimedOut(u64),
+    Io(String, u64),
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -620,18 +702,33 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn read_file_bounded(file: &mut File, max_bytes: u64) -> Result<Vec<u8>, BoundedReadError> {
-    let limit = usize::try_from(max_bytes).map_err(|_| BoundedReadError::TooLarge)?;
+    read_file_bounded_until(file, max_bytes, None).map(|(bytes, _)| bytes)
+}
+
+fn read_file_bounded_until(
+    file: &mut File,
+    max_bytes: u64,
+    deadline: Option<Instant>,
+) -> Result<(Vec<u8>, u64), BoundedReadError> {
+    let limit = usize::try_from(max_bytes).map_err(|_| BoundedReadError::TooLarge(0))?;
     let mut out = Vec::new();
     let mut buf = [0u8; COPY_CHUNK_BYTES];
+    let mut read_total: u64 = 0;
     loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => return Ok(out),
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(BoundedReadError::TimedOut(read_total));
+        }
+        let remaining = limit.saturating_sub(out.len());
+        let max_chunk = remaining.saturating_add(1).min(buf.len());
+        let n = match file.read(&mut buf[..max_chunk]) {
+            Ok(0) => return Ok((out, read_total)),
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(BoundedReadError::Io(e.to_string())),
+            Err(e) => return Err(BoundedReadError::Io(e.to_string(), read_total)),
         };
+        read_total = read_total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         if out.len().saturating_add(n) > limit {
-            return Err(BoundedReadError::TooLarge);
+            return Err(BoundedReadError::TooLarge(read_total));
         }
         out.extend_from_slice(&buf[..n]);
     }

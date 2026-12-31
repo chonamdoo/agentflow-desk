@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -48,8 +51,18 @@ pub const MAX_EXPORT_BYTES: u64 = MAX_RAW_SERVE_BYTES;
 pub const MAX_CONFLICT_AUTO_RETRIES: u8 = 1;
 pub const VISIBLE_TABLE_ROWS_PER_PAGE: usize = 200;
 pub const VISIBLE_CODE_LINES_PER_PAGE: usize = 500;
+pub const MAX_NOTEBOOK_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_NOTEBOOK_CELLS: usize = 200;
 pub const MAX_NOTEBOOK_OUTPUTS_PER_CELL: usize = 20;
+const NOTEBOOK_MAX_IMAGE_BASE64_CHARS: usize = 512_000;
+const NOTEBOOK_MAX_IMAGES: usize = 16;
+const ACTIVE_NOTEBOOK_MIMES: &[&str] = &[
+    "text/html",
+    "application/javascript",
+    "text/javascript",
+    "application/vnd.jupyter.widget-view+json",
+];
+const CHART_SCHEMAS: &[&str] = &["nara.report.v1", "afdesk.chart/1", "report.v1"];
 pub const MAX_CHART_KPIS: usize = 12;
 pub const MAX_CHART_GROUPS: usize = 8;
 pub const MAX_CHART_BARS_PER_GROUP: usize = 50;
@@ -603,6 +616,99 @@ fn json_depth(value: &Value, depth: usize) -> usize {
     }
 }
 
+struct CachedJsonPreview {
+    etag: Option<String>,
+    text_hash: u64,
+    text_len: usize,
+    notebook: Option<Arc<ParsedNotebook>>,
+    chart: Option<Arc<ParsedChart>>,
+    table: Option<Arc<ParsedTable>>,
+    pretty: Option<Arc<String>>,
+}
+
+#[derive(Clone)]
+struct CachedJsonViews {
+    notebook: Option<Arc<ParsedNotebook>>,
+    chart: Option<Arc<ParsedChart>>,
+    table: Option<Arc<ParsedTable>>,
+}
+
+#[derive(Default)]
+struct CachedJsonSlot(Mutex<Option<CachedJsonPreview>>);
+
+impl fmt::Debug for CachedJsonSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let populated = self.0.lock().ok().is_some_and(|g| g.is_some());
+        f.debug_struct("CachedJsonSlot")
+            .field("populated", &populated)
+            .finish()
+    }
+}
+
+impl CachedJsonSlot {
+    fn clear(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
+
+    fn set(&self, value: CachedJsonPreview) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(value);
+        }
+    }
+}
+
+fn hash_text_bytes(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.as_bytes().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn parse_json_value_bounded(input: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(input).ok()?;
+    if json_depth(&value, 0) > MAX_JSON_DEPTH {
+        return None;
+    }
+    Some(value)
+}
+
+fn build_json_cache(etag: Option<String>, text: &str) -> CachedJsonPreview {
+    let text_hash = hash_text_bytes(text);
+    let text_len = text.len();
+    let parsed_value = if text.len() as u64 <= MAX_NOTEBOOK_PREVIEW_BYTES && !text.contains('\0') {
+        parse_json_value_bounded(text)
+    } else {
+        None
+    };
+    let notebook = parsed_value
+        .as_ref()
+        .and_then(|value| parse_notebook_preview_from_value(value).map(Arc::new));
+    let chart = if notebook.is_none() {
+        parsed_value
+            .as_ref()
+            .and_then(|value| parse_chart_preview_from_value(text, value).map(Arc::new))
+    } else {
+        None
+    };
+    let table = if notebook.is_none() && chart.is_none() {
+        parsed_value
+            .as_ref()
+            .and_then(|value| parse_json_table_from_value(value).map(Arc::new))
+    } else {
+        None
+    };
+    CachedJsonPreview {
+        etag,
+        text_hash,
+        text_len,
+        notebook,
+        chart,
+        table,
+        pretty: None,
+    }
+}
+
 pub fn format_json_pretty(input: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(input).map_err(|err| err.to_string())?;
     if json_depth(&value, 0) > MAX_JSON_DEPTH {
@@ -622,10 +728,11 @@ fn format_json_cell(value: &Value) -> String {
 }
 
 pub fn parse_json_table(input: &str) -> Option<ParsedTable> {
-    let value: Value = serde_json::from_str(input).ok()?;
-    if json_depth(&value, 0) > MAX_JSON_DEPTH {
-        return None;
-    }
+    let value = parse_json_value_bounded(input)?;
+    parse_json_table_from_value(&value)
+}
+
+fn parse_json_table_from_value(value: &Value) -> Option<ParsedTable> {
     let Value::Array(items) = value else {
         return None;
     };
@@ -829,6 +936,7 @@ pub struct FileViewerState {
     pub error_message: Option<String>,
     executable_approvals: HashSet<ExecutableApprovalKey>,
     source_raw_in_flight: bool,
+    json_cache: CachedJsonSlot,
     pub temp_files: TempFileRegistry,
 }
 
@@ -871,6 +979,7 @@ impl FileViewerState {
             error_message: None,
             executable_approvals: HashSet::new(),
             source_raw_in_flight: false,
+            json_cache: CachedJsonSlot::default(),
             temp_files: TempFileRegistry::new(),
         }
     }
@@ -913,6 +1022,7 @@ impl FileViewerState {
         self.decoded_image = None;
         self.svg_decode_attempted = false;
         self.svg_block_reason = None;
+        self.json_cache.clear();
         self.pending_action = None;
         self.status_message = None;
         self.error_message = None;
@@ -1184,6 +1294,7 @@ impl FileViewerState {
                 self.decoded_image = None;
                 self.svg_decode_attempted = false;
                 self.svg_block_reason = None;
+                self.json_cache.clear();
                 self.source_raw_in_flight = false;
                 if meta.viewer_kind != ViewerKind::Image {
                     self.gallery = None;
@@ -1388,10 +1499,13 @@ impl FileViewerState {
                     {
                         self.source_raw_in_flight = false;
                     }
+                    let is_notebook_file = is_notebook_meta(&meta);
                     let cap = if is_export_full {
                         MAX_EXPORT_BYTES
                     } else if meta.viewer_kind == ViewerKind::Svg {
                         MAX_SVG_PREVIEW_BYTES
+                    } else if is_notebook_file {
+                        MAX_NOTEBOOK_PREVIEW_BYTES
                     } else {
                         MAX_TEXT_PREVIEW_BYTES
                     };
@@ -1418,11 +1532,14 @@ impl FileViewerState {
                             self.svg_decode_attempted = false;
                             self.svg_block_reason = None;
                         }
-                        if meta.viewer_kind == ViewerKind::Json
-                            && (is_notebook_meta_and_text(&meta, &text)
-                                || parse_chart_preview(&text).is_some())
-                        {
-                            self.active_tab = FileViewerTab::Preview;
+                        if meta.viewer_kind == ViewerKind::Json {
+                            let cached = build_json_cache(self.active_etag.clone(), &text);
+                            if cached.notebook.is_some() || cached.chart.is_some() {
+                                self.active_tab = FileViewerTab::Preview;
+                            }
+                            self.json_cache.set(cached);
+                        } else {
+                            self.json_cache.clear();
                         }
                         self.text_content = Some(text);
                         self.reset_find();
@@ -1580,6 +1697,7 @@ impl FileViewerState {
         self.decoded_image = None;
         self.svg_decode_attempted = false;
         self.svg_block_reason = None;
+        self.json_cache.clear();
         self.source_raw_in_flight = false;
         self.pending_action = None;
         self.temp_files.cleanup_all();
@@ -1617,6 +1735,7 @@ impl FileViewerState {
         self.decoded_image = None;
         self.svg_decode_attempted = false;
         self.svg_block_reason = None;
+        self.json_cache.clear();
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
@@ -1646,6 +1765,7 @@ impl FileViewerState {
         self.decoded_image = None;
         self.svg_decode_attempted = false;
         self.svg_block_reason = None;
+        self.json_cache.clear();
         self.gallery = None;
         self.pending_action = None;
         self.status_message = None;
@@ -1661,6 +1781,55 @@ impl FileViewerState {
         self.find_query.clear();
         self.find_match_idx = 0;
         self.find_epoch = self.find_epoch.wrapping_add(1);
+    }
+
+    fn json_preview_cached(&self, text: &str) -> CachedJsonViews {
+        let text_hash = hash_text_bytes(text);
+        let text_len = text.len();
+        if let Ok(guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+        {
+            return CachedJsonViews {
+                notebook: cached.notebook.clone(),
+                chart: cached.chart.clone(),
+                table: cached.table.clone(),
+            };
+        }
+        let built = build_json_cache(self.active_etag.clone(), text);
+        let views = CachedJsonViews {
+            notebook: built.notebook.clone(),
+            chart: built.chart.clone(),
+            table: built.table.clone(),
+        };
+        self.json_cache.set(built);
+        views
+    }
+
+    fn json_pretty_cached(&self, text: &str) -> Arc<String> {
+        let text_hash = hash_text_bytes(text);
+        let text_len = text.len();
+        if let Ok(guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+            && let Some(pretty) = cached.pretty.as_ref()
+        {
+            return Arc::clone(pretty);
+        }
+        let formatted = Arc::new(format_json_pretty(text).unwrap_or_else(|_| text.to_string()));
+        if let Ok(mut guard) = self.json_cache.0.lock()
+            && let Some(cached) = guard.as_mut()
+            && cached.etag == self.active_etag
+            && cached.text_len == text_len
+            && cached.text_hash == text_hash
+        {
+            cached.pretty = Some(Arc::clone(&formatted));
+        }
+        formatted
     }
 
     pub fn searchable_source_text(&self) -> Option<Cow<'_, str>> {
@@ -1687,18 +1856,16 @@ impl FileViewerState {
             }
             ViewerKind::Json => {
                 let text = self.text_content.as_deref()?;
+                let cached = self.json_preview_cached(text);
                 if self.active_tab == FileViewerTab::Preview
-                    && (is_notebook_meta_and_text(meta, text)
-                        || parse_chart_preview(text).is_some())
+                    && (cached.notebook.is_some() || cached.chart.is_some())
                 {
                     return None;
                 }
-                if self.active_tab == FileViewerTab::Table && parse_json_table(text).is_some() {
+                if self.active_tab == FileViewerTab::Table && cached.table.is_some() {
                     return None;
                 }
-                Some(Cow::Owned(
-                    format_json_pretty(text).unwrap_or_else(|_| text.to_string()),
-                ))
+                Some(Cow::Owned((*self.json_pretty_cached(text)).clone()))
             }
             ViewerKind::Html | ViewerKind::Svg => {
                 if self.active_tab == FileViewerTab::Preview {
@@ -1792,7 +1959,7 @@ impl FileViewerState {
 
     pub fn copyable_text(&self) -> Option<String> {
         let meta = self.meta.as_ref()?;
-        if !can_export_file(meta, self.allow_export) {
+        if is_executable_file(meta) || meta.size_bytes > MAX_EXPORT_BYTES {
             return None;
         }
         match meta.viewer_kind {
@@ -2500,17 +2667,16 @@ fn render_toolbar(
     callbacks: &FileViewerCallbacks,
 ) -> Div {
     let mut tabs = render_sunk_toggle_group(palette);
-    let is_notebook = meta.viewer_kind == ViewerKind::Json
-        && state
-            .text_content
-            .as_deref()
-            .is_some_and(|text| is_notebook_meta_and_text(meta, text));
-    let is_chart = !is_notebook
-        && meta.viewer_kind == ViewerKind::Json
-        && state
-            .text_content
-            .as_deref()
-            .is_some_and(|text| parse_chart_preview(text).is_some());
+    let json_views = (meta.viewer_kind == ViewerKind::Json)
+        .then(|| {
+            state
+                .text_content
+                .as_deref()
+                .map(|text| state.json_preview_cached(text))
+        })
+        .flatten();
+    let is_notebook = json_views.as_ref().is_some_and(|v| v.notebook.is_some());
+    let is_chart = !is_notebook && json_views.as_ref().is_some_and(|v| v.chart.is_some());
     let show_table_tab = meta.viewer_kind == ViewerKind::Csv
         || (meta.viewer_kind == ViewerKind::Json && !is_notebook);
     let show_preview_tab = matches!(
@@ -2580,7 +2746,11 @@ fn render_toolbar(
         let on_open = Arc::clone(&callbacks.on_open_lightbox);
         actions = actions.child(render_action_button(
             "fv-open-lightbox",
-            lang.text("크게 보기", "Expand"),
+            if state.expanded {
+                lang.text("복귀", "Restore")
+            } else {
+                lang.text("크게 보기", "Expand")
+            },
             palette,
             move || on_open(),
         ));
@@ -2607,7 +2777,7 @@ fn render_toolbar(
             move || on_expand(),
         ));
     }
-    if can_export && state.copyable_text().is_some() {
+    if state.load_state == FileViewerLoadState::Ready && state.copyable_text().is_some() {
         let on_copy = Arc::clone(&callbacks.on_copy);
         actions = actions.child(render_action_button(
             "fv-copy",
@@ -2961,21 +3131,20 @@ fn render_ready_body(
         }
         ViewerKind::Json => {
             let text = state.text_content.as_deref().unwrap_or("");
+            let cached = state.json_preview_cached(text);
             if state.active_tab == FileViewerTab::Preview {
-                if is_notebook_meta_and_text(meta, text)
-                    && let Some(nb) = parse_notebook_preview(text)
-                {
-                    return render_notebook_preview(&nb, palette, lang, scroll).into_any_element();
+                if let Some(nb) = cached.notebook.as_deref() {
+                    return render_notebook_preview(nb, palette, lang, scroll).into_any_element();
                 }
-                if let Some(chart) = parse_chart_preview(text) {
-                    return render_chart_preview(&chart, palette, lang, scroll).into_any_element();
+                if let Some(chart) = cached.chart.as_deref() {
+                    return render_chart_preview(chart, palette, lang, scroll).into_any_element();
                 }
             }
             if state.active_tab == FileViewerTab::Table
-                && let Some(table) = parse_json_table(text)
+                && let Some(table) = cached.table.as_deref()
             {
                 return render_table_view(
-                    &table,
+                    table,
                     state.table_page,
                     palette,
                     lang,
@@ -2984,9 +3153,9 @@ fn render_ready_body(
                 )
                 .into_any_element();
             }
-            let formatted = format_json_pretty(text).unwrap_or_else(|_| text.to_string());
+            let formatted = state.json_pretty_cached(text);
             render_source_with_find(
-                &formatted,
+                formatted.as_str(),
                 state,
                 palette,
                 lang,
@@ -3139,7 +3308,22 @@ fn render_ready_body(
                 && meta.previewable
                 && let Some(code_body) = fallback_body
             {
-                return code_body;
+                let text = state.text_content.as_deref().unwrap_or("");
+                let matches = find_line_matches(text, &state.find_query);
+                let mut wrap = div().flex_1().min_h_0().w_full().flex().flex_col();
+                if let Some(input) = find_input {
+                    wrap = wrap.child(render_find_bar(
+                        input,
+                        &state.find_query,
+                        matches.len(),
+                        state.find_match_idx,
+                        state.find_epoch,
+                        palette,
+                        lang,
+                        &callbacks.on_find_step,
+                    ));
+                }
+                return wrap.child(code_body).into_any_element();
             }
             let text = state.text_content.as_deref().unwrap_or("");
             render_source_with_find(text, state, palette, lang, scroll, find_input, callbacks)
@@ -3160,6 +3344,7 @@ pub struct NotebookOutput {
     pub label: String,
     pub text: String,
     pub has_static_image: bool,
+    pub image_indices: Vec<usize>,
     pub is_error: bool,
 }
 
@@ -3171,11 +3356,55 @@ pub struct NotebookCell {
     pub outputs: Vec<NotebookOutput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ParsedNotebook {
     pub cells: Vec<NotebookCell>,
     pub language: Option<String>,
     pub truncated: bool,
+    pub stripped_active_output_count: usize,
+    pub rendered_images: Vec<Arc<RenderImage>>,
+}
+
+pub fn is_notebook_path(path: &str) -> bool {
+    path.trim().to_ascii_lowercase().ends_with(".ipynb")
+}
+
+fn is_notebook_meta(meta: &FileMetaResponse) -> bool {
+    meta.viewer_kind == ViewerKind::Json
+        && (meta
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/x-ipynb+json")
+            || is_notebook_path(&meta.path))
+}
+
+fn matches_raster_magic(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn decode_notebook_raster_output(mime: &str, value: &Value) -> Option<Arc<RenderImage>> {
+    let raw = json_string_or_lines(Some(value));
+    let clean: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty()
+        || clean.len() > NOTEBOOK_MAX_IMAGE_BASE64_CHARS
+        || !clean.len().is_multiple_of(4)
+    {
+        return None;
+    }
+    let bytes = crate::composer::decode_base64(&clean)?;
+    if !matches_raster_magic(mime, &bytes) {
+        return None;
+    }
+    decode_raster_preview_bytes(&bytes).ok()
 }
 
 fn json_string_or_lines(value: Option<&Value>) -> String {
@@ -3191,15 +3420,22 @@ pub fn is_notebook_meta_and_text(meta: &FileMetaResponse, text: &str) -> bool {
 }
 
 pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
-    let value: Value = serde_json::from_str(input).ok()?;
-    if json_depth(&value, 0) > MAX_JSON_DEPTH {
+    if input.len() as u64 > MAX_NOTEBOOK_PREVIEW_BYTES || input.contains('\0') {
         return None;
     }
+    let value = parse_json_value_bounded(input)?;
+    parse_notebook_preview_from_value(&value)
+}
+
+fn parse_notebook_preview_from_value(value: &Value) -> Option<ParsedNotebook> {
     let obj = value.as_object()?;
-    if !obj.get("nbformat").is_some_and(Value::is_number) {
+    if obj.get("nbformat").and_then(Value::as_u64) != Some(4) {
         return None;
     }
     let raw_cells = obj.get("cells")?.as_array()?;
+    if raw_cells.is_empty() {
+        return None;
+    }
     let language = obj
         .get("metadata")
         .and_then(|m| m.get("language_info"))
@@ -3207,6 +3443,8 @@ pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut truncated = raw_cells.len() > MAX_NOTEBOOK_CELLS;
+    let mut stripped_active_output_count = 0usize;
+    let mut rendered_images: Vec<Arc<RenderImage>> = Vec::new();
     let mut cells = Vec::with_capacity(raw_cells.len().min(MAX_NOTEBOOK_CELLS));
     for raw in raw_cells.iter().take(MAX_NOTEBOOK_CELLS) {
         let Some(cell_obj) = raw.as_object() else {
@@ -3242,26 +3480,60 @@ pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
                             label: format!("stream ({name})"),
                             text: json_string_or_lines(out_obj.get("text")),
                             has_static_image: false,
+                            image_indices: Vec::new(),
                             is_error: name == "stderr",
                         });
                     }
                     "execute_result" | "display_data" => {
-                        let data = out_obj.get("data").and_then(Value::as_object);
+                        let Some(data) = out_obj.get("data").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        for active_mime in ACTIVE_NOTEBOOK_MIMES {
+                            if data.contains_key(*active_mime) {
+                                stripped_active_output_count += 1;
+                            }
+                        }
+                        let mut has_static_image = false;
+                        let mut image_indices = Vec::new();
+                        for raster_mime in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+                            if let Some(raw_img) = data.get(raster_mime) {
+                                has_static_image = true;
+                                if rendered_images.len() < NOTEBOOK_MAX_IMAGES
+                                    && let Some(img_handle) =
+                                        decode_notebook_raster_output(raster_mime, raw_img)
+                                {
+                                    image_indices.push(rendered_images.len());
+                                    rendered_images.push(img_handle);
+                                } else {
+                                    stripped_active_output_count += 1;
+                                }
+                            }
+                        }
+                        if let Some(raw_svg) = data.get("image/svg+xml") {
+                            has_static_image = true;
+                            let svg_text = json_string_or_lines(Some(raw_svg));
+                            if rendered_images.len() < NOTEBOOK_MAX_IMAGES
+                                && let Ok(img_handle) = decode_safe_svg_preview(&svg_text, None)
+                            {
+                                image_indices.push(rendered_images.len());
+                                rendered_images.push(img_handle);
+                            } else {
+                                stripped_active_output_count += 1;
+                            }
+                        }
                         let text = data
-                            .and_then(|d| d.get("text/plain"))
+                            .get("text/plain")
                             .map(|v| json_string_or_lines(Some(v)))
                             .unwrap_or_default();
-                        let has_static_image = data.is_some_and(|d| {
-                            d.contains_key("image/png")
-                                || d.contains_key("image/jpeg")
-                                || d.contains_key("image/svg+xml")
-                        });
-                        outputs.push(NotebookOutput {
-                            label: output_type.to_string(),
-                            text,
-                            has_static_image,
-                            is_error: false,
-                        });
+                        if !text.is_empty() || !image_indices.is_empty() {
+                            outputs.push(NotebookOutput {
+                                label: output_type.to_string(),
+                                text,
+                                has_static_image,
+                                image_indices,
+                                is_error: false,
+                            });
+                        }
                     }
                     "error" => {
                         let ename = out_obj
@@ -3277,6 +3549,7 @@ pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
                                 format!("{ename}: {evalue}")
                             },
                             has_static_image: false,
+                            image_indices: Vec::new(),
                             is_error: true,
                         });
                     }
@@ -3295,6 +3568,8 @@ pub fn parse_notebook_preview(input: &str) -> Option<ParsedNotebook> {
         cells,
         language,
         truncated,
+        stripped_active_output_count,
+        rendered_images,
     })
 }
 
@@ -3330,14 +3605,19 @@ pub enum ParsedChart {
 }
 
 fn format_chart_number(val: f64) -> String {
-    if (val - val.round()).abs() < f64::EPSILON {
-        format!("{:.0}", val)
+    if val == 0.0 {
+        "0".to_string()
     } else {
-        format!("{:.1}", val)
+        val.to_string()
     }
 }
 
 pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
+    let value = parse_json_value_bounded(input)?;
+    parse_chart_preview_from_value(input, &value)
+}
+
+fn parse_chart_preview_from_value(input: &str, value: &Value) -> Option<ParsedChart> {
     if let Ok(compiled) = compile_inline_report_json(input, "fv-chart")
         && let Ok(wire_blocks) = compiled.to_genui_blocks_value()
     {
@@ -3348,17 +3628,19 @@ pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
             return Some(ParsedChart::InlineReport(entries));
         }
     }
-    let value: Value = serde_json::from_str(input).ok()?;
-    if json_depth(&value, 0) > MAX_JSON_DEPTH {
-        return None;
-    }
     let obj = value.as_object()?;
-    let schema = obj.get("schema").and_then(Value::as_str)?;
-    if !matches!(schema, "nara.report.v1" | "nara.chart.v1") {
+    let schema = obj.get("schema").and_then(Value::as_str).map(str::trim)?;
+    if !CHART_SCHEMAS.contains(&schema) {
         return None;
     }
     let title = obj.get("title").and_then(Value::as_str).map(str::to_string);
     let as_of = obj.get("asOf").and_then(Value::as_str).map(str::to_string);
+    let root_unit = obj
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 24)
+        .unwrap_or("");
     let mut truncated = false;
     let mut kpis = Vec::new();
     if let Some(raw_kpis) = obj.get("kpis").and_then(Value::as_array) {
@@ -3372,13 +3654,13 @@ pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
             let Some(label) = kobj.get("label").and_then(Value::as_str) else {
                 continue;
             };
-            let val_str = match kobj.get("value") {
-                Some(Value::Number(n)) => n
-                    .as_f64()
-                    .map(format_chart_number)
-                    .unwrap_or_else(|| n.to_string()),
-                Some(Value::String(s)) => s.clone(),
-                _ => continue,
+            let Some(val_str) = kobj
+                .get("value")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .map(format_chart_number)
+            else {
+                continue;
             };
             let unit = kobj.get("unit").and_then(Value::as_str).unwrap_or("");
             let detail = kobj
@@ -3409,6 +3691,8 @@ pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
             truncated = true;
             break;
         }
+        let is_breakdown = matches!(key.as_str(), "posterMix" | "breakdown");
+        let group_unit = if is_breakdown { "" } else { root_unit };
         let mut raw_items: Vec<(String, f64, Option<f64>)> = Vec::new();
         if arr.len() > MAX_CHART_BARS_PER_GROUP {
             truncated = true;
@@ -3424,13 +3708,17 @@ pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
             else {
                 continue;
             };
-            let Some(metric) = eobj
-                .get("value")
-                .or_else(|| eobj.get("count"))
-                .or_else(|| eobj.get("applications"))
-                .or_else(|| eobj.get("copies"))
-                .and_then(Value::as_f64)
-            else {
+            let Some(metric) = if is_breakdown {
+                eobj.get("copies")
+                    .or_else(|| eobj.get("value"))
+                    .or_else(|| eobj.get("count"))
+            } else {
+                eobj.get("applications")
+                    .or_else(|| eobj.get("value"))
+                    .or_else(|| eobj.get("count"))
+                    .or_else(|| eobj.get("copies"))
+            }
+            .and_then(Value::as_f64) else {
                 continue;
             };
             if !metric.is_finite() || metric < 0.0 {
@@ -3447,18 +3735,18 @@ pub fn parse_chart_preview(input: &str) -> Option<ParsedChart> {
         if raw_items.is_empty() {
             continue;
         }
-        let max_val = raw_items
+        let raw_max = raw_items
             .iter()
             .map(|(_, m, _)| *m)
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
+            .fold(0.0_f64, f64::max);
+        let max_val = if raw_max > 0.0 { raw_max } else { 1.0 };
         let items = raw_items
             .into_iter()
             .map(|(label, metric, pct)| {
                 let ratio = (metric / max_val).clamp(0.0, 1.0) as f32;
                 let value_label = match pct {
-                    Some(p) => format!("{} ({:.1}%)", format_chart_number(metric), p),
-                    None => format_chart_number(metric),
+                    Some(p) => format!("{}{} ({:.1}%)", format_chart_number(metric), group_unit, p),
+                    None => format!("{}{}", format_chart_number(metric), group_unit),
                 };
                 ChartBarItem {
                     label,
@@ -3920,7 +4208,21 @@ pub fn validate_and_sanitize_svg_for_render(
     if input.len() as u64 > MAX_SVG_PREVIEW_BYTES {
         return Err("SVG 파일 크기가 2 MiB 제한을 넘어 그림을 차단했어요".to_string());
     }
-    let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input).trim();
+    let trimmed = {
+        let s = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
+        if let Some(after_xml) = s.strip_prefix("<?xml")
+            && after_xml
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace())
+            && let Some(end_rel) = after_xml.find("?>")
+            && !after_xml[..end_rel].contains('<')
+        {
+            after_xml[end_rel + 2..].trim()
+        } else {
+            s.trim()
+        }
+    };
     if trimmed.is_empty() {
         return Err("비어 있는 SVG 파일이에요".to_string());
     }
@@ -4202,25 +4504,8 @@ fn safe_svg_usvg_options() -> resvg::usvg::Options<'static> {
 
 pub fn decode_safe_svg_preview(
     sanitized_svg: &str,
-    raw_svg: Option<&str>,
+    _raw_svg: Option<&str>,
 ) -> Result<Arc<RenderImage>, String> {
-    if let Some(raw) = raw_svg {
-        let raw_summary = parse_svg_static_summary(raw);
-        if raw_summary.blocked_script_marker || raw_summary.blocked_external_ref {
-            return Err(
-                "원본 SVG에 차단된 스크립트·외부 참조가 있어 원문으로만 표시해요".to_string(),
-            );
-        }
-        let raw_lower = raw.to_ascii_lowercase();
-        if raw_lower.contains("<image")
-            || raw_lower.contains("<feimage")
-            || raw_lower.contains("<foreignobject")
-            || raw_lower.contains("<!doctype")
-            || raw_lower.contains("<!entity")
-        {
-            return Err("원본 SVG에 차단된 요소·선언이 있어 원문으로만 표시해요".to_string());
-        }
-    }
     let validated = validate_and_sanitize_svg_for_render(sanitized_svg)?;
     let opts = safe_svg_usvg_options();
     let tree = resvg::usvg::Tree::from_str(&validated.clean_svg, &opts)
@@ -4459,7 +4744,29 @@ fn render_notebook_preview(
                         .child(SharedString::from(out.text.clone())),
                 );
             }
-            if out.has_static_image {
+            for &img_idx in &out.image_indices {
+                if let Some(rendered_img) = nb.rendered_images.get(img_idx) {
+                    out_box = out_box.child(
+                        div()
+                            .w_full()
+                            .h(px(dim::legacy::D200))
+                            .p(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.sunk))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(gpui::ImageSource::Render(rendered_img.clone()))
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
+                }
+            }
+            if out.has_static_image && out.image_indices.is_empty() {
                 out_box = out_box.child(
                     div()
                         .text_size(px(type_scale::XS2))
@@ -4474,7 +4781,7 @@ fn render_notebook_preview(
         }
         col = col.child(card);
     }
-    div()
+    let mut wrap = div()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -4487,18 +4794,43 @@ fn render_notebook_preview(
             ),
             false,
             palette,
-        ))
-        .child(
+        ));
+    if nb.stripped_active_output_count > 0 {
+        let notice = if matches!(lang, NaraDisplayLang::En) {
+            format!(
+                "Excluded {} active or invalid output(s) for safety.",
+                nb.stripped_active_output_count
+            )
+        } else {
+            format!(
+                "보안상 활성·검증 실패 출력 {}건을 제외했어요.",
+                nb.stripped_active_output_count
+            )
+        };
+        wrap = wrap.child(
             div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(render_block_scroll_viewport(
-                    "fv-notebook-scroll",
-                    scroll,
-                    col,
-                )),
-        )
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .bg(palette.tint_bg(palette.needs))
+                .border_b_1()
+                .border_color(palette.tint_border(palette.needs))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.needs))
+                .child(notice),
+        );
+    }
+    wrap.child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(render_block_scroll_viewport(
+                "fv-notebook-scroll",
+                scroll,
+                col,
+            )),
+    )
 }
 
 fn render_chart_preview(
