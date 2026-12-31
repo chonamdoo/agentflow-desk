@@ -180,6 +180,7 @@ test.describe("routine safe dry-run against real server", () => {
     }
 
     if ((await page.getByTestId("bot-inspector").count()) === 0) {
+      await page.getByTestId("ambient-actions").click();
       await page.getByTestId("toggle-inspector-btn").click();
     }
     const inspector = page.getByTestId("bot-inspector");

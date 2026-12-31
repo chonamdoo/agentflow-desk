@@ -378,9 +378,10 @@ test("a stopped bot chat shows the stop number and the work board does not", asy
     await page.goto(`${server.url}/bots/${botId}`);
     const chatNotice = page.getByTestId("bot-thread-view").getByTestId("stop-reason-estop");
     await expect(chatNotice).toContainText(/epoch \d+/);
-    await page.getByTestId("work-board-toggle").click();
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("bot-header-board-item").click();
     await expect(page.getByTestId("work-board-panel")).toBeVisible();
-    await expect(page.getByTestId("work-board-collapsible")).not.toContainText("epoch");
+    await expect(page.getByTestId("work-board-panel")).not.toContainText("epoch");
   } finally {
     await setStop(false);
   }

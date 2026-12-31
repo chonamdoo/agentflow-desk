@@ -55,7 +55,7 @@ export function BotMessageSearch({
   triggerClassName,
   returnFocusTo,
   inline = false,
-  onOpen,
+  open: controlledOpen,
   onOpenChange,
   onBeforeOpen,
 }: {
@@ -70,7 +70,7 @@ export function BotMessageSearch({
   triggerClassName?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
   inline?: boolean;
-  onOpen?: () => void;
+  open?: boolean;
   onOpenChange?: (open: boolean) => void;
   onBeforeOpen?: () => boolean;
 }) {
@@ -82,6 +82,8 @@ export function BotMessageSearch({
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const savedScrollTopRef = useRef<number | null>(null);
+  const wasNearBottomRef = useRef(false);
+  const didJumpRef = useRef(false);
   const getScroller = useCallback(
     () => feed.current?.closest<HTMLElement>('[data-testid="bots-content-scroll"]') ?? feed.current,
     [feed],
@@ -90,28 +92,39 @@ export function BotMessageSearch({
     input.current = node;
     node?.focus({ preventScroll: true });
   }, []);
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : internalOpen;
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
   const setSearchOpen = useCallback(
     (next: boolean) => {
-      setOpen(next);
+      if (!isControlled) setInternalOpen(next);
       onOpenChange?.(next);
     },
-    [onOpenChange],
+    [isControlled, onOpenChange],
   );
   const handleOpen = useCallback(() => {
     if (inline) {
       const scroller = getScroller();
-      savedScrollTopRef.current = scroller ? scroller.scrollTop : null;
+      if (scroller) {
+        savedScrollTopRef.current = scroller.scrollTop;
+        wasNearBottomRef.current =
+          scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 48;
+      } else {
+        savedScrollTopRef.current = null;
+        wasNearBottomRef.current = false;
+      }
+      didJumpRef.current = false;
     }
     onBeforeOpen?.();
-    onOpen?.();
     setSearchOpen(true);
-  }, [getScroller, inline, onBeforeOpen, onOpen, setSearchOpen]);
+  }, [getScroller, inline, onBeforeOpen, setSearchOpen]);
   const dismiss = () => {
     if (!open && !query && !current) return;
     savedScrollTopRef.current = null;
+    wasNearBottomRef.current = false;
+    didJumpRef.current = false;
     setQuery("");
     setCurrent(null);
     setSearchOpen(false);
@@ -131,6 +144,11 @@ export function BotMessageSearch({
   const matches = matchingMessages(messages, botId, conversationId, query);
   const selected = matches.findIndex((m) => m.messageId === current?.id);
   const close = () => {
+    const restoreBottom = inline && wasNearBottomRef.current && !didJumpRef.current;
+    const saved = savedScrollTopRef.current;
+    savedScrollTopRef.current = null;
+    wasNearBottomRef.current = false;
+    didJumpRef.current = false;
     setQuery("");
     setCurrent(null);
     if (inline) {
@@ -138,11 +156,15 @@ export function BotMessageSearch({
     } else {
       setSearchOpen(false);
     }
-    if (inline && savedScrollTopRef.current !== null) {
-      const saved = savedScrollTopRef.current;
-      savedScrollTopRef.current = null;
+    if (inline) {
       const scroller = getScroller();
-      if (scroller) scroller.scrollTop = saved;
+      if (scroller) {
+        if (restoreBottom) {
+          scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        } else if (saved !== null) {
+          scroller.scrollTop = saved;
+        }
+      }
     }
     if (trigger.current && trigger.current.getClientRects().length > 0) {
       trigger.current.focus({ preventScroll: true });
@@ -159,6 +181,7 @@ export function BotMessageSearch({
       `[data-testid="${CSS.escape(`bot-chat-msg-${match.messageId}`)}"]`,
     );
     if (!row) return;
+    didJumpRef.current = true;
     onBeforeOpen?.();
     setCurrent({ id: match.messageId, row });
   };
@@ -172,6 +195,27 @@ export function BotMessageSearch({
     else move(event.shiftKey ? -1 : 1);
   };
   const onResultKey = useEffectEvent(navigate);
+  const onGlobalEscape = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.key !== "Escape") return;
+    if (
+      document.querySelector(
+        '[role="dialog"], [role="alertdialog"], [role="menu"], [data-slot="popover-content"]',
+      )
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  });
+  useLayoutEffect(() => {
+    if (!inline || !open) return;
+    document.addEventListener("keydown", onGlobalEscape);
+    return () => {
+      document.removeEventListener("keydown", onGlobalEscape);
+    };
+  }, [inline, open]);
   const target = selected < 0 ? null : current;
   useLayoutEffect(() => {
     if (!target) return;
@@ -220,13 +264,10 @@ export function BotMessageSearch({
           <div
             id={id}
             data-testid="bot-header-search-bar"
-            className="flex min-w-0 flex-1 flex-nowrap items-center gap-[var(--s1u)]"
+            className="flex min-w-0 flex-1 flex-nowrap items-center gap-[var(--s1u)] max-[375px]:gap-0.5"
           >
-            <div className="flex h-9 min-w-0 flex-1 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] bg-[var(--well)] px-2.5 text-fg3 focus-within:bg-[var(--s2)] max-[375px]:gap-[var(--s1u)] max-[375px]:px-2">
-              <Search
-                aria-hidden="true"
-                className="size-4 shrink-0 text-fg3 max-[375px]:size-3.5"
-              />
+            <div className="flex h-9 min-w-0 flex-1 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] bg-[var(--well)] px-2.5 text-fg3 focus-within:bg-[var(--s2)] max-[375px]:gap-[var(--s1u)] max-[375px]:px-1.5">
+              <Search aria-hidden="true" className="size-4 shrink-0 text-fg3 max-[375px]:hidden" />
               <input
                 ref={attachInput}
                 type="search"
@@ -249,11 +290,11 @@ export function BotMessageSearch({
                 aria-live="polite"
                 className={
                   matchLabel
-                    ? "shrink-0 whitespace-nowrap text-xs text-fg3 tabular-nums"
+                    ? "shrink-0 whitespace-nowrap text-xs text-fg3 tabular-nums max-[375px]:text-[length:var(--t-3xs)]"
                     : "sr-only"
                 }
               >
-                {matchLabel || (ko ? `${matches.length}건` : `${matches.length} matches`)}
+                {matchLabel}
               </output>
               {hasOlder && (
                 <span id={olderHintId} className="sr-only">
@@ -326,8 +367,7 @@ export function BotMessageSearch({
               close();
               return;
             }
-            onBeforeOpen?.();
-            setOpen(true);
+            handleOpen();
           }}
         >
           <Search />

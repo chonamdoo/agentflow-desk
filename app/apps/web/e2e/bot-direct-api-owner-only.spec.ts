@@ -130,6 +130,7 @@ test("saving an open channel binding for a bot on a direct API account is refuse
 
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const section = page.getByTestId("bot-connector-bindings");
   await expect(section).toBeVisible();
@@ -176,6 +177,7 @@ test("saving an open channel binding for a bot on a direct API account is refuse
 
   openChannelBinding(dbPath, botId);
   await page.reload();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await expect(
     section.getByText(`${CONNECTOR} · 대화와 답장 · 다른 사람도 말을 걸 수 있음`),
@@ -213,6 +215,7 @@ test("a removal that fails says so and shows what is really linked", async ({ pa
 
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const section = page.getByTestId("bot-connector-bindings");
   const row = section.getByText(`${connector} · 대화와 답장 · 나만 말을 걸 수 있음`);

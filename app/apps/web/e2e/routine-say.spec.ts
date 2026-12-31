@@ -36,6 +36,7 @@ async function call(method: string, path: string, body?: unknown) {
 async function openCreator(page: Page) {
   await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
   await page.goto(`${server.url}/bots/helper`);
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await page.getByTestId("inspector-disclosure-routines").locator("summary").click();
   await page.getByTestId("routine-create-btn").click();

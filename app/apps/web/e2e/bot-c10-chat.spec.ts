@@ -99,6 +99,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
 
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const personaPanel = page.getByTestId("bot-c10-persona-panel");
     await expect(personaPanel).toBeVisible();
@@ -171,12 +172,14 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     expect(firstPromptLines.at(-1)).toContain("BOT_INSTR_C10");
     expect(firstPromptLines.at(-1)).toContain("TONE_MARKER_C10");
 
-    const inspectorToggle = page.getByTestId("toggle-inspector-btn");
-    await expect(inspectorToggle).toHaveAttribute("aria-expanded", /^(true|false)$/);
-    if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
-      await inspectorToggle.click();
+    const menu = page.getByTestId("ambient-actions");
+    await expect(menu).toHaveAttribute("aria-expanded", /^(true|false)$/);
+    const inspector = page.getByTestId("bot-inspector");
+    if (!(await inspector.isVisible())) {
+      await menu.click();
+      await page.getByTestId("toggle-inspector-btn").click();
     }
-    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(inspector).toBeVisible();
     await expect(page.getByTestId("bot-c10-persona-panel")).toBeVisible();
     await page.getByTestId("bot-c10-instructions-input").fill("");
     await page.getByTestId("bot-c10-persona-save-btn").click();
@@ -212,6 +215,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
       const roPage = await roContext.newPage();
       await roPage.goto(`http://${boundHost}/bots/${botId}`);
       await expect(roPage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      await roPage.getByTestId("ambient-actions").click();
       await roPage.getByTestId("toggle-inspector-btn").click();
       await expect(roPage.getByTestId("bot-c10-persona-panel")).toBeVisible();
 
@@ -229,6 +233,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
 
       await roPage.reload();
       await expect(roPage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      await roPage.getByTestId("ambient-actions").click();
       await roPage.getByTestId("toggle-inspector-btn").click();
       await roPage.getByTestId("bot-c10-role-input").fill("무권한 역할 변경 시도");
       const roPatchResp = roPage.waitForResponse(
@@ -434,7 +439,10 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       const promptCountBeforeRevoke = promptLines().length;
       const idsBeforeRevoke = await storedIds();
       expect(idsBeforeRevoke.length).toBeGreaterThan(0);
-      await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
+      await devicePage.route(`**/api/bots/${botId}/messages`, async (route) => {
+        await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
+        await route.continue();
+      }, { times: 1 });
 
       const denied = devicePage.waitForResponse(
         (res) =>

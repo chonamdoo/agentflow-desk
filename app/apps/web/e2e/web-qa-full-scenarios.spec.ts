@@ -232,6 +232,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
 
   await test.step("install Research & Watch Bot and toggle its routine via routine-toggle-*", async () => {
     await installPack("research_watch", "Research & Watch Bot");
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const inspector = page.getByTestId("bot-inspector");
     await expect(inspector).toBeVisible();
@@ -372,6 +373,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
   });
 
   await test.step("pause and resume the custom bot via inspector-toggle-bot-state", async () => {
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     const toggleBtn = page.getByTestId("inspector-toggle-bot-state");

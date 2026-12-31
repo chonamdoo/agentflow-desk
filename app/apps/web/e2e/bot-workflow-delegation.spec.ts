@@ -93,6 +93,7 @@ test("real-server delegate_af lifecycle: WAITING_HANDOFF -> RUNNING -> verificat
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
 
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const panel = page.getByTestId("inspector-disclosure-workflows");
     await panel.locator("summary").click();

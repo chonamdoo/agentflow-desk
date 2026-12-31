@@ -44,6 +44,7 @@ export interface BotsUnifiedHeaderProps {
   readonly activeBot?: BotRosterItem | null;
   readonly activeRoom?: BotRoomSummary | null;
   readonly botHeaderContent?: ReactNode;
+  readonly botHeaderSearch?: ReactNode;
   readonly botMenuItems?: ReactNode;
   readonly botSearchOpen?: boolean;
   readonly status: BotsStatusPayload | null;
@@ -68,6 +69,7 @@ export function BotsUnifiedHeader({
   activeBot = null,
   activeRoom = null,
   botHeaderContent = null,
+  botHeaderSearch = null,
   botMenuItems = null,
   botSearchOpen = false,
   status,
@@ -196,27 +198,61 @@ export function BotsUnifiedHeader({
     </PopoverContent>
   );
 
-  const botOfflineButton =
-    isBotHeader && !estopActive && socket === "closed" ? (
-      <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            data-testid="bot-header-offline-btn"
-            aria-label={`${t("ambient.offline")}, ${t("ambient.connectionMenu")}`}
-            title={t("ambient.offline")}
-            className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
-          >
-            <span
-              aria-hidden="true"
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ background: "var(--failed)" }}
-            />
-            <span>{t("ambient.offline")}</span>
-          </button>
-        </PopoverTrigger>
-        {connectionPopoverContent}
-      </Popover>
+  const runnerStatus = runnerStatusText(socket, runner);
+  const showBotConnectionStatus =
+    isBotHeader &&
+    !estopActive &&
+    (socket === "closed" ||
+      socket === "connecting" ||
+      (runner !== null &&
+        (runnerStatus.tone === "failed" ||
+          runner.state === "starting" ||
+          runner.state === "disconnected")));
+  const botStatusLabel =
+    socket === "closed"
+      ? t("ambient.offline")
+      : socket === "connecting"
+        ? t("ambient.connecting")
+        : runnerStatus.label;
+  const botStatusDotColor =
+    socket === "closed" || runnerStatus.tone === "failed" ? "var(--failed)" : "var(--needs)";
+
+  const botOfflineButton = showBotConnectionStatus ? (
+    <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid={
+            socket === "closed" ? "bot-header-offline-btn" : "bot-header-connection-status"
+          }
+          aria-label={`${botStatusLabel}, ${t("ambient.connectionMenu")}`}
+          title={runnerStatus.detail}
+          className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--r-md)] px-1.5 text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-[375px]:px-1 max-[375px]:text-[length:var(--t-3xs)]"
+        >
+          <span
+            aria-hidden="true"
+            className="size-1.5 shrink-0 rounded-full"
+            style={{ background: botStatusDotColor }}
+          />
+          <span>{botStatusLabel}</span>
+        </button>
+      </PopoverTrigger>
+      {connectionPopoverContent}
+    </Popover>
+  ) : null;
+
+  const botNeedsYouLink =
+    isBotHeader && !isBotSearching && confirmCount > 0 && hasRouter ? (
+      <Link
+        to="/inbox"
+        data-testid="ambient-needs-you"
+        aria-label={t("ambient.needsYou", { count: confirmCount })}
+        className="ds-press inline-flex h-7 shrink-0 items-center justify-center gap-[var(--s1u)] whitespace-nowrap rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums max-[375px]:px-1.5"
+      >
+        <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="md:hidden">{confirmCount}</span>
+        <span className="hidden md:inline">{t("ambient.needsYou", { count: confirmCount })}</span>
+      </Link>
     ) : null;
 
   return (
@@ -285,23 +321,29 @@ export function BotsUnifiedHeader({
         <h1 className="sr-only">{t("nav.bots")}</h1>
         {isBotHeader && botHeaderContent ? (
           <>
-            {isBotSearching ? botOfflineButton : null}
-            <fieldset
-              aria-label={titleText}
-              onContextMenu={
-                isBotSearching
-                  ? undefined
-                  : (event) => {
-                      if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
-                      event.preventDefault();
-                      setActionsOpen(true);
-                    }
-              }
-              className="m-0 flex min-w-0 flex-1 items-center gap-x-[var(--s1u)] border-0 p-0 md:gap-x-[var(--s2u)]"
-            >
-              {botHeaderContent}
-            </fieldset>
-            {!isBotSearching ? botOfflineButton : null}
+            {isBotSearching ? (
+              <>
+                {botOfflineButton}
+                {botHeaderSearch}
+              </>
+            ) : (
+              <>
+                <fieldset
+                  aria-label={titleText}
+                  onContextMenu={(event) => {
+                    if ((event.target as HTMLElement | null)?.closest("button, a, input")) return;
+                    event.preventDefault();
+                    setActionsOpen(true);
+                  }}
+                  className="m-0 flex min-w-0 flex-1 items-center gap-x-[var(--s1_5u)] border-0 p-0"
+                >
+                  {botHeaderContent}
+                  {botOfflineButton}
+                  {botNeedsYouLink}
+                </fieldset>
+                {botHeaderSearch}
+              </>
+            )}
           </>
         ) : (
           <div
@@ -444,7 +486,7 @@ export function BotsUnifiedHeader({
                 size="icon"
                 data-testid="ambient-actions"
                 data-opens-stop-all={estopActive ? "" : undefined}
-                aria-label={isBotHeader ? "봇 메뉴" : t("ambient.actions")}
+                aria-label={isBotHeader ? t("botMenu.botMenu") : t("ambient.actions")}
                 className={
                   isBotHeader
                     ? "size-10 shrink-0 max-[653px]:size-11"

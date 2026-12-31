@@ -35,6 +35,7 @@ test("a forgotten note comes back from a backup one at a time and only when the 
 
     const openMemory = async () => {
       await page.goto(`${server.url}/bots/${botId}`);
+      await page.getByTestId("ambient-actions").click();
       await page.getByTestId("toggle-inspector-btn").click();
       const memory = page.getByTestId("inspector-disclosure-memory");
       await memory.locator("summary").first().click();

@@ -27,6 +27,7 @@ test("bot usage shows a dash when the server sends none and keeps a real zero", 
       const detail = await answer;
       expect(detail.ok()).toBe(true);
       const { usageSummary } = await detail.json();
+      await page.getByTestId("ambient-actions").click();
       await page.getByTestId("toggle-inspector-btn").click();
       const panel = page.getByTestId("inspector-disclosure-usage");
       await panel.locator("summary").click();

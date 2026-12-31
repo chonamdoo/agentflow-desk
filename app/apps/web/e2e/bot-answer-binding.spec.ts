@@ -60,6 +60,7 @@ async function storedAnswer(page: Page, botId: string): Promise<AnsweredBy> {
 async function openPanel(page: Page, botId: string): Promise<Locator> {
   await page.goto(`${server.url}/bots/${botId}`);
   await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const panel = page.getByTestId("bot-routing-panel");
   await panel.getByText("프로바이더 바인딩과 라우트 단계").click();
@@ -289,6 +290,7 @@ test("a device limited to one project is told why it cannot change a shared bind
   try {
     const device = await context.newPage();
     await device.goto(`http://${boundHost}/bots/${botIds[0]}`);
+    await device.getByTestId("ambient-actions").click();
     await device.getByTestId("toggle-inspector-btn").click();
     const panel = device.getByTestId("bot-routing-panel");
     await panel.getByText("프로바이더 바인딩과 라우트 단계").click();

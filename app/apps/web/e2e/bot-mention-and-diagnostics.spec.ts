@@ -96,6 +96,7 @@ test("bot mention popup inserts selected bot and diagnostics drawer exposes live
       await composer.fill("");
 
       const toggleInspector = page.getByTestId("toggle-inspector-btn");
+      await page.getByTestId("ambient-actions").click();
       await toggleInspector.click();
 
       const drawer = page.getByTestId("diagnostics-drawer").first();

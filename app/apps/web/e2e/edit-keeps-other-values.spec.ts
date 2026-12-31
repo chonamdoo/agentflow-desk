@@ -67,6 +67,7 @@ test("editing one thing in a workflow leaves the rest of the record alone", asyn
 
     await page.goto(`${server.url}/bots/${bot.botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await page.getByTestId("ambient-actions").click();
     await page.getByTestId("toggle-inspector-btn").click();
     const panel = page.getByTestId("inspector-disclosure-workflows");
     await panel.locator("summary").click();

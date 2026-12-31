@@ -680,6 +680,7 @@ export interface BotWorkspaceProps {
   readonly searchReturnFocusRef?: RefObject<HTMLElement | null>;
   readonly renderBotChrome?: (args: {
     readonly header: ReactNode;
+    readonly headerSearch?: ReactNode;
     readonly botMenuItems: ReactNode;
     readonly botSearchOpen?: boolean;
     readonly thread: ReactNode;
@@ -3180,6 +3181,11 @@ export function BotWorkspace({
   );
   const botSearchOpen =
     selectedView === "bot" && botSearchState?.key === messageSearchKey && botSearchState.open;
+  useLayoutEffect(() => {
+    setBotSearchState((prev) =>
+      prev && (selectedView !== "bot" || prev.key !== messageSearchKey) ? null : prev,
+    );
+  }, [messageSearchKey, selectedView]);
   const avatarEditorKey = useMemo(
     () => JSON.stringify([activeBot?.botId, draftEpoch]),
     [activeBot?.botId, draftEpoch],
@@ -5351,8 +5357,15 @@ export function BotWorkspace({
           ) : null}
           <DropdownMenuItem
             onSelect={() => {
-              void navigator.clipboard?.writeText(activeBot.botId);
-              toast.success(t("botMenu.copyId"));
+              const clipboard = navigator.clipboard;
+              if (!clipboard?.writeText) {
+                toast.error(t("botMenu.copyIdFailed"));
+                return;
+              }
+              void clipboard.writeText(activeBot.botId).then(
+                () => toast.success(t("botMenu.copyIdDone")),
+                () => toast.error(t("botMenu.copyIdFailed")),
+              );
             }}
           >
             {t("botMenu.copyId")}
@@ -5465,64 +5478,69 @@ export function BotWorkspace({
       )
     ) : null;
 
-  const botHeaderRow =
-    selectedView === "bot" && activeBot
-      ? renderBotChrome
-        ? (() => {
-            const stateBadgeText =
-              activeBot.status === "paused" ? "일시 정지" : viewOnly ? "보기 전용" : null;
-            return (
-              <>
-                <div
-                  className={cn(
-                    "flex min-w-0 flex-1 basis-0 items-center gap-[var(--s2u)]",
-                    botSearchOpen && "hidden",
-                  )}
+  const botHeaderTitleNode =
+    selectedView === "bot" && activeBot && renderBotChrome
+      ? (() => {
+          const stateBadgeText =
+            activeBot.status === "paused"
+              ? t("status.afRun.paused")
+              : viewOnly
+                ? t("botMenu.viewOnly")
+                : null;
+          return (
+            <div className="flex min-w-0 items-center gap-[var(--s2u)]">
+              <BotAvatar
+                bot={activeBot}
+                state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
+                size={28}
+                ground="var(--bg)"
+                className="shrink-0 max-[360px]:hidden"
+                testId={`bot-header-avatar-${activeBot.botId}`}
+              />
+              <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
+                <h2
+                  title={activeBotDisplayName}
+                  className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
                 >
-                  <BotAvatar
-                    bot={activeBot}
-                    state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
-                    size={28}
-                    ground="var(--bg)"
-                    className="shrink-0 max-[360px]:hidden"
-                    testId={`bot-header-avatar-${activeBot.botId}`}
-                  />
-                  <div className="flex min-w-0 items-center gap-[var(--s1_5u)]">
-                    <h2
-                      title={activeBotDisplayName}
-                      className="min-w-0 truncate text-[length:var(--t-body)] font-semibold text-fg"
-                    >
-                      {activeBotDisplayName}
-                    </h2>
-                    {stateBadgeText ? (
-                      <span
-                        data-testid="bot-header-state"
-                        className="shrink-0 whitespace-nowrap rounded-full bg-s2 px-1.5 py-0.5 text-[length:var(--t-2xs)] font-normal text-fg3"
-                      >
-                        {stateBadgeText}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-                <BotMessageSearch
-                  ref={messageSearchRef}
-                  key={messageSearchKey}
-                  inline
-                  botId={activeBot.botId}
-                  conversationId={activeBotConversationId}
-                  messages={chronologicalMessages}
-                  feed={botRunsListRef}
-                  hasOlder={Boolean(hasOlderMessages)}
-                  returnFocusTo={searchReturnFocusRef}
-                  onBeforeOpen={closeInspectorOnCompact}
-                  onOpenChange={(open) =>
-                    setBotSearchState(open ? { key: messageSearchKey, open: true } : null)
-                  }
-                />
-              </>
-            );
-          })()
-        : (() => {
+                  {activeBotDisplayName}
+                </h2>
+                {stateBadgeText ? (
+                  <span
+                    data-testid="bot-header-state"
+                    className="shrink-0 whitespace-nowrap rounded-full bg-s2 px-1.5 py-0.5 text-[length:var(--t-2xs)] font-normal text-fg3"
+                  >
+                    {stateBadgeText}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          );
+        })()
+      : null;
+
+  const botHeaderSearchNode =
+    selectedView === "bot" && activeBot && renderBotChrome ? (
+      <BotMessageSearch
+        ref={messageSearchRef}
+        key={messageSearchKey}
+        inline
+        open={botSearchOpen}
+        botId={activeBot.botId}
+        conversationId={activeBotConversationId}
+        messages={chronologicalMessages}
+        feed={botRunsListRef}
+        hasOlder={Boolean(hasOlderMessages)}
+        returnFocusTo={searchReturnFocusRef}
+        onBeforeOpen={closeInspectorOnCompact}
+        onOpenChange={(open) =>
+          setBotSearchState(open ? { key: messageSearchKey, open: true } : null)
+        }
+      />
+    ) : null;
+
+  const botHeaderRow =
+    selectedView === "bot" && activeBot && !renderBotChrome
+      ? (() => {
             const guaranteeGradeLabel = activeBotGuaranteeGradeLabel;
             const modeAndStatusLabel = activeBotModeAndStatusLabel;
             const botRoleLabel = sanitizeBotSummaryDisplay(activeBot.role);
@@ -8713,10 +8731,13 @@ export function BotWorkspace({
             variant="ghost"
             size="icon-sm"
             data-testid="inspector-close-btn"
-            aria-label="설정 닫기"
-            title="설정 닫기"
+            aria-label={t("settings.close")}
+            title={t("settings.close")}
             className="shrink-0 max-md:size-[var(--sz-control-lg)]"
-            onClick={() => setInspectorOpen(false)}
+            onClick={() => {
+              flushSync(() => setInspectorOpen(false));
+              searchReturnFocusRef?.current?.focus({ preventScroll: true });
+            }}
           >
             <X aria-hidden="true" />
           </Button>
@@ -9676,7 +9697,8 @@ export function BotWorkspace({
             className="flex min-h-0 flex-1 flex-col overflow-clip"
           >
             {renderBotChrome({
-              header: botHeaderRow,
+              header: botHeaderTitleNode,
+              headerSearch: botHeaderSearchNode,
               botMenuItems: botMenuItemsNode,
               botSearchOpen,
               thread: threadNode,
@@ -9689,6 +9711,7 @@ export function BotWorkspace({
         ) : (
           renderBotChrome({
             header: null,
+            headerSearch: null,
             botMenuItems: null,
             thread: threadNode,
             rail: selectedView === "room" && activeRoom ? roomTurnRailNode : null,

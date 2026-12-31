@@ -2470,7 +2470,6 @@ function ScopedBotsPage({
       <div
         className={cn(
           "shrink-0 border-b border-line px-[var(--s4u)] py-[var(--s2u)] short-viewport:border-b-0 short-viewport:py-0",
-          activeView === "bot" && "short-phone:hidden",
           activeView === "room" && "max-md:hidden short-viewport:hidden",
         )}
       >
@@ -2500,6 +2499,7 @@ function ScopedBotsPage({
           searchReturnFocusRef={ambientActionsTriggerRef}
           renderBotChrome={({
             header,
+            headerSearch,
             botMenuItems,
             botSearchOpen,
             thread,
@@ -2515,6 +2515,7 @@ function ScopedBotsPage({
                 activeBot={activeBotItem}
                 activeRoom={activeRoomItem}
                 botHeaderContent={header}
+                botHeaderSearch={headerSearch}
                 botMenuItems={botMenuItems}
                 botSearchOpen={botSearchOpen}
                 status={status}
@@ -2895,6 +2896,7 @@ function ScopedBotsPage({
         testId="bots-board-dialog"
         title="봇 작업판"
         description="진행 중이거나 확인이 필요한 봇 작업을 모아 봐요."
+        returnFocusTo={activeView === "bot" ? ambientActionsTriggerRef : undefined}
       >
         <WorkBoardPanel
           projection={workBoard.projection}

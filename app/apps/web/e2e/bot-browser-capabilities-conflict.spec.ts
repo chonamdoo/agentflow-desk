@@ -14,6 +14,7 @@ async function openBotInspector(page: Page, serverUrl: string, launchUrl: string
   const detailRes = await detailPromise;
   expect(detailRes.status()).toBe(200);
   const detail = (await detailRes.json()) as { capabilities: CapabilityEntry[] };
+  await page.getByTestId("ambient-actions").click();
   await page.getByTestId("toggle-inspector-btn").click();
   const readToggle = page.getByTestId("settings-browser-read-toggle");
   const interactToggle = page.getByTestId("settings-browser-interact-toggle");

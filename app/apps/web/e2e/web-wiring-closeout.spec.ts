@@ -69,6 +69,7 @@ test("web wiring closeout persists settings, loads rolePacks, and installs verif
     expect(botId).toBeTruthy();
 
     await page.goto(`${server.url}/bots/${botId}`);
+    await page.getByTestId("ambient-actions").click();
     await expect(page.getByTestId("toggle-inspector-btn")).toBeVisible({ timeout: 15_000 });
     await page.getByTestId("toggle-inspector-btn").click();
     const skillsDisclosure = page.getByTestId("inspector-disclosure-skills");
