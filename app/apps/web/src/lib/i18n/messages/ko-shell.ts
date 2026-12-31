@@ -597,8 +597,6 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "확인하지 못한 값은 추정하지 않고 미확인으로 표시해요. 다시 확인한 뒤에만 갈라낼 수 있어요.",
   "thread.forkConfirm.noteChangedTitle": "확인한 뒤 분기 조건이 바뀌었어요",
   "thread.forkConfirm.noteChangedSub": "이전 확인은 재사용하지 않고 멈췄어요. 다시 확인해 주세요.",
-  "thread.forkConfirm.noteExpiredTitle": "미리보기 유효 시간이 지났어요",
-  "thread.forkConfirm.noteExpiredSub": "안전을 위해 다시 확인한 뒤 갈라내 주세요.",
   "thread.forkConfirm.noteConfirmUnknownTitle": "응답이 끊겨 생성 여부를 알 수 없어요",
   "thread.forkConfirm.noteConfirmUnknownSub":
     "서버에서 분기가 계속 진행됐을 수 있어요. 중복 생성을 막으려 다시 요청하지 않았어요. 창을 닫고 대화 목록에서 새 대화 여부를 확인해 주세요.",

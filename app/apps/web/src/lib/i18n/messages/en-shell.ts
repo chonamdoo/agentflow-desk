@@ -601,8 +601,6 @@ export const enShell = {
     "Unverified values are shown as Unknown without guessing. Re-check before forking.",
   "thread.forkConfirm.noteChangedTitle": "Fork conditions changed after preview",
   "thread.forkConfirm.noteChangedSub": "The previous preview wasn't reused. Please check again.",
-  "thread.forkConfirm.noteExpiredTitle": "Preview expired",
-  "thread.forkConfirm.noteExpiredSub": "Check again before forking.",
   "thread.forkConfirm.noteConfirmUnknownTitle": "The response was lost; creation is unknown",
   "thread.forkConfirm.noteConfirmUnknownSub":
     "The fork may have continued on the server. It wasn't retried to avoid duplicates. Close this dialog and check the conversation list.",

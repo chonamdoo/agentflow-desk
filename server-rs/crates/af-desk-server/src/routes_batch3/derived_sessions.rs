@@ -1736,7 +1736,7 @@ async fn prepare_temp_fork_index(src_top: &Path) -> Result<(TempIndexDir, String
     };
     let tmp = TempIndexDir::create("fork-idx")?;
     let dst_path = tmp.index_file();
-    match fs::symlink_metadata(&index_path) {
+    let expected_meta = match fs::symlink_metadata(&index_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok((tmp, dst_path.to_string_lossy().into_owned()));
         }
@@ -1744,13 +1744,22 @@ async fn prepare_temp_fork_index(src_top: &Path) -> Result<(TempIndexDir, String
         Ok(meta) if !meta.file_type().is_file() => {
             return Err("Git index path is not a regular file".to_string());
         }
-        Ok(_) => {}
-    }
+        Ok(meta) => meta,
+    };
     let mut src_opts = OpenOptions::new();
     src_opts.read(true).custom_flags(libc::O_NOFOLLOW);
     let mut reader = src_opts
         .open(&index_path)
         .map_err(|_| "Failed to open git index".to_string())?;
+    let fd_meta = reader
+        .metadata()
+        .map_err(|_| "Failed to stat git index".to_string())?;
+    if !fd_meta.file_type().is_file() || !source_file_metadata_matches(&fd_meta, &expected_meta) {
+        return Err("Git index changed during fork inspection".to_string());
+    }
+    let modified = fd_meta
+        .modified()
+        .map_err(|_| "Failed to read git index timestamp".to_string())?;
     let mut dst_opts = OpenOptions::new();
     dst_opts
         .write(true)
@@ -1759,8 +1768,26 @@ async fn prepare_temp_fork_index(src_top: &Path) -> Result<(TempIndexDir, String
     let mut writer = dst_opts
         .open(&dst_path)
         .map_err(|_| "Failed to create temp git index".to_string())?;
-    std::io::copy(&mut reader, &mut writer).map_err(|_| "Failed to copy git index".to_string())?;
-    let _ = writer.flush();
+    let copied = std::io::copy(&mut reader, &mut writer)
+        .map_err(|_| "Failed to copy git index".to_string())?;
+    writer
+        .flush()
+        .map_err(|_| "Failed to flush temp git index".to_string())?;
+    let post_fd_meta = reader
+        .metadata()
+        .map_err(|_| "Failed to re-stat git index".to_string())?;
+    let post_path_meta = fs::symlink_metadata(&index_path)
+        .map_err(|_| "Failed to re-stat git index path".to_string())?;
+    if copied != fd_meta.len()
+        || !source_file_metadata_matches(&post_fd_meta, &fd_meta)
+        || !post_path_meta.file_type().is_file()
+        || !source_file_metadata_matches(&post_path_meta, &fd_meta)
+    {
+        return Err("Git index changed during fork inspection".to_string());
+    }
+    writer
+        .set_modified(modified)
+        .map_err(|_| "Failed to preserve git index timestamp".to_string())?;
     Ok((tmp, dst_path.to_string_lossy().into_owned()))
 }
 
@@ -2705,16 +2732,6 @@ async fn copy_working_tree_into_worktree_verified(
         }
     }
     Ok(())
-}
-
-pub(super) async fn copy_working_tree_into_worktree(
-    src_top: &Path,
-    dst_top: &Path,
-    base_commit: &str,
-) -> Result<(), String> {
-    copy_working_tree_into_worktree_verified(src_top, dst_top, base_commit, None)
-        .await
-        .map_err(|(_, _, m)| m)
 }
 
 pub(super) async fn inspect_fork_plan_read_only(

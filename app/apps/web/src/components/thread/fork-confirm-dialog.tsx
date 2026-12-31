@@ -104,7 +104,7 @@ const FAILURE_NOTE_KEY: Record<
 
 function isUncertainConfirmError(error: unknown): boolean {
   if (!(error instanceof ApiRequestError)) return true;
-  if (error.status === 0 || error.code === "network") return true;
+  if (error.status === 0 || error.status === 408 || error.code === "network") return true;
   if (error.status === 501) return false;
   return error.status >= 500;
 }
