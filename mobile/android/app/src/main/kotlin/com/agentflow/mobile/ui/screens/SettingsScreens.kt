@@ -745,10 +745,15 @@ fun SettingsScreen(
 
     if (quiet) QuietRangeDialog(prefs, { quiet = false }, onQuietRange)
     if (account && host != null && writable) {
+        val failoverSnapshot = accountFailoverState()
+        val existingAccounts = remember(failoverSnapshot) {
+            failoverSnapshot.slices.flatMap { it.allAccounts }
+        }
         AccountDialog(
             close = { account = false },
             onSaveFailure = { sheetSaveError = it },
             saveScope = settingsScope,
+            existingAccounts = existingAccounts,
         ) { edit ->
             workspace.apply(host, edit).onSuccess { accountCreated = true; sheetSaveError = null; onLoadAccountFailover() }
         }

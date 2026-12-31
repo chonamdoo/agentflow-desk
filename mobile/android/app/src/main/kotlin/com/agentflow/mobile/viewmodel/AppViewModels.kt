@@ -4149,6 +4149,7 @@ class SettingsViewModel @Inject constructor(
                     is DeskRealtimeEvent.SettingsUpdated,
                     -> loadAccountFailover()
                     is DeskRealtimeEvent.Reconnected -> {
+                        loadAccountFailover()
                         reconnectResyncChannel.trySend(Unit)
                         enqueueSwarmBatchRefresh("")
                     }

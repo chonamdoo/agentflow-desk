@@ -907,6 +907,9 @@ fun AgentFlowAppShell(
     LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
         settingsViewModel.resetAccountFailoverForConnectionChange()
         settingsViewModel.syncRealtime(realtimeConnected)
+        if (activeHost != null && !homeState.authExpired) {
+            settingsViewModel.loadAccountFailover()
+        }
     }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
         ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
@@ -1293,6 +1296,17 @@ fun AgentFlowAppShell(
                 com.agentflow.mobile.ui.components.LocalFavoriteModels provides favoriteModels,
                 com.agentflow.mobile.ui.components.LocalModelPreferences provides (snapshot?.modelPreferences ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY),
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
+                com.agentflow.mobile.ui.components.LocalProviderAccounts provides remember(accountFailoverState) {
+                    com.agentflow.mobile.core.model.ProviderAccountDirectory(
+                        accounts = accountFailoverState.slices
+                            .flatMap { it.allAccounts }
+                            .distinctBy { it.provider.wire.lowercase() to it.id }
+                            .toImmutableList(),
+                        isLoaded = !accountFailoverState.isLoading &&
+                            accountFailoverState.errorMessage == null &&
+                            accountFailoverState.slices.isNotEmpty(),
+                    )
+                },
                 LocalSpeaker provides speaker,
             ) {
             NavDisplay(

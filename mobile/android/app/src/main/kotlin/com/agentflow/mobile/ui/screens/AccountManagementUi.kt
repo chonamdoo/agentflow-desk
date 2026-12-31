@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -23,16 +25,25 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountBadgeInput
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.AccountManagementAccess
+import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.LoginAttemptState
 import com.agentflow.mobile.core.model.LoginInteraction
 import com.agentflow.mobile.core.model.MobileScope
@@ -206,7 +217,39 @@ internal fun AccountAddSheet(
     actions: AccountManagementActions,
     onDismiss: () -> Unit,
 ) {
-    var alias by rememberSaveable(slice.provider.wire) { mutableStateOf("") }
+    val tokens = AgentFlowTokens.colors
+    val focusManager = LocalFocusManager.current
+    var aliasValue by rememberSaveable(slice.provider.wire, stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(""))
+    }
+    val existingNames = remember(slice.allAccounts) {
+        slice.allAccounts.mapNotNull(AccountNameRules::aliasForValidation)
+    }
+    val existingBadgeAccounts = remember(slice.allAccounts) {
+        slice.allAccounts.map { AccountBadgeInput(it.id, AccountNameRules.badgeAlias(it)) }
+    }
+    val isComposing = aliasValue.composition != null
+    val validation = remember(aliasValue.text, existingNames) {
+        AccountNameRules.validate(aliasValue.text, existingNames)
+    }
+    val (hintText, showError) = remember(aliasValue.text, existingNames, existingBadgeAccounts) {
+        AccountNameRules.hintForInput(aliasValue.text, existingNames, existingBadgeAccounts)
+    }
+    val canSubmit = !state.busy && validation is AccountNameValidation.Valid
+    val submit: () -> Unit = {
+        if (!state.busy) {
+            if (aliasValue.composition != null) {
+                aliasValue = aliasValue.copy(composition = null)
+            }
+            when (val checked = AccountNameRules.validate(aliasValue.text, existingNames)) {
+                is AccountNameValidation.Valid -> {
+                    focusManager.clearFocus()
+                    actions.createAccount(slice.provider, checked.name)
+                }
+                is AccountNameValidation.Invalid -> Unit
+            }
+        }
+    }
     val completedAtOpen = remember(slice.provider.wire) { mutableLongStateOf(state.completed) }
     val close = {
         actions.clearMessages()
@@ -222,16 +265,28 @@ internal fun AccountAddSheet(
     ) {
         SheetBody {
             OutlinedTextField(
-                value = alias,
-                onValueChange = { alias = it },
-                label = { Text("별칭 (선택)") },
+                value = aliasValue,
+                onValueChange = { aliasValue = it },
+                label = { Text(AccountNameRules.FIELD_LABEL) },
+                placeholder = { Text(AccountNameRules.FIELD_PLACEHOLDER) },
+                supportingText = {
+                    Text(
+                        text = hintText,
+                        color = if (showError) tokens.amb else tokens.fg3,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                },
+                isError = showError,
                 singleLine = true,
+                enabled = !state.busy,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (!isComposing) submit() }),
                 modifier = Modifier.fillMaxWidth().testTag("account-add-alias"),
             )
             PrimaryActionButton(
                 label = if (state.busy) "추가하는 중…" else AccountManagementCopy.ADD,
-                onClick = { actions.createAccount(slice.provider, alias) },
-                enabled = !state.busy,
+                onClick = submit,
+                enabled = canSubmit,
                 modifier = Modifier.fillMaxWidth().testTag("account-add-confirm"),
             )
             AccountManagementMessages(state)
