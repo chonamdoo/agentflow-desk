@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::settings::{
     NOTIFICATION_INSTALL_ORIGIN_LEGACY, NOTIFICATION_INSTALL_ORIGIN_NEW,
     NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY, NotificationInstallOrigin,
-    try_read_persisted_settings_json_for_origin,
+    try_read_persisted_settings_json, try_read_persisted_settings_json_for_origin,
 };
 use af_desk_db_core::{
     DbError, append_serialized_event_on_conn, is_map_delete_container, new_uuid, now_millis,
@@ -829,7 +829,7 @@ pub fn try_read_settings_json_for_limit_resume_on_conn(
     data_dir: &Path,
     reply_style_enabled: bool,
 ) -> Result<Value, DbError> {
-    let raw = try_read_persisted_settings_json(data_dir)?;
+    let raw = try_read_persisted_settings_json_on_conn(conn, data_dir)?;
     let policy =
         resolve_effective_sessions_limit_policy_with_persisted_on_conn(conn, Some(&raw), data_dir);
     Ok(
