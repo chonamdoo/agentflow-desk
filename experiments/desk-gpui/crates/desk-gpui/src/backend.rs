@@ -816,6 +816,7 @@ pub enum BackendMsg {
     },
     OptimisticRemoveInboxItem(String),
     OptimisticRemoveBotApproval(String),
+    CheckQuestionOutcome(String),
     OpenNewSessionModal,
     RequestStarterIssues {
         project_id: String,

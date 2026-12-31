@@ -26,6 +26,16 @@ pub const QUESTION_MODE_SINGLE_KO: &str = "하나 선택";
 pub const QUESTION_MODE_MULTI_KO: &str = "여러 개 선택";
 pub const QUESTION_OTHER_HINT_SINGLE_KO: &str = "입력한 답만 사용";
 pub const QUESTION_OTHER_HINT_MULTI_KO: &str = "선택에 추가";
+pub const QUESTION_STILL_OPEN_NOTICE_KO: &str =
+    "확인했어요. 아직 답이 반영되지 않았어요. 내용을 확인한 뒤 다시 보내 주세요.";
+pub const QUESTION_UNKNOWN_OUTCOME_NOTICE_KO: &str =
+    "답이 전달됐는지 확인하지 못했어요. 다시 보내지 말고 먼저 확인해 주세요.";
+pub const QUESTION_CHECKING_NOTICE_KO: &str = "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요.";
+pub const QUESTION_CHECK_FAILED_NOTICE_KO: &str = "처리 결과를 확인하지 못했어요. 다시 확인해 주세요.";
+pub const QUESTION_CHECK_FIRST_LABEL_KO: &str = "먼저 확인하기";
+pub const QUESTION_CHECKING_LABEL_KO: &str = "확인 중…";
+pub const QUESTION_MISSING_CARD_NOTICE_KO: &str =
+    "대화에서 원래 질문을 찾지 못했어요. 대화 내역을 확인해 주세요.";
 
 const RECOMMENDED_PREFIXES: [&str; 2] = ["(추천)", "(recommended)"];
 
@@ -111,8 +121,17 @@ pub struct QuestionDockPayload {
 pub enum QuestionDockClosedReason {
     AlreadySettled,
     TurnNotActive,
+    NotFound,
     Stopped,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuestionCheckFirstState {
+    #[default]
+    Idle,
+    Checking,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,14 +762,64 @@ pub fn try_advance_or_submit(
 pub fn classify_respond_close(
     is_already_settled: bool,
     is_turn_not_active: bool,
+    is_not_found: bool,
 ) -> Option<QuestionDockClosedReason> {
     if is_already_settled {
         Some(QuestionDockClosedReason::AlreadySettled)
     } else if is_turn_not_active {
         Some(QuestionDockClosedReason::TurnNotActive)
+    } else if is_not_found {
+        Some(QuestionDockClosedReason::NotFound)
     } else {
         None
     }
+}
+
+pub fn matches_a2ui_express_reply(payload: &QuestionDockPayload, user_text: &str) -> bool {
+    let normalized = user_text.replace("\r\n", "\n");
+    let normalized = normalized.trim();
+    if normalized.is_empty() || payload.questions.is_empty() {
+        return false;
+    }
+    let mut body = normalized;
+    if let Some(title) = payload
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some((first_line, rest)) = normalized.split_once('\n') else {
+            return false;
+        };
+        if first_line.trim() != title {
+            return false;
+        }
+        body = rest;
+    }
+    if body.is_empty() {
+        return false;
+    }
+    let mut value_start = 0usize;
+    for (i, q) in payload.questions.iter().enumerate() {
+        let prefix = format!("{}: ", q.question);
+        if i == 0 {
+            if !body.starts_with(&prefix) {
+                return false;
+            }
+            value_start = prefix.len();
+        } else {
+            let marker = format!("\n{prefix}");
+            let Some(rel_idx) = body[value_start..].find(&marker) else {
+                return false;
+            };
+            let marker_idx = value_start + rel_idx;
+            if body[value_start..marker_idx].trim().is_empty() {
+                return false;
+            }
+            value_start = marker_idx + marker.len();
+        }
+    }
+    !body[value_start..].trim().is_empty()
 }
 
 pub fn question_dock_max_card_height_px(window_height: f32) -> f32 {
@@ -803,6 +872,13 @@ pub struct QuestionDockCallbacks {
     pub on_toggle_collapse: Arc<dyn Fn() + Send + Sync>,
     pub on_submit: Arc<dyn Fn() + Send + Sync>,
     pub on_stop: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub struct QuestionDockOutcomeProps {
+    pub unknown_outcome: bool,
+    pub check_first_state: QuestionCheckFirstState,
+    pub notice: Option<String>,
+    pub on_check_first: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct QuestionDockRenderProps<'a> {
@@ -911,9 +987,24 @@ fn option_indicator(selected: bool, multi: bool, palette: &ThemePalette) -> Div 
 }
 
 pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
+    render_question_dock_with_outcome(props, None)
+}
+
+pub fn render_question_dock_with_outcome(
+    props: QuestionDockRenderProps<'_>,
+    outcome: Option<QuestionDockOutcomeProps>,
+) -> Div {
     let palette = props.palette;
     let payload = props.payload;
     let draft = props.draft;
+    let unknown_outcome = outcome.as_ref().is_some_and(|o| o.unknown_outcome);
+    let check_first_state = outcome
+        .as_ref()
+        .map(|o| o.check_first_state)
+        .unwrap_or(QuestionCheckFirstState::Idle);
+    let outcome_notice = outcome.as_ref().and_then(|o| o.notice.clone());
+    let on_check_first = outcome.and_then(|o| o.on_check_first);
+    let is_checking = check_first_state == QuestionCheckFirstState::Checking;
     let total = payload.questions.len();
     let current_index = draft.current_index.min(total.saturating_sub(1));
     let prompt = payload.questions.get(current_index);
@@ -922,11 +1013,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let current_answered =
         prompt.is_some_and(|q| !effective_answers_for_question(q, draft).is_empty());
     let is_last_step = total <= 1 || current_index + 1 >= total;
-    let can_send = if is_last_step {
-        props.lock.can_send() && !props.is_submitting && current_answered
-    } else {
-        props.lock.can_edit() && !props.is_submitting && current_answered
-    };
+    let can_send = !unknown_outcome
+        && if is_last_step {
+            props.lock.can_send() && !props.is_submitting && current_answered
+        } else {
+            props.lock.can_edit() && !props.is_submitting && current_answered
+        };
     let well_bg = question_dock_well_color(palette);
     let card_focus_for_card = props.card_focus_handle.cloned();
     let card_focus_for_expand = props.card_focus_handle.cloned();
@@ -984,10 +1076,51 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             format!("{submit_label} ›")
         });
 
+    let action_btn = if unknown_outcome {
+        let can_check = !is_checking && on_check_first.is_some();
+        div()
+            .id(ElementId::Name(format!("qdock-check-first-{slug}").into()))
+            .flex_shrink_0()
+            .min_h(px(action_btn_size))
+            .px(px(space::S4U))
+            .rounded(px(radius::PILL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if can_check {
+                palette.action_bg
+            } else {
+                palette.s3
+            }))
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(if can_check {
+                palette.action_fg
+            } else {
+                palette.fg3
+            }))
+            .when(can_check, |el| {
+                let on_check = on_check_first.expect("checked");
+                el.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        on_check();
+                    })
+            })
+            .child(if is_checking {
+                QUESTION_CHECKING_LABEL_KO
+            } else {
+                QUESTION_CHECK_FIRST_LABEL_KO
+            })
+    } else {
+        submit_btn
+    };
+
     let stop_btn = props
         .callbacks
         .on_stop
-        .filter(|_| payload.turn_active)
+        .filter(|_| payload.turn_active && !unknown_outcome)
         .map(|on_stop| {
             div()
                 .id(ElementId::Name(format!("qdock-stop-{slug}").into()))
@@ -1130,7 +1263,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1U));
             for (opt_ix, opt) in q.options.iter().enumerate() {
                 let checked = effective.contains(&opt.id);
-                let dimmed = single_free_text_override || !props.lock.can_edit();
+                let dimmed = single_free_text_override || !props.lock.can_edit() || unknown_outcome;
                 let on_toggle = props.callbacks.on_toggle_option.clone();
                 let opt_id = opt.id.clone();
                 let mut label_row = div()
@@ -1208,14 +1341,20 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .when(checked && !dimmed, |el| el.bg(rgb(palette.s3)))
                     .when(dimmed, |el| el.opacity(opacity::MUTED))
                     .when(
-                        props.lock.can_edit() && !single_free_text_override && !checked,
+                        props.lock.can_edit()
+                            && !unknown_outcome
+                            && !single_free_text_override
+                            && !checked,
                         |el| el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov))),
                     )
                     .when(
-                        props.lock.can_edit() && !single_free_text_override && checked,
+                        props.lock.can_edit()
+                            && !unknown_outcome
+                            && !single_free_text_override
+                            && checked,
                         |el| el.cursor_pointer(),
                     )
-                    .when(props.lock.can_edit(), |el| {
+                    .when(props.lock.can_edit() && !unknown_outcome, |el| {
                         el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             if let Some(fh) = &fh_opt {
@@ -1302,6 +1441,29 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             if !q.options.is_empty() {
                 body_col = body_col.child(options_col);
             }
+            if let Some(notice) = outcome_notice.as_deref().or(if unknown_outcome {
+                Some(if is_checking {
+                    QUESTION_CHECKING_NOTICE_KO
+                } else {
+                    QUESTION_UNKNOWN_OUTCOME_NOTICE_KO
+                })
+            } else {
+                None
+            }) {
+                let notice_color = if unknown_outcome && check_first_state == QuestionCheckFirstState::Error {
+                    palette.failed
+                } else {
+                    palette.fg2
+                };
+                body_col = body_col.child(
+                    div()
+                        .id(ElementId::Name(format!("qdock-outcome-{slug}").into()))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(notice_color))
+                        .child(notice.to_string()),
+                );
+            }
             if let Some(notice) = &draft.validation_notice {
                 body_col = body_col.child(
                     div()
@@ -1378,7 +1540,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 })
                 .when(other_hint.is_none(), |row| row.child(div().flex_1()))
                 .children(stop_btn)
-                .child(submit_btn);
+                .child(action_btn);
 
             let fh_card_hit = card_focus_for_card.clone();
             let card_base = div()

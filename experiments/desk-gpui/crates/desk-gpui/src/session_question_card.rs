@@ -259,6 +259,7 @@ pub struct SessionQuestionRespondError {
     pub is_turn_not_active: bool,
     pub is_not_found: bool,
     pub is_forbidden: bool,
+    pub is_uncertain: bool,
 }
 
 impl SessionQuestionRespondError {
@@ -270,6 +271,7 @@ impl SessionQuestionRespondError {
             is_turn_not_active: false,
             is_not_found: false,
             is_forbidden: false,
+            is_uncertain: false,
         }
     }
 
@@ -283,6 +285,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: false,
+                is_uncertain: false,
             }
         } else if err.is_turn_not_active() {
             Self {
@@ -293,6 +296,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: true,
                 is_not_found: false,
                 is_forbidden: false,
+                is_uncertain: false,
             }
         } else if err.is_request_not_found() {
             Self {
@@ -303,6 +307,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: false,
                 is_not_found: true,
                 is_forbidden: false,
+                is_uncertain: false,
             }
         } else if err.is_forbidden() || err.is_read_only_device() {
             Self {
@@ -312,6 +317,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: true,
+                is_uncertain: false,
             }
         } else if err.is_af_inbox_read_only() {
             Self {
@@ -321,6 +327,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: true,
+                is_uncertain: false,
             }
         } else if err.is_invalid_question_answer() {
             Self {
@@ -331,6 +338,7 @@ impl SessionQuestionRespondError {
                 is_turn_not_active: false,
                 is_not_found: false,
                 is_forbidden: false,
+                is_uncertain: false,
             }
         } else if err.is_host_boot_hold() {
             Self::plain(
@@ -357,22 +365,41 @@ impl SessionQuestionRespondError {
                 DeskError::HttpStatus { status: 429, .. } => Self::plain(
                     "요청이 많아 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
                 ),
+                DeskError::HttpStatus { status: 408, .. } => {
+                    let mut out = Self::plain(
+                        "응답 저장 요청 시간이 초과되었습니다. 다시 보내기 전에 상태를 먼저 확인해 주세요. 초안은 유지됩니다.",
+                    );
+                    out.is_uncertain = true;
+                    out
+                }
                 DeskError::HttpStatus {
                     status: 500..=599, ..
-                } => Self::plain(
-                    "서버 오류로 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
-                ),
+                } => {
+                    let mut out = Self::plain(
+                        "서버 오류로 응답을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
+                    );
+                    out.is_uncertain = true;
+                    out
+                }
                 DeskError::HttpStatus { .. } => Self::plain(
                     "응답 저장 요청이 완료되지 않았습니다. 잠시 후 다시 시도해 주세요. 초안은 유지됩니다.",
                 ),
-                DeskError::Transport(_) | DeskError::Io(_) => Self::plain(
-                    "서버와 연결하지 못해 응답을 저장하지 못했습니다. 네트워크 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
-                ),
+                DeskError::Transport(_) | DeskError::Io(_) => {
+                    let mut out = Self::plain(
+                        "서버와 연결하지 못해 응답을 저장하지 못했습니다. 네트워크 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                    );
+                    out.is_uncertain = true;
+                    out
+                }
                 DeskError::Decode(_)
                 | DeskError::Protocol(_)
-                | DeskError::InstanceMismatch { .. } => Self::plain(
-                    "서버 응답을 확인하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
-                ),
+                | DeskError::InstanceMismatch { .. } => {
+                    let mut out = Self::plain(
+                        "서버 응답을 확인하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
+                    );
+                    out.is_uncertain = true;
+                    out
+                }
                 DeskError::InvalidConfig(_) | DeskError::PtyAttachFailed { .. } => Self::plain(
                     "연결 설정 문제로 응답을 저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요. 초안은 유지됩니다.",
                 ),
@@ -2287,7 +2314,7 @@ fn render_question_card_with_origin<V: 'static>(
                         ),
                         focus_handle: input_focus,
                         external_value: q_draft.custom_text.clone(),
-                        placeholder: "직접 답변을 입력하세요 (Enter 줄바꿈 · ⌘/Ctrl+Enter 전송)"
+                        placeholder: crate::ui_components::nara::QUESTION_PLACEHOLDER_WITH_OPTIONS_KO
                             .to_string(),
                         palette,
                         on_change,

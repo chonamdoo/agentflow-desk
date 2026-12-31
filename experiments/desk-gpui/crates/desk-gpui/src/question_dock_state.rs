@@ -7,11 +7,11 @@ use crate::genui_view::inline_a2ui_block_id;
 use crate::session_question_card::{SessionQuestionMeta, SessionQuestionRespondHandler};
 use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 use crate::ui_components::nara::{
-    NumericShortcutContext, QuestionDockAction, QuestionDockClosedReason, QuestionDockDraft,
-    QuestionDockEditLock, QuestionDockKey, QuestionDockOption, QuestionDockPayload,
-    QuestionDockPrompt, QuestionDockSubmitPayload, handle_numeric_shortcut,
-    parse_flat_a2ui_express_question, should_hide_inline_a2ui_block, strip_recommended_marker,
-    toggle_option, try_advance_or_submit,
+    NumericShortcutContext, QUESTION_STILL_OPEN_NOTICE_KO, QuestionCheckFirstState,
+    QuestionDockAction, QuestionDockClosedReason, QuestionDockDraft, QuestionDockEditLock,
+    QuestionDockKey, QuestionDockOption, QuestionDockPayload, QuestionDockPrompt,
+    QuestionDockSubmitPayload, handle_numeric_shortcut, parse_flat_a2ui_express_question,
+    should_hide_inline_a2ui_block, strip_recommended_marker, toggle_option, try_advance_or_submit,
 };
 
 pub(crate) fn payload_from_session_question(
@@ -117,6 +117,15 @@ pub(crate) struct PendingA2UiDockSubmit {
     pub payload: QuestionDockPayload,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct QuestionOutcomeState {
+    pub unknown_outcome: bool,
+    pub check_state: QuestionCheckFirstState,
+    pub notice: Option<String>,
+    pub generation: u64,
+    pub sent_text: Option<String>,
+}
+
 pub(crate) struct QuestionDockController {
     pub active_payload: Option<QuestionDockPayload>,
     pub respond_payload: Option<QuestionDockPayload>,
@@ -129,6 +138,9 @@ pub(crate) struct QuestionDockController {
     pub submitted_a2ui_keys: HashSet<(String, String)>,
     pub settled_respond_keys: HashSet<(String, String)>,
     pub pending_a2ui_submit: Option<PendingA2UiDockSubmit>,
+    pub a2ui_retry_ids: HashMap<(String, String, String), (String, String)>,
+    pub outcome_states: HashMap<QuestionDockKey, QuestionOutcomeState>,
+    pub outcome_check_generations: HashMap<QuestionDockKey, u64>,
     pub saved_composer_drafts: HashMap<String, String>,
     pub closed_notice_session_id: Option<String>,
     pub submitting_dock_key: Option<QuestionDockKey>,
@@ -148,6 +160,9 @@ impl Default for QuestionDockController {
             submitted_a2ui_keys: HashSet::new(),
             settled_respond_keys: HashSet::new(),
             pending_a2ui_submit: None,
+            a2ui_retry_ids: HashMap::new(),
+            outcome_states: HashMap::new(),
+            outcome_check_generations: HashMap::new(),
             saved_composer_drafts: HashMap::new(),
             closed_notice_session_id: None,
             submitting_dock_key: None,
@@ -156,6 +171,164 @@ impl Default for QuestionDockController {
 }
 
 impl QuestionDockController {
+    pub(crate) fn a2ui_client_message_id(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        block_id: &str,
+        sent_text: &str,
+    ) -> String {
+        let key = (
+            session_id.to_string(),
+            message_id.to_string(),
+            block_id.to_string(),
+        );
+        if let Some((prev_text, prev_id)) = self.a2ui_retry_ids.get(&key)
+            && prev_text == sent_text
+        {
+            return prev_id.clone();
+        }
+        let next_id = desk_protocol::new_review_client_message_id();
+        self.a2ui_retry_ids
+            .insert(key, (sent_text.to_string(), next_id.clone()));
+        next_id
+    }
+
+    pub(crate) fn clear_a2ui_retry_id(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        block_id: &str,
+    ) {
+        self.a2ui_retry_ids.remove(&(
+            session_id.to_string(),
+            message_id.to_string(),
+            block_id.to_string(),
+        ));
+    }
+
+    fn next_outcome_generation(&mut self, key: &QuestionDockKey) -> u64 {
+        let next = self
+            .outcome_check_generations
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.outcome_check_generations.insert(key.clone(), next);
+        next
+    }
+
+    pub(crate) fn outcome_for(&self, key: &QuestionDockKey) -> Option<&QuestionOutcomeState> {
+        self.outcome_states.get(key)
+    }
+
+    pub(crate) fn is_outcome_uncertain(&self, key: &QuestionDockKey) -> bool {
+        self.outcome_states
+            .get(key)
+            .is_some_and(|o| o.unknown_outcome)
+    }
+
+    pub(crate) fn mark_outcome_uncertain(
+        &mut self,
+        key: QuestionDockKey,
+        sent_text: Option<String>,
+    ) -> u64 {
+        let generation = self.next_outcome_generation(&key);
+        self.outcome_states.insert(
+            key,
+            QuestionOutcomeState {
+                unknown_outcome: true,
+                check_state: QuestionCheckFirstState::Idle,
+                notice: None,
+                generation,
+                sent_text,
+            },
+        );
+        generation
+    }
+
+    pub(crate) fn begin_outcome_check(&mut self, key: &QuestionDockKey) -> Option<u64> {
+        let existing = self.outcome_states.get(key)?;
+        if !existing.unknown_outcome || existing.check_state == QuestionCheckFirstState::Checking {
+            return None;
+        }
+        let sent_text = existing.sent_text.clone();
+        let generation = self.next_outcome_generation(key);
+        self.outcome_states.insert(
+            key.clone(),
+            QuestionOutcomeState {
+                unknown_outcome: true,
+                check_state: QuestionCheckFirstState::Checking,
+                notice: None,
+                generation,
+                sent_text,
+            },
+        );
+        Some(generation)
+    }
+
+    pub(crate) fn finish_outcome_check_error(
+        &mut self,
+        key: &QuestionDockKey,
+        generation: u64,
+        message: String,
+    ) -> bool {
+        if self.outcome_check_generations.get(key).copied() != Some(generation) {
+            return false;
+        }
+        let Some(state) = self.outcome_states.get_mut(key) else {
+            return false;
+        };
+        state.unknown_outcome = true;
+        state.check_state = QuestionCheckFirstState::Error;
+        state.notice = Some(message);
+        true
+    }
+
+    pub(crate) fn finish_outcome_check_open(
+        &mut self,
+        key: &QuestionDockKey,
+        generation: u64,
+    ) -> bool {
+        if self.outcome_check_generations.get(key).copied() != Some(generation) {
+            return false;
+        }
+        let Some(state) = self.outcome_states.get_mut(key) else {
+            return false;
+        };
+        state.unknown_outcome = false;
+        state.check_state = QuestionCheckFirstState::Idle;
+        state.notice = Some(QUESTION_STILL_OPEN_NOTICE_KO.to_string());
+        true
+    }
+
+    pub(crate) fn finish_outcome_check_settled(
+        &mut self,
+        key: &QuestionDockKey,
+        generation: u64,
+    ) -> bool {
+        if self.outcome_check_generations.get(key).copied() != Some(generation) {
+            return false;
+        }
+        self.outcome_states.remove(key);
+        self.next_outcome_generation(key);
+        true
+    }
+
+    pub(crate) fn clear_outcome(&mut self, key: &QuestionDockKey) {
+        self.outcome_states.remove(key);
+        self.next_outcome_generation(key);
+    }
+
+    fn clear_open_outcome_notice(&mut self, key: &QuestionDockKey) {
+        if self
+            .outcome_states
+            .get(key)
+            .is_some_and(|o| !o.unknown_outcome)
+        {
+            self.clear_outcome(key);
+        }
+    }
     pub(crate) fn draft_mut(&mut self, key: &QuestionDockKey) -> &mut QuestionDockDraft {
         self.drafts.entry(key.clone()).or_default()
     }
@@ -236,11 +409,16 @@ impl QuestionDockController {
     }
 
     pub(crate) fn mark_closed_for_session(&mut self, session_id: &str) -> Option<String> {
+        let payload = self.active_payload.take();
         if let Some(meta) = &self.respond_meta
             && meta.session_id == session_id
         {
             self.settled_respond_keys
                 .insert((meta.session_id.clone(), meta.request_id.clone()));
+            self.clear_outcome(&QuestionDockKey::Respond {
+                session_id: meta.session_id.clone(),
+                request_id: meta.request_id.clone(),
+            });
         } else if let Some(QuestionDockPayload {
             key:
                 QuestionDockKey::Respond {
@@ -248,11 +426,15 @@ impl QuestionDockController {
                     request_id,
                 },
             ..
-        }) = &self.active_payload
+        }) = &payload
             && psid == session_id
         {
             self.settled_respond_keys
                 .insert((psid.clone(), request_id.clone()));
+            self.clear_outcome(&QuestionDockKey::Respond {
+                session_id: psid.clone(),
+                request_id: request_id.clone(),
+            });
         } else if let Some(QuestionDockPayload {
             key:
                 QuestionDockKey::A2UiExpress {
@@ -261,15 +443,21 @@ impl QuestionDockController {
                     block_id,
                 },
             ..
-        }) = &self.active_payload
+        }) = &payload
             && psid == session_id
         {
             self.submitted_a2ui_keys
                 .insert((message_id.clone(), block_id.clone()));
+            let key = QuestionDockKey::A2UiExpress {
+                session_id: psid.clone(),
+                message_id: message_id.clone(),
+                block_id: block_id.clone(),
+            };
+            self.clear_a2ui_retry_id(psid, message_id, block_id);
+            self.clear_outcome(&key);
         }
         self.respond_payload = None;
         self.respond_meta = None;
-        self.active_payload = None;
         self.pending_a2ui_submit = None;
         self.submitting_dock_key = None;
         self.closed_notice_session_id = Some(session_id.to_string());
@@ -282,6 +470,25 @@ impl QuestionDockController {
         request_id: &str,
         ok: bool,
         closed_reason: Option<QuestionDockClosedReason>,
+        error_message: Option<String>,
+    ) -> Option<String> {
+        self.finish_respond_with_uncertainty(
+            session_id,
+            request_id,
+            ok,
+            closed_reason,
+            false,
+            error_message,
+        )
+    }
+
+    pub(crate) fn finish_respond_with_uncertainty(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        ok: bool,
+        closed_reason: Option<QuestionDockClosedReason>,
+        uncertain: bool,
         error_message: Option<String>,
     ) -> Option<String> {
         let req_key = QuestionDockKey::Respond {
@@ -301,6 +508,7 @@ impl QuestionDockController {
         if ok {
             self.settled_respond_keys
                 .insert((session_id.to_string(), request_id.to_string()));
+            self.clear_outcome(&req_key);
             self.clear_submitting_for_key(&req_key);
             if matches_active {
                 self.respond_payload = None;
@@ -314,6 +522,7 @@ impl QuestionDockController {
         if closed_reason.is_some() {
             self.settled_respond_keys
                 .insert((session_id.to_string(), request_id.to_string()));
+            self.clear_outcome(&req_key);
             self.clear_submitting_for_key(&req_key);
             if matches_active {
                 return self.mark_closed_for_session(session_id);
@@ -322,7 +531,11 @@ impl QuestionDockController {
         }
         self.clear_submitting_for_key(&req_key);
         if matches_active {
-            if let Some(msg) = error_message {
+            if uncertain {
+                self.draft_mut(&req_key).inline_error = None;
+                self.mark_outcome_uncertain(req_key, None);
+            } else if let Some(msg) = error_message {
+                self.clear_open_outcome_notice(&req_key);
                 self.draft_mut(&req_key).inline_error = Some(msg);
             }
         }
@@ -370,6 +583,16 @@ impl QuestionDockController {
         failed: bool,
         error_message: Option<String>,
     ) -> (bool, Option<String>) {
+        self.finish_a2ui_submit_with_uncertainty(sent_text, failed, false, error_message)
+    }
+
+    pub(crate) fn finish_a2ui_submit_with_uncertainty(
+        &mut self,
+        sent_text: &str,
+        failed: bool,
+        uncertain: bool,
+        error_message: Option<String>,
+    ) -> (bool, Option<String>) {
         let matches = self
             .pending_a2ui_submit
             .as_ref()
@@ -384,10 +607,20 @@ impl QuestionDockController {
                 .remove(&(pending.message_id, pending.block_id));
             let key = pending.payload.key.clone();
             self.active_payload = Some(pending.payload);
-            self.draft_mut(&key).inline_error =
-                Some(error_message.unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()));
+            if uncertain {
+                self.draft_mut(&key).inline_error = None;
+                self.mark_outcome_uncertain(key, Some(pending.sent_text));
+            } else {
+                self.clear_open_outcome_notice(&key);
+                self.draft_mut(&key).inline_error = Some(
+                    error_message
+                        .unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()),
+                );
+            }
             (true, None)
         } else {
+            self.clear_a2ui_retry_id(&pending.session_id, &pending.message_id, &pending.block_id);
+            self.clear_outcome(&pending.payload.key);
             self.submitted_a2ui_keys
                 .insert((pending.message_id.clone(), pending.block_id.clone()));
             if matches!(
@@ -433,6 +666,19 @@ impl QuestionDockController {
         self.closed_notice_session_id = None;
         self.pending_a2ui_submit = None;
         self.submitting_dock_key = None;
+        let reset_keys: Vec<QuestionDockKey> = self
+            .outcome_states
+            .iter()
+            .filter(|(_, o)| o.check_state == QuestionCheckFirstState::Checking)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in reset_keys {
+            let generation = self.next_outcome_generation(&key);
+            if let Some(state) = self.outcome_states.get_mut(&key) {
+                state.check_state = QuestionCheckFirstState::Idle;
+                state.generation = generation;
+            }
+        }
     }
 
     pub(crate) fn sync_active_payload(
@@ -485,6 +731,10 @@ impl QuestionDockController {
         let Some(payload) = self.active_payload.clone() else {
             return;
         };
+        if self.is_outcome_uncertain(&payload.key) {
+            return;
+        }
+        self.clear_open_outcome_notice(&payload.key);
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
         if let Some(prompt) = payload.questions.get(draft.current_index) {
@@ -499,9 +749,11 @@ impl QuestionDockController {
         lock: QuestionDockEditLock,
     ) -> Option<String> {
         let payload = self.active_payload.clone()?;
+        let uncertain = self.is_outcome_uncertain(&payload.key);
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
-        if let Some(prev_q) = payload.questions.get(draft.current_index)
+        if !uncertain
+            && let Some(prev_q) = payload.questions.get(draft.current_index)
             && prev_q.allow_free_text
         {
             draft.set_free_text(&prev_q.id, current_free_text.to_string(), lock);
@@ -517,6 +769,9 @@ impl QuestionDockController {
         let Some(payload) = self.active_payload.clone() else {
             return;
         };
+        if self.is_outcome_uncertain(&payload.key) {
+            return;
+        }
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
         if let Some(prompt) = payload.questions.get(draft.current_index)
@@ -524,6 +779,7 @@ impl QuestionDockController {
             && draft.free_text(&prompt.id) != text
         {
             draft.set_free_text(&prompt.id, text.to_string(), lock);
+            self.clear_open_outcome_notice(&payload.key);
         }
     }
 
@@ -535,6 +791,9 @@ impl QuestionDockController {
         let Some(payload) = self.active_payload.clone() else {
             return (QuestionDockAction::Blocked, None);
         };
+        if self.is_outcome_uncertain(&payload.key) {
+            return (QuestionDockAction::Blocked, None);
+        }
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
         if let Some(q) = payload.questions.get(draft.current_index)
@@ -571,6 +830,9 @@ impl QuestionDockController {
         let Some(payload) = self.active_payload.clone() else {
             return false;
         };
+        if self.is_outcome_uncertain(&payload.key) {
+            return false;
+        }
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
         let Some(prompt) = payload.questions.get(draft.current_index) else {
