@@ -97,7 +97,12 @@ export async function speak(
   client: { voice: Pick<CodeDenClient["voice"], "tts"> },
   settings: Settings,
   text: string,
-  opts: { voice?: string | null; signal?: AbortSignal; onStart?: () => void } = {},
+  opts: {
+    voice?: string | null;
+    signal?: AbortSignal;
+    onStart?: () => void;
+    canStart?: () => boolean;
+  } = {},
 ): Promise<void> {
   if (opts.signal?.aborted) return;
   const ra = settings.voice.readAloud;
@@ -117,9 +122,14 @@ export async function speak(
   const done = new Promise<void>((resolve, reject) => {
     active = { token, resolve, reject };
   });
+  void done.catch(() => undefined);
 
   try {
     if (ra.engine !== "elevenlabs") {
+      if (opts.canStart && !opts.canStart()) {
+        settleActive(token);
+        return;
+      }
       if (!tts.supported) {
         const err = new ReadAloudError("unsupported", "Browser speech synthesis is unavailable.");
         failActive(token, err);
@@ -159,7 +169,7 @@ export async function speak(
       return await done;
     }
 
-    if (opts.signal?.aborted || activeToken !== token) {
+    if (opts.signal?.aborted || activeToken !== token || (opts.canStart && !opts.canStart())) {
       settleActive(token);
       return;
     }
@@ -177,6 +187,11 @@ export async function speak(
       failActive(token, new ReadAloudError("playback_failed", "Audio playback failed."));
     };
     opts.onStart?.();
+    if (opts.signal?.aborted || activeToken !== token || (opts.canStart && !opts.canStart())) {
+      if (current === el) stopAudio();
+      settleActive(token);
+      return;
+    }
     try {
       await raceAbort(el.play(), opts.signal);
     } catch (error) {

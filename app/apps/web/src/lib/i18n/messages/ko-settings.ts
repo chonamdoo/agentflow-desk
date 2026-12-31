@@ -634,7 +634,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "기본 꺼짐입니다. 수동으로 '지금 한 번 읽기'를 눌러도 이 설정은 바뀌지 않아요. 끄면 현재 재생을 멈춥니다.",
   "settings.voice.whatToRead": "읽을 내용",
   "settings.voice.summaryHelp":
-    "긴 글(220자 초과)은 연결 서버가 마크다운·코드를 빼고 앞 2문장(220자 이내)을 추립니다. AI 모델 호출은 0건이며 짧은 글은 서버로 보내지 않아요.",
+    "긴 글(220자 초과)은 연결 서버가 마크다운·코드를 빼고 앞 2문장(220자 이내)을 추립니다. AI 모델 호출은 0건이며 짧은 글은 요약 요청을 보내지 않아요.",
   "settings.voice.fullHelp": "최종 메시지 전체, 최대 {max}자(약 5분 분량).",
   "settings.voice.tldr": "요약 (220자)",
   "settings.voice.fullMessage": "전체 메시지",
@@ -660,9 +660,9 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.quietHoursTo": "~",
   "settings.voice.scopeNoteTitle": "요약 전송과 음성 합성 전송은 따로 동작합니다",
   "settings.voice.scopeSummaryBrowser":
-    "긴 글 요약은 연결 서버가 문장을 추립니다(AI 모델 호출 0건). 브라우저 음성 재생은 기기 안에서 처리하며 외부 음성 합성으로 보내지 않아요. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+    "긴 글 요약은 연결 서버가 문장을 추립니다(AI 모델 호출 0건). 브라우저 재생은 Nara의 외부 음성 합성(ElevenLabs)으로 보내지 않으며, 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.scopeFullBrowser":
-    "전체 읽기에서는 서버 요약 요청이 없고, 브라우저 음성 재생은 외부 음성 합성으로 보내지 않습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
+    "전체 읽기에서는 서버 요약 요청이 없고, Nara의 외부 음성 합성(ElevenLabs)으로도 보내지 않습니다. 선택한 브라우저 음성이 원격 음성이면 브라우저 제공자의 음성 서비스로 텍스트가 전송될 수 있습니다. 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.scopeSummaryExternal":
     "긴 글 요약은 연결 서버가 앞 2문장을 추립니다(AI 모델 호출 0건). 외부 음성 합성(ElevenLabs)에는 추려진 텍스트만 보내며 프로젝트명·세션 제목은 제외합니다. 요약이나 합성이 실패해도 다른 외부 경로로 넘기지 않습니다.",
   "settings.voice.scopeFullExternal":

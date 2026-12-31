@@ -644,7 +644,7 @@ export const enSettings = {
     "Off by default. Using manual 'Read once now' never changes this setting. Turning it off stops current playback.",
   "settings.voice.whatToRead": "What to read",
   "settings.voice.summaryHelp":
-    "Long replies (over 220 characters) are trimmed by the connected server to the first 1–2 sentences with 0 AI model calls. Short replies stay on device.",
+    "Long replies (over 220 characters) are trimmed by the connected server to the first 1–2 sentences with 0 AI model calls. Short replies skip the server summary request.",
   "settings.voice.fullHelp":
     "The whole final message, up to {max} characters (about five minutes).",
   "settings.voice.tldr": "Summary (220 chars)",
@@ -671,9 +671,9 @@ export const enSettings = {
   "settings.voice.quietHoursTo": "to",
   "settings.voice.scopeNoteTitle": "Summary extraction and voice synthesis are separate",
   "settings.voice.scopeSummaryBrowser":
-    "Long-message summaries are extracted by your connected server (0 AI model calls). Browser playback stays on device with no external synthesis, and failures never fall back to an external route.",
+    "Long-message summaries are extracted by your connected server (0 AI model calls). Browser playback never sends text to Nara's external synthesis (ElevenLabs); if a remote browser voice is selected, the browser vendor's speech service may receive the text. Failures never fall back to another external route.",
   "settings.voice.scopeFullBrowser":
-    "Full mode makes no server summary request, and browser playback sends nothing to external voice synthesis. Failures never fall back to an external route.",
+    "Full mode makes no server summary request and never sends text to Nara's external synthesis (ElevenLabs). If a remote browser voice is selected, the browser vendor's speech service may receive the text. Failures never fall back to another external route.",
   "settings.voice.scopeSummaryExternal":
     "Long messages are trimmed to 1–2 sentences on your connected server (0 AI model calls). Only that prepared text is sent to ElevenLabs (project names and session titles are excluded). Failures never fall back to another external route.",
   "settings.voice.scopeFullExternal":

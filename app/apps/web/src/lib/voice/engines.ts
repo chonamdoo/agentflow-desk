@@ -54,8 +54,10 @@ export interface TextToSpeech {
     },
   ): void;
   cancel(): void;
-  voices(): { id: string; label: string; lang: string }[];
+  voices(): { id: string; label: string; lang: string; localService?: boolean }[];
 }
+
+export type BrowserVoiceLocality = "local" | "remote" | "unknown";
 
 interface RecognitionResultList {
   length: number;
@@ -189,6 +191,20 @@ function browserSpeechSynthesis(): SpeechSynthesis | undefined {
   return window.speechSynthesis;
 }
 
+export function browserVoiceLocality(voiceId?: string | null): BrowserVoiceLocality {
+  const synth = browserSpeechSynthesis();
+  if (!synth) return "unknown";
+  const list = synth.getVoices();
+  if (list.length === 0) return "unknown";
+  const target = voiceId
+    ? list.find((v) => v.voiceURI === voiceId)
+    : (list.find((v) => v.default) ?? list[0]);
+  if (!target) return "unknown";
+  if (target.localService === true) return "local";
+  if (target.localService === false) return "remote";
+  return "unknown";
+}
+
 export function createBrowserTts(): TextToSpeech {
   return {
     get supported() {
@@ -236,6 +252,7 @@ export function createBrowserTts(): TextToSpeech {
         id: v.voiceURI,
         label: v.name,
         lang: v.lang,
+        localService: typeof v.localService === "boolean" ? v.localService : undefined,
       }));
     },
   };

@@ -48,25 +48,69 @@ const INITIAL_STATE: ManualReadAloudState = {
 export const useManualReadAloudStore = create<ManualReadAloudState>()(() => INITIAL_STATE);
 
 let generation = 0;
-let activeController: AbortController | null = null;
+let activeDone: (() => void) | null = null;
 let unsubscribeLayout: (() => void) | null = null;
 let unsubscribeConnection: (() => void) | null = null;
+let unsubscribeSettings: (() => void) | null = null;
 
 function detachWatchers(): void {
   unsubscribeLayout?.();
   unsubscribeLayout = null;
   unsubscribeConnection?.();
   unsubscribeConnection = null;
+  unsubscribeSettings?.();
+  unsubscribeSettings = null;
 }
 
-function attachWatchers(sessionId: string, initialHost: string): void {
+function settleActiveDone(): void {
+  const done = activeDone;
+  activeDone = null;
+  done?.();
+}
+
+function finishInterrupted(token: number, reason: "user" | "conversation_switch"): void {
+  if (token !== generation) return;
+  generation += 1;
+  detachWatchers();
+  settleActiveDone();
+  const prev = useManualReadAloudStore.getState();
+  if (reason === "user") {
+    useManualReadAloudStore.setState({
+      status: "stopped",
+      activeSessionId: null,
+      activeMessageId: null,
+      activeEngine: null,
+      errorCode: null,
+      errorMessage: null,
+      lastPlan: prev.lastPlan,
+    });
+    return;
+  }
+  useManualReadAloudStore.setState(INITIAL_STATE);
+}
+
+function attachWatchers(
+  sessionId: string,
+  initialHost: string,
+  consentStillCurrent: () => boolean,
+  subscribeSettings?: (onChange: () => void) => () => void,
+): void {
   detachWatchers();
   const initial = useLayoutStore.getState();
   const startedInSideChat = initial.sideChat?.sessionId === sessionId;
   const startedActiveSessionId = initial.activeRightSessionId;
+  const startedSideChatOnScreen = initial.sideChatOnScreen;
+  const startedInSideChatTab = initial.rightTab === "side-chat";
+  const startedRightVisible = initial.rightOpen || initial.rightSheetOpen;
   unsubscribeLayout = useLayoutStore.subscribe((next, prev) => {
     if (startedInSideChat) {
-      if (next.sideChat?.sessionId !== sessionId && next.activeRightSessionId !== sessionId) {
+      if (
+        next.sideChat?.sessionId !== sessionId ||
+        next.activeRightSessionId !== startedActiveSessionId ||
+        (startedSideChatOnScreen && !next.sideChatOnScreen) ||
+        (startedInSideChatTab && next.rightTab !== "side-chat") ||
+        (startedRightVisible && !next.rightOpen && !next.rightSheetOpen)
+      ) {
         stopManualReadAloud("conversation_switch");
       }
       return;
@@ -84,6 +128,13 @@ function attachWatchers(sessionId: string, initialHost: string): void {
       stopManualReadAloud("conversation_switch");
     }
   });
+  if (subscribeSettings) {
+    unsubscribeSettings = subscribeSettings(() => {
+      if (!consentStillCurrent()) {
+        stopManualReadAloud(connectionHostKey() !== initialHost ? "conversation_switch" : "user");
+      }
+    });
+  }
 }
 
 function classifyFailure(
@@ -104,11 +155,9 @@ export function stopManualReadAloud(
 ): void {
   generation += 1;
   detachWatchers();
-  const controller = activeController;
-  activeController = null;
-  controller?.abort();
   speechQueue.clear();
   cancelSpeech();
+  settleActiveDone();
   const prev = useManualReadAloudStore.getState();
   if (reason === "user") {
     useManualReadAloudStore.setState({
@@ -133,6 +182,8 @@ export async function playMessageOnce({
   client,
   settings,
   getCurrentSettings,
+  subscribeSettings,
+  allowServerExcerpt = true,
   sessionId,
   messageId,
   markdown,
@@ -141,12 +192,16 @@ export async function playMessageOnce({
   client: Pick<CodeDenClient, "speechSummary"> & { voice: Pick<CodeDenClient["voice"], "tts"> };
   settings: Settings;
   getCurrentSettings?: () => Settings | undefined;
+  subscribeSettings?: (onChange: () => void) => () => void;
+  allowServerExcerpt?: boolean;
   sessionId: string;
   messageId: string;
   markdown: string;
   speaker?: string | null;
 }): Promise<void> {
-  const plan = describeReadAloudPlan(settings, markdown);
+  const plan = describeReadAloudPlan(settings, markdown, {
+    allowServerSpeech: allowServerExcerpt,
+  });
   const engine = settings.voice.readAloud.engine;
   const initialConsent = readAloudConsentKey(settings);
   const initialHost = connectionHostKey();
@@ -155,14 +210,14 @@ export async function playMessageOnce({
     const latest = getCurrentSettings?.();
     return latest === undefined || readAloudConsentKey(latest) === initialConsent;
   };
+  const stopReason = () => (connectionHostKey() !== initialHost ? "conversation_switch" : "user");
 
   generation += 1;
   const token = generation;
   detachWatchers();
-  activeController?.abort();
-  activeController = null;
   speechQueue.clear();
   cancelSpeech();
+  settleActiveDone();
 
   if (!plan.plain) {
     useManualReadAloudStore.setState({
@@ -172,6 +227,19 @@ export async function playMessageOnce({
       activeEngine: null,
       errorCode: null,
       errorMessage: null,
+      lastPlan: plan,
+    });
+    return;
+  }
+
+  if (engine === "elevenlabs" && !allowServerExcerpt) {
+    useManualReadAloudStore.setState({
+      status: "failed",
+      activeSessionId: sessionId,
+      activeMessageId: messageId,
+      activeEngine: engine,
+      errorCode: "synthesis_failed",
+      errorMessage: "Server speech is unavailable.",
       lastPlan: plan,
     });
     return;
@@ -203,9 +271,9 @@ export async function playMessageOnce({
     return;
   }
 
-  const controller = new AbortController();
-  activeController = controller;
-  attachWatchers(sessionId, initialHost);
+  const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>();
+  activeDone = resolveDone;
+  attachWatchers(sessionId, initialHost, consentStillCurrent, subscribeSettings);
   useManualReadAloudStore.setState({
     status: "preparing",
     activeSessionId: sessionId,
@@ -216,64 +284,105 @@ export async function playMessageOnce({
     lastPlan: plan,
   });
 
-  try {
-    const words = await readAloudText(client, settings, markdown, { signal: controller.signal });
-    if (token !== generation || controller.signal.aborted) return;
-    if (!consentStillCurrent()) {
-      stopManualReadAloud("user");
-      return;
-    }
-    if (!words) {
-      detachWatchers();
-      if (activeController === controller) activeController = null;
-      useManualReadAloudStore.setState({
-        status: "idle",
-        activeSessionId: null,
-        activeMessageId: null,
-        activeEngine: null,
-        errorCode: null,
-        errorMessage: null,
-        lastPlan: plan,
-      });
-      return;
-    }
-    const spoken =
-      engine !== "elevenlabs" && settings.voice.readAloud.announceSpeaker && speaker
-        ? withSpeaker(speaker, words)
-        : words;
-    await speak(client, settings, spoken, {
-      signal: controller.signal,
-      onStart: () => {
-        if (token !== generation || controller.signal.aborted) return;
-        useManualReadAloudStore.setState({ status: "playing" });
-      },
-    });
-    if (token !== generation || controller.signal.aborted) return;
-    detachWatchers();
-    if (activeController === controller) activeController = null;
-    useManualReadAloudStore.setState({
-      status: "idle",
-      activeSessionId: null,
-      activeMessageId: null,
-      activeEngine: null,
-      errorCode: null,
-      errorMessage: null,
-      lastPlan: plan,
-    });
-  } catch (error) {
-    if (token !== generation || isAbortLikeError(error, controller.signal)) return;
-    generation += 1;
-    detachWatchers();
-    if (activeController === controller) activeController = null;
-    const failure = classifyFailure(error, engine);
-    useManualReadAloudStore.setState({
-      status: "failed",
-      activeSessionId: sessionId,
-      activeMessageId: messageId,
-      activeEngine: engine,
-      errorCode: failure.code,
-      errorMessage: failure.message,
-      lastPlan: plan,
-    });
-  }
+  speechQueue.playNow({
+    key: `manual:${sessionId}:${messageId}:${token}`,
+    allowed: () => {
+      if (token !== generation) return false;
+      if (!consentStillCurrent()) {
+        finishInterrupted(token, stopReason());
+        return false;
+      }
+      return true;
+    },
+    play: async (signal) => {
+      try {
+        if (token !== generation) return;
+        if (signal.aborted) {
+          finishInterrupted(token, stopReason());
+          return;
+        }
+        const words = await readAloudText(client, settings, markdown, {
+          signal,
+          allowServerExcerpt,
+        });
+        if (token !== generation) return;
+        if (signal.aborted) {
+          finishInterrupted(token, stopReason());
+          return;
+        }
+        if (!consentStillCurrent()) {
+          stopManualReadAloud(stopReason());
+          return;
+        }
+        if (!words) {
+          detachWatchers();
+          useManualReadAloudStore.setState({
+            status: "idle",
+            activeSessionId: null,
+            activeMessageId: null,
+            activeEngine: null,
+            errorCode: null,
+            errorMessage: null,
+            lastPlan: plan,
+          });
+          return;
+        }
+        const spoken =
+          engine !== "elevenlabs" && settings.voice.readAloud.announceSpeaker && speaker
+            ? withSpeaker(speaker, words)
+            : words;
+        await speak(client, settings, spoken, {
+          signal,
+          canStart: () => token === generation && !signal.aborted && consentStillCurrent(),
+          onStart: () => {
+            if (token !== generation || signal.aborted) return;
+            useManualReadAloudStore.setState({ status: "playing" });
+          },
+        });
+        if (token !== generation) return;
+        if (signal.aborted) {
+          finishInterrupted(token, stopReason());
+          return;
+        }
+        if (!consentStillCurrent()) {
+          stopManualReadAloud(stopReason());
+          return;
+        }
+        detachWatchers();
+        useManualReadAloudStore.setState({
+          status: "idle",
+          activeSessionId: null,
+          activeMessageId: null,
+          activeEngine: null,
+          errorCode: null,
+          errorMessage: null,
+          lastPlan: plan,
+        });
+      } catch (error) {
+        if (token !== generation) return;
+        if (isAbortLikeError(error, signal)) {
+          finishInterrupted(token, stopReason());
+          return;
+        }
+        generation += 1;
+        detachWatchers();
+        const failure = classifyFailure(error, engine);
+        useManualReadAloudStore.setState({
+          status: "failed",
+          activeSessionId: sessionId,
+          activeMessageId: messageId,
+          activeEngine: engine,
+          errorCode: failure.code,
+          errorMessage: failure.message,
+          lastPlan: plan,
+        });
+      } finally {
+        if (activeDone === resolveDone) {
+          settleActiveDone();
+        }
+      }
+    },
+  });
+
+  await done;
 }

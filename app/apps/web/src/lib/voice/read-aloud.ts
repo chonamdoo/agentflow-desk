@@ -30,10 +30,16 @@ export interface ReadAloudPlan {
   serverExcerptSourceText: string | null;
 }
 
-export function describeReadAloudPlan(settings: Settings, markdown: string): ReadAloudPlan {
+export function describeReadAloudPlan(
+  settings: Settings,
+  markdown: string,
+  opts: { allowServerSpeech?: boolean } = {},
+): ReadAloudPlan {
   const plain = stripForSpeech(markdown);
   const isLong = plain.length > READ_ALOUD_SUMMARY_MAX_CHARS;
-  const usesServerExcerpt = settings.voice.readAloud.content === "summary" && isLong;
+  const allowServerSpeech = opts.allowServerSpeech ?? true;
+  const usesServerExcerpt =
+    settings.voice.readAloud.content === "summary" && isLong && allowServerSpeech;
   const usesExternalSynthesis = settings.voice.readAloud.engine === "elevenlabs";
   const synthesisPreviewText =
     settings.voice.readAloud.content === "full"
@@ -94,7 +100,7 @@ export async function readAloudText(
   client: Pick<CodeDenClient, "speechSummary">,
   settings: Settings,
   markdown: string,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; allowServerExcerpt?: boolean } = {},
 ): Promise<string> {
   if (opts.signal?.aborted) return "";
   const plain = stripForSpeech(markdown);
@@ -103,6 +109,12 @@ export async function readAloudText(
   }
   if (plain.length <= READ_ALOUD_SUMMARY_MAX_CHARS) return plain;
   const short = (text: string) => speechExcerpt(text, READ_ALOUD_SUMMARY_MAX_CHARS, 2);
+  if (opts.allowServerExcerpt === false) {
+    if (settings.voice.readAloud.engine === "elevenlabs") {
+      throw new ReadAloudError("summary_failed", "Server speech is unavailable.");
+    }
+    return short(plain);
+  }
   try {
     const summary = (
       await raceAbort(client.speechSummary(markdown, opts.signal), opts.signal)

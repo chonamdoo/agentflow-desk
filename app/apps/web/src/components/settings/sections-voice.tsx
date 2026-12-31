@@ -298,9 +298,10 @@ export function VoiceSettings() {
           <div className="flex items-center gap-2">
             <Select
               value={v.readAloud.voice ?? "default"}
-              onValueChange={(voice) =>
-                update({ voice: { readAloud: { voice: voice === "default" ? null : voice } } })
-              }
+              onValueChange={(voice) => {
+                stopManualReadAloud("user");
+                update({ voice: { readAloud: { voice: voice === "default" ? null : voice } } });
+              }}
             >
               <SelectTrigger size="sm" className="w-56" aria-label={t("settings.voice.voiceAria")}>
                 <SelectValue />

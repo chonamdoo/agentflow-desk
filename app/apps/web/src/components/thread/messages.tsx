@@ -434,18 +434,22 @@ export function AssistantMessage({
             </button>
           )}
           {item.text && sessionId && menuTurnId && (
-            <>
-              <AnswerMenu
-                sessionId={sessionId}
-                turnId={menuTurnId}
-                messageId={item.id}
-                text={item.text}
-                shown={shown}
-              />
-              <AnswerReadAloudInlineControl sessionId={sessionId} messageId={item.id} />
-            </>
+            <AnswerMenu
+              sessionId={sessionId}
+              turnId={menuTurnId}
+              messageId={item.id}
+              text={item.text}
+              shown={shown}
+            />
           )}
         </div>
+      )}
+      {!streaming && item.text && sessionId && menuTurnId && (
+        <AnswerReadAloudInlineControl
+          sessionId={sessionId}
+          messageId={item.id}
+          className="mt-6 pointer-coarse:mt-[var(--s1u)]"
+        />
       )}
     </div>
   );

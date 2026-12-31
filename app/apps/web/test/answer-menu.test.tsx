@@ -296,4 +296,48 @@ describe("answer menu read-aloud and voice scope", () => {
       screen.getByRole("switch", { name: /소리 내어 읽기|자동 읽기/ }).getAttribute("aria-checked"),
     ).toBe("false");
   });
+
+  it("blocks external synthesis in view-only mode and labels remote browser voices truthfully", async () => {
+    const { client, session } = await setupVoiceClient({ enabled: false, engine: "elevenlabs" });
+    const summarySpy = vi.spyOn(client, "speechSummary");
+    const ttsSpy = vi.spyOn(client.voice, "tts");
+    useConnectionStore.setState({ viewOnly: true });
+
+    renderWithClient(answer(session, "turn-1"), client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    const playItem = await item(/지금 한 번 읽기/);
+    expect(playItem.getAttribute("aria-disabled")).toBe("true");
+    expect(playItem.textContent).toContain("외부 전송 불가");
+    expect(summarySpy).not.toHaveBeenCalled();
+    expect(ttsSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        speak: vi.fn(),
+        cancel: vi.fn(),
+        getVoices: () => [
+          {
+            voiceURI: "remote-1",
+            name: "Remote Voice",
+            lang: "ko-KR",
+            default: true,
+            localService: false,
+          },
+        ],
+      },
+    });
+    const browser = await setupVoiceClient({
+      enabled: false,
+      engine: "browser",
+      voice: "remote-1",
+    });
+    useConnectionStore.setState({ viewOnly: false });
+    renderWithClient(answer(browser.session, "turn-1"), browser.client, { withRouter: true });
+    await openMenu("답변 더 보기");
+    const remoteItem = await item(/지금 한 번 읽기/);
+    expect(remoteItem.textContent).toContain("브라우저 원격 음성");
+    expect(remoteItem.textContent).not.toContain("기기 내");
+  });
 });

@@ -55,6 +55,7 @@ import {
   useVirtualViewport,
   useWindowWidth,
 } from "@/lib/viewport";
+import { stopManualReadAloud } from "@/lib/voice/manual-read-aloud";
 import { RIGHT, useLayoutStore } from "@/stores/layout";
 import {
   canFitThreePaneWithMirrorCollapsed,
@@ -247,13 +248,20 @@ function Workspace() {
   );
   const routeProject = useProject(params.projectId);
   const routeSession = params.sessionId ? currentSession : undefined;
+  const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
+  const prevPathnameRef = useRef(normalizedPathname);
   useEffect(() => {
+    if (prevPathnameRef.current !== normalizedPathname) {
+      prevPathnameRef.current = normalizedPathname;
+      stopManualReadAloud("conversation_switch");
+    }
     layout.setActiveRightSessionId(sideChatParentId ?? null);
     layout.setShellSessionId(sideChatParentId ?? null);
     layout.rememberConversation((last) =>
       visitedConversation({ pathname, tab, project: routeProject, session: routeSession, last }),
     );
   }, [
+    normalizedPathname,
     sideChatParentId,
     pathname,
     tab,
