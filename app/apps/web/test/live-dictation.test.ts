@@ -194,4 +194,18 @@ describe("segmented dictation engine", () => {
     expect(transcribe).not.toHaveBeenCalled();
     expect(calls.text.at(-1)).toEqual({ final: "", draft: "" });
   });
+
+  it("reports microphone permission denial without sending audio or emitting text", async () => {
+    const transcribe = vi.fn(async () => "never");
+    const capture = vi.fn(async () => {
+      throw new Error("Microphone access was blocked.");
+    });
+    const engine = createSegmentedStt({ supported: true, capture, transcribe });
+    const calls = startEngine(engine);
+    await vi.waitFor(() => expect(calls.onEnd).toHaveBeenCalledTimes(1));
+    expect(calls.onError).toHaveBeenCalledTimes(1);
+    expect(calls.onError).toHaveBeenCalledWith("Microphone access was blocked.");
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(calls.text).toEqual([]);
+  });
 });
