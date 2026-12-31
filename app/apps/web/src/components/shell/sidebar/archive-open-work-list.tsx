@@ -217,13 +217,10 @@ export function useArchiveDialogFocus(returnFocusTo?: RefObject<HTMLElement | nu
     skipReturnFocusRef.current = false;
     const target = returnFocusTo ? returnFocusTo.current : capturedOpenerRef.current;
     capturedOpenerRef.current = null;
-    if (returnFocusTo) {
-      returnFocusTo.current = null;
-    }
     event.preventDefault();
-    if (skip) return;
+    if (skip || !target) return;
     const inside = content instanceof Element ? content : null;
-    if (hasOpenModalDialog(inside)) return;
+    if (hasOpenModalDialog(target)) return;
     const active = typeof document !== "undefined" ? document.activeElement : null;
     const focusInClosing = inside !== null && active instanceof Node && inside.contains(active);
     if (!isFocusLostToDocument() && !focusInClosing) return;

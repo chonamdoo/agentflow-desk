@@ -14,6 +14,7 @@ import { useDialogBehavior } from "@/components/nara/nara-sheet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useI18n } from "@/lib/i18n";
 import {
   type ConnectorTransportMode,
   completeConnectorOAuth,
@@ -171,6 +172,7 @@ export function ConnectWizardModal({
   onClose,
   onConnected,
 }: ConnectWizardModalProps) {
+  const { t } = useI18n();
   const dialogId = useId();
   const dialogRef = useDialogBehavior(dialogId, onClose);
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -586,7 +588,13 @@ export function ConnectWizardModal({
               인증 정보는 기기 내 암호화 금고에만 보관되며 안전하게 연결됩니다.
             </p>
           </div>
-          <Button type="button" size="icon-xs" variant="ghost" onClick={onClose}>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("common.close")}
+            onClick={onClose}
+          >
             <X className="size-4" />
           </Button>
         </div>

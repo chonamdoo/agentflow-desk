@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const evidenceDir = process.env.AF_EVIDENCE_DIR;
@@ -147,6 +147,23 @@ async function setTheme(page: Page, theme: "light" | "dark") {
   await page.waitForTimeout(250);
 }
 
+async function expectCloseRestoresFocus(
+  page: Page,
+  dialog: Locator,
+  trigger: Locator,
+  close: "escape" | "cancel",
+  touch = false,
+) {
+  if (close === "escape") {
+    await page.keyboard.press("Escape");
+  } else {
+    const cancelBtn = dialog.getByRole("button", { name: "취소" });
+    await (touch ? cancelBtn.tap() : cancelBtn.click());
+  }
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+}
+
 test("archive and project removal dialogs show open PM work tasks against real server (#2778)", async ({
   browser,
 }) => {
@@ -237,7 +254,8 @@ test("archive and project removal dialogs show open PM work tasks against real s
     await expect(mobileNav).toBeVisible();
     const mobileGroup = mobileNav.locator(`[data-project-id="${projectId}"]`);
     await expect(mobileGroup).toBeVisible();
-    await mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`).tap();
+    const mobileProjectDelete = mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`);
+    await mobileProjectDelete.tap();
 
     const mobileDialog = mobilePage.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(mobileDialog).toBeVisible();
@@ -268,8 +286,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
       "proj dark 320",
     );
     await captureIfRequested(mobilePage, "project-remove-dark-320.png");
-    await mobilePage.keyboard.press("Escape");
-    await expect(mobileDialog).toBeHidden();
+    await expectCloseRestoresFocus(mobilePage, mobileDialog, mobileProjectDelete, "escape");
 
     const mobilePmDelete = mobileGroup.getByTestId(`sidebar-project-task-delete-${wtSessionId}`);
     await expect(mobilePmDelete).toBeVisible();
@@ -308,6 +325,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
       "session dark 320",
     );
     await captureIfRequested(mobilePage, "session-archive-dark-320.png");
+    await expectCloseRestoresFocus(mobilePage, mobileSessionDialog, mobilePmDelete, "cancel", true);
     await mobileCtx.close();
 
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -317,15 +335,17 @@ test("archive and project removal dialogs show open PM work tasks against real s
     const group = page.locator("aside").first().locator(`[data-project-id="${projectId}"]`);
     await expect(group).toBeVisible();
     await page.goto(`${server.url}/sessions/${wtSessionId}`);
-    await page
-      .getByLabel(/더보기|More/)
-      .first()
-      .click();
+    const moreBtn = page.getByLabel(/더보기|More/).first();
     const threadArchiveItem = page.getByTestId("thread-archive-session");
-    await expect(threadArchiveItem).toBeVisible();
-    await threadArchiveItem.click();
-    const headerDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
-    await expect(headerDialog).toBeVisible();
+    const openHeaderArchiveDialog = async () => {
+      await moreBtn.click();
+      await expect(threadArchiveItem).toBeVisible();
+      await threadArchiveItem.click();
+      const target = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
+      await expect(target).toBeVisible();
+      return target;
+    };
+    const headerDialog = await openHeaderArchiveDialog();
     await expect(headerDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(
       "작업을 멈추고 보관하기",
     );
@@ -359,6 +379,9 @@ test("archive and project removal dialogs show open PM work tasks against real s
     );
     await captureIfRequested(page, "session-archive-dark-1440.png");
 
+    await expectCloseRestoresFocus(page, headerDialog, moreBtn, "cancel");
+    await openHeaderArchiveDialog();
+
     const keepResPromise = page.waitForResponse(
       (res) =>
         res.request().method() === "POST" &&
@@ -385,13 +408,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     await setTheme(page, "light");
     await page.goto(`${server.url}/sessions/${wtSessionId}`);
-    await page
-      .getByLabel(/더보기|More/)
-      .first()
-      .click();
-    await page.getByTestId("thread-archive-session").click();
-    const stopDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
-    await expect(stopDialog).toBeVisible();
+    const stopDialog = await openHeaderArchiveDialog();
     const stopResPromise = page.waitForResponse(
       (res) =>
         res.request().method() === "POST" &&
@@ -449,9 +466,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
     );
     await captureIfRequested(page, "project-remove-dark-1440.png");
 
-    await dialog.getByRole("button", { name: "취소" }).click();
-    await expect(dialog).toBeHidden();
-    await expect(deleteBtn).toBeFocused();
+    await expectCloseRestoresFocus(page, dialog, deleteBtn, "cancel");
     await group.locator("a").first().hover();
     await deleteBtn.click();
     await expect(dialog).toBeVisible();

@@ -595,7 +595,7 @@ export function MediaLightbox({
             <footer
               data-testid="media-lightbox-footer"
               className={cn(
-                "flex shrink-0 items-center justify-center gap-2 border-t border-[var(--line)] bg-[var(--s1)] px-3",
+                "flex shrink-0 items-center justify-center gap-2 bg-[var(--sunk)] px-3",
                 isCompact ? "min-h-[var(--sz-control-lg)] py-1.5" : "min-h-[var(--sz-control-lg)] py-2",
               )}
             >
