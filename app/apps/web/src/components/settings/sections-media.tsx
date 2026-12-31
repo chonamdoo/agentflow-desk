@@ -1,6 +1,6 @@
 import type { Settings } from "@codeden/contracts";
 import { AlertTriangle, BellRing, Volume2 } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -156,11 +156,44 @@ interface PendingCategoryRequest {
 interface CategoryNotice {
   serverGuard: ArchiveConnectionGuard;
   messageKey: MessageKey;
-  messageParams?: Record<string, string>;
+  presetLabelKey?: MessageKey;
   isError: boolean;
   retryPatch: NotificationCategoriesPatch | null;
   retryKeys: readonly NotificationCategoryKey[];
   retryPreset: Exclude<NotificationSummaryPreset, "custom"> | null;
+}
+
+function hasActiveErrorNotice(notice: CategoryNotice | null): boolean {
+  return notice?.isError === true && !hasSettingsServerSwitched(notice.serverGuard);
+}
+
+function mergeCategoryFailure(
+  prev: CategoryNotice | null,
+  serverGuard: ArchiveConnectionGuard,
+  patch: NotificationCategoriesPatch,
+  keys: readonly NotificationCategoryKey[],
+  preset: Exclude<NotificationSummaryPreset, "custom"> | null,
+): CategoryNotice {
+  if (prev?.isError && !hasSettingsServerSwitched(prev.serverGuard) && prev.retryPatch !== null) {
+    const mergedPatch: NotificationCategoriesPatch = { ...prev.retryPatch, ...patch };
+    const mergedKeys = [...new Set<NotificationCategoryKey>([...prev.retryKeys, ...keys])];
+    return {
+      serverGuard,
+      messageKey: "settings.notifications.saveFailedRevert",
+      isError: true,
+      retryPatch: mergedPatch,
+      retryKeys: mergedKeys,
+      retryPreset: null,
+    };
+  }
+  return {
+    serverGuard,
+    messageKey: "settings.notifications.saveFailedRevert",
+    isError: true,
+    retryPatch: patch,
+    retryKeys: keys,
+    retryPreset: preset,
+  };
 }
 
 function matchesConnectionGuard(
@@ -200,6 +233,7 @@ export function NotificationSettings() {
   const [requestingPermission, setRequestingPermission] = useState(false);
   const [pendingRequests, setPendingRequests] = useState<readonly PendingCategoryRequest[]>([]);
   const [categoryNotice, setCategoryNotice] = useState<CategoryNotice | null>(null);
+  const latestReqIdRef = useRef(0);
 
   const serverConfirmed = snapshotLoaded && !offline;
   const supportsTurnCompleted = isCapabilityAvailable(
@@ -218,9 +252,7 @@ export function NotificationSettings() {
   const activePending = pendingRequests.filter((req) =>
     matchesConnectionGuard(req.serverGuard, hostInstanceId, connectionPeriod, accountScope),
   );
-  const activeSavingKeys = new Set<NotificationCategoryKey>(
-    activePending.flatMap((req) => req.keys),
-  );
+  const categoryBusy = !serverConfirmed || activePending.length > 0;
   const activeNotice =
     categoryNotice &&
     matchesConnectionGuard(
@@ -237,13 +269,14 @@ export function NotificationSettings() {
     keys: readonly NotificationCategoryKey[],
     preset: Exclude<NotificationSummaryPreset, "custom"> | null,
   ) => {
-    if (!serverConfirmed || keys.length === 0) return;
+    if (categoryBusy || keys.length === 0) return;
     if (!supportsTurnCompleted && keys.includes("turn_completed")) {
       setCategoryNotice(null);
       return;
     }
     const serverGuard = captureArchiveConnectionGuard();
     const reqId = nextCategoryReqId++;
+    latestReqIdRef.current = reqId;
     setCategoryNotice(null);
     setPendingRequests((prev) => [...prev, { id: reqId, serverGuard, keys }]);
     try {
@@ -259,16 +292,21 @@ export function NotificationSettings() {
         return readCategory(nextCategories, key) === expected;
       });
       if (!updatesApplied) {
-        setCategoryNotice({
-          serverGuard,
-          messageKey: "settings.notifications.saveMismatch",
-          isError: true,
-          retryPatch: null,
-          retryKeys: [],
-          retryPreset: null,
-        });
+        setCategoryNotice((prev) =>
+          hasActiveErrorNotice(prev) && prev?.retryPatch !== null
+            ? prev
+            : {
+                serverGuard,
+                messageKey: "settings.notifications.saveMismatch",
+                isError: true,
+                retryPatch: null,
+                retryKeys: [],
+                retryPreset: null,
+              },
+        );
         return;
       }
+      if (reqId !== latestReqIdRef.current) return;
       if (preset !== null) {
         const actualPreset = deriveSummaryPreset(
           nextCategories,
@@ -281,43 +319,46 @@ export function NotificationSettings() {
               : supportsTurnCompleted
                 ? "settings.notifications.summarySavedNeedsYou5"
                 : "settings.notifications.summarySavedNeedsYou4";
-          setCategoryNotice({
-            serverGuard,
-            messageKey,
-            isError: false,
-            retryPatch: null,
-            retryKeys: [],
-            retryPreset: null,
-          });
+          setCategoryNotice((prev) =>
+            hasActiveErrorNotice(prev)
+              ? prev
+              : {
+                  serverGuard,
+                  messageKey,
+                  isError: false,
+                  retryPatch: null,
+                  retryKeys: [],
+                  retryPreset: null,
+                },
+          );
         } else {
-          setCategoryNotice({
-            serverGuard,
-            messageKey: "settings.notifications.summarySavedChanged",
-            messageParams: { preset: t(presetLabelKey(actualPreset)) },
-            isError: false,
-            retryPatch: null,
-            retryKeys: [],
-            retryPreset: null,
-          });
+          setCategoryNotice((prev) =>
+            hasActiveErrorNotice(prev)
+              ? prev
+              : {
+                  serverGuard,
+                  messageKey: "settings.notifications.summarySavedChanged",
+                  presetLabelKey: presetLabelKey(actualPreset),
+                  isError: false,
+                  retryPatch: null,
+                  retryKeys: [],
+                  retryPreset: null,
+                },
+          );
         }
+      } else {
+        setCategoryNotice((prev) => (hasActiveErrorNotice(prev) ? prev : null));
       }
     } catch {
       if (hasSettingsServerSwitched(serverGuard)) return;
-      setCategoryNotice({
-        serverGuard,
-        messageKey: "settings.notifications.saveFailedRevert",
-        isError: true,
-        retryPatch: patch,
-        retryKeys: keys,
-        retryPreset: preset,
-      });
+      setCategoryNotice((prev) => mergeCategoryFailure(prev, serverGuard, patch, keys, preset));
     } finally {
       setPendingRequests((prev) => prev.filter((req) => req.id !== reqId));
     }
   };
 
   const applySummaryPreset = (next: NotificationSummaryPreset) => {
-    if (!serverConfirmed || activeSavingKeys.size > 0) return;
+    if (categoryBusy) return;
     if (next === "custom") {
       setCategoryNotice({
         serverGuard: captureArchiveConnectionGuard(),
@@ -459,14 +500,21 @@ export function NotificationSettings() {
                 data-testid="notifications-save-error"
                 className="flex flex-wrap items-center justify-between gap-[var(--s2u)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-failed"
               >
-                <span>{t(activeNotice.messageKey, activeNotice.messageParams)}</span>
+                <span>
+                  {t(
+                    activeNotice.messageKey,
+                    activeNotice.presetLabelKey
+                      ? { preset: t(activeNotice.presetLabelKey) }
+                      : undefined,
+                  )}
+                </span>
                 {activeNotice.retryPatch &&
                   (supportsTurnCompleted || !activeNotice.retryKeys.includes("turn_completed")) && (
                     <Button
                       size="sm"
                       variant="outline"
                       data-testid="notifications-retry-btn"
-                      disabled={!serverConfirmed || activeSavingKeys.size > 0}
+                      disabled={categoryBusy}
                       onClick={() => {
                         if (!activeNotice.retryPatch) return;
                         void commitCategories(
@@ -509,17 +557,17 @@ export function NotificationSettings() {
                   {
                     value: "all",
                     label: t("settings.notifications.summaryAll"),
-                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                    disabled: categoryBusy,
                   },
                   {
                     value: "needs_you",
                     label: t("settings.notifications.summaryNeedsYou"),
-                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                    disabled: categoryBusy,
                   },
                   {
                     value: "custom",
                     label: t("settings.notifications.summaryCustom"),
-                    disabled: !serverConfirmed || activeSavingKeys.size > 0,
+                    disabled: categoryBusy,
                   },
                 ]}
                 onChange={applySummaryPreset}
@@ -531,7 +579,7 @@ export function NotificationSettings() {
                   aria-label={t(c.labelKey)}
                   data-testid={`notifications-cat-${c.id}`}
                   checked={readCategory(categories, c.id)}
-                  disabled={!serverConfirmed || activeSavingKeys.has(c.id)}
+                  disabled={categoryBusy}
                   onCheckedChange={(on) =>
                     void commitCategories(categoryPatch(c.id, on), [c.id], null)
                   }
@@ -545,7 +593,12 @@ export function NotificationSettings() {
                 data-testid="notifications-summary-status"
                 className="px-[var(--s4u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]"
               >
-                {t(activeNotice.messageKey, activeNotice.messageParams)}
+                {t(
+                  activeNotice.messageKey,
+                  activeNotice.presetLabelKey
+                    ? { preset: t(activeNotice.presetLabelKey) }
+                    : undefined,
+                )}
               </p>
             )}
           </SettingsSection>
