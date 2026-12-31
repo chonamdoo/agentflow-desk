@@ -115,7 +115,7 @@ internal fun buildProviderAccountEntries(
         if (id.isEmpty() || !seenIds.add(id)) return@forEach
         val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, id, providers)
         if (!accountDirectory.isLoaded || isHostDefault) {
-            val fallbackName = if (isHostDefault) "기본" else "#${rawEntries.size + 1}"
+            val fallbackName = if (isHostDefault) "기본 로그인" else "#${rawEntries.size + 1}"
             rawEntries.add(Triple(id, null, fallbackName))
         }
     }
@@ -229,7 +229,7 @@ internal fun resolveActiveAccountInfo(
                 providerKey = providerKey,
                 accountId = cleanAccountId,
                 alias = null,
-                displayName = "기본",
+                displayName = "기본 로그인",
                 entries = entries,
             )
         }
@@ -509,6 +509,9 @@ internal fun rememberChatModelPickerSession(
     LaunchedEffect(cacheKey, reloadNonce) {
         if (reloadNonce == 0 && latestSkipInitialLoad && latestResult?.isSuccess == true) {
             latestOnConsumeSkipInitialLoad()
+            latestResult?.getOrNull()?.let { choices ->
+                reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
+            }
             return@LaunchedEffect
         }
         val epoch = ++loadEpoch
@@ -834,7 +837,6 @@ internal fun ChatModelPicker(
     var open by remember(cacheKey) { mutableStateOf(false) }
     var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
     var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
-    var preloadAttempted by remember(cacheKey) { mutableStateOf(false) }
     var skipInitialSheetLoad by remember(cacheKey) { mutableStateOf(false) }
     val snackbar = remember(cacheKey) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
@@ -850,10 +852,9 @@ internal fun ChatModelPicker(
     }
 
     LaunchedEffect(cacheKey, needsPreloadForAccountContext, open) {
-        if (!needsPreloadForAccountContext || open || preloadAttempted || result != null) {
+        if (!needsPreloadForAccountContext || open || result != null) {
             return@LaunchedEffect
         }
-        preloadAttempted = true
         val loaded = latestOnLoad(threadId)
         ensureActive()
         if (result == null) {

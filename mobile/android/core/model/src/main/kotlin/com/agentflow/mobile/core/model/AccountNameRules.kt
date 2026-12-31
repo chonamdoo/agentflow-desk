@@ -83,7 +83,7 @@ object AccountNameRules {
     private val allowedCharsRegex = Regex("^[\\p{L}\\p{N} _.-]+$")
     private val reservedNameRegex = Regex("^(계정|account) *[0-9]+$", RegexOption.IGNORE_CASE)
     private val sensitivePrefixRegex = Regex(
-        "^(?:sk-|gh[pousr]_|xox[baprs]-|aiza|ya29\\.|(?:basic|bearer)\\s)",
+        "^(?:(?:sk-|gh[pousr]_|xox[baprs]-|ya29\\.)[a-z0-9._-]{12,}|aiza[a-z0-9_-]{16,}|(?:basic|bearer)\\s+[a-z0-9._+/=-]{12,})",
         RegexOption.IGNORE_CASE,
     )
 
