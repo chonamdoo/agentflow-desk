@@ -649,6 +649,7 @@ fun BriefingScreen(
             currentModel = state.currentModel,
             currentProvider = state.currentProvider,
             currentAccountId = state.currentAccountId,
+            currentHostLoginInUse = state.currentHostLoginInUse && state.currentAccountId.isNullOrBlank(),
             selectedModel = state.selectedModel,
             showModelPicker = canSelectModel,
             usageSessionId = sessionId.orEmpty().takeIf { canSelectModel }.orEmpty(),

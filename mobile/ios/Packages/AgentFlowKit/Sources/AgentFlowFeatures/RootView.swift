@@ -664,6 +664,8 @@ public struct RootView: View {
             tier: tier,
             rightPanelOpen: rightPanelId != nil
         )
+        let coversMainWithOverlay = (tier == .narrow && layoutState.isLeftDrawerOpen)
+            || (!tier.docksRightPanelInline && tier != .phone && rightPanelId != nil)
 
         return ZStack(alignment: .leading) {
             HStack(spacing: 0) {
@@ -720,17 +722,27 @@ public struct RootView: View {
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                 }
             }
+            .accessibilityHidden(coversMainWithOverlay)
 
             if tier == .narrow && layoutState.isLeftDrawerOpen {
-                palette.scrim
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        layoutState.setLeftDrawerOpen(false)
-                    }
-                adaptiveSidebar(presentation: .overlayDrawer)
-                    .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
-                    .transition(.move(edge: .leading))
-                    .zIndex(2)
+                let drawerWidth = min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin))
+                ZStack(alignment: .leading) {
+                    palette.scrim
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                        .accessibilityLabel("대화 목록 닫기")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                        .padding(.leading, drawerWidth)
+                    adaptiveSidebar(presentation: .overlayDrawer)
+                        .frame(width: drawerWidth)
+                        .transition(.move(edge: .leading))
+                }
+                .zIndex(2)
             }
 
             if !tier.docksRightPanelInline && tier != .phone,

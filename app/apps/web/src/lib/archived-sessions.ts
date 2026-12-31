@@ -2,6 +2,7 @@ import type { ArchivedSessionsPage, EventEnvelope, Session, Snapshot } from "@co
 import { type InfiniteData, type QueryClient, useInfiniteQuery } from "@tanstack/react-query";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
+import { normalizeAccountFailoverProvider } from "./api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "./queries";
 
 /** A project's archived sessions, a page at a time (the project home's Archived list). */
@@ -88,6 +89,17 @@ export function syncSessionQueries(
   const existingRecord = queryClient.getQueryData<Session>(record);
   const previous = prevSession ?? existingRecord;
   if (existingRecord) queryClient.setQueryData(record, session);
+  const hostLoginDropped =
+    (env.type === "session.updated" || env.type === "session.archived") &&
+    previous?.hostLoginInUse === true &&
+    session.hostLoginInUse !== true &&
+    session.accountId == null &&
+    normalizeAccountFailoverProvider(previous.provider) ===
+      normalizeAccountFailoverProvider(session.provider);
+  if (hostLoginDropped) {
+    if (prevSession) void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    if (existingRecord) void queryClient.invalidateQueries({ queryKey: record });
+  }
   if (
     (env.type === "session.updated" || env.type === "session.archived") &&
     (!previous ||

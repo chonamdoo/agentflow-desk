@@ -61,6 +61,7 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                         target: target,
                         currentProvider: model.currentProvider,
                         currentAccountId: model.currentAccountId,
+                        currentHostLoginInUse: model.currentHostLoginInUse,
                         currentModel: model.currentModel,
                         currentServiceTier: model.currentServiceTier,
                         autonomy: model.autonomy,
@@ -79,20 +80,40 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
                     let fallbackProvider = [model.selection.wrappedValue?.provider, model.currentProvider]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .first { !$0.isEmpty }
+                    let fallbackUsesSelection = model.selection.wrappedValue.map { !$0.isDefaultReset } ?? false
                     let fallbackAccountId = model.selection.wrappedValue.flatMap {
                         $0.isDefaultReset ? nil : $0.accountId
                     } ?? model.currentAccountId
+                    let fallbackHostLoginInUse: Bool = {
+                        if fallbackUsesSelection {
+                            let selectedProvider = model.selection.wrappedValue.map { providers.key(for: $0.provider) } ?? ""
+                            let sessionProvider = model.currentProvider.map { providers.key(for: $0) } ?? ""
+                            return selectedProvider == sessionProvider
+                                && ComposerAccountChipState.isExplicitSessionHostDefault(
+                                    currentProvider: model.currentProvider,
+                                    currentAccountId: model.currentAccountId,
+                                    directory: accountDirectory,
+                                    providers: providers,
+                                    currentHostLoginInUse: model.currentHostLoginInUse
+                                )
+                        }
+                        return model.currentHostLoginInUse
+                            && (model.currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
+                    }()
                     let fallbackState = ComposerAccountChipState.resolve(
                         selection: model.selection.wrappedValue,
                         currentProvider: model.currentProvider,
                         currentAccountId: model.currentAccountId,
                         directory: accountDirectory,
-                        providers: providers
+                        providers: providers,
+                        currentHostLoginInUse: model.currentHostLoginInUse
                     )
                     ComposerModelControlLabel(
                         title: fallbackTitle,
                         provider: fallbackProvider,
                         accountId: fallbackAccountId,
+                        currentHostLoginInUse: fallbackHostLoginInUse,
+                        isModelSelection: fallbackUsesSelection,
                         compact: compact,
                         isDisabled: true,
                         accountDirectoryOverride: accountDirectory

@@ -64,6 +64,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         effort: None,
         service_tier: None,
         account_id: None,
+        host_login_in_use: None,
         autonomy: Some("auto".to_string()),
         effective_autonomy: None,
         limit_resume: None,

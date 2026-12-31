@@ -7642,6 +7642,14 @@ impl ThreadPane {
             self.display_lang
                 .text("계정 미확인", "Account unverified")
                 .to_string()
+        } else if self
+            .active_account_indicator
+            .as_ref()
+            .is_some_and(|ind| ind.is_host)
+        {
+            self.display_lang
+                .text("서버 기본 로그인", "Server default login")
+                .to_string()
         } else {
             self.active_account_label.clone()?
         };
@@ -16262,18 +16270,51 @@ impl Render for ThreadPane {
                             } else {
                                 self.display_lang.text("자동", "Auto").to_string()
                             };
-                            let tooltip_label = match self
+                            let badged_indicator = self
                                 .active_account_indicator
                                 .as_ref()
-                                .filter(|ind| ind.shows_badge())
-                                .and_then(|ind| ind.display_text(self.display_lang))
-                            {
-                                Some(text) => format!("{label} · {text}"),
-                                None => label.clone(),
+                                .filter(|ind| ind.shows_badge());
+                            let badged_text =
+                                badged_indicator.and_then(|ind| ind.display_text(self.display_lang));
+                            let provider_display = self
+                                .model_picker
+                                .model_selection
+                                .as_ref()
+                                .and_then(|sel| {
+                                    self.model_picker
+                                        .picker_providers
+                                        .iter()
+                                        .find(|p| p.id == sel.provider)
+                                })
+                                .or_else(|| {
+                                    self.active_account_indicator.as_ref().and_then(|ind| {
+                                        self.model_picker
+                                            .picker_providers
+                                            .iter()
+                                            .find(|p| p.id.eq_ignore_ascii_case(&ind.provider_id))
+                                    })
+                                })
+                                .map(|p| p.display_name.as_str());
+                            let summary_label = match provider_display {
+                                Some(pname) if !pname.is_empty() && !label.starts_with(pname) => {
+                                    format!("{pname} · {label}")
+                                }
+                                _ => label.clone(),
+                            };
+                            let prefix = if badged_indicator.is_some() {
+                                self.display_lang
+                                    .text("모델과 계정 선택", "Select model and account")
+                            } else {
+                                self.display_lang.text("모델 선택", "Select model")
+                            };
+                            let tooltip_label = match badged_text {
+                                Some(text) => format!("{prefix} · {summary_label} · {text}"),
+                                None => format!("{prefix} · {summary_label}"),
                             };
                             let resolved_hint = self
                                 .effective_resolved_model()
-                                .map(|r| r.scope_and_source_tooltip_ko(&tooltip_label));
+                                .map(|r| r.scope_and_source_tooltip_ko(&tooltip_label))
+                                .or(Some(tooltip_label));
                             let full_access = self.is_full_access_effective();
                             let pane_for_picker = cx.entity().clone();
                             let trigger_bounds = self.model_picker_trigger_bounds.clone();

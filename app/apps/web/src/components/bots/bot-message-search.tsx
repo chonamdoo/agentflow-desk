@@ -38,6 +38,7 @@ export function matchingMessages(
 export interface BotMessageSearchHandle {
   open(): void;
   focusInput(): void;
+  dismiss(): void;
 }
 
 export function BotMessageSearch({
@@ -51,6 +52,7 @@ export function BotMessageSearch({
   hasOlder,
   triggerClassName,
   returnFocusTo,
+  onBeforeOpen,
 }: {
   ref?: Ref<BotMessageSearchHandle>;
   badges: ReactNode;
@@ -62,6 +64,7 @@ export function BotMessageSearch({
   hasOlder: boolean;
   triggerClassName?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
+  onBeforeOpen?: () => boolean;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -75,16 +78,24 @@ export function BotMessageSearch({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
+  const dismiss = () => {
+    setQuery("");
+    setCurrent(null);
+    setOpen(false);
+  };
   useImperativeHandle(ref, () => ({
-    open: () => (open ? input.current?.focus() : setOpen(true)),
+    dismiss,
+    open: () => {
+      onBeforeOpen?.();
+      if (open) input.current?.focus();
+      else setOpen(true);
+    },
     focusInput: () => input.current?.focus(),
   }));
   const matches = matchingMessages(messages, botId, conversationId, query);
   const selected = matches.findIndex((m) => m.messageId === current?.id);
   const close = () => {
-    setQuery("");
-    setCurrent(null);
-    setOpen(false);
+    dismiss();
     if (trigger.current && trigger.current.getClientRects().length > 0) {
       trigger.current.focus();
     } else {
@@ -100,6 +111,7 @@ export function BotMessageSearch({
       `[data-testid="${CSS.escape(`bot-chat-msg-${match.messageId}`)}"]`,
     );
     if (!row) return;
+    onBeforeOpen?.();
     setCurrent({ id: match.messageId, row });
   };
   const navigate = (event: KeyboardEvent) => {
@@ -143,7 +155,18 @@ export function BotMessageSearch({
           aria-expanded={open}
           aria-controls={open ? id : undefined}
           className={triggerClassName}
-          onClick={() => (open ? close() : setOpen(true))}
+          onClick={() => {
+            if (open) {
+              if (onBeforeOpen?.()) {
+                input.current?.focus();
+                return;
+              }
+              close();
+              return;
+            }
+            onBeforeOpen?.();
+            setOpen(true);
+          }}
         >
           <Search />
         </Button>

@@ -224,6 +224,7 @@ export const Session = z.object({
   title: z.string().nullable(),
   provider: ProviderId,
   accountId: ProviderAccountId.nullable().optional(),
+  hostLoginInUse: z.boolean().optional(),
   model: z.string().nullable(),
   effort: ReasoningEffort.nullable(),
   serviceTier: z.string().min(1).nullable().optional(),

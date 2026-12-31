@@ -21,7 +21,7 @@ const isKoLocale = () => useLocaleStore.getState().language === "ko";
 /** What the picker edits. `model: null` and `effort: null` mean "use the default". */
 export interface AccountBadgeState {
   text: string;
-  kind: "multi" | "unknown";
+  kind: "multi" | "host" | "unknown";
 }
 
 export interface ModelChoice {

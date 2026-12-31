@@ -943,6 +943,7 @@ data class ProjectSessionSummary(
     val worktreeRemovedAt: String? = null,
     val serviceTier: String? = null,
     val purpose: String? = null,
+    val hostLoginInUse: Boolean = false,
 ) {
     val isWorkTask: Boolean
         get() = purpose.equals(WORK_TASK_SESSION_PURPOSE, ignoreCase = true)
