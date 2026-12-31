@@ -18455,21 +18455,18 @@ impl DeskApp {
                 );
                 let overview_was_open =
                     self.overview_open(self.last_viewport_width, self.last_viewport_height);
-                let keep_default_open = in_medium_side
-                    && !has_matching_override
-                    && self.active_right_panel() == ActiveRightPanel::LiveSurface
-                    && overview_was_open;
-                let keep_side_after_close = in_medium_side
-                    && self.active_right_panel() == ActiveRightPanel::LiveSurface
-                    && overview_was_open;
+                let was_live = self.active_right_panel() == ActiveRightPanel::LiveSurface;
+                let keep_side_after_close = in_medium_side && overview_was_open;
                 if self.nara_fold.tier() == ui_components::nara::NaraDesktopTier::Wide {
                     self.restore_saved_fold_overview_override();
                 }
                 self.right_panel.close_live_surface();
-                if keep_default_open {
-                    self.overview_override = Some((self.center_mode, true));
+                if was_live {
+                    if keep_side_after_close && !has_matching_override {
+                        self.overview_override = Some((self.center_mode, true));
+                    }
+                    self.overview_side_after_mirror_close = keep_side_after_close;
                 }
-                self.overview_side_after_mirror_close = keep_side_after_close;
                 self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
             }
