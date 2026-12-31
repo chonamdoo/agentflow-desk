@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createPureMemo, runQa } from './qa-run.mjs'
-import { fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
+import { catalogScreens, fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks } from './qa-shadow.mjs'
 import { conflictProbes, designCatalogProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
 
@@ -15,7 +15,7 @@ const check = (ok, message) => { if (!ok) throw new Error(message) }
 const commit = /^[0-9a-f]{40}$/
 const taskId = /^[A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,199}$/
 const flags = ['--base','--head','--evidence','--provider','--task']
-const optionalFlags = ['--concurrency']
+const optionalFlags = ['--concurrency','--screens']
 const every = ['focused','pair','property','mutation','model']
 const classBDisabled = () => process.env.AFDESK_B_OFF === '1' || process.env.AF_B_OFF === '1'
 const executor = path => /^tools\/(?:local-verification|skill-eval-loop)\//.test(path) || path==='skills/skills.lock.json'
@@ -113,18 +113,11 @@ const designInputs = [
 const catalogFiles = [
   'docs/design/nara/composer.css',
   'docs/design/nara/composer.js',
-  'docs/design/nara/thread-approvals.css',
-  'docs/design/nara/thread-approvals.js',
   'docs/design/nara/common-parts.css',
   'docs/design/nara/common-parts.js',
   'docs/design/nara/icons.js',
   'docs/design/nara/onboarding.js',
-  'docs/design/nara/popup-menus.css',
-  'docs/design/nara/popup-menus.js',
-  'docs/design/nara/gallery-screens.css',
-  'docs/design/nara/gallery-screens.js',
-  'docs/design/nara/desktop-preview.css',
-  'docs/design/nara/desktop-preview.js',
+  ...Object.keys(catalogScreens).flatMap(name => ['css','js'].map(ext => `docs/design/nara/${name}.${ext}`)),
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',
@@ -646,7 +639,7 @@ function reviewHoldsFor(changes, targets) {
 function handlersFor(targets, ids, context) {
   const built = targets.map(target => ({...target,handlers:target.probes(context)}))
   const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files.concat(target.inputs ?? []))])]
-  const tools = {node:process.version,...Object.fromEntries(files.map(file => {
+  const tools = {node:process.version,...(context.screens ? {screens:context.screens.join(',')} : {}),...Object.fromEntries(files.map(file => {
     const full = join(context.root,file)
     return [file,existsSync(full) ? digest(readFileSync(full)) : 'missing']
   }))}
@@ -673,6 +666,10 @@ export function parseRequest([action, ...rest]) {
   check(['claude','codex','agy','grok'].includes(values.provider),'invalid_provider')
   check(taskId.test(values.task),'invalid_task')
   check(values.evidence.startsWith('/'),'invalid_evidence_folder')
+  if (values.screens!==undefined) {
+    values.screens = values.screens.split(',')
+    check(values.screens.every(name => /^[+a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,99}$/.test(name)), 'invalid_screens')
+  }
   if (values.concurrency!==undefined) {
     check(/^[1-4]$/.test(values.concurrency),'invalid_concurrency')
     values.concurrency = Number(values.concurrency)
@@ -715,7 +712,7 @@ export async function executeQa(request, cwd) {
   const memo = createPureMemo({session:{provider,runId:task,live:false},base,head,environment:record.environment,cwd:root,evidence:folder})
   let report
   try {
-    const handlers = canRun ? handlersFor(targets,runnableIds,{root,scratch,scratchFor,base,head,changes,memo}) : {}
+    const handlers = canRun ? handlersFor(targets,runnableIds,{root,scratch,scratchFor,base,head,changes,memo,screens:request.screens}) : {}
     report = await runQa({record,cwd:root,handlers,evidence:folder,session:{provider,runId:task,live:false},
       concurrency:request.concurrency,probeStats:memo.stats})
   } finally {
