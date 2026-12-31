@@ -44,6 +44,7 @@ export function NaraDock({
   return (
     <aside
       data-part="dock"
+      data-full-screen={mobileFullScreen ? "true" : "false"}
       data-state={state}
       data-wide={wide ? "true" : "false"}
       data-fill={fill ? "true" : "false"}

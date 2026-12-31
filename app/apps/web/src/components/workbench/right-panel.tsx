@@ -606,6 +606,7 @@ export function RightPanel({
   wide,
   fill = false,
   mobileFullScreen = false,
+  fullScreenResults = false,
   allowCloseButton = false,
   canPinPip = false,
   allowSessionTabs = false,
@@ -616,6 +617,7 @@ export function RightPanel({
   wide?: boolean;
   fill?: boolean;
   mobileFullScreen?: boolean;
+  fullScreenResults?: boolean;
   allowCloseButton?: boolean;
   canPinPip?: boolean;
   allowSessionTabs?: boolean;
@@ -926,6 +928,8 @@ export function RightPanel({
     [scrollKey, skipScrollRestore],
   );
 
+  const resultScreen = fullScreenResults && active === "artifacts";
+  const fullScreen = mobileFullScreen || resultScreen;
   const hasHeaderTabs = showSideChat || showChild || visibleTabs.length > 0;
   const dockStatusLabel = session
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
@@ -935,13 +939,17 @@ export function RightPanel({
       title={activeTitle}
       wide={wide}
       fill={fill}
-      mobileFullScreen={mobileFullScreen}
+      mobileFullScreen={fullScreen}
       onToggleWide={onToggleWide}
-      onClose={
-        mobileFullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined
-      }
+      onClose={fullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined}
       closeLabel={
-        mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
+        resultScreen
+          ? t("executionComputer.back")
+          : mobileFullScreen
+            ? t("search.back")
+            : locale === "ko"
+              ? "패널 닫기"
+              : "Close panel"
       }
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
