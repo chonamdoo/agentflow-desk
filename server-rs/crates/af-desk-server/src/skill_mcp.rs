@@ -293,6 +293,8 @@ struct SkillEventAccumulator {
     body_unobservable: bool,
     ref_unobservable: bool,
     event_truncated: bool,
+    body_event_truncated: bool,
+    ref_event_truncated: bool,
     reasons: BTreeSet<&'static str>,
 }
 
@@ -400,6 +402,14 @@ pub fn summarize_product_catalog_events(
             let acc = by_skill.entry(sid.clone()).or_default();
             if event.truncated {
                 acc.event_truncated = true;
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Reference) => {
+                        acc.ref_event_truncated = true;
+                    }
+                    _ => {
+                        acc.body_event_truncated = true;
+                    }
+                }
             }
             if event.unobservable {
                 match event.file_kind {
@@ -675,6 +685,7 @@ pub fn summarize_product_catalog_events(
             || acc.body_delivered_denied > 0
             || (!events_truncated && acc.unmatched_body_delivery > 0);
         let body_unobs = acc.body_unobservable
+            || acc.body_event_truncated
             || pending_body > 0
             || acc.unmatched_body_delivery > 0
             || (events_truncated && has_body_activity);
@@ -684,8 +695,10 @@ pub fn summarize_product_catalog_events(
             ProductSkillDeliveryStatus::Unobservable
         } else if acc.matched_body_delivered {
             ProductSkillDeliveryStatus::Delivered
-        } else {
+        } else if list_allowed_count > 0 {
             ProductSkillDeliveryStatus::Listed
+        } else {
+            ProductSkillDeliveryStatus::Unobservable
         };
 
         let reference_status = if !has_ref_activity {
@@ -695,6 +708,7 @@ pub fn summarize_product_catalog_events(
                 || acc.ref_delivered_denied > 0
                 || (!events_truncated && acc.unmatched_ref_delivery > 0);
             let ref_unobs = acc.ref_unobservable
+                || acc.ref_event_truncated
                 || pending_ref > 0
                 || acc.unmatched_ref_delivery > 0
                 || events_truncated;
@@ -704,8 +718,10 @@ pub fn summarize_product_catalog_events(
                 ProductSkillDeliveryStatus::Unobservable
             } else if acc.matched_ref_delivered {
                 ProductSkillDeliveryStatus::Delivered
-            } else {
+            } else if list_allowed_count > 0 {
                 ProductSkillDeliveryStatus::Listed
+            } else {
+                ProductSkillDeliveryStatus::Unobservable
             })
         };
 
@@ -721,13 +737,16 @@ pub fn summarize_product_catalog_events(
             ProductSkillDeliveryStatus::Unobservable
         } else if body_status == ProductSkillDeliveryStatus::Delivered {
             ProductSkillDeliveryStatus::Delivered
-        } else {
+        } else if list_allowed_count > 0 {
             ProductSkillDeliveryStatus::Listed
+        } else {
+            ProductSkillDeliveryStatus::Unobservable
         };
 
         let body_ok = body_status == ProductSkillDeliveryStatus::Delivered;
         let ref_ok = reference_status == Some(ProductSkillDeliveryStatus::Delivered);
-        let skill_unobservable = acc.body_unobservable
+        let skill_unobservable = skill_status == ProductSkillDeliveryStatus::Unobservable
+            || acc.body_unobservable
             || acc.ref_unobservable
             || skill_pending > 0
             || events_truncated
@@ -760,17 +779,32 @@ pub fn summarize_product_catalog_events(
         });
     }
 
-    let unobservable = any_event_unobservable
-        || revoked_with_pending_reads
-        || pending_read_count > 0
-        || events_truncated
-        || event_truncated_count > 0;
+    let has_catalog_activity = list_allowed_count > 0
+        || body_read_allowed_count > 0
+        || body_delivered_allowed_count > 0
+        || ref_read_allowed_count > 0
+        || ref_delivered_allowed_count > 0;
     let any_skill_failed = skills
         .iter()
         .any(|s| s.status == ProductSkillDeliveryStatus::Failed);
     let any_skill_delivered = skills
         .iter()
         .any(|s| s.status == ProductSkillDeliveryStatus::Delivered);
+    let missing_list_and_delivery =
+        !any_skill_delivered && list_allowed_count == 0 && !any_denied && !any_skill_failed;
+    if missing_list_and_delivery {
+        if !has_catalog_activity && !events_truncated {
+            global_reasons.insert("no_catalog_activity");
+        } else if !events_truncated && pending_read_count == 0 {
+            global_reasons.insert("list_not_observed");
+        }
+    }
+    let unobservable = any_event_unobservable
+        || revoked_with_pending_reads
+        || pending_read_count > 0
+        || events_truncated
+        || event_truncated_count > 0
+        || missing_list_and_delivery;
     let overall_status =
         if any_denied || any_skill_failed || (!events_truncated && unmatched_delivery_count > 0) {
             ProductSkillDeliveryStatus::Failed
@@ -778,8 +812,10 @@ pub fn summarize_product_catalog_events(
             ProductSkillDeliveryStatus::Unobservable
         } else if any_skill_delivered {
             ProductSkillDeliveryStatus::Delivered
-        } else {
+        } else if list_allowed_count > 0 {
             ProductSkillDeliveryStatus::Listed
+        } else {
+            ProductSkillDeliveryStatus::Unobservable
         };
 
     ProductSkillCatalogObservation {

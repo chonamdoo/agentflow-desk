@@ -4964,11 +4964,11 @@ pub struct PreparedSkillObservationMeta {
 struct SkillEntryObservation {
     slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<String>,
+    source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    status: String,
-    reason: String,
+    status: &'static str,
+    reason: &'static str,
     missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_channel: Option<&'static str>,
@@ -4977,7 +4977,7 @@ struct SkillEntryObservation {
     worker_read_confirmed: bool,
     worker_read_status: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    shadowed_sources: Vec<String>,
+    shadowed_sources: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -5028,35 +5028,105 @@ struct TurnSkillObservationTracker {
     current: ActiveSkillAttemptState,
 }
 
-fn sanitize_skill_source_label(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("..") {
-        return None;
+fn sanitize_skill_source_label(raw: &str) -> Option<&'static str> {
+    let kind = raw.split_once(':').map_or(raw, |(k, _)| k).trim();
+    match kind {
+        "embedded_reviewed" => Some("embedded_reviewed"),
+        "local_project" => Some("local_project"),
+        "local_user" => Some("local_user"),
+        "local_shared_project" => Some("local_shared_project"),
+        "local_data_dir" => Some("local_data_dir"),
+        "local_cross_provider_project" => Some("local_cross_provider_project"),
+        "owner_pin" => Some("owner_pin"),
+        "host_pre_turn_injection" => Some("host_pre_turn_injection"),
+        _ => None,
     }
-    let valid = trimmed.bytes().all(|b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
-    });
-    valid.then(|| trimmed.to_string())
 }
 
-fn sanitize_shadowed_source_labels(raw: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn sanitize_shadowed_source_labels(raw: &[String]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
     for entry in raw {
-        let label = entry
-            .split_once(':')
-            .map_or(entry.as_str(), |(k, _)| k)
-            .trim();
-        if !label.is_empty()
-            && label.len() <= 64
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-            && !out.iter().any(|existing| existing == label)
+        if let Some(label) = sanitize_skill_source_label(entry)
+            && !out.contains(&label)
         {
-            out.push(label.to_string());
+            out.push(label);
         }
     }
     out
+}
+
+fn sanitize_skill_slug_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if crate::slash_skill::is_safe_skill_slug(trimmed) {
+        trimmed.to_string()
+    } else {
+        "invalid_skill_slug".to_string()
+    }
+}
+
+fn sanitize_skill_version_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+    valid.then(|| trimmed.to_string())
+}
+
+fn sanitize_skill_pin_status(raw: &str) -> &'static str {
+    match raw {
+        "selected" => "selected",
+        "collision_resolved" => "collision_resolved",
+        "failed" => "failed",
+        _ => "unknown",
+    }
+}
+
+fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
+    if let Some(rest) = raw.strip_prefix("read_error:") {
+        let code = rest.split(':').next().unwrap_or("").trim();
+        return match code {
+            "file_too_large" => "read_error:file_too_large",
+            "invalid_utf8" => "read_error:invalid_utf8",
+            "symlink_rejected" => "read_error:symlink_rejected",
+            "not_a_directory" => "read_error:not_a_directory",
+            "non_regular_file" => "read_error:non_regular_file",
+            "path_escape" => "read_error:path_escape",
+            "invalid_path" => "read_error:invalid_path",
+            "json error" | "invalid_json" => "read_error:invalid_json",
+            "io error" | "io_error" => "read_error:io_error",
+            _ => "read_error",
+        };
+    }
+    if raw.starts_with("stat_error:") || raw.starts_with("canonicalize_error:") {
+        return "local_file_stat_error";
+    }
+    match raw {
+        "embedded_reviewed_owner_pin" => "embedded_reviewed_owner_pin",
+        "embedded_reviewed_precedence_over_local" => "embedded_reviewed_precedence_over_local",
+        "embedded_release_purged" => "embedded_release_purged",
+        "embedded_release_revoked" => "embedded_release_revoked",
+        "local_only" => "local_only",
+        "local_precedence_selected" => "local_precedence_selected",
+        "invalid_skill_slug" => "invalid_skill_slug",
+        "symlink_root_skipped" => "symlink_root_skipped",
+        "symlink_rejected" => "symlink_rejected",
+        "not_regular_file" => "not_regular_file",
+        "empty_body" => "empty_body",
+        "pin_not_found" => "pin_not_found",
+        "prompt_budget_exceeded" => "prompt_budget_exceeded",
+        "inline_body_missing_or_truncated" => "inline_body_missing_or_truncated",
+        "local_file_disappeared" => "local_file_disappeared",
+        "local_file_stat_error" => "local_file_stat_error",
+        "local_file_read_error" => "local_file_read_error",
+        "local_file_hash_mismatch" => "local_file_hash_mismatch",
+        "local_source_unverified" => "local_source_unverified",
+        "staged_file_missing_or_hash_mismatch" => "staged_file_missing_or_hash_mismatch",
+        "auto_resolved" => "auto_resolved",
+        _ => "unknown_reason",
+    }
 }
 
 fn build_skill_entry_observations(
@@ -5066,11 +5136,12 @@ fn build_skill_entry_observations(
     delivered_allowed: bool,
     inline_bodies_sent: bool,
 ) -> Vec<SkillEntryObservation> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::with_capacity(pin_diagnostics.len() + loaded_receipt.len());
     for diag in pin_diagnostics {
-        seen.insert(diag.slug.clone());
-        let failed = diag.status == "failed";
+        seen.insert(diag.slug.as_str());
+        let status = sanitize_skill_pin_status(&diag.status);
+        let failed = status == "failed";
         let matched_receipt = if failed {
             None
         } else {
@@ -5094,17 +5165,17 @@ fn build_skill_entry_observations(
                 .and_then(sanitize_skill_source_label)
                 .or_else(|| matched_receipt.and_then(|r| sanitize_skill_source_label(&r.source)))
         };
-        let version = matched_receipt.map(|r| r.version.clone());
-        let missing = failed || (diag.status == "selected" && channel.is_none());
+        let version = matched_receipt.and_then(|r| sanitize_skill_version_label(&r.version));
+        let missing = failed || channel.is_none();
         let body_delivered_to_worker = delivered_allowed
             && inline_bodies_sent
             && channel == Some(SkillDeliveryChannel::InlineBody);
         out.push(SkillEntryObservation {
-            slug: diag.slug.clone(),
+            slug: sanitize_skill_slug_label(&diag.slug),
             source,
             version,
-            status: diag.status.clone(),
-            reason: diag.reason.clone(),
+            status,
+            reason: sanitize_skill_pin_reason(&diag.reason),
             missing,
             delivery_channel: channel.map(SkillDeliveryChannel::as_str),
             host_read: matched_receipt.is_some(),
@@ -5115,7 +5186,7 @@ fn build_skill_entry_observations(
         });
     }
     for receipt in loaded_receipt {
-        if !seen.insert(receipt.slug.clone()) {
+        if !seen.insert(receipt.slug.as_str()) {
             continue;
         }
         let channel = delivery_channels
@@ -5126,11 +5197,11 @@ fn build_skill_entry_observations(
             && inline_bodies_sent
             && channel == Some(SkillDeliveryChannel::InlineBody);
         out.push(SkillEntryObservation {
-            slug: receipt.slug.clone(),
+            slug: sanitize_skill_slug_label(&receipt.slug),
             source: sanitize_skill_source_label(&receipt.source),
-            version: Some(receipt.version.clone()),
-            status: "selected".to_string(),
-            reason: "auto_resolved".to_string(),
+            version: sanitize_skill_version_label(&receipt.version),
+            status: "selected",
+            reason: "auto_resolved",
             missing: channel.is_none(),
             delivery_channel: channel.map(SkillDeliveryChannel::as_str),
             host_read: true,
@@ -5176,11 +5247,12 @@ impl TurnSkillObservationTracker {
         };
     }
 
-    fn start_retry_with_fresh_attempt(&mut self, attempt_reason: &'static str) {
+    fn start_retry_with_fresh_attempt(&mut self, attempt_reason: &'static str, next_resumed: bool) {
         let mut next_meta = self.current.meta.clone();
         if let Some(meta) = next_meta.as_mut() {
             meta.attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
             meta.catalog_attached = false;
+            meta.resumed = next_resumed;
         }
         self.current = ActiveSkillAttemptState {
             meta: next_meta,
@@ -5228,6 +5300,22 @@ impl TurnSkillObservationTracker {
         self.record_captured_current(attempt_outcome, prompt_dispatched);
     }
 
+    fn finish_aborted_retry(
+        &mut self,
+        session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+        previous_outcome: &'static str,
+    ) {
+        self.finish_current(session_skill_mcp, "not_launched", false);
+        if let Some(prev) = self
+            .attempts
+            .iter_mut()
+            .rev()
+            .find(|a| a.attempt_outcome != "not_launched")
+        {
+            prev.attempt_outcome = previous_outcome;
+        }
+    }
+
     fn record_captured_current(&mut self, attempt_outcome: &'static str, prompt_dispatched: bool) {
         use crate::skill_mcp::ProductSkillDeliveryStatus;
 
@@ -5247,37 +5335,32 @@ impl TurnSkillObservationTracker {
             "cancelled" | "interrupted" | "policy_stopped"
         );
         let (catalog_status, catalog_unobservable, catalog_reason, final_catalog) =
-            if let Some(mut obs) = catalog_obs {
-                let (status, unobs, reason) = if cancelled {
-                    let s = if obs.status == ProductSkillDeliveryStatus::Failed {
-                        ProductSkillDeliveryStatus::Failed
-                    } else {
-                        ProductSkillDeliveryStatus::Unobservable
-                    };
-                    let r = if obs.status == ProductSkillDeliveryStatus::Failed {
-                        obs.reasons.first().copied().or(Some("turn_cancelled"))
-                    } else {
-                        Some("turn_cancelled")
-                    };
-                    (s, true, r)
-                } else if !prompt_dispatched {
-                    let s = if obs.status == ProductSkillDeliveryStatus::Failed {
-                        ProductSkillDeliveryStatus::Failed
-                    } else {
-                        ProductSkillDeliveryStatus::Unobservable
-                    };
-                    (s, true, Some("prompt_not_dispatched"))
+            if let Some(obs) = catalog_obs {
+                let reason = if !prompt_dispatched
+                    && obs.status == ProductSkillDeliveryStatus::Unobservable
+                {
+                    Some("prompt_not_dispatched")
+                } else if cancelled
+                    && obs.status == ProductSkillDeliveryStatus::Unobservable
+                    && obs.reasons.is_empty()
+                {
+                    Some("turn_cancelled")
                 } else {
-                    (obs.status, obs.unobservable, obs.reasons.first().copied())
+                    obs.reasons.first().copied()
                 };
-                obs.status = status;
-                obs.unobservable = unobs;
-                (status, unobs, reason, Some(obs))
+                (obs.status, obs.unobservable, reason, Some(obs))
             } else if had_mcp && !had_product_catalog {
                 (
                     ProductSkillDeliveryStatus::Unobservable,
                     true,
                     Some("legacy_mcp_unobservable"),
+                    None,
+                )
+            } else if had_mcp && had_product_catalog {
+                (
+                    ProductSkillDeliveryStatus::Unobservable,
+                    true,
+                    Some("catalog_observation_unavailable"),
                     None,
                 )
             } else {
@@ -5323,8 +5406,24 @@ impl TurnSkillObservationTracker {
     }
 
     fn finalize(mut self, attempt_outcome: &'static str, prompt_dispatched: bool) -> Value {
+        if self.current.recorded
+            && let Some(last) = self.attempts.last()
+            && last.attempt_outcome == "not_launched"
+            && let Some(prev) = self
+                .attempts
+                .iter_mut()
+                .rev()
+                .find(|a| a.attempt_outcome != "not_launched")
+        {
+            prev.attempt_outcome = attempt_outcome;
+        }
         self.record_captured_current(attempt_outcome, prompt_dispatched);
-        let latest = self.attempts.last();
+        let latest = self
+            .attempts
+            .iter()
+            .rev()
+            .find(|a| a.attempt_outcome != "not_launched")
+            .or_else(|| self.attempts.last());
         json!({
             "schema": 1,
             "attemptCount": self.attempts.len(),
@@ -9031,6 +9130,11 @@ async fn refresh_session_skill_mcp_for_retry(
     base_unquoted_effective_prompt: &mut String,
     instructions: &mut TurnInstructions,
 ) -> bool {
+    let prev_inline_bodies_sent = skill_obs_tracker
+        .current
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.inline_bodies_sent);
     let old_rule = session_skill_mcp
         .as_ref()
         .map(|active| active.compact_index_section.clone());
@@ -9040,7 +9144,10 @@ async fn refresh_session_skill_mcp_for_retry(
         args.prev_prompt_dispatched,
     );
     let Some(old_rule) = old_rule else {
-        skill_obs_tracker.start_retry_with_fresh_attempt(args.next_attempt_reason);
+        skill_obs_tracker.start_retry_with_fresh_attempt(
+            args.next_attempt_reason,
+            args.session.resume_token.is_some(),
+        );
         return false;
     };
     let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
@@ -9070,13 +9177,16 @@ async fn refresh_session_skill_mcp_for_retry(
         &old_rule,
         new_rule.as_deref(),
     );
-    if instructions
+    let instructions_replaced = instructions
         .as_deref()
-        .is_some_and(|text| text.contains(&old_rule))
-    {
+        .is_some_and(|text| text.contains(&old_rule));
+    if instructions_replaced {
         *instructions = refreshed.instructions.clone();
     }
     skill_obs_tracker.replace_current(&refreshed, args.next_attempt_reason);
+    if !instructions_replaced && let Some(meta) = skill_obs_tracker.current.meta.as_mut() {
+        meta.inline_bodies_sent = prev_inline_bodies_sent;
+    }
     *session_skill_mcp = refreshed.skill_mcp;
     true
 }
@@ -12743,7 +12853,7 @@ pub fn spawn_session_turn_with_provenance(
         ) {
             Ok(transport) => apply_runtime_launch(transport),
             Err(err) => {
-                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
@@ -12776,6 +12886,43 @@ pub fn spawn_session_turn_with_provenance(
                         false
                     }
                 };
+                stage_timing.mark_execution_finished();
+                let launch_latency = stage_timing.snapshot(None);
+                let launch_outcome = if should_drain {
+                    "not_launched"
+                } else {
+                    "cancelled"
+                };
+                let mut launch_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                    provider: provider.id(),
+                    account_id: resolved_account_id.as_deref(),
+                    status: if should_drain { "failed" } else { "cancelled" },
+                    error_code: should_drain.then(|| err.code()),
+                    model_requested: model_requested.as_deref(),
+                    model_executed: model_executed.as_deref(),
+                    model_observed: None,
+                    downgraded: false,
+                    limit_scope: None,
+                    attempted_models: &attempted_models,
+                    invocation_id: Some(&trace.invocation_id),
+                    parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                    latency: Some(&launch_latency),
+                });
+                attach_skill_observation(
+                    &mut launch_telemetry,
+                    skill_obs_tracker.finalize(launch_outcome, false),
+                );
+                let sid_launch = session.id.clone();
+                let _ = run_db(&db, move |d| {
+                    d.append_event(
+                        Some(&sid_launch),
+                        "provider.model_telemetry",
+                        &launch_telemetry,
+                    )?;
+                    Ok(())
+                })
+                .await;
+                sync_db_events_and_notify(&db, &realtime).await;
                 turn_results.finish().await;
                 drop(_write_lease);
                 if should_drain {
@@ -12796,7 +12943,7 @@ pub fn spawn_session_turn_with_provenance(
         stage_timing.mark_spawn_finished();
 
         if cancel_rx.try_recv().is_ok() {
-            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+            skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
             }
@@ -12810,6 +12957,38 @@ pub fn spawn_session_turn_with_provenance(
                 .secret_requests
                 .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
                 .await;
+            stage_timing.mark_execution_finished();
+            let cancel_latency = stage_timing.snapshot(None);
+            let mut cancel_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                provider: provider.id(),
+                account_id: resolved_account_id.as_deref(),
+                status: "cancelled",
+                error_code: None,
+                model_requested: model_requested.as_deref(),
+                model_executed: model_executed.as_deref(),
+                model_observed: None,
+                downgraded: false,
+                limit_scope: None,
+                attempted_models: &attempted_models,
+                invocation_id: Some(&trace.invocation_id),
+                parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                latency: Some(&cancel_latency),
+            });
+            attach_skill_observation(
+                &mut cancel_telemetry,
+                skill_obs_tracker.finalize("cancelled", false),
+            );
+            let sid_cancel = session.id.clone();
+            let _ = run_db(&db, move |d| {
+                d.append_event(
+                    Some(&sid_cancel),
+                    "provider.model_telemetry",
+                    &cancel_telemetry,
+                )?;
+                Ok(())
+            })
+            .await;
+            sync_db_events_and_notify(&db, &realtime).await;
             turn_results.finish().await;
             drop(_write_lease);
             return;
@@ -13068,7 +13247,12 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active) = session_inline_report_mcp.take() {
                         active.discard();
                     }
-                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
+                    let adopted_outcome = if matches!(maybe_outcome, Some(Ok(_))) {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                    skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, adopted_outcome);
                 }
             }
         }
@@ -13360,14 +13544,10 @@ pub fn spawn_session_turn_with_provenance(
                             }
                         };
                     } else {
-                        skill_obs_tracker.finish_current(
-                            &mut session_skill_mcp,
-                            "not_launched",
-                            false,
-                        );
+                        skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                     }
                 } else {
-                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
+                    skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                 }
             }
         }
@@ -13559,9 +13739,10 @@ pub fn spawn_session_turn_with_provenance(
                         cwd: Some(cli.cwd.as_path()),
                     },
                 ) else {
-                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
+                    skill_obs_tracker.finish_aborted_retry(&mut session_skill_mcp, "failed");
                     break;
                 };
+                reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
                 active_transport = apply_runtime_launch(retry_base);
                 let (tr_fut_cli, tr_fut_transport) =
                     role_extras.exec_target(&cli, &active_transport);
@@ -14272,11 +14453,8 @@ pub fn spawn_session_turn_with_provenance(
                                     cwd: Some(cli.cwd.as_path()),
                                 },
                             ) else {
-                                skill_obs_tracker.finish_current(
-                                    &mut session_skill_mcp,
-                                    "not_launched",
-                                    false,
-                                );
+                                skill_obs_tracker
+                                    .finish_aborted_retry(&mut session_skill_mcp, "failed");
                                 break;
                             };
                             let b_transport = apply_runtime_launch(b_base);
