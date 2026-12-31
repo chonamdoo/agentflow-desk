@@ -1289,28 +1289,31 @@ impl Batch2State {
         codes.len()
     }
 
-    pub fn latest_active_pair_code_for_host(
-        &self,
-        expected_host: &str,
-    ) -> Option<ActivePairCodeSummary> {
+    pub fn active_pair_codes_for_host(&self, expected_host: &str) -> Vec<ActivePairCodeSummary> {
         let now = Instant::now();
-        let mut codes = self.pair_codes.lock().ok()?;
+        let Ok(mut codes) = self.pair_codes.lock() else {
+            return Vec::new();
+        };
         codes.retain(|_, g| g.expires_at > now);
-        codes
+        let mut active: Vec<&PairCodeGrant> = codes
             .values()
             .filter(|g| {
                 !is_loopback_bound_host(&g.bound_host) && hosts_match(&g.bound_host, expected_host)
             })
-            .max_by(|a, b| {
-                a.expires_at
-                    .cmp(&b.expires_at)
-                    .then_with(|| a.pair_id.cmp(&b.pair_id))
-            })
+            .collect();
+        active.sort_by(|a, b| {
+            b.expires_at
+                .cmp(&a.expires_at)
+                .then_with(|| b.pair_id.cmp(&a.pair_id))
+        });
+        active
+            .into_iter()
             .map(|g| ActivePairCodeSummary {
                 pair_id: g.pair_id.clone(),
                 scope: g.scope.clone(),
                 expires_at: g.expires_at_rfc3339.clone(),
             })
+            .collect()
     }
 
     pub fn peek_pair_code_bound_host(&self, code: &str) -> Option<String> {

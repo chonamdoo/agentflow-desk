@@ -358,6 +358,7 @@ fn build_view_for_scenario(
                         tailscale_ips: vec!["100.101.102.103".to_string()],
                         https_serve_enabled: Some(true),
                         active_pairing: None,
+                        active_pairings: None,
                         paired_device_count: 1,
                         last_error: None,
                         error_code: None,

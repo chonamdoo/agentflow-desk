@@ -577,6 +577,8 @@ pub struct TailscaleStatus {
     pub https_serve_enabled: Option<bool>,
     #[serde(default)]
     pub active_pairing: Option<TailscaleActivePairing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pairings: Option<Vec<TailscaleActivePairing>>,
     #[serde(default)]
     pub paired_device_count: u32,
     #[serde(default)]

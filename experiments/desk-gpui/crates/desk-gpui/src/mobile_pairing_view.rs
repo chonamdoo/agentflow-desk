@@ -1497,23 +1497,38 @@ pub fn dismiss_pending_pairing_request_in_list(
     Some(requests.remove(pos))
 }
 
+fn effective_active_pairings(status: &TailscaleStatus) -> &[desk_protocol::TailscaleActivePairing] {
+    match status.active_pairings.as_deref() {
+        Some(list) => list,
+        None => status
+            .active_pairing
+            .as_ref()
+            .map_or(&[], std::slice::from_ref),
+    }
+}
+
 pub fn sync_pending_requests_from_tailscale(
     tailscale: Option<&TailscaleStatus>,
     dismissed_ids: &BTreeSet<String>,
 ) -> Vec<PendingPairingRequestItem> {
-    let Some(active) = tailscale.and_then(|status| status.active_pairing.as_ref()) else {
+    let Some(status) = tailscale else {
         return Vec::new();
     };
-    let id = active.pair_id.trim();
-    if id.is_empty() || dismissed_ids.contains(id) {
-        return Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut items = Vec::new();
+    for active in effective_active_pairings(status) {
+        let id = active.pair_id.trim();
+        if id.is_empty() || !seen.insert(id.to_string()) || dismissed_ids.contains(id) {
+            continue;
+        }
+        items.push(PendingPairingRequestItem {
+            id: id.to_string(),
+            device_label: String::new(),
+            scope: active.scope,
+            expires_at_secs: parse_rfc3339_unix_secs(&active.expires_at),
+        });
     }
-    vec![PendingPairingRequestItem {
-        id: id.to_string(),
-        device_label: String::new(),
-        scope: active.scope,
-        expires_at_secs: parse_rfc3339_unix_secs(&active.expires_at),
-    }]
+    items
 }
 
 fn has_dismissed_open_pairing(
@@ -1522,7 +1537,7 @@ fn has_dismissed_open_pairing(
 ) -> bool {
     tailscale.is_some_and(|status| {
         status.state == TailscaleServeState::PairingOpen
-            && status.active_pairing.as_ref().is_some_and(|active| {
+            && effective_active_pairings(status).iter().any(|active| {
                 let id = active.pair_id.trim();
                 !id.is_empty() && dismissed_ids.contains(id)
             })
@@ -1533,7 +1548,10 @@ const AUTO_REFRESH_ERROR_THRESHOLD: u32 = 2;
 
 fn has_open_pairing_without_detail(tailscale: Option<&TailscaleStatus>) -> bool {
     tailscale.is_some_and(|status| {
-        status.state == TailscaleServeState::PairingOpen && status.active_pairing.is_none()
+        status.state == TailscaleServeState::PairingOpen
+            && !effective_active_pairings(status)
+                .iter()
+                .any(|active| !active.pair_id.trim().is_empty())
     })
 }
 
@@ -1935,6 +1953,7 @@ impl MobilePairingView {
         self.dismissed_pending_request_ids.clear();
         if let Some(ts) = self.tailscale.as_mut() {
             ts.active_pairing = None;
+            ts.active_pairings = None;
             if ts.state == TailscaleServeState::PairingOpen {
                 ts.state = TailscaleServeState::Unknown;
             }
@@ -4856,7 +4875,9 @@ mod tests {
             ..Default::default()
         };
         assert!(has_open_pairing_without_detail(Some(&open_without_detail)));
-        assert!(sync_pending_requests_from_tailscale(Some(&open_without_detail), &dismissed).is_empty());
+        assert!(
+            sync_pending_requests_from_tailscale(Some(&open_without_detail), &dismissed).is_empty()
+        );
 
         let with_active = TailscaleStatus {
             state: TailscaleServeState::PairingOpen,
