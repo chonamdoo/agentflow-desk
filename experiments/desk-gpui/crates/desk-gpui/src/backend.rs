@@ -854,6 +854,7 @@ pub enum BackendMsg {
     SessionUnarchived {
         session_id: String,
         session_title: Option<String>,
+        worktree_removed: bool,
         result: Result<(), &'static str>,
         queued: UnarchiveQueueState,
     },
@@ -1670,6 +1671,19 @@ pub enum BackendMsg {
         result: Result<Box<SettingsDocument>, String>,
     },
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
+    PolicyEvaluated {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        result: Result<desk_protocol::PolicyEvaluateResponse, String>,
+    },
+    PermissionScopeSessionLoaded {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+        result: Result<Option<String>, String>,
+    },
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
     KillSwitchUpdated {
@@ -2064,6 +2078,14 @@ impl BackendMsg {
                 ..
             }
             | Self::AfReviewFloorSaved {
+                connection: generation,
+                ..
+            }
+            | Self::PolicyEvaluated {
+                connection: generation,
+                ..
+            }
+            | Self::PermissionScopeSessionLoaded {
                 connection: generation,
                 ..
             }
@@ -6307,10 +6329,7 @@ impl BackendController {
                         crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
                     }),
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6349,10 +6368,7 @@ impl BackendController {
                         crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
                     }),
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6389,7 +6405,9 @@ impl BackendController {
                 Some(client) => {
                     let call = match action {
                         crate::pm_work_tasks::PmWorkTaskMutationAction::Pause => {
-                            client.pause_pm_work_task(&parent_session_id, &task_id).await
+                            client
+                                .pause_pm_work_task(&parent_session_id, &task_id)
+                                .await
                         }
                         crate::pm_work_tasks::PmWorkTaskMutationAction::Resume => {
                             client
@@ -6402,10 +6420,7 @@ impl BackendController {
                     })
                 }
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6463,10 +6478,7 @@ impl BackendController {
                     }
                 }
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -8726,6 +8738,79 @@ impl BackendController {
             if failed {
                 refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
             }
+        });
+    }
+
+    pub fn evaluate_policy(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        req: desk_protocol::PolicyEvaluateRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::PolicyEvaluated {
+                connection,
+                seq,
+                target,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .evaluate_policy(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::PolicyEvaluated {
+                    connection,
+                    seq,
+                    target,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_permission_scope_session(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.get_session_snapshot(&session_id, Some(1)).await {
+                Ok(snapshot) if snapshot.session.id == session_id => {
+                    Ok(snapshot.session.effective_autonomy)
+                }
+                Ok(_) => Err("대화 응답이 요청한 대화와 일치하지 않습니다.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -15607,23 +15692,23 @@ fn format_host_resume_error(err: &DeskError) -> String {
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
+    let unknown = "대화를 보관했는지 확인하지 못했어요. 연결한 뒤 보관함을 확인해 주세요.";
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
-        DeskError::Transport(_) => {
-            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
-        }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("af_run_not_ended") {
-                return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
-                    .to_string();
+            match err.api_error_code().as_deref().unwrap_or(message.as_str()) {
+                "af_run_not_ended" => {
+                    "진행 중인 작업은 보관할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
+                        .to_string()
+                }
+                "not_archivable" => "이 대화는 보관할 수 없습니다.".to_string(),
+                "capability_unavailable" => "이 서버에서는 대화를 보관할 수 없어요.".to_string(),
+                _ if *status >= 500 || *status == 408 => unknown.to_string(),
+                _ => "대화를 보관하지 못했어요.".to_string(),
             }
-            if lower.contains("not_archivable") {
-                return "이 대화는 삭제할 수 없습니다.".to_string();
-            }
-            format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
         }
-        _ => "대화를 삭제하지 못했습니다.".to_string(),
+        DeskError::InvalidConfig(_) => "서버 연결 설정을 확인해 주세요.".to_string(),
+        _ => unknown.to_string(),
     }
 }
 
@@ -21076,8 +21161,19 @@ Idle: 2
         };
         assert_eq!(
             format_archive_session_error(&non_archivable),
-            "이 대화는 삭제할 수 없습니다."
+            "이 대화는 보관할 수 없습니다."
         );
+
+        for err in [
+            DeskError::Transport("network".into()),
+            DeskError::HttpStatus {
+                status: 500,
+                message: "internal".into(),
+            },
+            DeskError::Decode(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+        ] {
+            assert!(format_archive_session_error(&err).contains("보관했는지 확인하지 못했어요"));
+        }
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));

@@ -56,6 +56,7 @@ pub mod parity;
 pub mod personal_assist;
 pub mod personal_connections;
 pub mod pm_work_tasks;
+pub mod policy;
 pub mod provider_accounts;
 pub mod provider_cli_update;
 pub mod pty;
@@ -378,6 +379,10 @@ pub use pm_work_tasks::{
     WorkTaskSendContent, WorkTaskStatus, WorkTaskTodo, WorkTaskWaitTarget, WorkTasksRealtimeEvent,
     is_pm_work_tasks_available,
 };
+pub use policy::{
+    PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
+    PolicyAutonomySource, PolicyEvaluateRequest, PolicyEvaluateResponse, PolicySurface,
+};
 pub use provider_accounts::{
     AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,
     AccountQuotaSnapshot, AccountUsageMeta, AccountVerificationState, AutoFailoverScopes,
@@ -477,7 +482,8 @@ pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
     SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
-    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    UnarchiveSessionResponse, UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome,
+    WorktreeCleanupStatus,
 };
 pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{

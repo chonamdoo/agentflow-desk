@@ -125,6 +125,7 @@ interface LayoutState {
     },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
+  restoreSavedRightForMirror: () => void;
   openRightTab: (tab: RightTab, sessionId?: string) => void;
   openFileInPanel: (sessionId: string, path: string) => void;
   openChildThread: (sessionId: string, threadId: string, focusItemId?: string) => void;
@@ -253,6 +254,17 @@ export const useLayoutStore = create<LayoutState>()(
         return shouldCloseNav;
       },
       autoOpenRightForSession: (_sessionId) => set((s) => s),
+      restoreSavedRightForMirror: () =>
+        set((s) =>
+          s.savedRightPanel !== null && !s.rightOpen
+            ? {
+                rightOpen: true,
+                rightSheetOpen: false,
+                rightTab: s.savedRightPanel,
+                savedRightPanel: null,
+              }
+            : s,
+        ),
       openRightTab: (tab, sessionId) =>
         set((s) => {
           const targetSessionId = sessionId ?? s.activeRightSessionId ?? s.shellSessionId;

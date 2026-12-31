@@ -1489,7 +1489,11 @@ impl DeskPmBackend {
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
         let settings = self.settings_json();
         for planned in &body.slices {
-            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+            super::pm_mcp::require_provider_for_slice(
+                &planned.provider,
+                planned.work.uses_checks(),
+                &settings,
+            )?;
         }
         pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
@@ -1850,7 +1854,11 @@ impl DeskPmBackend {
                     "Each slice requires a non-empty acceptanceCommand",
                 ));
             }
-            slice.provider = super::pm_mcp::require_supported_provider(&slice.provider, &settings)?;
+            slice.provider = super::pm_mcp::require_provider_for_slice(
+                &slice.provider,
+                slice.work.uses_checks(),
+                &settings,
+            )?;
             slice.model = slice.model.trim().to_string();
             if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
                 return Err(PmToolError::new(
@@ -2477,7 +2485,11 @@ impl DeskPmBackend {
         let settings = self.settings_json();
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
-            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+            super::pm_mcp::require_provider_for_slice(
+                &planned.provider,
+                planned.work.uses_checks(),
+                &settings,
+            )?;
             self.confirm_workflow(planned)
                 .await
                 .map_err(pm_workflow::after_approval)?;
@@ -5130,7 +5142,7 @@ mod tests {
                 data_dir.join("settings.json"),
                 json!({
                     "providers": { "agyReadOnlySandbox": true },
-                    "sessions": { "pmWorkTasks": true },
+                    "sessions": { "pmWorkTasks": true, "limitResumeMode": "auto_resume" },
                 })
                 .to_string(),
             )
@@ -5153,6 +5165,10 @@ mod tests {
                 .expect("chmod fake cli");
 
             let (db, work) = work_desk(&vec![provider; work_sessions]);
+            db.ensure_limit_resume_install_origin(
+                af_desk_db::settings::LimitResumeInstallOrigin::VerifiedExistingInstall,
+            )
+            .expect("install origin");
             let cwd = work_dir.display().to_string();
             db.with_conn(|conn| {
                 conn.execute("UPDATE projects SET path = ?1", [&cwd])?;

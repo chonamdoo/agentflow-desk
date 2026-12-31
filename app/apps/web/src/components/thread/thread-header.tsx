@@ -651,6 +651,7 @@ export function ThreadHeader({
           active
           open={archiveOpen}
           onOpenChange={setArchiveOpen}
+          returnFocusTo={actionsTriggerRef}
         />
         {fresh.dialog}
       </div>

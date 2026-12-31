@@ -694,3 +694,121 @@ fn owner_enable_without_allowlist_records_seed_so_removed_providers_stay_out_on_
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn server_boot_seed_enrolls_new_provider_when_allowlist_exists_and_respects_origin_and_rollback() {
+    let dir = temp_dir("server-boot-enroll-existing");
+    write_settings(
+        &dir,
+        &json!({
+            "version": 1,
+            "sessions": { "autoRetry": false },
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "default", "account": "default" }
+                ]
+            }
+        }),
+    );
+    let db = open_db(&dir);
+
+    db.seed_initial_provider_policy_for_server(&dir, false)
+        .expect("server boot seed must enroll new FillOnce providers even when allowlist exists");
+    for provider in ProviderId::ALL {
+        let registration = provider.registration();
+        let expected = registration.id == "claude"
+            || registration.allowlist_enrollment == AllowlistEnrollment::FillOnce;
+        assert_eq!(
+            allows(&dir, registration.id),
+            expected,
+            "{}",
+            registration.id
+        );
+    }
+    assert_eq!(
+        db.resolve_effective_sessions_limit_policy(&dir),
+        af_desk_db::settings::EffectiveSessionsLimitPolicy::Active {
+            auto_retry: false,
+            limit_resume_mode: af_desk_db::settings::LimitResumeMode::Manual,
+            explicit_limit_resume_mode: false,
+        }
+    );
+
+    if let Some(fill_once) = ProviderId::ALL
+        .iter()
+        .find(|p| p.registration().allowlist_enrollment == AllowlistEnrollment::FillOnce)
+    {
+        remove_provider_from_allowlist(&db, &dir, fill_once.id());
+        db.seed_initial_provider_policy_for_server(&dir, false)
+            .expect("reboot after owner removal");
+        assert!(
+            !allows(&dir, fill_once.id()),
+            "{} must not be re-enrolled after owner removal",
+            fill_once.id()
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let dir_unknown = temp_dir("server-boot-enroll-unknown");
+    let initial_unknown = json!({
+        "version": 1,
+        "providers": {
+            "allowlist": [
+                { "provider": "claude", "model": "default", "account": "default" }
+            ]
+        }
+    });
+    write_settings(&dir_unknown, &initial_unknown);
+    let snapshot_unknown = fs::read(dir_unknown.join("settings.json")).expect("read snapshot");
+    let db_unknown = DeskDb::open_without_install_origin_init(
+        &dir_unknown.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db without origin");
+    let err = db_unknown
+        .seed_initial_provider_policy_for_server(&dir_unknown, false)
+        .expect_err("unknown origin must block enrolling unseeded provider into settings.json");
+    assert!(matches!(
+        err,
+        af_desk_db::DbError::Conflict {
+            code: "install_origin_unknown",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(dir_unknown.join("settings.json")).expect("read unchanged"),
+        snapshot_unknown
+    );
+    let _ = fs::remove_dir_all(&dir_unknown);
+
+    let dir_rb = temp_dir("server-boot-enroll-rollback");
+    let db_rb = open_db(&dir_rb);
+    db_rb
+        .seed_initial_provider_policy_for_server(&dir_rb, false)
+        .expect("initial boot seed");
+    remove_provider_from_allowlist(&db_rb, &dir_rb, "codex");
+    forget_provider_was_seeded(&db_rb, "codex");
+    db_rb
+        .execute_legacy_server_rollback(&dir_rb)
+        .expect("prepare rollback");
+    let snapshot_rb = fs::read(dir_rb.join("settings.json")).expect("rollback snapshot");
+    let err = db_rb
+        .seed_initial_provider_policy_for_server(&dir_rb, false)
+        .expect_err("pending rollback must block enrolling unseeded provider");
+    assert!(matches!(
+        err,
+        af_desk_db::DbError::Conflict {
+            code: "rollback_reconciliation_required",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read(dir_rb.join("settings.json")).expect("read unchanged rollback"),
+        snapshot_rb
+    );
+    assert!(
+        !seed_record(&db_rb).iter().any(|id| id == "codex"),
+        "failed enrollment must roll back provider_allowlist_seeded flag"
+    );
+    let _ = fs::remove_dir_all(&dir_rb);
+}

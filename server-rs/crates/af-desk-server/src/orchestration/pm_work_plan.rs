@@ -120,6 +120,7 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
         json!("Base commit (required if any slice uses checks).");
     let item = &mut input["properties"]["slices"]["items"];
     item["required"] = json!(["ref", "task", "provider", "model"]);
+    item["properties"]["provider"] = super::pm_mcp::registered_provider_schema();
     item["properties"]["ownedPaths"]["description"] =
         json!("Paths owned by a checks slice (omit for human_choice or human_approval).");
     item["properties"]["acceptanceCommand"]["description"] =

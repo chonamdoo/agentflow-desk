@@ -153,6 +153,12 @@ impl<P: Copy + PartialEq> NaraDesktopFoldState<P> {
         self.saved_right_panel = None;
     }
 
+    pub fn retain_saved_right_panel(&mut self, panel: P) {
+        if self.saved_right_panel.is_none() {
+            self.saved_right_panel = Some(panel);
+        }
+    }
+
     pub fn on_manual_right_panel_toggle(&mut self) {
         self.saved_right_panel = None;
     }
@@ -342,5 +348,23 @@ mod tests {
                 to: NaraDesktopTier::Wide
             }
         );
+    }
+
+    #[test]
+    fn retain_saved_right_panel_preserves_deferred_panel_without_overwriting() {
+        let mut state = NaraDesktopFoldState::new(1440.0, 900.0);
+        let _ = state.observe_viewport(960.0, 720.0, Some(Panel::Diff));
+        assert_eq!(
+            state.observe_viewport(1440.0, 900.0, None),
+            NaraFoldTransition::AutoRestored {
+                tier: NaraDesktopTier::Wide,
+                panel: Panel::Diff
+            }
+        );
+        state.retain_saved_right_panel(Panel::Diff);
+        state.retain_saved_right_panel(Panel::Overview);
+        assert_eq!(state.saved_right_panel(), Some(Panel::Diff));
+        state.on_thread_switch();
+        assert_eq!(state.saved_right_panel(), None);
     }
 }

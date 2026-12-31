@@ -266,15 +266,19 @@ export const enSettings = {
   "settings.general.killSwitchOnHelp":
     "The stop setting is on for all projects. Check running jobs for their status.",
   "settings.general.killSwitchOffHelp": "Request a stop for all projects.",
-  "settings.general.worktreesTitle": "Worktrees",
-  "settings.general.worktreesDesc":
-    "Archiving automatically removes only safe worktrees created by the app. Externally registered worktrees and those of unknown origin are kept.",
-  "settings.general.worktreesCleanup": "Automatically clean up inactive archived worktrees",
+  "settings.general.worktreesTitle": "Work folders",
+  "settings.general.worktreesImmediateTitle": "When archiving or permanently deleting a chat",
+  "settings.general.worktreesImmediateHelp":
+    "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
+  "settings.general.worktreesCleanup": "Re-clean archived work folders",
   "settings.general.worktreesCleanupHelp":
-    "Skips open pull requests, active work, open terminals, changed or ignored files, and locks. Branches and execution history are kept.",
-  "settings.general.inactiveFor": "Inactive for",
-  "settings.general.inactiveForHelp": "Days without activity before cleanup.",
-  "settings.general.daysBeforeCleanup": "Days before cleanup",
+    "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+  "settings.general.inactiveFor": "Period cleanup threshold",
+  "settings.general.inactiveForHelp":
+    "Calculated from the archived chat's last updated date. Choose 1–365 days. Default is 7 days.",
+  "settings.general.daysBeforeCleanup": "Days before archived folder cleanup",
+  "settings.general.daysDecrease": "Decrease by one day",
+  "settings.general.daysIncrease": "Increase by one day",
   "settings.general.days": "days",
   "settings.responseStyle.title": "Response style",
   "settings.responseStyle.desc":
@@ -1250,4 +1254,113 @@ export const enSettings = {
   "execution.managedWorker": "Managed coding worker",
   "execution.mobileQa": "Mobile QA",
   "execution.available": "Available",
+  "settings.permScope.title": "Selected permissions and effective scope",
+  "settings.permScope.desc":
+    "Shows the requested level and effective level from the server pre-run policy check (POST /api/policy/evaluate).",
+  "settings.permScope.scopeLabel": "Scope to inspect",
+  "settings.permScope.scopeHelp": "Reads server policy without writing settings or starting work.",
+  "settings.permScope.scope.default": "Global default",
+  "settings.permScope.scope.project": "Project",
+  "settings.permScope.scope.session": "Session",
+  "settings.permScope.scope.pm": "PM role",
+  "settings.permScope.scope.unattended": "Unattended",
+  "settings.permScope.target.project": "Project",
+  "settings.permScope.target.session": "Session",
+  "settings.permScope.target.automation": "Automation",
+  "settings.permScope.target.defaultUnattended": "Default unattended surface",
+  "settings.permScope.target.noProject": "No project",
+  "settings.permScope.recheck": "Recheck",
+  "settings.permScope.field.requested": "Requested",
+  "settings.permScope.field.effective": "Effective scope",
+  "settings.permScope.field.reason": "Reason",
+  "settings.permScope.chainLabel": "Permission decision chain",
+  "settings.permScope.chain.final": "Effective: {value}",
+  "settings.permScope.chain.lookup": "Policy check: {value}",
+  "settings.permScope.chain.sessionSourceUnconfirmed": "Source & reason: Unconfirmed",
+  "settings.permScope.badge.narrowed": "Lowered by cap",
+  "settings.permScope.badge.projectOverride": "Project override",
+  "settings.permScope.badge.roleDefault": "Role default",
+  "settings.permScope.badge.confirmed": "Applied as requested",
+  "settings.permScope.badge.sessionEffective": "Source & reason unconfirmed",
+  "settings.permScope.badge.denied": "Blocked",
+  "settings.permScope.badge.unconfirmed": "Unconfirmed",
+  "settings.permScope.value.unconfirmed": "Unconfirmed",
+  "settings.permScope.value.unconfirmedNoGuess": "Unconfirmed (not guessed)",
+  "settings.permScope.value.denied": "Not allowed",
+  "settings.permScope.value.deniedWithCode": "Not allowed ({code})",
+  "settings.permScope.source.request": "Explicit request",
+  "settings.permScope.source.project_override": "Project override",
+  "settings.permScope.source.global_default": "Global default",
+  "settings.permScope.source.role_default": "Role default",
+  "settings.permScope.source.automation_approved": "Approved automation",
+  "settings.permScope.source.surface_default": "Surface default",
+  "settings.permScope.restriction.plan_mode": "Plan mode",
+  "settings.permScope.restriction.role_read_only": "Role read-only limit",
+  "settings.permScope.restriction.owner_cap": "Owner cap",
+  "settings.permScope.restriction.unattended_cap": "Unattended cap",
+  "settings.permScope.restriction.blackbox_cap": "Blackbox cap",
+  "settings.permScope.restriction.parent_cap": "Parent session cap",
+  "settings.permScope.restriction.non_owner_grant": "Non-owner grant limit",
+  "settings.permScope.reason.narrowed": "Lowered before execution by: {restrictions}.",
+  "settings.permScope.reason.source.request":
+    "Explicitly requested level applies without narrowing.",
+  "settings.permScope.reason.source.project_override":
+    "This project's override takes precedence over the global default.",
+  "settings.permScope.reason.source.global_default": "Inherited from the server global default.",
+  "settings.permScope.reason.source.role_default":
+    "The management role default applies when no explicit level is given.",
+  "settings.permScope.reason.source.automation_approved":
+    "Uses the permission level approved for this automation.",
+  "settings.permScope.reason.source.surface_default": "Uses the execution surface default.",
+  "settings.permScope.reason.deniedFallback": "Execution is blocked by server policy.",
+  "settings.permScope.reason.sessionEffective":
+    "Shows only the current effective permission sent by the server for this session. Inheritance source, restriction reasons, and execution blocks are unconfirmed because direct lookup for existing sessions is deferred.",
+  "settings.permScope.unconfirmed.offline":
+    "Offline. Reconnect to confirm the server policy without guessing permissions.",
+  "settings.permScope.unconfirmed.server_switching":
+    "Server switch or reconnect is in progress. Waiting for confirmation from the active server.",
+  "settings.permScope.unconfirmed.loading":
+    "Checking server policy. Effective permissions remain unconfirmed until confirmed.",
+  "settings.permScope.unconfirmed.legacy_server":
+    "This server version does not return permission source or restriction reasons. Effective scope is left unconfirmed instead of guessing.",
+  "settings.permScope.unconfirmed.no_provider":
+    "No provider is available to evaluate server policy.",
+  "settings.permScope.unconfirmed.no_target": "No active target exists for this scope yet.",
+  "settings.permScope.unconfirmed.unavailable":
+    "Could not read the server policy decision. Permissions are not guessed.",
+  "settings.permScope.step.offline": "Offline",
+  "settings.permScope.step.server_switching": "Switching server",
+  "settings.permScope.step.loading": "Checking",
+  "settings.permScope.step.legacy_server": "Legacy server",
+  "settings.permScope.step.no_provider": "No provider",
+  "settings.permScope.step.no_target": "No target",
+  "settings.permScope.step.unavailable": "Unavailable",
+  "settings.permScope.readOnlyFoot":
+    "Read-only check. Viewing settings performs 0 task starts, 0 permission escalations, and 0 policy writes.",
+  "settings.permScope.projectInlineTitle": "Server policy check",
+  "settings.permScope.table.title": "Where each setting applies",
+  "settings.permScope.table.desc":
+    "Shows only the real scope of each setting without adding new scopes or storage layers.",
+  "settings.permScope.table.scope.server": "Connected server",
+  "settings.permScope.table.scope.project": "Project",
+  "settings.permScope.table.scope.session": "Session",
+  "settings.permScope.table.scope.browser": "This browser",
+  "settings.permScope.table.caps.label": "Owner & unattended permission caps",
+  "settings.permScope.table.caps.help":
+    "Mac and web connected to the same server share the same caps.",
+  "settings.permScope.table.default.label": "Default permissions for new sessions",
+  "settings.permScope.table.default.help":
+    "Inherited when neither a project override nor a session request is set.",
+  "settings.permScope.table.project.label": "Project permission override",
+  "settings.permScope.table.project.help":
+    "Clearing the override returns only that project to the server default.",
+  "settings.permScope.table.session.label": "Requested permission for a session",
+  "settings.permScope.table.session.help":
+    "Even with a session request, caps are re-applied right before execution.",
+  "settings.permScope.table.notifications.label": "Notifications permission",
+  "settings.permScope.table.notifications.help":
+    "Not shared with the server; follows this device and browser state.",
+  "settings.permScope.table.microphone.label": "Microphone permission",
+  "settings.permScope.table.microphone.help":
+    "Not shared with the server; follows this device OS and browser state.",
 } as const;

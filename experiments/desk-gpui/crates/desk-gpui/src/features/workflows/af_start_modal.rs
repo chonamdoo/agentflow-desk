@@ -2963,8 +2963,6 @@ impl Render for AfStartTaskModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::legacy::PX18))
             .flex()
@@ -2998,22 +2996,12 @@ impl Render for AfStartTaskModal {
                             }),
                     )
                     .child(
-                        div()
-                            .id("af-start-modal-close")
-                            .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_close_header())
-                            .child("✕"),
+                        crate::ui_components::render_modal_close_button(
+                            "af-start-modal-close",
+                            "닫기",
+                            palette,
+                        )
+                        .on_click(move |_, _, _| on_close_header()),
                     ),
             )
             .child(
@@ -3028,8 +3016,6 @@ impl Render for AfStartTaskModal {
                 div()
                     .flex_shrink_0()
                     .pt(px(space::S2U))
-                    .border_t_1()
-                    .border_color(rgba(palette.line))
                     .flex()
                     .flex_wrap()
                     .items_center()

@@ -62,10 +62,16 @@ use crate::ui_components::{
 
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_permission_scope.rs"]
+pub(crate) mod settings_permission_scope;
 #[path = "settings_privacy.rs"]
 mod settings_privacy;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
+
+pub use settings_permission_scope::{
+    PermissionScopeEvalState, PermissionScopeSessionContext, PermissionScopeTarget,
+};
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -176,6 +182,11 @@ pub struct SettingsPaneCallbacks {
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
     pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_evaluate_policy: Arc<
+        dyn Fn(u64, u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync,
+    >,
+    pub on_load_permission_scope_session:
+        Arc<dyn Fn(u64, u64, PermissionScopeTarget, String) + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -214,6 +225,8 @@ impl Default for SettingsPaneCallbacks {
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
             on_open_updates: Arc::new(|| {}),
+            on_evaluate_policy: Arc::new(|_, _, _, _| {}),
+            on_load_permission_scope_session: Arc::new(|_, _, _, _| {}),
         }
     }
 }
@@ -1469,6 +1482,7 @@ pub struct SettingsPane {
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
     pub code_review: CodeReviewSettingsState,
+    pub permission_scope: settings_permission_scope::PermissionScopeState,
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
@@ -1554,6 +1568,7 @@ impl SettingsPane {
             selected_custom_provider_id: None,
             af_state: None,
             code_review: CodeReviewSettingsState::default(),
+            permission_scope: settings_permission_scope::PermissionScopeState::default(),
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
@@ -2050,9 +2065,13 @@ impl SettingsPane {
         if self.active_tab == SettingsTab::CodeReview {
             self.load_code_review_status_if_needed();
         }
+        let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
+        self.permission_scope
+            .set_raw_policy_settings_key(raw_policy_key);
         if !server_version.trim().is_empty() {
             self.server_version = server_version.trim().to_string();
         }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2257,6 +2276,7 @@ impl SettingsPane {
                 !saved,
             ));
         }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2318,6 +2338,7 @@ impl SettingsPane {
     pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project_id = project_id;
         self.sync_selected_project_code_scope_globs(true);
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2386,6 +2407,17 @@ impl SettingsPane {
         if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
             self.sync_selected_project_code_scope_globs(true);
         }
+        if res.autonomy.is_some()
+            && self
+                .permission_scope
+                .restored_inheritance_project_id
+                .as_deref()
+                == Some(res.id.as_str())
+        {
+            self.permission_scope.restored_inheritance_project_id = None;
+        }
+        let relevant = self.is_project_relevant_to_permission_scope(&res.id);
+        self.sync_permission_scope_for_current_inputs(relevant, cx);
         self.notice = Some((
             lang.text(
                 "프로젝트 환경 설정이 저장되었습니다.",
@@ -2610,8 +2642,10 @@ impl SettingsPane {
         self.update_notes = None;
         self.pending_updates_recheck = false;
         self.deferred_cli_versions.clear();
-        self.app_update
-            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
+        let next_gen = self.app_update.connection_generation.wrapping_add(1);
+        self.app_update.reset_for_connection(next_gen);
+        self.permission_scope
+            .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
         self.image_test_busy = false;
@@ -2710,6 +2744,7 @@ impl SettingsPane {
                 if !self.selected_project_is_general() {
                     (self.callbacks.on_refresh_github)();
                 }
+                self.refresh_permission_scope_if_needed(true, cx);
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
@@ -3794,9 +3829,21 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_action_button_with_disabled(id, label, primary, false, palette, on_click, cx)
+    }
+
+    fn render_action_button_with_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let id_shared: SharedString = id.into();
         let (p_bg, p_fg) = primary_action_style(palette, true);
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -3810,14 +3857,18 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if primary { p_fg } else { rgb(palette.fg) })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(label.into())
+            .child(label.into());
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
@@ -5150,8 +5201,8 @@ this.spawn_computer_action(cx, async move {
         let mut ops_card = Self::render_section_card(
             palette,
             ui_lang.text(
-                "백그라운드 · 작업트리 · 업데이트",
-                "Background · Worktrees · Updates",
+                "백그라운드 · 작업 폴더 · 업데이트",
+                "Background · Work folders · Updates",
             ),
             Some(ui_lang.text(
                 "자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다.",
@@ -5185,43 +5236,73 @@ this.spawn_computer_action(cx, async move {
             ))
             .child(Self::render_setting_row(
                 palette,
-                ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
-                Some(match ui_lang {
-                    NaraDisplayLang::Ko => {
-                        format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")
-                    }
-                    NaraDisplayLang::En => {
-                        format!(
-                            "Remove after {after_days} idle days (skips open PRs & dirty trees)"
+                ui_lang.text(
+                    "대화를 보관하거나 영구 삭제할 때",
+                    "When archiving or permanently deleting a chat",
+                ),
+                Some(
+                    ui_lang
+                        .text(
+                            "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+                            "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
                         )
-                    }
-                }),
+                        .to_string(),
+                ),
+                div(),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("보관한 작업 폴더 다시 정리", "Re-clean archived work folders"),
+                Some(
+                    ui_lang
+                        .text(
+                            "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+                            "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+                        )
+                        .to_string(),
+                ),
+                Self::render_toggle_button(
+                    "settings-worktree-cleanup",
+                    cleanup,
+                    on_lbl,
+                    off_lbl,
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.worktrees.cleanup;
+                        this.settings.worktrees.cleanup = next;
+                        this.dispatch_settings_patch(json!({ "worktrees": { "cleanup": next } }));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("기간 정리 기준", "Period cleanup threshold"),
+                Some(
+                    ui_lang
+                        .text(
+                            "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+                            "Calculated from the archived chat's last updated date. Choose 1-365 days. Default is 7 days.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(Self::render_toggle_button(
-                        "settings-worktree-cleanup",
-                        cleanup,
-                        on_lbl,
-                        off_lbl,
-                        palette,
-                        |this, _, cx| {
-                            let next = !this.settings.worktrees.cleanup;
-                            this.settings.worktrees.cleanup = next;
-                            this.dispatch_settings_patch(
-                                json!({ "worktrees": { "cleanup": next } }),
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-dec",
                         "-",
                         false,
+                        !cleanup || after_days <= 1,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days <= 1
+                            {
+                                return;
+                            }
                             let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5236,18 +5317,24 @@ this.spawn_computer_action(cx, async move {
                             .px(px(space::S2U))
                             .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(if cleanup { palette.fg } else { palette.fg3 }))
                             .child(match ui_lang {
                                 NaraDisplayLang::Ko => format!("{after_days}일"),
                                 NaraDisplayLang::En => format!("{after_days}d"),
                             }),
                     )
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-inc",
                         "+",
                         false,
+                        !cleanup || after_days >= 365,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days >= 365
+                            {
+                                return;
+                            }
                             let next = (this.settings.worktrees.after_days + 1).min(365);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5876,6 +5963,8 @@ this.spawn_computer_action(cx, async move {
         let lang = self.display_lang;
         let mut col = render_section_stack();
 
+        col = col.child(self.render_permission_scope_sections(palette, cx));
+
         let mut autonomy_card = Self::render_section_card(
             palette,
             lang.text("기본 실행 권한", "Default run permission"),
@@ -6392,8 +6481,24 @@ this.spawn_computer_action(cx, async move {
                     .child(Self::render_setting_row(
                         palette,
                         lang.text("프로젝트 기본 권한 모드", "Project default permission mode"),
-                        Some(lang_format!(lang, "현재: {}", "Current: {}", autonomy_label(&current_autonomy, lang))),
+                        Some(if proj.autonomy.is_none() {
+                            lang_format!(
+                                lang,
+                                "기본 상속 ({})",
+                                "Inherited default ({})",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        } else {
+                            lang_format!(
+                                lang,
+                                "현재: {}",
+                                "Current: {}",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        }),
                         {
+                            let explicit_proj_autonomy =
+                                normalize_autonomy_level(proj.autonomy.as_deref());
                             let mut apills = div()
                                 .w_full()
                                 .min_w_0()
@@ -6401,6 +6506,16 @@ this.spawn_computer_action(cx, async move {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(space::S1U));
+                            apills = apills.child(Self::render_pill_button(
+                                "settings-proj-autonomy-inherit",
+                                lang.text("기본 상속", "Inherit default"),
+                                explicit_proj_autonomy.is_none(),
+                                palette,
+                                move |this, _, cx| {
+                                    this.clear_selected_project_autonomy_override(cx);
+                                },
+                                cx,
+                            ));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let title = lang.text(title[0], title[1]);
                                 let pid_au = proj.id.clone();
@@ -6408,13 +6523,22 @@ this.spawn_computer_action(cx, async move {
                                 apills = apills.child(Self::render_pill_button(
                                     format!("settings-proj-autonomy-{lvl}"),
                                     title,
-                                    current_autonomy == *lvl,
+                                    explicit_proj_autonomy == Some(*lvl),
                                     palette,
                                     move |this, _, _| {
+                                        if this
+                                            .permission_scope
+                                            .restored_inheritance_project_id
+                                            .as_deref()
+                                            == Some(pid_au.as_str())
+                                        {
+                                            this.permission_scope.restored_inheritance_project_id =
+                                                None;
+                                        }
                                         (this.callbacks.on_patch_project)(
                                             pid_au.clone(),
                                             ProjectSettingsPatch {
-                                                autonomy: Some(lvl_s.clone()),
+                                                autonomy: Some(Some(lvl_s.clone())),
                                                 ..Default::default()
                                             },
                                         );
@@ -9475,6 +9599,8 @@ pub fn measure_settings_pane_layout_in_window(
                     }
                     if tab == SettingsTab::Environment {
                         for req in [
+                            "perm-scope-policy",
+                            "perm-scope-table",
                             "autonomy-grid",
                             "autonomy-card-hdr",
                             "autonomy-guard-notice",

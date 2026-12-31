@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
+import { ProjectPermissionScopeSummary } from "@/components/settings/permission-scope";
 import { Segmented, SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { ProjectTokenSaverRow } from "@/components/settings/token-saver";
 import { AUTONOMY_LEVELS } from "@/components/thread/autonomy";
@@ -215,6 +216,7 @@ export function ProjectSettings({ project }: { project: Project }) {
               </p>
             </>
           )}
+          <ProjectPermissionScopeSummary project={project} />
           <SessionsKeepingLevel projectId={project.id} level={level} />
         </SettingRow>
         <ProjectTokenSaverRow project={project} />

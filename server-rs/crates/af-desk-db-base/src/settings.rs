@@ -29,6 +29,17 @@ pub const ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT: u8 = 1;
 pub const ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT: u8 = 50;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
+pub const NOTIFICATION_CATEGORY_TURN_COMPLETED: &str = "turn_completed";
+pub const NOTIFICATION_TURN_COMPLETED_INSTALL_ORIGIN_KEY: &str =
+    "notifications_turn_completed_install_origin_v1";
+pub const NOTIFICATION_INSTALL_ORIGIN_NEW: &str = "new_install";
+pub const NOTIFICATION_INSTALL_ORIGIN_LEGACY: &str = "legacy_install";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationInstallOrigin {
+    VerifiedNewInstall,
+    ExistingOrUnknown,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultProviderKind {
@@ -748,6 +759,7 @@ pub struct OptInSettingsPatchTouch {
     pub(crate) sessions_conversation_quote: bool,
     pub(crate) sessions_approved_recall: bool,
     pub(crate) sessions_pm_work_tasks: bool,
+    pub(crate) sessions_limit_resume_auto_resume: bool,
     pub(crate) project_skill_approvals: bool,
     pub(crate) bots_section_invalid: bool,
     pub(crate) bots_memory_restore_review: bool,
@@ -772,6 +784,7 @@ impl OptInSettingsPatchTouch {
             || self.sessions_conversation_quote
             || self.sessions_approved_recall
             || self.sessions_pm_work_tasks
+            || self.sessions_limit_resume_auto_resume
             || self.project_skill_approvals
             || self.providers_section_invalid
             || self.providers_multi_account_login
@@ -1039,6 +1052,9 @@ pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
             out.sessions_conversation_quote = obj.contains_key("conversationQuote");
             out.sessions_approved_recall = obj.contains_key("approvedRecall");
             out.sessions_pm_work_tasks = obj.contains_key("pmWorkTasks");
+            out.sessions_limit_resume_auto_resume =
+                obj.get("limitResumeMode").and_then(Value::as_str)
+                    == Some(LimitResumeMode::AutoResume.as_str());
         }
         Some(_) => out.sessions_section_invalid = true,
     }
@@ -1873,6 +1889,538 @@ pub fn read_sessions_settings(settings: &Value) -> SessionsSettingsData {
     }
 }
 
+pub const LIMIT_RESUME_INSTALL_ORIGIN_KEY: &str = "sessions_limit_resume_install_origin_v1";
+pub const LIMIT_RESUME_INSTALL_ORIGIN_NEW: &str = "new_install";
+pub const LIMIT_RESUME_INSTALL_ORIGIN_EXISTING: &str = "existing_install";
+pub const LIMIT_RESUME_SETTINGS_GENERATION_KEY: &str =
+    "sessions_limit_resume_settings_generation_v1";
+pub const LIMIT_RESUME_ROLLBACK_RECORD_KEY: &str = "sessions_limit_resume_rollback_v1";
+pub const LIMIT_RESUME_ROLLBACK_RECORD_SCHEMA: u32 = 1;
+pub const LIMIT_RESUME_MODES: &[&str] = &["manual", "notify", "auto_resume"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeMode {
+    Manual,
+    Notify,
+    AutoResume,
+}
+
+impl LimitResumeMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "manual" => Some(Self::Manual),
+            "notify" => Some(Self::Notify),
+            "auto_resume" => Some(Self::AutoResume),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Notify => "notify",
+            Self::AutoResume => "auto_resume",
+        }
+    }
+
+    pub const fn allows_auto_resume(self) -> bool {
+        matches!(self, Self::AutoResume)
+    }
+
+    pub const fn allows_notify(self) -> bool {
+        matches!(self, Self::Notify)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitResumeInstallOrigin {
+    VerifiedNewInstall,
+    VerifiedExistingInstall,
+    Unknown,
+}
+
+impl LimitResumeInstallOrigin {
+    pub fn from_flag_value(raw: &str) -> Self {
+        match raw {
+            LIMIT_RESUME_INSTALL_ORIGIN_NEW => Self::VerifiedNewInstall,
+            LIMIT_RESUME_INSTALL_ORIGIN_EXISTING => Self::VerifiedExistingInstall,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn as_flag_value(self) -> Option<&'static str> {
+        match self {
+            Self::VerifiedNewInstall => Some(LIMIT_RESUME_INSTALL_ORIGIN_NEW),
+            Self::VerifiedExistingInstall => Some(LIMIT_RESUME_INSTALL_ORIGIN_EXISTING),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitResumePolicyBlockReason {
+    SettingsUnreadable,
+    InstallOriginUnknown,
+    PendingRollbackReconciliation,
+    RollbackRecordInvalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveSessionsLimitPolicy {
+    Active {
+        auto_retry: bool,
+        limit_resume_mode: LimitResumeMode,
+        explicit_limit_resume_mode: bool,
+    },
+    Withheld(LimitResumePolicyBlockReason),
+}
+
+impl EffectiveSessionsLimitPolicy {
+    pub const fn transient_auto_retry_enabled(self) -> bool {
+        match self {
+            Self::Active { auto_retry, .. } => auto_retry,
+            Self::Withheld(_) => false,
+        }
+    }
+
+    pub const fn limit_resume_mode(self) -> Option<LimitResumeMode> {
+        match self {
+            Self::Active {
+                limit_resume_mode, ..
+            } => Some(limit_resume_mode),
+            Self::Withheld(_) => None,
+        }
+    }
+
+    pub const fn effective_limit_resume_mode_fail_closed(self) -> LimitResumeMode {
+        match self {
+            Self::Active {
+                limit_resume_mode, ..
+            } => limit_resume_mode,
+            Self::Withheld(_) => LimitResumeMode::Manual,
+        }
+    }
+
+    pub const fn allows_auto_resume(self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                limit_resume_mode: LimitResumeMode::AutoResume,
+                ..
+            }
+        )
+    }
+
+    pub const fn allows_notify(self) -> bool {
+        matches!(
+            self,
+            Self::Active {
+                limit_resume_mode: LimitResumeMode::Notify,
+                ..
+            }
+        )
+    }
+
+    pub const fn block_reason(self) -> Option<LimitResumePolicyBlockReason> {
+        match self {
+            Self::Active { .. } => None,
+            Self::Withheld(reason) => Some(reason),
+        }
+    }
+
+    pub const fn is_withheld(self) -> bool {
+        matches!(self, Self::Withheld(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitResumePatchEffect {
+    pub prev_auto_retry: bool,
+    pub next_auto_retry: bool,
+    pub prev_mode: LimitResumeMode,
+    pub next_mode: LimitResumeMode,
+    pub legacy_auto_retry_write: bool,
+    pub close_pending_exec_resumes: bool,
+    pub close_pending_notifications: bool,
+    pub revoke_single_exec_grants: bool,
+    pub revoke_single_notify_grants: bool,
+}
+
+impl LimitResumePatchEffect {
+    pub const fn is_downgrade(self) -> bool {
+        self.close_pending_exec_resumes || self.close_pending_notifications
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyServerRollbackRecord {
+    pub schema: u32,
+    pub active: bool,
+    pub origin: String,
+    pub pre_rollback_auto_retry: bool,
+    pub pre_rollback_limit_resume_mode: LimitResumeMode,
+    pub pre_rollback_limit_resume_mode_explicit: bool,
+    pub combined_legacy_auto_retry: bool,
+    pub settings_generation: u64,
+    pub baseline_events_max_seq: i64,
+    pub expected_legacy_settings_sha256: String,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyServerRollbackReport {
+    pub record: LegacyServerRollbackRecord,
+    pub closed_unconsented_exec_resumes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyRollbackReconcileOutcome {
+    PreservedUnchanged,
+    AppliedVerifiedLegacyChanges,
+    ClosedToManualUnverifiable,
+    ClosedToManualAfterLegacyDisable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyRollbackReconcileReport {
+    NotRolledBack,
+    Reconciled {
+        outcome: LegacyRollbackReconcileOutcome,
+        auto_retry: bool,
+        limit_resume_mode: LimitResumeMode,
+        closed_pending_exec_resumes: usize,
+        settings_generation: u64,
+    },
+}
+
+pub fn probe_limit_resume_install_origin(
+    db_existed_before_open: bool,
+    has_existing_user_tables: bool,
+    data_dir: Option<&Path>,
+) -> LimitResumeInstallOrigin {
+    let Some(dir) = data_dir else {
+        return LimitResumeInstallOrigin::Unknown;
+    };
+    let mut existing_artifact = db_existed_before_open || has_existing_user_tables;
+    for filename in ["settings.json", "desk.db", "codeden.db"] {
+        match dir.join(filename).try_exists() {
+            Ok(true) => existing_artifact = true,
+            Ok(false) => {}
+            Err(_) => return LimitResumeInstallOrigin::Unknown,
+        }
+    }
+    if existing_artifact {
+        LimitResumeInstallOrigin::VerifiedExistingInstall
+    } else {
+        LimitResumeInstallOrigin::VerifiedNewInstall
+    }
+}
+
+pub fn patch_requests_limit_resume_auto_resume(patch: &Value) -> bool {
+    patch
+        .get("sessions")
+        .and_then(Value::as_object)
+        .and_then(|sessions| sessions.get("limitResumeMode"))
+        .and_then(Value::as_str)
+        == Some(LimitResumeMode::AutoResume.as_str())
+}
+
+pub fn validate_persisted_sessions_section(settings: &Value) -> Result<(), DbError> {
+    let Some(sessions) = settings.get("sessions") else {
+        return Ok(());
+    };
+    let obj = sessions
+        .as_object()
+        .ok_or_else(|| invalid_settings_patch("sessions must be an object"))?;
+    if obj.get("autoRetry").is_some_and(|v| !v.is_boolean()) {
+        return Err(invalid_settings_patch(
+            "sessions.autoRetry must be a boolean",
+        ));
+    }
+    if let Some(mode) = obj.get("limitResumeMode")
+        && mode.as_str().and_then(LimitResumeMode::parse).is_none()
+    {
+        return Err(invalid_settings_patch(
+            "sessions.limitResumeMode must be manual, notify, or auto_resume",
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_persisted_auto_retry(settings: &Value) -> bool {
+    settings
+        .get("sessions")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("autoRetry"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub fn read_persisted_limit_resume_mode(settings: &Value) -> Option<LimitResumeMode> {
+    settings
+        .get("sessions")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("limitResumeMode"))
+        .and_then(Value::as_str)
+        .and_then(LimitResumeMode::parse)
+}
+
+pub fn resolve_sessions_limit_policy(
+    settings: &Value,
+    origin: LimitResumeInstallOrigin,
+) -> EffectiveSessionsLimitPolicy {
+    if !settings.is_object()
+        || crate::settings_contract::validate_settings_versions(settings).is_err()
+        || validate_persisted_sessions_section(settings).is_err()
+    {
+        return EffectiveSessionsLimitPolicy::Withheld(
+            LimitResumePolicyBlockReason::SettingsUnreadable,
+        );
+    }
+    if origin == LimitResumeInstallOrigin::Unknown {
+        return EffectiveSessionsLimitPolicy::Withheld(
+            LimitResumePolicyBlockReason::InstallOriginUnknown,
+        );
+    }
+    let auto_retry = read_persisted_auto_retry(settings);
+    if let Some(explicit) = read_persisted_limit_resume_mode(settings) {
+        return EffectiveSessionsLimitPolicy::Active {
+            auto_retry,
+            limit_resume_mode: explicit,
+            explicit_limit_resume_mode: true,
+        };
+    }
+    let inferred = match origin {
+        LimitResumeInstallOrigin::VerifiedNewInstall => LimitResumeMode::Notify,
+        LimitResumeInstallOrigin::VerifiedExistingInstall => {
+            if auto_retry {
+                LimitResumeMode::AutoResume
+            } else {
+                LimitResumeMode::Manual
+            }
+        }
+        LimitResumeInstallOrigin::Unknown => {
+            return EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::InstallOriginUnknown,
+            );
+        }
+    };
+    EffectiveSessionsLimitPolicy::Active {
+        auto_retry,
+        limit_resume_mode: inferred,
+        explicit_limit_resume_mode: false,
+    }
+}
+
+pub fn try_resolve_sessions_limit_policy(
+    data_dir: &Path,
+    origin: LimitResumeInstallOrigin,
+) -> EffectiveSessionsLimitPolicy {
+    let Ok(persisted) = try_read_persisted_settings_json(data_dir) else {
+        return EffectiveSessionsLimitPolicy::Withheld(
+            LimitResumePolicyBlockReason::SettingsUnreadable,
+        );
+    };
+    resolve_sessions_limit_policy(&persisted, origin)
+}
+
+fn pin_sessions_limit_resume_mode(settings: &mut Value, mode: LimitResumeMode) {
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    if !root.get("sessions").is_some_and(Value::is_object) {
+        root.insert("sessions".to_string(), json!({}));
+    }
+    if let Some(sessions) = root.get_mut("sessions").and_then(Value::as_object_mut) {
+        sessions.insert(
+            "limitResumeMode".to_string(),
+            Value::String(mode.as_str().to_string()),
+        );
+    }
+}
+
+pub fn settle_sessions_limit_resume_on_patch(
+    prev_persisted: &Value,
+    merged: &mut Value,
+    patch: &Value,
+    origin: LimitResumeInstallOrigin,
+) -> Result<LimitResumePatchEffect, DbError> {
+    let prev_policy = resolve_sessions_limit_policy(prev_persisted, origin);
+    let (prev_auto_retry, prev_mode, prev_explicit) = match prev_policy {
+        EffectiveSessionsLimitPolicy::Active {
+            auto_retry,
+            limit_resume_mode,
+            explicit_limit_resume_mode,
+        } => (auto_retry, limit_resume_mode, explicit_limit_resume_mode),
+        EffectiveSessionsLimitPolicy::Withheld(
+            LimitResumePolicyBlockReason::InstallOriginUnknown,
+        ) => {
+            return Err(DbError::Conflict {
+                code: "install_origin_unknown",
+                message: "Cannot save settings while installation origin is unverified".into(),
+            });
+        }
+        EffectiveSessionsLimitPolicy::Withheld(_) => {
+            return Err(invalid_settings_patch(
+                "Persisted sessions settings are invalid",
+            ));
+        }
+    };
+
+    let patch_sessions = match patch.get("sessions") {
+        None => None,
+        Some(Value::Object(obj)) => Some(obj),
+        Some(_) => return Err(invalid_settings_patch("sessions must be an object")),
+    };
+    let patch_auto_retry = match patch_sessions.and_then(|s| s.get("autoRetry")) {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| invalid_settings_patch("sessions.autoRetry must be a boolean"))?,
+        ),
+    };
+    let patch_limit_mode = match patch_sessions.and_then(|s| s.get("limitResumeMode")) {
+        None => None,
+        Some(v) => Some(v.as_str().and_then(LimitResumeMode::parse).ok_or_else(|| {
+            invalid_settings_patch(
+                "sessions.limitResumeMode must be manual, notify, or auto_resume",
+            )
+        })?),
+    };
+
+    let (
+        next_auto_retry,
+        next_mode,
+        pin_mode,
+        legacy_auto_retry_write,
+        close_pending_exec_resumes,
+        close_pending_notifications,
+    ) = match (patch_auto_retry, patch_limit_mode) {
+        (auto_opt, Some(explicit_mode)) => {
+            let next_auto = auto_opt.unwrap_or(prev_auto_retry);
+            let close_exec = matches!(
+                (prev_mode, explicit_mode),
+                (
+                    LimitResumeMode::AutoResume,
+                    LimitResumeMode::Notify | LimitResumeMode::Manual
+                ) | (LimitResumeMode::Notify, LimitResumeMode::Manual)
+            );
+            (
+                next_auto,
+                explicit_mode,
+                Some(explicit_mode),
+                false,
+                close_exec,
+                close_exec,
+            )
+        }
+        (Some(true), None) => {
+            let pin = (prev_mode != LimitResumeMode::AutoResume).then_some(prev_mode);
+            (true, prev_mode, pin, true, false, false)
+        }
+        (Some(false), None) => {
+            let next_mode = match prev_mode {
+                LimitResumeMode::AutoResume => LimitResumeMode::Manual,
+                other => other,
+            };
+            (
+                false,
+                next_mode,
+                Some(next_mode),
+                true,
+                true,
+                prev_mode == LimitResumeMode::AutoResume,
+            )
+        }
+        (None, None) => {
+            let pin = (origin == LimitResumeInstallOrigin::VerifiedNewInstall && !prev_explicit)
+                .then_some(LimitResumeMode::Notify);
+            (prev_auto_retry, prev_mode, pin, false, false, false)
+        }
+    };
+
+    if let Some(mode) = pin_mode {
+        pin_sessions_limit_resume_mode(merged, mode);
+    }
+
+    Ok(LimitResumePatchEffect {
+        prev_auto_retry,
+        next_auto_retry,
+        prev_mode,
+        next_mode,
+        legacy_auto_retry_write,
+        close_pending_exec_resumes,
+        close_pending_notifications,
+        revoke_single_exec_grants: close_pending_exec_resumes,
+        revoke_single_notify_grants: close_pending_notifications,
+    })
+}
+
+pub fn ensure_limit_resume_policy_for_initial_seed(
+    settings: &mut Value,
+    origin: LimitResumeInstallOrigin,
+) -> Result<(), DbError> {
+    if origin == LimitResumeInstallOrigin::Unknown {
+        return Err(DbError::Conflict {
+            code: "install_origin_unknown",
+            message: "Cannot seed settings while installation origin is unverified".into(),
+        });
+    }
+    validate_persisted_sessions_section(settings)?;
+    if origin == LimitResumeInstallOrigin::VerifiedNewInstall
+        && read_persisted_limit_resume_mode(settings).is_none()
+    {
+        pin_sessions_limit_resume_mode(settings, LimitResumeMode::Notify);
+    }
+    Ok(())
+}
+
+fn apply_projected_sessions_limit_policy(view: &mut Value, policy: EffectiveSessionsLimitPolicy) {
+    let Some(root) = view.as_object_mut() else {
+        return;
+    };
+    if !root.get("sessions").is_some_and(Value::is_object) {
+        root.insert("sessions".to_string(), json!({}));
+    }
+    if let Some(sessions) = root.get_mut("sessions").and_then(Value::as_object_mut) {
+        sessions.insert(
+            "autoRetry".to_string(),
+            Value::Bool(policy.transient_auto_retry_enabled()),
+        );
+        sessions.insert(
+            "limitResumeMode".to_string(),
+            Value::String(
+                policy
+                    .effective_limit_resume_mode_fail_closed()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+    }
+}
+
+pub fn project_settings_for_read_with_limit_resume_policy(
+    raw: &Value,
+    policy: EffectiveSessionsLimitPolicy,
+) -> Value {
+    let mut view = project_settings_for_read(raw);
+    apply_projected_sessions_limit_policy(&mut view, policy);
+    view
+}
+
+pub fn project_settings_for_read_with_reply_style_and_limit_resume_policy(
+    raw: &Value,
+    reply_style_enabled: bool,
+    policy: EffectiveSessionsLimitPolicy,
+) -> Value {
+    let mut view = project_settings_for_read_with_reply_style(raw, reply_style_enabled);
+    apply_projected_sessions_limit_policy(&mut view, policy);
+    view
+}
+
 pub fn read_desktop_keep_awake(settings: &Value) -> bool {
     settings
         .get("desktop")
@@ -2305,6 +2853,13 @@ fn validate_runtime_settings_sections(patch: &Value) -> Result<(), DbError> {
                     "sessions.{field} must be a boolean"
                 )));
             }
+        }
+        if let Some(mode) = obj.get("limitResumeMode")
+            && mode.as_str().and_then(LimitResumeMode::parse).is_none()
+        {
+            return Err(invalid_settings_patch(
+                "sessions.limitResumeMode must be manual, notify, or auto_resume",
+            ));
         }
     }
     if let Some(bots) = patch.get("bots") {
@@ -3418,8 +3973,40 @@ pub fn default_settings_json() -> Value {
             "idleCompactEnabled": false,
             "idleCompactMinUsedPercent": af_desk_db_core::IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT
         },
+        "sessions": {
+            "autoRetry": true,
+            "limitResumeMode": "notify"
+        },
         "projects": {}
     })
+}
+
+pub fn resolve_notification_turn_completed_enabled(settings: &Value) -> bool {
+    if let Some(explicit) = settings
+        .pointer("/notifications/categories/turn_completed")
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    settings
+        .pointer("/notifications/categories/needs_you")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn ensure_projected_turn_completed_category(view: &mut Value) {
+    let enabled = resolve_notification_turn_completed_enabled(view);
+    let Some(root) = view.as_object_mut() else {
+        return;
+    };
+    let notifications = root.entry("notifications").or_insert_with(|| json!({}));
+    if !notifications.is_object() {
+        *notifications = json!({});
+    }
+    if !notifications["categories"].is_object() {
+        notifications["categories"] = json!({});
+    }
+    notifications["categories"][NOTIFICATION_CATEGORY_TURN_COMPLETED] = Value::Bool(enabled);
 }
 
 pub fn is_setup_completed(settings: &Value) -> bool {
@@ -3485,10 +4072,37 @@ pub fn read_settings_json(data_dir: &Path) -> Value {
 }
 
 pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbError> {
+    try_read_persisted_settings_json_for_origin(
+        data_dir,
+        NotificationInstallOrigin::ExistingOrUnknown,
+    )
+}
+
+fn new_install_settings_json() -> Value {
+    json!({
+        "notifications": {
+            "toasts": true,
+            "browser": false,
+            "sound": false,
+            "categories": { "turn_completed": false }
+        }
+    })
+}
+
+pub fn try_read_persisted_settings_json_for_origin(
+    data_dir: &Path,
+    origin: NotificationInstallOrigin,
+) -> Result<Value, DbError> {
     let mut base = default_settings_json();
+    if let Some(sessions) = base.get_mut("sessions").and_then(Value::as_object_mut) {
+        sessions.remove("limitResumeMode");
+    }
     let bytes = match fs::read(data_dir.join("settings.json")) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if origin == NotificationInstallOrigin::VerifiedNewInstall {
+                overlay_persisted_in_place(&mut base, new_install_settings_json());
+            }
             sync_appearance_fields(&mut base, None);
             return Ok(base);
         }
@@ -3524,6 +4138,13 @@ pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbErro
         )
         .into());
     }
+    if validate_persisted_sessions_section(&parsed).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid persisted sessions settings",
+        )
+        .into());
+    }
     overlay_persisted_in_place(&mut base, parsed);
     Ok(base)
 }
@@ -3548,6 +4169,7 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     sync_appearance_fields(&mut view, None);
     sync_setup_completion_fields(&mut view, None, false);
     crate::settings_contract::sanitize_settings_contract_for_read(&mut view);
+    ensure_projected_turn_completed_category(&mut view);
     view
 }
 
@@ -3574,7 +4196,19 @@ pub fn try_read_settings_json_with_reply_style(
     data_dir: &Path,
     reply_style_enabled: bool,
 ) -> Result<Value, DbError> {
-    let raw = try_read_persisted_settings_json(data_dir)?;
+    try_read_settings_json_with_reply_style_for_origin(
+        data_dir,
+        reply_style_enabled,
+        NotificationInstallOrigin::ExistingOrUnknown,
+    )
+}
+
+pub fn try_read_settings_json_with_reply_style_for_origin(
+    data_dir: &Path,
+    reply_style_enabled: bool,
+    origin: NotificationInstallOrigin,
+) -> Result<Value, DbError> {
+    let raw = try_read_persisted_settings_json_for_origin(data_dir, origin)?;
     Ok(project_settings_for_read_with_reply_style(
         &raw,
         reply_style_enabled,
@@ -4076,5 +4710,368 @@ mod tests {
             }
         }));
         assert!(case_space_collision.is_err());
+    }
+
+    #[test]
+    fn limit_resume_policy_resolution_covers_all_states_and_fails_closed() {
+        assert_eq!(
+            LimitResumeMode::parse("manual"),
+            Some(LimitResumeMode::Manual)
+        );
+        assert_eq!(
+            LimitResumeMode::parse("notify"),
+            Some(LimitResumeMode::Notify)
+        );
+        assert_eq!(
+            LimitResumeMode::parse("auto_resume"),
+            Some(LimitResumeMode::AutoResume)
+        );
+        for invalid in ["", "MANUAL", "Notify", " auto_resume", "auto", "off"] {
+            assert_eq!(LimitResumeMode::parse(invalid), None, "{invalid}");
+        }
+
+        let empty = json!({ "version": 1 });
+        assert_eq!(
+            resolve_sessions_limit_policy(&empty, LimitResumeInstallOrigin::VerifiedNewInstall),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::Notify,
+                explicit_limit_resume_mode: false,
+            }
+        );
+        assert_eq!(
+            resolve_sessions_limit_policy(
+                &json!({ "version": 1, "sessions": { "autoRetry": true } }),
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            ),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::AutoResume,
+                explicit_limit_resume_mode: false,
+            }
+        );
+        assert_eq!(
+            resolve_sessions_limit_policy(
+                &json!({ "version": 1, "sessions": { "autoRetry": false } }),
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            ),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: false,
+                limit_resume_mode: LimitResumeMode::Manual,
+                explicit_limit_resume_mode: false,
+            }
+        );
+        assert_eq!(
+            resolve_sessions_limit_policy(
+                &empty,
+                LimitResumeInstallOrigin::VerifiedExistingInstall
+            ),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: true,
+                limit_resume_mode: LimitResumeMode::AutoResume,
+                explicit_limit_resume_mode: false,
+            }
+        );
+        assert_eq!(
+            resolve_sessions_limit_policy(
+                &json!({ "version": 1, "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } }),
+                LimitResumeInstallOrigin::VerifiedNewInstall,
+            ),
+            EffectiveSessionsLimitPolicy::Active {
+                auto_retry: false,
+                limit_resume_mode: LimitResumeMode::AutoResume,
+                explicit_limit_resume_mode: true,
+            }
+        );
+
+        let unknown = resolve_sessions_limit_policy(
+            &json!({ "version": 1, "sessions": { "autoRetry": true, "limitResumeMode": "auto_resume" } }),
+            LimitResumeInstallOrigin::Unknown,
+        );
+        assert_eq!(
+            unknown,
+            EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::InstallOriginUnknown
+            )
+        );
+        assert!(!unknown.transient_auto_retry_enabled());
+        assert!(!unknown.allows_auto_resume());
+        assert!(!unknown.allows_notify());
+        assert_eq!(
+            unknown.effective_limit_resume_mode_fail_closed(),
+            LimitResumeMode::Manual
+        );
+
+        for corrupt in [
+            json!("not-object"),
+            json!({ "version": 99 }),
+            json!({ "version": 1, "sessions": "bad" }),
+            json!({ "version": 1, "sessions": { "autoRetry": "yes" } }),
+            json!({ "version": 1, "sessions": { "limitResumeMode": "bad" } }),
+            json!({ "version": 1, "sessions": { "limitResumeMode": null } }),
+        ] {
+            let resolved = resolve_sessions_limit_policy(
+                &corrupt,
+                LimitResumeInstallOrigin::VerifiedExistingInstall,
+            );
+            assert_eq!(
+                resolved,
+                EffectiveSessionsLimitPolicy::Withheld(
+                    LimitResumePolicyBlockReason::SettingsUnreadable
+                ),
+                "{corrupt}"
+            );
+            assert!(!resolved.transient_auto_retry_enabled());
+            assert!(!resolved.allows_auto_resume());
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-limit-resume-read-only-{}",
+            af_desk_db_core::new_uuid()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        assert_eq!(
+            probe_limit_resume_install_origin(false, false, Some(&dir)),
+            LimitResumeInstallOrigin::VerifiedNewInstall
+        );
+        assert_eq!(
+            probe_limit_resume_install_origin(true, false, Some(&dir)),
+            LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        assert_eq!(
+            probe_limit_resume_install_origin(false, true, Some(&dir)),
+            LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        assert_eq!(
+            probe_limit_resume_install_origin(false, false, None),
+            LimitResumeInstallOrigin::Unknown
+        );
+        let policy =
+            try_resolve_sessions_limit_policy(&dir, LimitResumeInstallOrigin::VerifiedNewInstall);
+        assert_eq!(policy.limit_resume_mode(), Some(LimitResumeMode::Notify));
+        assert!(!dir.join("settings.json").exists());
+
+        let corrupt_raw = r#"{"version":1,"sessions":{"limitResumeMode":"bogus"}}"#;
+        fs::write(dir.join("settings.json"), corrupt_raw).expect("write corrupt");
+        assert_eq!(
+            probe_limit_resume_install_origin(false, false, Some(&dir)),
+            LimitResumeInstallOrigin::VerifiedExistingInstall
+        );
+        assert!(try_read_persisted_settings_json(&dir).is_err());
+        assert_eq!(
+            try_resolve_sessions_limit_policy(
+                &dir,
+                LimitResumeInstallOrigin::VerifiedExistingInstall
+            ),
+            EffectiveSessionsLimitPolicy::Withheld(
+                LimitResumePolicyBlockReason::SettingsUnreadable
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("settings.json")).expect("disk unchanged"),
+            corrupt_raw
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_limit_resume_patch_enforces_legacy_modern_unrelated_and_origin_rules() {
+        let new_empty = json!({ "version": 1 });
+
+        let mut merged_unknown = new_empty.clone();
+        let unknown_err = settle_sessions_limit_resume_on_patch(
+            &new_empty,
+            &mut merged_unknown,
+            &json!({ "theme": "dark" }),
+            LimitResumeInstallOrigin::Unknown,
+        )
+        .expect_err("unknown origin must block unrelated writes");
+        assert!(matches!(
+            unknown_err,
+            DbError::Conflict {
+                code: "install_origin_unknown",
+                ..
+            }
+        ));
+
+        let mut seed_unknown = new_empty.clone();
+        assert!(matches!(
+            ensure_limit_resume_policy_for_initial_seed(
+                &mut seed_unknown,
+                LimitResumeInstallOrigin::Unknown
+            ),
+            Err(DbError::Conflict {
+                code: "install_origin_unknown",
+                ..
+            })
+        ));
+
+        let mut seed_new = new_empty.clone();
+        ensure_limit_resume_policy_for_initial_seed(
+            &mut seed_new,
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("seed new install");
+        assert_eq!(seed_new["sessions"]["limitResumeMode"], json!("notify"));
+
+        let mut unrelated_new = json!({ "version": 1, "theme": "light" });
+        let unrelated_effect = settle_sessions_limit_resume_on_patch(
+            &new_empty,
+            &mut unrelated_new,
+            &json!({ "theme": "light" }),
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("unrelated patch on new install");
+        assert_eq!(unrelated_effect.next_mode, LimitResumeMode::Notify);
+        assert!(!unrelated_effect.is_downgrade());
+        assert_eq!(
+            unrelated_new["sessions"]["limitResumeMode"],
+            json!("notify")
+        );
+
+        let mut legacy_on_new = json!({ "version": 1, "sessions": { "autoRetry": true } });
+        let legacy_on_new_effect = settle_sessions_limit_resume_on_patch(
+            &new_empty,
+            &mut legacy_on_new,
+            &json!({ "sessions": { "autoRetry": true } }),
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("legacy autoRetry true on new install");
+        assert_eq!(legacy_on_new_effect.next_mode, LimitResumeMode::Notify);
+        assert!(legacy_on_new_effect.legacy_auto_retry_write);
+        assert_eq!(
+            legacy_on_new["sessions"]["limitResumeMode"],
+            json!("notify")
+        );
+
+        let existing_false = json!({ "version": 1, "sessions": { "autoRetry": false } });
+        let mut legacy_on_existing_false =
+            json!({ "version": 1, "sessions": { "autoRetry": true } });
+        let existing_false_effect = settle_sessions_limit_resume_on_patch(
+            &existing_false,
+            &mut legacy_on_existing_false,
+            &json!({ "sessions": { "autoRetry": true } }),
+            LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )
+        .expect("legacy autoRetry true on existing false");
+        assert_eq!(existing_false_effect.prev_mode, LimitResumeMode::Manual);
+        assert_eq!(existing_false_effect.next_mode, LimitResumeMode::Manual);
+        assert_eq!(
+            legacy_on_existing_false["sessions"]["limitResumeMode"],
+            json!("manual")
+        );
+
+        let existing_auto = json!({ "version": 1, "sessions": { "autoRetry": true } });
+        let mut legacy_off_auto = json!({ "version": 1, "sessions": { "autoRetry": false } });
+        let legacy_off_effect = settle_sessions_limit_resume_on_patch(
+            &existing_auto,
+            &mut legacy_off_auto,
+            &json!({ "sessions": { "autoRetry": false } }),
+            LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )
+        .expect("legacy autoRetry false disables auto_resume");
+        assert_eq!(legacy_off_effect.prev_mode, LimitResumeMode::AutoResume);
+        assert_eq!(legacy_off_effect.next_mode, LimitResumeMode::Manual);
+        assert!(legacy_off_effect.close_pending_exec_resumes);
+        assert!(legacy_off_effect.revoke_single_exec_grants);
+        assert!(legacy_off_effect.close_pending_notifications);
+        assert!(legacy_off_effect.revoke_single_notify_grants);
+        assert_eq!(
+            legacy_off_auto["sessions"]["limitResumeMode"],
+            json!("manual")
+        );
+
+        let mut legacy_re_on = legacy_off_auto.clone();
+        legacy_re_on["sessions"]["autoRetry"] = json!(true);
+        let re_on_effect = settle_sessions_limit_resume_on_patch(
+            &legacy_off_auto,
+            &mut legacy_re_on,
+            &json!({ "sessions": { "autoRetry": true } }),
+            LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )
+        .expect("legacy re-enable cannot revive auto_resume");
+        assert_eq!(re_on_effect.next_mode, LimitResumeMode::Manual);
+        assert_eq!(legacy_re_on["sessions"]["limitResumeMode"], json!("manual"));
+
+        let notify_base = json!({
+            "version": 1,
+            "sessions": { "autoRetry": true, "limitResumeMode": "notify" }
+        });
+        let mut legacy_off_notify = json!({
+            "version": 1,
+            "sessions": { "autoRetry": false, "limitResumeMode": "notify" }
+        });
+        let legacy_off_notify_effect = settle_sessions_limit_resume_on_patch(
+            &notify_base,
+            &mut legacy_off_notify,
+            &json!({ "sessions": { "autoRetry": false } }),
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("legacy autoRetry false keeps notify and closes exec grants");
+        assert_eq!(legacy_off_notify_effect.next_mode, LimitResumeMode::Notify);
+        assert!(legacy_off_notify_effect.close_pending_exec_resumes);
+        assert!(legacy_off_notify_effect.revoke_single_exec_grants);
+        assert!(!legacy_off_notify_effect.close_pending_notifications);
+        assert_eq!(
+            legacy_off_notify["sessions"]["limitResumeMode"],
+            json!("notify")
+        );
+
+        let mut modern_split = json!({
+            "version": 1,
+            "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" }
+        });
+        let modern_split_effect = settle_sessions_limit_resume_on_patch(
+            &existing_auto,
+            &mut modern_split,
+            &json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } }),
+            LimitResumeInstallOrigin::VerifiedExistingInstall,
+        )
+        .expect("modern patch keeps auto_resume with autoRetry false");
+        assert!(!modern_split_effect.next_auto_retry);
+        assert_eq!(modern_split_effect.next_mode, LimitResumeMode::AutoResume);
+        assert!(!modern_split_effect.close_pending_exec_resumes);
+
+        let mut downgrade_to_manual = json!({
+            "version": 1,
+            "sessions": { "autoRetry": true, "limitResumeMode": "manual" }
+        });
+        let downgrade_effect = settle_sessions_limit_resume_on_patch(
+            &notify_base,
+            &mut downgrade_to_manual,
+            &json!({ "sessions": { "limitResumeMode": "manual" } }),
+            LimitResumeInstallOrigin::VerifiedNewInstall,
+        )
+        .expect("notify to manual closes both");
+        assert!(downgrade_effect.close_pending_exec_resumes);
+        assert!(downgrade_effect.close_pending_notifications);
+        assert!(downgrade_effect.revoke_single_exec_grants);
+        assert!(downgrade_effect.revoke_single_notify_grants);
+
+        let touch_auto = inspect_opt_in_settings_patch(
+            &json!({ "sessions": { "limitResumeMode": "auto_resume" } }),
+        );
+        assert!(touch_auto.touches_owner_approval());
+        assert!(patch_requests_limit_resume_auto_resume(
+            &json!({ "sessions": { "limitResumeMode": "auto_resume" } })
+        ));
+        for non_owner_ok in [
+            json!({ "sessions": { "limitResumeMode": "notify" } }),
+            json!({ "sessions": { "limitResumeMode": "manual" } }),
+            json!({ "sessions": { "autoRetry": false } }),
+        ] {
+            assert!(!inspect_opt_in_settings_patch(&non_owner_ok).touches_owner_approval());
+            assert!(!patch_requests_limit_resume_auto_resume(&non_owner_ok));
+        }
+
+        let projected_corrupt = project_settings_for_read(&json!({
+            "version": 1,
+            "sessions": { "autoRetry": "yes", "limitResumeMode": "bogus" }
+        }));
+        assert_eq!(projected_corrupt["sessions"]["autoRetry"], json!(false));
+        assert_eq!(
+            projected_corrupt["sessions"]["limitResumeMode"],
+            json!("manual")
+        );
     }
 }

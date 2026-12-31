@@ -9,7 +9,7 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { toast } from "sonner";
+import { Toaster, toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GeneralSettings } from "@/components/settings/sections-core";
 import { NotificationSettings } from "@/components/settings/sections-media";
@@ -533,6 +533,80 @@ describe("notification settings patch and permission persistence", () => {
     await waitFor(() =>
       expect(updateSpy).toHaveBeenLastCalledWith({ notifications: { browser: false } }),
     );
+  });
+
+  it("routes the test notification button through channel priority without overlap or server writes", async () => {
+    const client = createMockClient();
+    const updateSpy = vi.spyOn(client, "updateSettings");
+    const notifySpy = vi.spyOn(platform, "notify").mockReturnValue(true);
+    const focusSpy = vi.spyOn(platform, "isFocused").mockReturnValue(true);
+    vi.spyOn(platform, "notificationPermission").mockReturnValue("granted");
+
+    await client.updateSettings({ notifications: { toasts: true, browser: true } });
+    updateSpy.mockClear();
+
+    const view = renderWithClient(
+      <>
+        <Toaster />
+        <NotificationSettings />
+      </>,
+      client,
+    );
+    await waitFor(() =>
+      expect(
+        view.queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.notifications.browser,
+      ).toBe(true),
+    );
+    const testButtons = await screen.findAllByRole("button", {
+      name: t("settings.notifications.test"),
+    });
+    const sendTestButton = testButtons[testButtons.length - 1];
+    if (!sendTestButton) throw new Error("missing send test button");
+
+    fireEvent.click(sendTestButton);
+    await waitFor(() =>
+      expect(document.querySelectorAll("[data-sonner-toast]").length).toBeGreaterThanOrEqual(1),
+    );
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    act(() => toast.dismiss());
+    focusSpy.mockReturnValue(false);
+    fireEvent.click(sendTestButton);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    notifySpy.mockClear();
+    await client.updateSettings({ notifications: { toasts: false, browser: false } });
+    updateSpy.mockClear();
+    view.unmount();
+
+    const offView = renderWithClient(
+      <>
+        <Toaster />
+        <NotificationSettings />
+      </>,
+      client,
+    );
+    await waitFor(() =>
+      expect(
+        offView.queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.notifications.toasts,
+      ).toBe(false),
+    );
+    const offButtons = await screen.findAllByRole("button", {
+      name: t("settings.notifications.test"),
+    });
+    const offSendButton = offButtons[offButtons.length - 1];
+    if (!offSendButton) throw new Error("missing send test button");
+    fireEvent.click(offSendButton);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelectorAll("[data-sonner-toast]").length).toBe(0);
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
+    offView.unmount();
+    act(() => toast.dismiss());
   });
 });
 

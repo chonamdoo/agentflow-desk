@@ -319,7 +319,7 @@ export function BotCreateModal({
         aria-modal="true"
         aria-label="Create Bot"
         data-testid="bot-create-modal"
-        className="flex max-h-[90dvh] w-full max-w-[var(--sz-composer-max-width)] flex-col gap-[var(--s4u)] overflow-y-auto rounded-[var(--r-xl)] border border-line-2 bg-popover p-[var(--s5u)] pb-[var(--s7u)] text-fg shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
+        className="flex max-h-[90dvh] w-full max-w-[var(--sz-composer-max-width)] flex-col gap-[var(--s4u)] overflow-y-auto rounded-[var(--r-xl)] bg-popover p-[var(--s5u)] pb-[var(--s7u)] text-fg shadow-[var(--lift-3)] scroll-pb-[var(--s7u)] scroll-thin"
       >
         <div className="flex items-center justify-between gap-[var(--s2u)]">
           <div className="flex items-center gap-[var(--s2_5u)]">
@@ -344,7 +344,7 @@ export function BotCreateModal({
           </div>
         ) : null}
 
-        <div className="flex flex-col gap-[var(--s2u)] border-t border-line pt-[var(--s3u)] text-[length:var(--t-2xs)]">
+        <div className="flex flex-col gap-[var(--s2u)] pt-[var(--s3u)] text-[length:var(--t-2xs)]">
           <span className="font-semibold text-fg3">무엇을 맡길까요?</span>
           <div className="flex gap-[var(--s1_5u)]">
             <input
@@ -737,7 +737,7 @@ export function BotCreateModal({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-line pt-[var(--s3u)]">
+          <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] pt-[var(--s3u)]">
             <span className="text-[length:var(--t-2xs)] text-fg3">
               바깥에 남기는 동작마다 물어보는 상태로 만들어져요
             </span>

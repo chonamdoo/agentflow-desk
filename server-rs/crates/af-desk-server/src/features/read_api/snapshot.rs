@@ -5,9 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use af_desk_db::{
     DeskDb, ProjectionReader,
-    settings::{
-        disabled_providers_from_settings, read_ui_locale, try_read_settings_json_with_reply_style,
-    },
+    settings::{disabled_providers_from_settings, read_ui_locale},
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -330,7 +328,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
                 let mut settings =
-                    try_read_settings_json_with_reply_style(&data_dir, reply_style_available)?;
+                    db.try_read_settings_json_for_limit_resume(&data_dir, reply_style_available)?;
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
@@ -642,8 +640,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let reply_style_available = ctx.capability_probe.personal_reply_style_state()
                 == crate::capability::State::Available;
-            let mut settings =
-                try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let mut settings = run_db(ctx.db, move |db| {
+                db.try_read_settings_json_for_limit_resume(&data_dir, reply_style_available)
+            })
+            .await;
             if scope.is_restricted()
                 && let Ok(value) = &mut settings
             {

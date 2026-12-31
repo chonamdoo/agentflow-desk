@@ -117,7 +117,7 @@ export function PageDialog({
         aria-describedby={`${ids}-message`}
         onSubmit={onSubmit}
         onKeyDown={onKeyDown}
-        className="w-full max-w-sm rounded-xl border border-border bg-popover p-4 text-popover-foreground shadow-lg"
+        className="w-full max-w-sm rounded-xl bg-popover p-4 text-popover-foreground shadow-[var(--lift-3)]"
       >
         <h2 id={`${ids}-title`} className="text-sm font-medium">
           {leave

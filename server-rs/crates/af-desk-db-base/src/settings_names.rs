@@ -1,8 +1,8 @@
 use serde_json::{Map, Value};
 
 use crate::settings::{
-    BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS, PROVIDERS_OPT_IN_BOOL_KEYS, SESSIONS_BOOL_KEYS,
-    default_settings_json, normalize_provider_id,
+    BOTS_OPT_IN_BOOL_KEYS, LSP_OPT_IN_BOOL_KEYS, LimitResumeMode, PROVIDERS_OPT_IN_BOOL_KEYS,
+    SESSIONS_BOOL_KEYS, default_settings_json, normalize_provider_id,
 };
 use crate::settings_contract::{
     invalid_patch, is_disable_target, is_valid_provider_account_id, is_valid_reasoning_effort,
@@ -57,6 +57,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("automations.enabled", Rule::Known),
     ("worktrees.cleanup", Rule::Known),
     ("worktrees.afterDays", Rule::Known),
+    ("sessions.limitResumeMode", Rule::Value(limit_resume_mode)),
     ("updates.mode", Rule::Known),
     ("factory.lessonsAutoInject", Rule::Known),
     ("autonomy.ownerCap", Rule::Known),
@@ -74,6 +75,7 @@ const SETTINGS: &[(&str, Rule)] = &[
     ("notifications.categories.failure", Rule::Known),
     ("notifications.categories.factory", Rule::Known),
     ("notifications.categories.automation", Rule::Known),
+    ("notifications.categories.turn_completed", Rule::Known),
     ("voice.dictation.engine", Rule::Known),
     ("voice.dictation.language", Rule::Known),
     ("voice.dictation.pushToTalkShortcut", Rule::Known),
@@ -192,6 +194,13 @@ fn boolean_or_null(value: &Value, label: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("{label} must be a boolean or null"))
+}
+
+fn limit_resume_mode(value: &Value, label: &str) -> Result<(), String> {
+    if value.as_str().and_then(LimitResumeMode::parse).is_some() {
+        return Ok(());
+    }
+    Err(format!("{label} must be manual, notify, or auto_resume"))
 }
 
 fn idle_percent_or_null(value: &Value, label: &str) -> Result<(), String> {

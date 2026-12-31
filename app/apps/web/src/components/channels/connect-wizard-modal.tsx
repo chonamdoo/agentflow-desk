@@ -9,10 +9,12 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { type ChangeEvent, useEffect, useRef, useState } from "react";
+import { type ChangeEvent, useEffect, useId, useRef, useState } from "react";
+import { useDialogBehavior } from "@/components/nara/nara-sheet";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useI18n } from "@/lib/i18n";
 import {
   type ConnectorTransportMode,
   completeConnectorOAuth,
@@ -170,6 +172,9 @@ export function ConnectWizardModal({
   onClose,
   onConnected,
 }: ConnectWizardModalProps) {
+  const { t } = useI18n();
+  const dialogId = useId();
+  const dialogRef = useDialogBehavior(dialogId, onClose);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [kind, setKind] = useState<ExternalConnectorKind>(initialKind);
   const [label, setLabel] = useState(() => initialLabel ?? "");
@@ -566,8 +571,13 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-popover p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
-        style={{ boxShadow: "inset 0 1px 0 var(--hl-2), var(--lift-3)" }}
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="외부 채널 연결"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] bg-popover p-5 pb-[var(--s7u)] outline-none scroll-pb-[var(--s7u)] scroll-thin"
+        style={{ boxShadow: "var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -578,7 +588,13 @@ export function ConnectWizardModal({
               인증 정보는 기기 내 암호화 금고에만 보관되며 안전하게 연결됩니다.
             </p>
           </div>
-          <Button type="button" size="icon-xs" variant="ghost" onClick={onClose}>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={t("common.close")}
+            onClick={onClose}
+          >
             <X className="size-4" />
           </Button>
         </div>
@@ -1185,7 +1201,7 @@ export function ConnectWizardModal({
           </>
         )}
 
-        <div className="flex items-center justify-between border-t border-[var(--line,var(--border))] pt-3">
+        <div className="flex items-center justify-between pt-3">
           <div className="flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
             <Lock className="size-3.5" />
             <span>암호화 금고 보호</span>

@@ -2116,9 +2116,7 @@ impl McpInstallModal {
             )
             .overflow_hidden()
             .rounded(px(radius::XXL))
-            .bg(rgb(palette.s3))
-            .border_1()
-            .border_color(rgba(palette.line2))
+            .bg(rgb(palette.s1))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -2136,32 +2134,22 @@ impl McpInstallModal {
                             .child("직접 추가 (Custom MCP)"),
                     )
                     .child(
-                        div()
-                            .id("mcp-custom-close-x")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S2U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(if busy {
-                                rgb(palette.fg4)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .when(!busy, |d| d.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.state.is_busy() {
-                                    return;
-                                }
-                                this.state.reset();
-                                on_close_header();
-                                cx.notify();
-                            }))
-                            .child("닫기"),
+                        crate::ui_components::render_modal_close_button(
+                            "mcp-custom-close-x",
+                            "닫기",
+                            palette,
+                        )
+                        .when(self.state.is_busy(), |d| {
+                            d.opacity(crate::theme::opacity::MUTED).cursor_default()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
+                            this.state.reset();
+                            on_close_header();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -2553,9 +2541,7 @@ impl McpInstallModal {
             ))
             .overflow_hidden()
             .rounded(px(radius::XXL))
-            .bg(rgb(palette.s3))
-            .border_1()
-            .border_color(rgba(palette.line2))
+            .bg(rgb(palette.s1))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -2573,32 +2559,22 @@ impl McpInstallModal {
                             .child(title),
                     )
                     .child(
-                        div()
-                            .id("mcp-oauth-close-x")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S2U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(if self.state.is_busy() {
-                                rgb(palette.fg4)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .when(!self.state.is_busy(), |d| d.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.state.is_busy() {
-                                    return;
-                                }
-                                this.state.reset();
-                                on_close_header();
-                                cx.notify();
-                            }))
-                            .child("닫기"),
+                        crate::ui_components::render_modal_close_button(
+                            "mcp-oauth-close-x",
+                            "닫기",
+                            palette,
+                        )
+                        .when(self.state.is_busy(), |d| {
+                            d.opacity(crate::theme::opacity::MUTED).cursor_default()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
+                            this.state.reset();
+                            on_close_header();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -3117,7 +3093,7 @@ impl Render for McpInstallModal {
                 .overflow_hidden()
                 .p(px(space::S5U))
                 .rounded(px(radius::XXL))
-                .bg(rgb(palette.s3))
+                .bg(rgb(palette.s1))
                 .child("선택된 항목이 없습니다.")
                 .into_any_element();
         };
@@ -3834,9 +3810,7 @@ impl Render for McpInstallModal {
             )
             .overflow_hidden()
             .rounded(px(radius::XXL))
-            .bg(rgb(palette.s3))
-            .border_1()
-            .border_color(rgba(palette.line2))
+            .bg(rgb(palette.s1))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -3865,28 +3839,22 @@ impl Render for McpInstallModal {
                             .child(status_pill(palette, "✓", trust_label, trust_tone)),
                     )
                     .child(
-                        div()
-                            .id("mcp-install-close-x")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S2U))
-                            .py(px(space::legacy::PX3))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .when(!busy, |d| d.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.state.is_busy() {
-                                    return;
-                                }
-                                this.state.reset();
-                                on_close_header();
-                                cx.notify();
-                            }))
-                            .child("닫기"),
+                        crate::ui_components::render_modal_close_button(
+                            "mcp-install-close-x",
+                            "닫기",
+                            palette,
+                        )
+                        .when(self.state.is_busy(), |d| {
+                            d.opacity(crate::theme::opacity::MUTED).cursor_default()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
+                            this.state.reset();
+                            on_close_header();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(

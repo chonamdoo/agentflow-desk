@@ -314,3 +314,241 @@ async fn direct_api_runtimes_report_boot_hold_before_capability() {
     }
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn policy_evaluate_reports_autonomy_source_and_restrictions_without_side_effects() {
+    let fx = SandboxHarness::start("policy-source-restrictions").await;
+    let (status, settings) = fx
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "defaultModels": {"codex": "policy-model"},
+                    "allowlist": [
+                        {"provider": "codex", "model": "policy-model", "account": "default"}
+                    ]
+                },
+                "autonomy": {
+                    "default": "auto",
+                    "ownerCap": "auto",
+                    "unattendedCap": "supervised"
+                },
+                "automations": {"enabled": true}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    let (status, proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Policy Scope Project",
+                "path": fx.repo_dir.display().to_string(),
+                "autonomy": "supervised"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .or_else(|| proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+    let (status, pm_parent) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider": "codex", "role": "pm"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{pm_parent}");
+    let pm_parent_id = pm_parent["sessionId"]
+        .as_str()
+        .expect("parent session id")
+        .to_string();
+    let (status, auto) = fx
+        .request(
+            Method::POST,
+            "/api/automations",
+            Some(json!({
+                "name": "Policy Unattended Preview",
+                "action": {"provider": "codex", "prompt": "check"},
+                "approvedAutonomy": "auto"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{auto}");
+    let auto_id = auto["id"].as_str().expect("automation id").to_string();
+
+    let settings_path = fx.data_dir.join("settings.json");
+    let settings_before = std::fs::read(&settings_path).expect("read settings before");
+    let (status, snap_before) = fx.request(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{snap_before}");
+
+    let project_override = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "projectId": project_id, "role": "worker"}),
+    )
+    .await;
+    assert_eq!(project_override["allowed"], true);
+    assert_eq!(project_override["effectiveAutonomy"], "supervised");
+    assert_eq!(project_override["requestedAutonomy"], "supervised");
+    assert_eq!(
+        project_override["requestedAutonomySource"],
+        "project_override"
+    );
+    assert_eq!(project_override["autonomyRestrictions"], json!([]));
+
+    let owner_capped = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "projectId": project_id, "role": "worker", "autonomy": "full"}),
+    )
+    .await;
+    assert_eq!(owner_capped["allowed"], true);
+    assert_eq!(owner_capped["effectiveAutonomy"], "auto");
+    assert_eq!(owner_capped["requestedAutonomy"], "full");
+    assert_eq!(owner_capped["requestedAutonomySource"], "request");
+    assert_eq!(
+        owner_capped["autonomyRestrictions"],
+        json!([{"reason": "owner_cap", "cap": "auto"}])
+    );
+
+    let pm_default = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "projectId": project_id}),
+    )
+    .await;
+    assert_eq!(pm_default["allowed"], true);
+    assert_eq!(pm_default["effectiveAutonomy"], "read_only");
+    assert_eq!(pm_default["requestedAutonomy"], "read_only");
+    assert_eq!(pm_default["requestedAutonomySource"], "role_default");
+    assert_eq!(pm_default["autonomyRestrictions"], json!([]));
+
+    let pm_explicit = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "role": "pm", "autonomy": "auto"}),
+    )
+    .await;
+    assert_eq!(pm_explicit["allowed"], true);
+    assert_eq!(pm_explicit["effectiveAutonomy"], "read_only");
+    assert_eq!(pm_explicit["requestedAutonomy"], "auto");
+    assert_eq!(pm_explicit["requestedAutonomySource"], "request");
+    assert_eq!(
+        pm_explicit["autonomyRestrictions"],
+        json!([{"reason": "role_read_only", "cap": "read_only"}])
+    );
+
+    let researcher = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "role": "researcher"}),
+    )
+    .await;
+    assert_eq!(researcher["allowed"], true);
+    assert_eq!(researcher["effectiveAutonomy"], "read_only");
+    assert_eq!(researcher["requestedAutonomy"], "auto");
+    assert_eq!(researcher["requestedAutonomySource"], "global_default");
+    assert_eq!(
+        researcher["autonomyRestrictions"],
+        json!([{"reason": "role_read_only", "cap": "read_only"}])
+    );
+
+    let plan_and_parent = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "role": "worker", "autonomy": "full", "planMode": true, "parentSessionId": pm_parent_id}),
+    )
+    .await;
+    assert_eq!(plan_and_parent["allowed"], true);
+    assert_eq!(plan_and_parent["effectiveAutonomy"], "read_only");
+    assert_eq!(plan_and_parent["requestedAutonomy"], "full");
+    assert_eq!(plan_and_parent["requestedAutonomySource"], "request");
+    assert_eq!(
+        plan_and_parent["autonomyRestrictions"],
+        json!([
+            {"reason": "plan_mode", "cap": "read_only"},
+            {"reason": "owner_cap", "cap": "auto"},
+            {"reason": "parent_cap", "cap": "read_only"}
+        ])
+    );
+
+    let blackbox = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "role": "blackbox", "autonomy": "full"}),
+    )
+    .await;
+    assert_eq!(blackbox["allowed"], true);
+    assert_eq!(blackbox["effectiveAutonomy"], "auto");
+    assert_eq!(blackbox["requestedAutonomy"], "full");
+    assert_eq!(blackbox["requestedAutonomySource"], "request");
+    assert_eq!(
+        blackbox["autonomyRestrictions"],
+        json!([
+            {"reason": "owner_cap", "cap": "auto"},
+            {"reason": "blackbox_cap", "cap": "auto"}
+        ])
+    );
+
+    let unattended_auto = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "automation", "automationId": auto_id}),
+    )
+    .await;
+    assert_eq!(unattended_auto["allowed"], true);
+    assert_eq!(unattended_auto["effectiveAutonomy"], "supervised");
+    assert_eq!(unattended_auto["requestedAutonomy"], "auto");
+    assert_eq!(
+        unattended_auto["requestedAutonomySource"],
+        "automation_approved"
+    );
+    assert_eq!(
+        unattended_auto["autonomyRestrictions"],
+        json!([{"reason": "unattended_cap", "cap": "supervised"}])
+    );
+
+    let unattended_full = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "automation", "autonomy": "full"}),
+    )
+    .await;
+    assert_eq!(unattended_full["allowed"], true);
+    assert_eq!(unattended_full["effectiveAutonomy"], "supervised");
+    assert_eq!(unattended_full["requestedAutonomy"], "full");
+    assert_eq!(unattended_full["requestedAutonomySource"], "request");
+    assert_eq!(
+        unattended_full["autonomyRestrictions"],
+        json!([
+            {"reason": "owner_cap", "cap": "auto"},
+            {"reason": "unattended_cap", "cap": "supervised"}
+        ])
+    );
+
+    let (status, snap_after) = fx.request(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{snap_after}");
+    assert_eq!(snap_after["seq"], snap_before["seq"]);
+    assert_eq!(
+        std::fs::read(&settings_path).expect("read settings after"),
+        settings_before
+    );
+
+    let (status, cleared) = fx
+        .request(
+            Method::PATCH,
+            &format!("/api/projects/{project_id}"),
+            Some(json!({"autonomy": null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    let inherited = evaluate(
+        &fx,
+        json!({"provider": "codex", "surface": "session", "projectId": project_id, "role": "worker"}),
+    )
+    .await;
+    assert_eq!(inherited["allowed"], true);
+    assert_eq!(inherited["effectiveAutonomy"], "auto");
+    assert_eq!(inherited["requestedAutonomy"], "auto");
+    assert_eq!(inherited["requestedAutonomySource"], "global_default");
+    assert_eq!(inherited["autonomyRestrictions"], json!([]));
+
+    fx.shutdown().await;
+}

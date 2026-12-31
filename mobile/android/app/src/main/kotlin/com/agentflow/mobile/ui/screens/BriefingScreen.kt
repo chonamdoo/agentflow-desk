@@ -1572,7 +1572,6 @@ private fun StarterDraftConflictDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .border(AgentFlowBorder.hairline, tokens.line2, dialogShape)
                     .padding(AgentFlowSpacing.s5u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {

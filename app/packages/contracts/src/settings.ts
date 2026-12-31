@@ -264,6 +264,11 @@ const SettingsObject = z.object({
     .prefault({}),
   providers: z
     .object({
+      allowlist: z
+        .array(z.object({ provider: z.string(), model: z.string(), account: z.string().nullish() }))
+        .nullish(),
+      defaultModels: z.record(z.string(), z.string().nullable()).nullish(),
+      blackboxModels: z.array(z.string()).nullish(),
       orchestrator: RoleDefaults.prefault({}),
       pm: RoleDefaults.prefault({}),
       agent: RoleDefaults.prefault({}),

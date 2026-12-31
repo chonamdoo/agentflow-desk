@@ -1048,7 +1048,7 @@ dialog.previewLarge.naraPreviewDialog {
   max-width: calc(100% - 16px);
   max-height: calc(100% - 16px);
   padding: 0;
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--dp-r-lg);
   background: var(--bg);
   color: var(--fg);
@@ -1059,6 +1059,18 @@ dialog.previewLarge.naraPreviewDialog {
 dialog.previewLarge.naraPreviewDialog[open] {
   display: flex;
   flex-direction: column;
+}
+
+dialog.previewLarge > .htmlResult {
+  background: transparent;
+  box-shadow: none;
+}
+
+dialog.previewLarge > .htmlResult > header,
+dialog.naraPreviewDialog .naraPreviewNotice,
+dialog.naraPreviewDialog .naraPreviewViewer.htmlResult > header.naraPreviewHead {
+  background: transparent;
+  border-bottom: 0;
 }
 
 dialog.previewLarge.naraPreviewDialog::backdrop {

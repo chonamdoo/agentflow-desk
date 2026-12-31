@@ -317,6 +317,12 @@ impl LiveSurfacePanel {
         cx.notify();
     }
 
+    pub fn sync_after_slot_restore(&mut self, cx: &mut Context<Self>) {
+        self.ensure_stream_connected(cx);
+        self.sync_stream_pause_state(cx);
+        cx.notify();
+    }
+
     pub fn expand_to_right_panel(&mut self, cx: &mut Context<Self>) {
         self.state.expand_to_right_panel();
         if self.state.mode == LiveSurfacePanelMode::RightPanel {
@@ -572,6 +578,7 @@ impl LiveSurfacePanel {
         self.stream_task = None;
         self.reconnect_task = None;
         self.stream_paused_for_hidden = false;
+        self.pending_control_action = None;
         self.drag_start = None;
         if let Some(handle) = self.connect_abort.take() {
             handle.abort();

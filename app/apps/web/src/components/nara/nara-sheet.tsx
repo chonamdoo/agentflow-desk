@@ -74,7 +74,7 @@ export function useNaraSheetGuard(
   return { blocked, activeSheetId, bindRef };
 }
 
-function useDialogBehavior(
+export function useDialogBehavior(
   id: string,
   onClose: () => void,
   bindRef?: (node: HTMLElement | null) => (() => void) | undefined,
@@ -288,11 +288,15 @@ export function NaraAlert({
         data-action-count={cappedActions.length}
         className={cn("nara-sheet z-50 text-center outline-none", className)}
       >
-        <h2 className="text-[length:var(--t-title)] font-semibold text-[var(--fg)]">{title}</h2>
+        <h2 className="shrink-0 text-[length:var(--t-title)] font-semibold text-[var(--fg)]">
+          {title}
+        </h2>
         {description && (
-          <p className="mt-1 text-[length:var(--t-body)] text-[var(--fg3)]">{description}</p>
+          <p className="mt-1 min-h-0 flex-1 overflow-y-auto break-words text-[length:var(--t-body)] text-[var(--fg3)]">
+            {description}
+          </p>
         )}
-        <div className="mt-4 flex gap-2">
+        <div className="mt-4 flex shrink-0 gap-2">
           {cappedActions.map((action) => (
             <button
               key={action.label}
@@ -303,7 +307,7 @@ export function NaraAlert({
                 "nara-focus-inset inline-flex min-h-9 flex-1 items-center justify-center rounded-[var(--r-md)] px-4 text-[length:var(--t-body)] font-medium disabled:cursor-default disabled:opacity-40 max-md:min-h-11",
                 action.primary
                   ? "bg-[var(--action)] font-semibold text-[var(--action-ink)]"
-                  : "bg-[var(--s3)] text-[var(--fg)]",
+                  : "bg-[var(--s2)] text-[var(--fg)] enabled:hover:bg-[var(--s3)] dark:bg-[var(--s3)] dark:enabled:hover:bg-[color-mix(in_oklch,var(--s3)_88%,var(--fg))]",
               )}
             >
               {action.loading ? "처리 중..." : action.label}

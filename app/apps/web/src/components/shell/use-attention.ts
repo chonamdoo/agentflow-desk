@@ -157,12 +157,13 @@ export function useAttention(): void {
             setTitle: (state) => title.update(state),
             notify: (item) => {
               const content = nativeNotificationContent(item);
-              platform.notify(content.title, {
+              return platform.notify(content.title, {
                 body: content.body,
                 tag: item.id,
                 onClick: () => void navigateRef.current(attentionTarget(item)),
               });
             },
+            isFocused: () => platform.isFocused(),
             canOfferNotifications: () => canOfferNotifications(platform.notificationPermission()),
           }),
     [client, favicon, scopeKey, title],

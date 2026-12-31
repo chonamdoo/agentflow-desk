@@ -95,6 +95,8 @@ export const CapabilityId = z.enum([
   "providers.multi_account_login",
   "skills.sync",
   "sessions.pm_work_tasks",
+  "sessions.limit_resume_policy",
+  "sessions.limit_reset_notify",
   "sessions.completion_checks",
   "sessions.inline_reports",
   "sessions.results",
@@ -107,6 +109,7 @@ export const CapabilityId = z.enum([
   "live.chrome",
   "live.remote_control",
   "remote.encrypted",
+  "notifications.turn_completed_category",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
