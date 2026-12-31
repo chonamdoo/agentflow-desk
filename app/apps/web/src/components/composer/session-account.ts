@@ -27,6 +27,14 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 const unconfirmedKey = (id: string) => ["session-account-unconfirmed", id] as const;
 const inFlightAccountSwitches = new WeakMap<QueryClient, Map<string, Set<AccountSwitchOrigin>>>();
 
+interface HostScopeState {
+  period: number;
+  hostId: string | null;
+  scope: string;
+}
+
+const hostScopeByClient = new WeakMap<QueryClient, HostScopeState>();
+
 export interface AccountSwitchConnectionGuard extends ConnectionResponseGuard {
   readonly connectionPeriod: number;
 }
@@ -88,6 +96,44 @@ function comparableLocation(sessionId: string, shellSessionId: string | null): s
   return pathname + search;
 }
 
+function resolveStableHostScope(
+  queryClient: QueryClient,
+  hostInstanceId: string | null,
+  connectionPeriod: number,
+): string {
+  const prev = hostScopeByClient.get(queryClient);
+  if (!prev) {
+    const scope =
+      hostInstanceId === null ? `pending:${connectionPeriod}` : `host:${hostInstanceId}`;
+    hostScopeByClient.set(queryClient, {
+      period: connectionPeriod,
+      hostId: hostInstanceId,
+      scope,
+    });
+    return scope;
+  }
+  if (hostInstanceId !== null && hostInstanceId === prev.hostId) {
+    prev.period = connectionPeriod;
+    return prev.scope;
+  }
+  if (connectionPeriod === prev.period && prev.hostId === null && hostInstanceId !== null) {
+    prev.hostId = hostInstanceId;
+    return prev.scope;
+  }
+  const scope = hostInstanceId === null ? `pending:${connectionPeriod}` : `host:${hostInstanceId}`;
+  prev.period = connectionPeriod;
+  prev.hostId = hostInstanceId;
+  prev.scope = scope;
+  return scope;
+}
+
+function connectionScopeKey(queryClient: QueryClient): string {
+  const { hostInstanceId, accountScope, authEpoch, connectionPeriod } =
+    captureAccountSwitchConnectionGuard();
+  const hostScope = resolveStableHostScope(queryClient, hostInstanceId, connectionPeriod);
+  return JSON.stringify([hostScope, accountScope, authEpoch]);
+}
+
 function useConnectionGuardRevision(): void {
   useConnectionStore(
     (s) =>
@@ -96,21 +142,26 @@ function useConnectionGuardRevision(): void {
   useComposerDraftAuthEpoch();
 }
 
-export function sessionOptionsMutationScope(sessionId: string): { id: string } {
-  const { hostInstanceId, accountScope, authEpoch, connectionPeriod } =
-    captureAccountSwitchConnectionGuard();
-  const hostScope =
-    hostInstanceId === null ? `pending:${connectionPeriod}` : `host:${hostInstanceId}`;
+export function useSessionOptionsKeys(sessionId: string): {
+  readonly scope: { id: string };
+  readonly mutationKey: readonly [string, string, string];
+} {
+  const queryClient = useQueryClient();
+  useConnectionGuardRevision();
+  const scopeKey = connectionScopeKey(queryClient);
   return {
-    id: `session-options-${JSON.stringify([hostScope, accountScope, authEpoch, sessionId])}`,
+    scope: { id: `session-options-${sessionId}-${scopeKey}` },
+    mutationKey: ["session-options", sessionId, scopeKey],
   };
 }
 
 export function useIsSwitchingAccount(sessionId: string): boolean {
+  const queryClient = useQueryClient();
   useConnectionGuardRevision();
+  const scopeKey = connectionScopeKey(queryClient);
   return (
     useIsMutating({
-      mutationKey: ["session-account", sessionId],
+      mutationKey: ["session-account", sessionId, scopeKey],
       predicate: (mutation) => {
         const vars = mutation.state.variables as Partial<AccountSwitchVars<unknown>> | undefined;
         return vars?.origin ? isAccountSwitchConnectionCurrent(vars.origin.connection) : true;
@@ -277,9 +328,10 @@ export function useAccountSwitch<M = undefined>({
   const navigate = useNavigate();
   const { t } = useI18n();
   useConnectionGuardRevision();
+  const scopeKey = connectionScopeKey(queryClient);
   const mutation = useMutation({
-    scope: sessionOptionsMutationScope(sessionId),
-    mutationKey: ["session-account", sessionId],
+    scope: { id: `session-options-${sessionId}-${scopeKey}` },
+    mutationKey: ["session-account", sessionId, scopeKey],
     networkMode: "always",
     retry: false,
     mutationFn: async ({ accountId, origin, meta }: AccountSwitchVars<M>) => {

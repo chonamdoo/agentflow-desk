@@ -91,9 +91,9 @@ import { type FollowupControl, FollowupSuggestionRow } from "./followup-suggesti
 import { effectiveEffort, resolvedEfforts, resolveModel } from "./model-picker/logic";
 import {
   applySession,
-  sessionOptionsMutationScope,
   useAccountRecovery,
   useIsSwitchingAccount,
+  useSessionOptionsKeys,
 } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
@@ -581,11 +581,12 @@ export function SessionComposer({
   const archived = useProjectArchived(session.projectId);
   const sessionArchived = Boolean(session.archivedAt);
   const switchingAccount = useIsSwitchingAccount(session.id);
-  const optionsScope = sessionOptionsMutationScope(session.id);
+  const { scope: optionsScope, mutationKey: optionsMutationKey } = useSessionOptionsKeys(
+    session.id,
+  );
   const updatingOptions =
     useIsMutating({
-      mutationKey: ["session-options", session.id],
-      predicate: (mutation) => mutation.options.scope?.id === optionsScope.id,
+      mutationKey: optionsMutationKey,
     }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
@@ -641,7 +642,7 @@ export function SessionComposer({
   const effortCyclePending = pendingEffortKey === effortTargetKey;
   const updateEffort = useMutation({
     scope: optionsScope,
-    mutationKey: ["session-options", session.id],
+    mutationKey: optionsMutationKey,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
   });
   const resolvedModel = resolveModel(provider, session.model);

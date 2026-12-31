@@ -27,7 +27,7 @@ import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
 import { PlanToggle } from "./pickers";
-import { applySession, sessionOptionsMutationScope, useAccountSwitch } from "./session-account";
+import { applySession, useAccountSwitch, useSessionOptionsKeys } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
   const isKo = useLocaleStore.getState().language === "ko";
@@ -109,7 +109,7 @@ export function SessionOptions({
   const autonomy = shownAutonomy(session);
   const requested = requestedAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
-  const scope = sessionOptionsMutationScope(session.id);
+  const { scope, mutationKey: optionsMutationKey } = useSessionOptionsKeys(session.id);
   const account = useAccountSwitch({
     sessionId: session.id,
     onNewSession: () => ({
@@ -132,7 +132,7 @@ export function SessionOptions({
   });
   const update = useMutation({
     scope,
-    mutationKey: ["session-options", session.id],
+    mutationKey: optionsMutationKey,
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
     onSuccess: (updated, patch) => {
       applySession(queryClient, updated);
