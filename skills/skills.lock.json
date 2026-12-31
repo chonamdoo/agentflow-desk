@@ -1578,18 +1578,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "79231bdcb4a7b903bd94b36e7be444d712d7e89338ad3ef3cda5d12124b53225",
-              "bytes": 4688
+              "sha256": "b593731ab0402c8ddb74b63e8ac2faad706c3c358d2a3c4bf9562f4d1fe7ceb8",
+              "bytes": 4770
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "1f9e97261033e0eda6ae2f159e34744b22e23312f101aae241910932dca4831c"
+            "sha256": "6d8d0eccd01b95895ea173f0f9b8a8b541c6c9d5b7fb3fcccd5be0e853d6915a"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "09f36b446268891859c725ceadc91f27ecedebabf657c2db631be2e098711266",
-            "bytes": 4416
+            "sha256": "3796aa5fd1faf7b828651bccc6dfbf3598ecfecfbcc6028e8d87a9e56e2eaec7",
+            "bytes": 4498
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -1934,6 +1934,36 @@
             "algo": "desk-body-v1",
             "sha256": "c3f9d5d0ecc35e459507919dcc62a37ef5a6513baad802398b3ac36e18388776",
             "bytes": 10571
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/flutter-development-guide/1.0.1",
+            "baseCommit": "a22cd18b6abd6049e635dcbdbfb8314bcfd986ac"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d24822e216b9be7850d5a5eb9ada799b513b1fa9e9a1cd78edccc2958756ea7b",
+              "bytes": 11345
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "771127bfc9dbd67021e3010f4beb268d4366b8e1c5b51e6b0b7b382ed47da6a6"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "00a8a200236b86e9598d4a39d3594d2dc0bb5b5bfa72bf62e216e2efe3e97a51",
+            "bytes": 11031
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -2730,18 +2760,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "75f14696e8deac269ed5bcd3e066cc3d6a6b73f7c67c4e5e4f97f684e779f946",
-              "bytes": 2478
+              "sha256": "f344207dc9c34a44a50192a7152c06c8e621ba72c389a90235e6a5a1738ee4a5",
+              "bytes": 2560
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "3060933253223447fa41b739d5c2c9141ccca644c0c1964671f8102cdbd28751"
+            "sha256": "038aa7abcc85299e9584052572cf0285714a3b9a6be193f261e35914f27d0615"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "76f6a64aab38141c8bc771ac4dcbb3f9c5309f6d46dac1ef8c47ecb1fd4b885a",
-            "bytes": 2198
+            "sha256": "667b9f37652788908fd0d89aa177e1d3b9a9741f44274888181532f914c33aa9",
+            "bytes": 2280
           },
           "toolPolicy": [],
           "license": "MIT",
@@ -4264,18 +4294,18 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "917f17918058dea778fbbd691fa8f1839cead2c1af81dd86eebce35f1c60b06c",
-              "bytes": 2392
+              "sha256": "ba9ffc4f2ae8d660610d12da94274c4651e55f020f68ee8cd8735d72dfa48f8a",
+              "bytes": 2474
             }
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "d2a94f2e79e09b85513f1d50733b153fec2c6f257506e46247d21701aecf20e2"
+            "sha256": "56a21d4000d594543bf918e9289b57f270a06e104fc9c71bafbbb7bf449145c2"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "d53b4c64eafbd8362891381f55543c68eb1f99fab03363e384cb840e3fded8d8",
-            "bytes": 2113
+            "sha256": "e23296d0974b40e4d5c617f605e2e40c0791d0f7a893fefb61ed81cd1f13a0bc",
+            "bytes": 2195
           },
           "toolPolicy": [],
           "license": "MIT",

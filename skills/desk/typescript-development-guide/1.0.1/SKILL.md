@@ -23,7 +23,8 @@ Use this only for TypeScript/TSX code in the changed scope. Do not score it.
 ## Test
 
 - Run the project's approved typecheck, lint, and existing user-flow checks first; do not require Rust checkers for JS/TS-only projects.
-- Default to 0 new unit tests for normal features. Add or update a test only for an observed defect, pure algorithm/parser/policy contract, or domain invariant (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security) that existing checks miss, and state that missed defect in one line. Do not treat extending 1–2 existing flows as a quota.
+- Default to 0 new unit tests for normal features. Add a new test only for an observed defect, pure algorithm/parser/policy contract, or domain invariant (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security) that existing checks miss, and state that missed defect in one line. Do not treat extending 1–2 existing flows as a quota.
+- Keep existing safety tests, and update existing tests when intended behavior changes.
 - For UI changes, verify loading, empty, error, and success states through existing flows when the changed path touches them.
 
 ## Review

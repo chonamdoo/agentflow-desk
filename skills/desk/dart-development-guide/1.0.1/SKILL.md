@@ -32,7 +32,8 @@ Use this only for Dart code in the changed scope. Do not score it. For widget, l
 ## Test
 
 - Run the project's approved analyzer, format, and existing test/flow checks first; do not require unrelated toolchain checkers.
-- Default to 0 new unit tests for normal features. Add or update a test only for an observed defect, pure algorithm/parser/policy contract, or domain invariant (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security) that existing checks miss, and state that missed defect in one line. Do not treat extending 1–2 existing flows as a quota. Use `package:test` in a pure-Dart package and `package:flutter_test` once the package depends on the Flutter SDK.
+- Default to 0 new unit tests for normal features. Add a new test only for an observed defect, pure algorithm/parser/policy contract, or domain invariant (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security) that existing checks miss, and state that missed defect in one line. Do not treat extending 1–2 existing flows as a quota. Use `package:test` in a pure-Dart package and `package:flutter_test` once the package depends on the Flutter SDK.
+- Keep existing safety tests, and update existing tests when intended behavior changes.
 - When adding tests that pass that gate, assert failure semantics, error types, and public error fields; match exact message text only when it is a stable external contract.
 - Test stream and async APIs with explicit completion, not with `Future.delayed` sleeps.
 - Prefer fakes over generated mocks for a single-method dependency. Generate mocks with the repo's existing mocking package when a class has real interaction to verify.
