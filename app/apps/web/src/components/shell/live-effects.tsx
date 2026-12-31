@@ -324,16 +324,26 @@ export function LiveEffects() {
         return;
       }
       if (env.type !== "inbox.created" && env.type !== "inbox.updated") return;
-      const item = env.payload.item;
-      if (isBlockingKind(item) || (env.type === "inbox.updated" && item.status === "open")) return;
-      if (prevSnapshotSeq !== undefined && env.seq <= prevSnapshotSeq) return;
+      const incoming = env.payload.item;
+      if (
+        isBlockingKind(incoming) ||
+        (env.type === "inbox.updated" && incoming.status === "open")
+      ) {
+        return;
+      }
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
       const host = getSnapshotHost(queryClient);
       if (!snap || (host != null && host !== hostInstanceId)) return;
+      const replay = prevSnapshotSeq !== undefined && env.seq <= prevSnapshotSeq;
+      const item = replay ? snap.inbox.find((i) => i.id === incoming.id) : incoming;
+      if (!item || isBlockingKind(item) || inboxAttempts(item) !== inboxAttempts(incoming)) return;
       const updates = updateHistory(item);
       if (!updates) return;
       flushPendingUpdates(updates, snap, navigate);
-      if (!updates.seeded) seedUpdates(updates, snap.inbox, item);
+      if (!updates.seeded) {
+        seedUpdates(updates, snap.inbox, replay ? undefined : item);
+        if (replay) return;
+      }
       if (!rememberUpdate(updates.seen, item)) return;
       const itemAttempts = inboxAttempts(item);
       if (
