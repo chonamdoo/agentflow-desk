@@ -710,7 +710,7 @@ struct UnifiedChatComposer: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-container")
 
-            if !isInputDisabled {
+            if !isInputDisabled || isSending {
                 Text(VoiceProcessingLocationNotice.text(for: locale))
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
