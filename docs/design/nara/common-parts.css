@@ -538,3 +538,9 @@
     animation: none;
   }
 }
+
+.unit[role="dialog"],
+.af-modal-card[role="dialog"],
+.n4328-popover[role="alertdialog"] {
+  border: none !important;
+}
