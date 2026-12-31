@@ -130,6 +130,9 @@ test("browser dictation preserves drafts on permission denial, cancel button, an
     }, deniedRunIndex);
 
     await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await expect(
+      page.locator("[data-sonner-toast]", { hasText: "Microphone access was blocked." }),
+    ).toBeVisible();
     await expect(input).toBeEditable();
     await expectComposerValue(input, "권한 거절 기준 초안");
     await input.fill("권한 거절 기준 초안 계속 작성");
@@ -237,7 +240,7 @@ test("browser dictation preserves drafts on permission denial, cancel button, an
   }
 });
 
-test("local segmented dictation separates STT WAV requests from message sends, preserves drafts on denial and cancel, and sends edited text without raw audio", async ({
+test("local segmented dictation hits real /api/stt with WAV audio, preserves drafts on denial, 503, cancel, and stop, and releases the microphone", async ({
   page,
   request,
 }) => {
@@ -259,16 +262,18 @@ test("local segmented dictation separates STT WAV requests from message sends, p
     const form = page.getByTestId("bot-run-form");
     const input = page.getByTestId("bot-run-prompt-input");
     const micButton = form.locator(".message-voice button").first();
-    const submitButton = page.getByTestId("bot-run-submit-btn");
     await expect(input).toBeEditable();
 
     await page.evaluate(() => window.__syntheticMic4751?.setMode("deny"));
     await input.fill("로컬 권한 거절 초안");
     await micButton.click();
     await expect
-      .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats().getUserMediaCalls ?? 0))
-      .toBe(1);
+      .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats()))
+      .toEqual({ getUserMediaCalls: 1, trackStops: 0, activeCaptures: 0 });
     await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
+    await expect(
+      page.locator("[data-sonner-toast]", { hasText: "Microphone access was blocked." }),
+    ).toBeVisible();
     await expect(input).toBeEditable();
     await expectComposerValue(input, "로컬 권한 거절 초안");
     await input.fill("로컬 권한 거절 초안 직접 입력");
@@ -276,7 +281,21 @@ test("local segmented dictation separates STT WAV requests from message sends, p
     expect(net.stt).toHaveLength(0);
     expect(net.messages).toHaveLength(0);
 
-    const heldStt: { release: (() => void) | null } = { release: null };
+    const createDeferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const stt2Intercepted = createDeferred();
+    const stt2Release = createDeferred();
+    const stt2Settled = createDeferred();
+    const stt3Intercepted = createDeferred();
+    const stt3Release = createDeferred();
+    const stt3Settled = createDeferred();
+    let stt2Entered = false;
+    let stt3Entered = false;
     let sttCallIndex = 0;
     const inspectedSttBodies: Array<{
       query: string;
@@ -300,36 +319,33 @@ test("local segmented dictation separates STT WAV requests from message sends, p
         return;
       }
       if (sttCallIndex === 2) {
-        await new Promise<void>((resolve) => {
-          heldStt.release = resolve;
-        });
-        await route
-          .fulfill({
-            status: 200,
-            contentType: "application/json",
-            body: JSON.stringify({
-              text: "취소 뒤 늦은 서버 인식",
-              language: null,
-              engine: "local",
-              elapsedMs: 12,
-            }),
-          })
-          .catch(() => undefined);
+        stt2Entered = true;
+        stt2Intercepted.resolve();
+        await stt2Release.promise;
+        try {
+          await route.continue().catch(() => undefined);
+        } finally {
+          stt2Settled.resolve();
+        }
         return;
       }
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          text: "합성 서버 인식문",
-          language: null,
-          engine: "local",
-          elapsedMs: 12,
-        }),
-      });
+      if (sttCallIndex === 3) {
+        stt3Entered = true;
+        stt3Intercepted.resolve();
+        await stt3Release.promise;
+        try {
+          await route.continue().catch(() => undefined);
+        } finally {
+          stt3Settled.resolve();
+        }
+        return;
+      }
+      await route.continue();
     });
 
     try {
+      await page.mouse.move(16, 16);
+      await expect(page.locator("[data-sonner-toast]")).toHaveCount(0, { timeout: 10000 });
       await page.evaluate(() => window.__syntheticMic4751?.setMode("allow"));
       await input.fill("실서버 STT 초안");
       await micButton.click();
@@ -349,6 +365,9 @@ test("local segmented dictation separates STT WAV requests from message sends, p
       await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
       await expect(input).toBeEditable();
       await expectComposerValue(input, "실서버 STT 초안");
+      await expect
+        .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats()))
+        .toEqual({ getUserMediaCalls: 2, trackStops: 1, activeCaptures: 0 });
       expect(net.stt).toHaveLength(1);
       expect(inspectedSttBodies).toHaveLength(1);
       expect(inspectedSttBodies[0]?.query).toBe("?engine=local");
@@ -368,6 +387,7 @@ test("local segmented dictation separates STT WAV requests from message sends, p
         .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats().activeCaptures ?? 0))
         .toBe(1);
       await page.evaluate(() => window.__syntheticMic4751?.feedSpeech(800, 1000));
+      await stt2Intercepted.promise;
       await expect.poll(() => net.stt.length).toBe(2);
 
       await form.getByRole("button", { name: CANCEL_LABEL }).click();
@@ -375,44 +395,51 @@ test("local segmented dictation separates STT WAV requests from message sends, p
       await expect(input).toBeEditable();
       await expectComposerValue(input, "서버 취소 기준 초안");
       await expect.poll(() => net.abortedStt.length).toBeGreaterThanOrEqual(1);
+      await expect
+        .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats()))
+        .toEqual({ getUserMediaCalls: 3, trackStops: 2, activeCaptures: 0 });
 
       await input.fill("서버 취소 기준 초안 수동 추가");
-      heldStt.release?.();
-      heldStt.release = null;
+      stt2Release.resolve();
+      await stt2Settled.promise;
       await expectComposerValue(input, "서버 취소 기준 초안 수동 추가");
       expect(net.messages).toHaveLength(0);
 
-      await input.fill("합성 초안");
+      await input.fill("실서버 정지 초안");
       await micButton.click();
       await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
       await expect
         .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats().activeCaptures ?? 0))
         .toBe(1);
       await page.evaluate(() => window.__syntheticMic4751?.feedSpeech(800, 1000));
+      await stt3Intercepted.promise;
       await expect.poll(() => net.stt.length).toBe(3);
-      await expectComposerValue(input, "합성 초안 합성 서버 인식문");
-      expect(net.messages).toHaveLength(0);
 
       await form.getByRole("button", { name: STOP_LABEL }).click();
-      await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
-      await expect(input).toBeEditable();
-      await expectComposerValue(input, "합성 초안 합성 서버 인식문");
-      expect(net.messages).toHaveLength(0);
+      await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
+      await expect
+        .poll(() => page.evaluate(() => window.__syntheticMic4751?.stats()))
+        .toEqual({ getUserMediaCalls: 4, trackStops: 3, activeCaptures: 0 });
 
-      await input.fill("합성 초안 합성 서버 인식문 편집됨");
-      await expectComposerValue(input, "합성 초안 합성 서버 인식문 편집됨");
-      expect(net.messages).toHaveLength(0);
-
-      const [sendResponse] = await Promise.all([
+      const [stoppedSttResponse] = await Promise.all([
         page.waitForResponse(
-          (res) =>
-            res.request().method() === "POST" &&
-            new URL(res.url()).pathname === "/api/bots/alpha-voice/messages",
+          (res) => res.request().method() === "POST" && new URL(res.url()).pathname === "/api/stt",
           { timeout: 10_000 },
         ),
-        submitButton.click(),
+        (async () => {
+          stt3Release.resolve();
+          await stt3Settled.promise;
+        })(),
       ]);
-      expect(sendResponse.ok(), await sendResponse.text()).toBe(true);
+      expect(stoppedSttResponse.status()).toBe(503);
+      await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
+      await expect(input).toBeEditable();
+      await expectComposerValue(input, "실서버 정지 초안");
+      expect(net.messages).toHaveLength(0);
+
+      await input.fill("실서버 정지 초안 수동 추가");
+      await expectComposerValue(input, "실서버 정지 초안 수동 추가");
+      expect(net.messages).toHaveLength(0);
 
       expect(net.stt).toHaveLength(3);
       expect(inspectedSttBodies).toHaveLength(3);
@@ -421,21 +448,23 @@ test("local segmented dictation separates STT WAV requests from message sends, p
         expect(rec.contentType).toBe("audio/wav");
         expect(rec.startsWithRiffWave).toBe(true);
         expect(rec.bodyBytes).toBeGreaterThan(44);
-        expect(rec.bodyUtf8).not.toContain("합성 초안");
+        expect(rec.bodyUtf8).not.toContain("실서버 STT 초안");
+        expect(rec.bodyUtf8).not.toContain("서버 취소 기준 초안");
+        expect(rec.bodyUtf8).not.toContain("실서버 정지 초안");
+        expect(rec.bodyUtf8).not.toContain("alpha-voice");
       }
-      expect(net.messages).toHaveLength(1);
-      expect(net.messages[0]?.pathname).toBe("/api/bots/alpha-voice/messages");
-      expect(net.messages[0]?.body).toMatchObject({
-        content: "합성 초안 합성 서버 인식문 편집됨",
-        prompt: "합성 초안 합성 서버 인식문 편집됨",
-      });
-      expect(net.messages[0]?.body?.attachments).toBeUndefined();
+      expect(net.messages).toEqual([]);
       expect(net.cleanup).toEqual([]);
       expect(net.attachmentUploads).toEqual([]);
       expect(net.otherWrites).toEqual([]);
       expect(net.external).toEqual([]);
     } finally {
-      heldStt.release?.();
+      stt2Release.resolve();
+      stt3Release.resolve();
+      await Promise.all([
+        stt2Entered ? stt2Settled.promise : Promise.resolve(),
+        stt3Entered ? stt3Settled.promise : Promise.resolve(),
+      ]);
       await page.unroute("**/api/stt*").catch(() => undefined);
     }
   } finally {
