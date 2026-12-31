@@ -214,7 +214,17 @@ export const enSettings = {
   "settings.general.followupsDesc": "Suggested next prompts appear as chips when a turn completes.",
   "settings.general.followupsShow": "Show follow-up chips",
   "settings.general.followupsAutoHelp":
-    "Only created when you pick a utility model. Choosing one calls that model once more after each reply.",
+    "Setup needed: Only created when you pick a utility model. Choosing one calls that model once more after each reply. Auto makes 0 extra helper calls, sends no reply, and does not switch to the main model.",
+  "settings.general.followupsOffBothHelp":
+    "Off: both showing follow-up chips and the utility job are off. New suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsOffShowHelp":
+    "Off: showing follow-up chips is off, so even with the utility job on, new suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsOffJobHelp":
+    "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent.",
+  "settings.general.followupsReadyHelp":
+    "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. Suggestion count does not show request count or cost.",
+  "settings.general.followupsUnsupportedHelp":
+    "Setup needed: the selected provider does not support one-shot text calls or is unavailable. New suggestion calls: 0, and it does not switch to the main model.",
   "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",
@@ -641,7 +651,7 @@ export const enSettings = {
   "settings.voice.fullMessage": "Full message",
   "settings.voice.announceSpeaker": "Say who's speaking",
   "settings.voice.announceSpeakerHelp":
-    "Starts each message with who it's from, such as the project manager or a session's title.",
+    "For browser playback only, starts each message with who it's from, such as the project manager or a session's title. Not sent to external synthesis (ElevenLabs).",
   "settings.voice.browserFree": "Browser (free)",
   "settings.voice.voice": "Voice",
   "settings.voice.addElevenKey": "Add your ElevenLabs key below to load its voices.",
@@ -665,9 +675,9 @@ export const enSettings = {
   "settings.voice.scopeFullBrowser":
     "Full mode makes no server summary request, and browser playback sends nothing to external voice synthesis. Failures never fall back to an external route.",
   "settings.voice.scopeSummaryExternal":
-    "Long messages are trimmed to 1–2 sentences on your connected server (0 AI model calls). Only that prepared text is sent to ElevenLabs, and summary or synthesis failures never fall back to another external route.",
+    "Long messages are trimmed to 1–2 sentences on your connected server (0 AI model calls). Only that prepared text is sent to ElevenLabs (project names and session titles are excluded). Failures never fall back to another external route.",
   "settings.voice.scopeFullExternal":
-    "Full mode skips server summary and sends the stripped message text to ElevenLabs. Failures never fall back to another external route.",
+    "Full mode skips server summary and sends only the stripped message text to ElevenLabs (project names and session titles excluded). Failures never fall back to another external route.",
   "settings.voice.elevenKey": "ElevenLabs API key",
   "settings.voice.elevenKeyHelp": "Optional, for ElevenLabs voices and dictation.",
   "settings.network.title": "Network access",

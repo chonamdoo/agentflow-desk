@@ -1,4 +1,5 @@
-import type { Session } from "@codeden/contracts";
+import type { Session, Snapshot } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { Play, Square } from "lucide-react";
 import { useMemo } from "react";
 import { useSettings } from "@/components/settings/settings-ui";
@@ -9,7 +10,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useProject } from "@/lib/queries";
+import { snapshotKey, useProject } from "@/lib/queries";
 import {
   type ManualReadAloudFailureCode,
   playMessageOnce,
@@ -37,6 +38,7 @@ export function AnswerReadAloudMenuSection({
   text: string;
 }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { settings } = useSettings();
   const { t } = useI18n();
   const project = useProject(session.projectId ?? undefined);
@@ -50,12 +52,14 @@ export function AnswerReadAloudMenuSection({
       : "answer.readAloud.destDevice";
 
   const playOnce = () => {
-    const speaker = settings.voice.readAloud.announceSpeaker
-      ? speakerName(session, project?.name ?? null)
-      : null;
+    const speaker =
+      settings.voice.readAloud.engine !== "elevenlabs" && settings.voice.readAloud.announceSpeaker
+        ? speakerName(session, project?.name ?? null)
+        : null;
     void playMessageOnce({
       client,
       settings,
+      getCurrentSettings: () => queryClient.getQueryData<Snapshot>(snapshotKey)?.settings,
       sessionId: session.id,
       messageId,
       markdown: text,

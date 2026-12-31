@@ -1,9 +1,16 @@
 import type { Settings } from "@codeden/contracts";
 import { create } from "zustand";
 import type { CodeDenClient } from "@/lib/api";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { tts } from "./engines";
-import { describeReadAloudPlan, type ReadAloudPlan, readAloudText } from "./read-aloud";
+import {
+  connectionHostKey,
+  describeReadAloudPlan,
+  type ReadAloudPlan,
+  readAloudConsentKey,
+  readAloudText,
+} from "./read-aloud";
 import {
   cancelSpeech,
   isAbortLikeError,
@@ -43,14 +50,17 @@ export const useManualReadAloudStore = create<ManualReadAloudState>()(() => INIT
 let generation = 0;
 let activeController: AbortController | null = null;
 let unsubscribeLayout: (() => void) | null = null;
+let unsubscribeConnection: (() => void) | null = null;
 
-function detachLayoutWatcher(): void {
+function detachWatchers(): void {
   unsubscribeLayout?.();
   unsubscribeLayout = null;
+  unsubscribeConnection?.();
+  unsubscribeConnection = null;
 }
 
-function attachLayoutWatcher(sessionId: string): void {
-  detachLayoutWatcher();
+function attachWatchers(sessionId: string, initialHost: string): void {
+  detachWatchers();
   const initial = useLayoutStore.getState();
   const startedInSideChat = initial.sideChat?.sessionId === sessionId;
   const startedActiveSessionId = initial.activeRightSessionId;
@@ -66,6 +76,11 @@ function attachLayoutWatcher(sessionId: string): void {
       next.activeRightSessionId !== sessionId &&
       (startedActiveSessionId === sessionId || next.activeRightSessionId !== null)
     ) {
+      stopManualReadAloud("conversation_switch");
+    }
+  });
+  unsubscribeConnection = useConnectionStore.subscribe(() => {
+    if (connectionHostKey() !== initialHost) {
       stopManualReadAloud("conversation_switch");
     }
   });
@@ -88,7 +103,7 @@ export function stopManualReadAloud(
   reason: "user" | "conversation_switch" | "reset" = "user",
 ): void {
   generation += 1;
-  detachLayoutWatcher();
+  detachWatchers();
   const controller = activeController;
   activeController = null;
   controller?.abort();
@@ -117,6 +132,7 @@ export function resetManualReadAloudForTests(): void {
 export async function playMessageOnce({
   client,
   settings,
+  getCurrentSettings,
   sessionId,
   messageId,
   markdown,
@@ -124,6 +140,7 @@ export async function playMessageOnce({
 }: {
   client: Pick<CodeDenClient, "speechSummary"> & { voice: Pick<CodeDenClient["voice"], "tts"> };
   settings: Settings;
+  getCurrentSettings?: () => Settings | undefined;
   sessionId: string;
   messageId: string;
   markdown: string;
@@ -131,10 +148,17 @@ export async function playMessageOnce({
 }): Promise<void> {
   const plan = describeReadAloudPlan(settings, markdown);
   const engine = settings.voice.readAloud.engine;
+  const initialConsent = readAloudConsentKey(settings);
+  const initialHost = connectionHostKey();
+  const consentStillCurrent = () => {
+    if (connectionHostKey() !== initialHost) return false;
+    const latest = getCurrentSettings?.();
+    return latest === undefined || readAloudConsentKey(latest) === initialConsent;
+  };
 
   generation += 1;
   const token = generation;
-  detachLayoutWatcher();
+  detachWatchers();
   activeController?.abort();
   activeController = null;
   speechQueue.clear();
@@ -166,9 +190,22 @@ export async function playMessageOnce({
     return;
   }
 
+  if (!consentStillCurrent()) {
+    useManualReadAloudStore.setState({
+      status: "stopped",
+      activeSessionId: null,
+      activeMessageId: null,
+      activeEngine: null,
+      errorCode: null,
+      errorMessage: null,
+      lastPlan: plan,
+    });
+    return;
+  }
+
   const controller = new AbortController();
   activeController = controller;
-  attachLayoutWatcher(sessionId);
+  attachWatchers(sessionId, initialHost);
   useManualReadAloudStore.setState({
     status: "preparing",
     activeSessionId: sessionId,
@@ -182,8 +219,12 @@ export async function playMessageOnce({
   try {
     const words = await readAloudText(client, settings, markdown, { signal: controller.signal });
     if (token !== generation || controller.signal.aborted) return;
+    if (!consentStillCurrent()) {
+      stopManualReadAloud("user");
+      return;
+    }
     if (!words) {
-      detachLayoutWatcher();
+      detachWatchers();
       if (activeController === controller) activeController = null;
       useManualReadAloudStore.setState({
         status: "idle",
@@ -197,7 +238,9 @@ export async function playMessageOnce({
       return;
     }
     const spoken =
-      settings.voice.readAloud.announceSpeaker && speaker ? withSpeaker(speaker, words) : words;
+      engine !== "elevenlabs" && settings.voice.readAloud.announceSpeaker && speaker
+        ? withSpeaker(speaker, words)
+        : words;
     await speak(client, settings, spoken, {
       signal: controller.signal,
       onStart: () => {
@@ -206,7 +249,7 @@ export async function playMessageOnce({
       },
     });
     if (token !== generation || controller.signal.aborted) return;
-    detachLayoutWatcher();
+    detachWatchers();
     if (activeController === controller) activeController = null;
     useManualReadAloudStore.setState({
       status: "idle",
@@ -220,7 +263,7 @@ export async function playMessageOnce({
   } catch (error) {
     if (token !== generation || isAbortLikeError(error, controller.signal)) return;
     generation += 1;
-    detachLayoutWatcher();
+    detachWatchers();
     if (activeController === controller) activeController = null;
     const failure = classifyFailure(error, engine);
     useManualReadAloudStore.setState({

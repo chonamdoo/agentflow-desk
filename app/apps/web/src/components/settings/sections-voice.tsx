@@ -248,7 +248,10 @@ export function VoiceSettings() {
         >
           <Segmented
             value={v.readAloud.content}
-            onChange={(content) => update({ voice: { readAloud: { content } } })}
+            onChange={(content) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { content } } });
+            }}
             options={[
               { value: "summary", label: t("settings.voice.tldr") },
               { value: "full", label: t("settings.voice.fullMessage") },
@@ -262,16 +265,20 @@ export function VoiceSettings() {
           <Switch
             aria-label={t("settings.voice.announceSpeaker")}
             checked={v.readAloud.announceSpeaker}
-            onCheckedChange={(announceSpeaker) =>
-              update({ voice: { readAloud: { announceSpeaker } } })
-            }
+            onCheckedChange={(announceSpeaker) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { announceSpeaker } } });
+            }}
           />
         </SettingRow>
         <SettingRow label={t("settings.voice.engine")}>
           <Segmented
             value={v.readAloud.engine}
             // Voice ids differ per engine, so switching resets the voice.
-            onChange={(engine) => update({ voice: { readAloud: { engine, voice: null } } })}
+            onChange={(engine) => {
+              stopManualReadAloud("user");
+              update({ voice: { readAloud: { engine, voice: null } } });
+            }}
             options={[
               { value: "browser", label: t("settings.voice.browserFree") },
               { value: "elevenlabs", label: "ElevenLabs" },

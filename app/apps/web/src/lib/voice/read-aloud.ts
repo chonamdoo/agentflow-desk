@@ -14,6 +14,7 @@ import { snapshotKey } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { type TranscriptState, transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { finalAssistantText } from "@/lib/transcript/timeline";
+import { useConnectionStore } from "@/stores/connection";
 import { useVoiceStore } from "@/stores/voice";
 import { isAbortLikeError, ReadAloudError, raceAbort, speak, speechQueue } from "./speak";
 import { speakerName, withSpeaker } from "./speaker";
@@ -50,6 +51,33 @@ export function describeReadAloudPlan(settings: Settings, markdown: string): Rea
   };
 }
 
+export function readAloudConsentKey(settings: Settings): string {
+  const ra = settings.voice.readAloud;
+  return JSON.stringify([
+    ra.enabled,
+    ra.engine,
+    ra.content,
+    ra.voice,
+    ra.announceSpeaker,
+    ra.onlyWhenUnfocused,
+    ra.quietHours?.start ?? null,
+    ra.quietHours?.end ?? null,
+  ]);
+}
+
+export function connectionHostKey(): string {
+  const c = useConnectionStore.getState();
+  return JSON.stringify([
+    c.disconnected,
+    c.hostOriginExpired,
+    c.hostInstanceId,
+    c.connectionPeriod,
+    c.accountScope,
+    c.draftScope?.origin ?? null,
+    c.draftScope?.hostEnvironmentId ?? null,
+  ]);
+}
+
 export function turnJustFinished(prev: SessionStatus | undefined, next: SessionStatus): boolean {
   return (prev === "running" || prev === "waiting") && (next === "idle" || next === "completed");
 }
@@ -80,10 +108,17 @@ export async function readAloudText(
       await raceAbort(client.speechSummary(markdown, opts.signal), opts.signal)
     ).text.trim();
     if (opts.signal?.aborted) return "";
-    return short(summary || plain);
+    if (!summary) {
+      if (settings.voice.readAloud.engine === "elevenlabs") {
+        throw new ReadAloudError("summary_failed", "Empty speech summary.");
+      }
+      return short(plain);
+    }
+    return short(summary);
   } catch (error) {
     if (isAbortLikeError(error, opts.signal)) return "";
     if (settings.voice.readAloud.engine === "elevenlabs") {
+      if (error instanceof ReadAloudError) throw error;
       throw new ReadAloudError(
         "summary_failed",
         error instanceof Error ? error.message : String(error),
@@ -109,36 +144,44 @@ export function startReadAloud(
       ? (queryClient.getQueryData<Snapshot>(snapshotKey)?.projects.find((p) => p.id === projectId)
           ?.name ?? null)
       : null;
-  const allowed = (sessionId: string) => {
+  const allowed = (sessionId: string, expectedConsent?: string, expectedHost?: string) => {
     const s = settings();
-    return s
-      ? shouldReadAloud(s, {
-          now: new Date(),
-          focused: platform.isFocused(),
-          sessionMuted: Boolean(useVoiceStore.getState().muted[sessionId]),
-        })
-      : false;
+    if (!s) return false;
+    if (expectedConsent !== undefined && readAloudConsentKey(s) !== expectedConsent) {
+      return false;
+    }
+    if (expectedHost !== undefined && connectionHostKey() !== expectedHost) {
+      return false;
+    }
+    return shouldReadAloud(s, {
+      now: new Date(),
+      focused: platform.isFocused(),
+      sessionMuted: Boolean(useVoiceStore.getState().muted[sessionId]),
+    });
   };
 
   const readFinished = async (session: Session) => {
     const sessionId = session.id;
-    if (!allowed(sessionId)) return;
+    const initialSettings = settings();
+    if (!initialSettings) return;
+    const initialConsent = readAloudConsentKey(initialSettings);
+    const initialHost = connectionHostKey();
+    if (!allowed(sessionId, initialConsent, initialHost)) return;
     const state = transcriptFromSnapshot(
       await client.getSessionSnapshot(sessionId, { turns: 3, countEarlier: false }),
     );
     const turnId = latestCompletedRootTurn(state);
     const text = turnId ? finalAssistantText(state, turnId) : null;
-    const s = settings();
-    if (!turnId || !text || !s || queue.has(turnId)) return;
-    const speaker = s.voice.readAloud.announceSpeaker
-      ? speakerName(session, projectName(session.projectId))
-      : null;
+    if (!turnId || !text || queue.has(turnId)) return;
+    if (!allowed(sessionId, initialConsent, initialHost)) return;
     queue.enqueue({
       key: turnId,
-      allowed: () => allowed(sessionId),
+      allowed: () => allowed(sessionId, initialConsent, initialHost),
       play: async (signal) => {
         const nowBefore = settings();
-        if (!nowBefore || !allowed(sessionId) || signal.aborted) return;
+        if (!nowBefore || !allowed(sessionId, initialConsent, initialHost) || signal.aborted) {
+          return;
+        }
         let words: string;
         try {
           words = await readAloudText(client, nowBefore, text, { signal });
@@ -146,7 +189,19 @@ export function startReadAloud(
           return;
         }
         const nowAfter = settings();
-        if (!words || !nowAfter || !allowed(sessionId) || signal.aborted) return;
+        if (
+          !words ||
+          !nowAfter ||
+          !allowed(sessionId, initialConsent, initialHost) ||
+          signal.aborted
+        ) {
+          return;
+        }
+        const speaker =
+          nowAfter.voice.readAloud.engine !== "elevenlabs" &&
+          nowAfter.voice.readAloud.announceSpeaker
+            ? speakerName(session, projectName(session.projectId))
+            : null;
         const spoken = speaker ? withSpeaker(speaker, words) : words;
         await speak(client, nowAfter, spoken, { signal });
       },
@@ -154,6 +209,10 @@ export function startReadAloud(
   };
 
   const stopMuted = useVoiceStore.subscribe(() => queue.recheck());
+  const stopConnection = useConnectionStore.subscribe(() => queue.recheck());
+  const stopSnapshot = queryClient.getQueryCache().subscribe((event) => {
+    if (event.query.queryKey[0] === snapshotKey[0]) queue.recheck();
+  });
   const stopEvents = onLiveEvent((env) => {
     if (env.type !== "session.created" && env.type !== "session.updated") return;
     const session = env.payload.session;
@@ -165,6 +224,8 @@ export function startReadAloud(
   });
   return () => {
     stopEvents();
+    stopSnapshot();
+    stopConnection();
     stopMuted();
     queue.clear();
   };
