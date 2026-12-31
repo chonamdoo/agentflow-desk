@@ -155,6 +155,10 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       clearSnapshotCoalesce(client);
@@ -187,6 +191,10 @@ export function useSettings(): {
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
         queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
         queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
+        queryClient.invalidateQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy-options"] }),
       ]);
     },
     onError: async (e, { patch, seq, worktreeScope }) => {
@@ -201,6 +209,10 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
       if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       if (

@@ -1198,8 +1198,12 @@ pub struct ProjectSettingsPatch {
     pub default_effort: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autonomy: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub autonomy: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_mode: Option<String>,
     #[serde(
@@ -2840,5 +2844,25 @@ mod tests {
         let serialized = serde_json::to_value(&unattended_only).expect("serialize");
         assert_eq!(serialized["ownerCap"], json!("full"));
         assert_eq!(serialized["unattendedCap"], json!("supervised"));
+    }
+
+    #[test]
+    fn project_settings_patch_serializes_autonomy_clear_as_null() {
+        let omitted = serde_json::to_value(ProjectSettingsPatch::default()).expect("omitted");
+        assert!(omitted.get("autonomy").is_none());
+
+        let cleared = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(None),
+            ..Default::default()
+        })
+        .expect("cleared");
+        assert_eq!(cleared.get("autonomy"), Some(&Value::Null));
+
+        let overridden = serde_json::to_value(ProjectSettingsPatch {
+            autonomy: Some(Some("supervised".to_string())),
+            ..Default::default()
+        })
+        .expect("overridden");
+        assert_eq!(overridden.get("autonomy"), Some(&json!("supervised")));
     }
 }

@@ -7,6 +7,7 @@ import type {
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
+  AutonomyLevel,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -43,6 +44,7 @@ import type {
   MaterialRef,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
+  PolicySurface,
   Project,
   ProjectCheck,
   ProjectMaterialPreviewResponse,
@@ -255,6 +257,19 @@ export type DraftIdentityResult =
   | { readonly scope: DraftScope; readonly instanceId: string }
   | UnknownDraftIdentity;
 
+export interface PolicyEvaluateInput {
+  provider?: string;
+  surface?: PolicySurface;
+  projectId?: string | null;
+  role?: string;
+  model?: string | null;
+  accountId?: string | null;
+  autonomy?: AutonomyLevel;
+  planMode?: boolean;
+  automationId?: string;
+  parentSessionId?: string;
+}
+
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
   readonly draftIdentity?: {
@@ -316,10 +331,8 @@ export interface CodeDenClient extends AfCompositionsApi {
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
   sessionPolicy?: {
     evaluate(
-      input: Pick<
-        StartSessionRequestInit,
-        "projectId" | "role" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
-      >,
+      input: PolicyEvaluateInput,
+      opts?: { signal?: AbortSignal },
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
   };
