@@ -1494,7 +1494,7 @@ pub enum BackendMsg {
         connection: u64,
     },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
-    ProviderAccountCreated(u64, Result<(), String>),
+    ProviderAccountCreated(u64, Result<String, String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
@@ -7714,9 +7714,12 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.create_provider_account(&req).await {
-                Ok(_) => {
+                Ok(created) => {
                     let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(generation, Ok(())))
+                        .send(BackendMsg::ProviderAccountCreated(
+                            generation,
+                            Ok(created.account.id),
+                        ))
                         .await;
                 }
                 Err(err) => {

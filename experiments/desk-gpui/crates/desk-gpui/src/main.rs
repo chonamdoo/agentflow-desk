@@ -10377,8 +10377,12 @@ impl DeskApp {
         } else {
             thread_pane::PickerScope::Home
         };
-        let (active_account_label, can_switch_account_new_session) =
-            self.resolve_thread_active_account_indicator(selection.as_ref());
+        let (
+            active_account_label,
+            can_switch_account_new_session,
+            active_account_indicator,
+            picker_accounts,
+        ) = self.resolve_thread_active_account_indicator(selection.as_ref());
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(scope, catalog, selection, false, cx);
@@ -10389,6 +10393,7 @@ impl DeskApp {
                 can_switch_account_new_session,
                 cx,
             );
+            pane.set_active_account_details(active_account_indicator, picker_accounts, cx);
         });
         self.sync_session_login(cx);
         self.sync_setup_model_preview();
@@ -10397,55 +10402,204 @@ impl DeskApp {
     fn resolve_thread_active_account_indicator(
         &self,
         selection: Option<&ModelSelection>,
-    ) -> (Option<String>, bool) {
+    ) -> (
+        Option<String>,
+        bool,
+        Option<crate::model_picker::AccountIndicator>,
+        Vec<crate::model_picker::PickerAccountOption>,
+    ) {
+        let mut grouped: std::collections::BTreeMap<
+            String,
+            Vec<&desk_protocol::ProviderAccountWithStatus>,
+        > = std::collections::BTreeMap::new();
+        for item in &self.provider_accounts_state.accounts {
+            if item.account.archived_at.is_some() || !item.account.enabled {
+                continue;
+            }
+            let norm = self
+                .provider_registry
+                .normalize_or_raw(&item.account.provider_kind);
+            grouped.entry(norm).or_default().push(item);
+        }
+        let active_by_provider = self
+            .provider_accounts_state
+            .active_account_ids_by_provider();
         let provider_id = self
             .active_session_id
             .as_deref()
             .and_then(|sid| self.sessions_meta.get(sid))
             .map(|m| m.provider.as_str())
             .or_else(|| selection.map(|s| s.provider.as_str()));
-        let Some(provider_raw) = provider_id else {
-            return (None, false);
+        let (label, can_switch, indicator) = match provider_id {
+            None => (None, false, None),
+            Some(provider_raw) => {
+                let norm_provider = self.provider_registry.normalize_or_raw(provider_raw);
+                let same_provider: Vec<&desk_protocol::ProviderAccountWithStatus> = grouped
+                    .get(&norm_provider)
+                    .cloned()
+                    .unwrap_or_default();
+                let badges =
+                    crate::provider_accounts_view::account_badges_for_provider(&same_provider);
+                let session_acct_id = self
+                    .active_session_id
+                    .as_deref()
+                    .and_then(|sid| self.sessions_meta.get(sid))
+                    .and_then(|m| m.account_id.as_deref());
+                let project_default_id = self
+                    .active_project_id
+                    .as_deref()
+                    .and_then(|pid| self.project_default_accounts.get(pid))
+                    .and_then(|map| map.get(&norm_provider))
+                    .map(String::as_str);
+                let target_id = session_acct_id.or(project_default_id);
+                let is_multi = same_provider.len() >= 2;
+                let (target_label, target_indicator) = if let Some(tid) = target_id {
+                    if let Some(item) = same_provider
+                        .iter()
+                        .copied()
+                        .find(|a| a.account.id == tid)
+                    {
+                        let alias = crate::provider_accounts_view::effective_account_display_name(
+                            item,
+                            &same_provider,
+                        );
+                        let badge = badges.get(&item.account.id).cloned().unwrap_or_default();
+                        (
+                            Some(alias.clone()),
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: Some(item.account.id.clone()),
+                                alias: Some(alias),
+                                badge,
+                                is_multi,
+                                is_unknown: false,
+                            }),
+                        )
+                    } else {
+                        (
+                            None,
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: None,
+                                alias: None,
+                                badge: "?".to_string(),
+                                is_multi,
+                                is_unknown: true,
+                            }),
+                        )
+                    }
+                } else if same_provider.is_empty() {
+                    let has_any_for_provider = self.provider_accounts_state.accounts.iter().any(
+                        |a| {
+                            a.account.archived_at.is_none()
+                                && self
+                                    .provider_registry
+                                    .normalize_or_raw(&a.account.provider_kind)
+                                    == norm_provider
+                        },
+                    );
+                    if has_any_for_provider {
+                        (
+                            None,
+                            Some(crate::model_picker::AccountIndicator {
+                                provider_id: norm_provider.clone(),
+                                account_id: None,
+                                alias: None,
+                                badge: "?".to_string(),
+                                is_multi: false,
+                                is_unknown: true,
+                            }),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                } else if same_provider.len() == 1 {
+                    let item = same_provider[0];
+                    let alias = crate::provider_accounts_view::effective_account_display_name(
+                        item,
+                        &same_provider,
+                    );
+                    (
+                        Some(alias.clone()),
+                        Some(crate::model_picker::AccountIndicator {
+                            provider_id: norm_provider.clone(),
+                            account_id: Some(item.account.id.clone()),
+                            alias: Some(alias),
+                            badge: String::new(),
+                            is_multi: false,
+                            is_unknown: false,
+                        }),
+                    )
+                } else if let Some(active_id) = active_by_provider.get(&norm_provider)
+                    && let Some(item) = same_provider
+                        .iter()
+                        .copied()
+                        .find(|a| a.account.id == *active_id)
+                {
+                    let alias = crate::provider_accounts_view::effective_account_display_name(
+                        item,
+                        &same_provider,
+                    );
+                    let badge = badges.get(&item.account.id).cloned().unwrap_or_default();
+                    (
+                        Some(alias.clone()),
+                        Some(crate::model_picker::AccountIndicator {
+                            provider_id: norm_provider.clone(),
+                            account_id: Some(item.account.id.clone()),
+                            alias: Some(alias),
+                            badge,
+                            is_multi: true,
+                            is_unknown: false,
+                        }),
+                    )
+                } else {
+                    (
+                        None,
+                        Some(crate::model_picker::AccountIndicator {
+                            provider_id: norm_provider.clone(),
+                            account_id: None,
+                            alias: None,
+                            badge: "?".to_string(),
+                            is_multi: true,
+                            is_unknown: true,
+                        }),
+                    )
+                };
+                let can_switch = self.provider_accounts_state.multi_account_login_available
+                    && same_provider.len() > 1;
+                (target_label, can_switch, target_indicator)
+            }
         };
-        let norm_provider = self.provider_registry.normalize_or_raw(provider_raw);
-        let same_provider: Vec<&desk_protocol::ProviderAccountWithStatus> = self
-            .provider_accounts_state
-            .accounts
-            .iter()
-            .filter(|a| {
-                a.account.archived_at.is_none()
-                    && self
-                        .provider_registry
-                        .normalize_or_raw(&a.account.provider_kind)
-                        == norm_provider
-            })
-            .collect();
-        if same_provider.is_empty() {
-            return (None, false);
-        }
-        let session_acct_id = self
-            .active_session_id
-            .as_deref()
-            .and_then(|sid| self.sessions_meta.get(sid))
-            .and_then(|m| m.account_id.as_deref());
-        let project_default_id = self
-            .active_project_id
-            .as_deref()
-            .and_then(|pid| self.project_default_accounts.get(pid))
-            .and_then(|map| map.get(&norm_provider))
-            .map(String::as_str);
-        let target_id = session_acct_id.or(project_default_id);
-        let target = target_id
-            .and_then(|tid| same_provider.iter().copied().find(|a| a.account.id == tid))
-            .or_else(|| same_provider.iter().copied().find(|a| a.account.enabled))
-            .or_else(|| same_provider.first().copied());
-        let label = target.map(|item| {
-            crate::provider_accounts_view::effective_account_display_name(item, &same_provider)
+        let active_pair = indicator.as_ref().and_then(|ind| {
+            if ind.is_unknown {
+                None
+            } else {
+                ind.account_id
+                    .as_deref()
+                    .map(|aid| (ind.provider_id.as_str(), aid))
+            }
         });
-        let enabled_count = same_provider.iter().filter(|a| a.account.enabled).count();
-        let can_switch =
-            self.provider_accounts_state.multi_account_login_available && enabled_count > 1;
-        (label, can_switch)
+        let mut picker_accounts = Vec::new();
+        for (norm_prov, items) in &grouped {
+            let is_multi = items.len() >= 2;
+            let badges = crate::provider_accounts_view::account_badges_for_provider(items);
+            for item in items {
+                let alias =
+                    crate::provider_accounts_view::effective_account_display_name(item, items);
+                let badge = badges.get(&item.account.id).cloned().unwrap_or_default();
+                let is_current = active_pair
+                    .is_some_and(|(p, aid)| p == norm_prov.as_str() && aid == item.account.id);
+                picker_accounts.push(crate::model_picker::PickerAccountOption {
+                    provider_id: norm_prov.clone(),
+                    account_id: item.account.id.clone(),
+                    alias,
+                    badge,
+                    is_current,
+                    is_multi,
+                });
+            }
+        }
+        (label, can_switch, indicator, picker_accounts)
     }
 
     fn sync_provider_accounts_project_context(&mut self) {
@@ -12653,6 +12807,7 @@ impl DeskApp {
                 .update(cx, |m, _| m.state = Default::default());
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
+            self.remote_access.pending_login_after_create = None;
             self.failover_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
@@ -21269,7 +21424,12 @@ impl DeskApp {
                 self.backend.refresh_snapshot();
             }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
-                Ok(()) => {
+                Ok(account_id) => {
+                    let (created_provider, created_auth_mode) = {
+                        let state = &self.add_account_modal.read(cx).state;
+                        (state.provider_kind(), state.auth_mode)
+                    };
+                    let pending_login = self.remote_access.pending_login_after_create.take();
                     self.show_add_account_modal = false;
                     let host_kind = self.provider_accounts_state.host_kind;
                     self.add_account_modal.update(cx, |m, _| {
@@ -21279,6 +21439,23 @@ impl DeskApp {
                     self.backend.refresh_usage_limits();
                     if self.center_mode == CenterMode::Reports {
                         self.backend.load_usage_server_limits();
+                    }
+                    if let Some(pending) = pending_login
+                        && created_auth_mode == desk_protocol::ProviderAccountAuthMode::SubscriptionCli
+                        && crate::remote_login_modal::login_session_available(
+                            self.remote_access.login_session_supported,
+                            self.connection_mode.is_remote(),
+                        )
+                    {
+                        let provider_id = self
+                            .provider_registry
+                            .normalize_or_raw(&created_provider);
+                        let choice = crate::remote_login_modal::LoginChoice {
+                            display_name: self.provider_registry.display_name(&provider_id),
+                            provider_id,
+                            account: crate::remote_login_modal::LoginAccount::Existing(account_id),
+                        };
+                        self.open_login(pending.origin, vec![choice], cx);
                     }
                     cx.notify();
                 }
@@ -21914,6 +22091,7 @@ impl DeskApp {
             BackendMsg::OpenComposerLogin => self.open_composer_login(cx),
             BackendMsg::RequestToggleStopAll => self.request_toggle_stop_all(cx),
             BackendMsg::OpenAddAccountModal(connection) => {
+                self.remote_access.pending_login_after_create = None;
                 self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let display_lang = self.display_lang;
@@ -21933,6 +22111,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenRenameAliasModal(connection, account_id) => {
+                self.remote_access.pending_login_after_create = None;
                 let Some(target) = self
                     .provider_accounts_state
                     .accounts
@@ -21964,6 +22143,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseAddAccountModal(_) => {
+                self.remote_access.pending_login_after_create = None;
                 self.show_add_account_modal = false;
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();

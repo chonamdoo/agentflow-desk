@@ -2813,6 +2813,8 @@ pub struct ThreadPane {
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
     active_account_label: Option<String>,
+    active_account_indicator: Option<crate::model_picker::AccountIndicator>,
+    picker_account_options: Vec<crate::model_picker::PickerAccountOption>,
     can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     model_picker_focus: FocusHandle,
@@ -3208,6 +3210,8 @@ impl ThreadPane {
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
             active_account_label: None,
+            active_account_indicator: None,
+            picker_account_options: Vec::new(),
             can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_focus: cx.focus_handle().tab_stop(true),
@@ -7188,6 +7192,35 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_active_account_details(
+        &mut self,
+        indicator: Option<crate::model_picker::AccountIndicator>,
+        picker_accounts: Vec<crate::model_picker::PickerAccountOption>,
+        cx: &mut Context<Self>,
+    ) {
+        let id_changed = self.active_account_indicator.as_ref().map(|i| {
+            (i.provider_id.as_str(), i.account_id.as_deref())
+        }) != indicator
+            .as_ref()
+            .map(|i| (i.provider_id.as_str(), i.account_id.as_deref()));
+        let indicator_changed = self.active_account_indicator != indicator;
+        let list_changed = self.picker_account_options != picker_accounts;
+        if indicator_changed || list_changed {
+            self.active_account_indicator = indicator;
+            self.picker_account_options = picker_accounts;
+            if id_changed {
+                let model = self
+                    .model_picker
+                    .model_selection
+                    .as_ref()
+                    .and_then(|s| s.model.clone())
+                    .unwrap_or_default();
+                self.invalidate_effort_target(&model);
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn close_composer_tools(&mut self) {
         self.composer_tools_open = false;
         crate::composer::clear_context_toggle_bounds(&self.context_toggle_bounds);
@@ -7511,12 +7544,24 @@ impl ThreadPane {
                 read_only_unsupported_providers: Some(&read_only_unsupported_providers),
                 recipient_label: None,
                 on_switch_recipient: None,
+                active_account_indicator: self.active_account_indicator.as_ref(),
+                provider_accounts: &self.picker_account_options,
             },
         )
     }
 
     fn account_footer(&self, cx: &mut Context<Self>) -> Option<AccountFooter> {
-        let label = self.active_account_label.clone()?;
+        let label = if self
+            .active_account_indicator
+            .as_ref()
+            .is_some_and(|ind| ind.is_unknown)
+        {
+            self.display_lang
+                .text("계정 미확인", "Account unverified")
+                .to_string()
+        } else {
+            self.active_account_label.clone()?
+        };
         let on_switch = self.can_switch_account_new_session.then(|| {
             let pane = cx.entity().clone();
             let on_new = self.on_open_new_session.clone();
@@ -7526,7 +7571,11 @@ impl ThreadPane {
             });
             handler
         });
-        Some(AccountFooter { label, on_switch })
+        Some(AccountFooter {
+            label,
+            indicator: self.active_account_indicator.clone(),
+            on_switch,
+        })
     }
 
     fn resolve_permission_levels(
@@ -16093,9 +16142,18 @@ impl Render for ThreadPane {
                             } else {
                                 self.display_lang.text("자동", "Auto").to_string()
                             };
+                            let tooltip_label = match self
+                                .active_account_indicator
+                                .as_ref()
+                                .filter(|ind| ind.shows_badge())
+                                .and_then(|ind| ind.display_text(self.display_lang))
+                            {
+                                Some(text) => format!("{label} · {text}"),
+                                None => label.clone(),
+                            };
                             let resolved_hint = self
                                 .effective_resolved_model()
-                                .map(|r| r.scope_and_source_tooltip_ko(&label));
+                                .map(|r| r.scope_and_source_tooltip_ko(&tooltip_label));
                             let full_access = self.is_full_access_effective();
                             let pane_for_picker = cx.entity().clone();
                             let trigger_bounds = self.model_picker_trigger_bounds.clone();
@@ -16131,6 +16189,7 @@ impl Render for ThreadPane {
                                                 crate::composer_ux::ShortcutOs::current()
                                                     .effort_cycle_label()
                                             }),
+                                        account_indicator: self.active_account_indicator.clone(),
                                     },
                                     palette,
                                     trigger_bounds,

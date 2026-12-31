@@ -8787,6 +8787,8 @@ impl BotsPane {
                 read_only_unsupported_providers: None,
                 recipient_label: None,
                 on_switch_recipient: None,
+                active_account_indicator: None,
+                provider_accounts: &[],
             },
         )
     }
@@ -19031,6 +19033,7 @@ impl BotsPane {
                             },
                             layout: Some(layout),
                             effort_cycle_hint: None,
+                            account_indicator: None,
                         },
                         palette,
                         trigger_bounds,
@@ -19731,6 +19734,7 @@ impl BotsPane {
                                             },
                                             layout: Some(layout),
                                             effort_cycle_hint: None,
+                                            account_indicator: None,
                                         },
                                         palette,
                                         trigger_bounds,

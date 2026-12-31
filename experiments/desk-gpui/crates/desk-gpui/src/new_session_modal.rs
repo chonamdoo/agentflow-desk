@@ -2523,6 +2523,8 @@ impl NewSessionModal {
                 read_only_unsupported_providers: Some(&read_only_unsupported_providers),
                 recipient_label: None,
                 on_switch_recipient: None,
+                active_account_indicator: None,
+                provider_accounts: &[],
             },
         )
     }
@@ -4124,6 +4126,7 @@ impl Render for NewSessionModal {
                                             lang: self.display_lang,
                                             layout: None,
                                             effort_cycle_hint: None,
+                                            account_indicator: None,
                                         },
                                         palette,
                                         trigger_bounds,

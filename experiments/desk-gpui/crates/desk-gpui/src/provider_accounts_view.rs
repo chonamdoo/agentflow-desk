@@ -424,6 +424,167 @@ pub fn validate_account_alias(
     Ok((Some(collapsed.clone()), collapsed))
 }
 
+pub fn normalize_account_name(raw: &str) -> String {
+    let nfc = normalize_alias_nfc(raw);
+    nfc.trim()
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_reserved_account_name(value: &str) -> bool {
+    let lower = value.to_lowercase();
+    let rest = lower
+        .strip_prefix("계정")
+        .or_else(|| lower.strip_prefix("account"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let digits = rest.trim_start_matches(' ');
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn validate_new_account_name(
+    raw_input: &str,
+    same_provider_items: &[&ProviderAccountWithStatus],
+    lang: NaraDisplayLang,
+) -> Result<String, String> {
+    let name = normalize_account_name(raw_input);
+    if name.is_empty() {
+        return Err(lang
+            .text("계정 이름을 입력해 주세요.", "Enter an account name.")
+            .to_string());
+    }
+    if name.chars().count() > ACCOUNT_ALIAS_MAX_CHARS
+        || !name.chars().any(char::is_alphanumeric)
+        || !name.chars().all(is_valid_alias_char)
+    {
+        return Err(lang
+            .text(
+                "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력해 주세요.",
+                "Use up to 14 letters, numbers, spaces, periods, underscores, or hyphens.",
+            )
+            .to_string());
+    }
+    if is_reserved_account_name(&name) {
+        return Err(lang
+            .text(
+                "자동으로 붙는 번호 대신 직접 정한 이름을 입력해 주세요.",
+                "Enter a name you choose instead of an automatic number.",
+            )
+            .to_string());
+    }
+    let target_key = name.to_lowercase();
+    let has_conflict = same_provider_items.iter().any(|other| {
+        let other_name = effective_account_display_name(other, same_provider_items);
+        normalize_account_name(&other_name).to_lowercase() == target_key
+    });
+    if has_conflict {
+        return Err(lang
+            .text(
+                "이 서비스에서 이미 쓰는 이름이에요. 다른 이름을 입력해 주세요.",
+                "This name is already used for this service. Enter a different name.",
+            )
+            .to_string());
+    }
+    Ok(name)
+}
+
+pub fn account_badge_mark(raw: &str) -> String {
+    let name = normalize_account_name(raw);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first.is_ascii_alphabetic()
+        && let Some(second) = chars.next()
+        && second.is_ascii_alphabetic()
+    {
+        let mut two = String::with_capacity(2);
+        two.push(first.to_ascii_uppercase());
+        two.push(second.to_ascii_uppercase());
+        return two;
+    }
+    first.to_string()
+}
+
+pub fn raw_account_name_for_badge(item: &ProviderAccountWithStatus) -> &str {
+    if let Some(alias) = item
+        .account
+        .display_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return alias;
+    }
+    let label = item.account.label.trim();
+    if !label.is_empty() {
+        return label;
+    }
+    ""
+}
+
+pub fn account_badges_for_provider(
+    accounts: &[&ProviderAccountWithStatus],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if accounts.len() < 2 {
+        for item in accounts {
+            out.insert(item.account.id.clone(), String::new());
+        }
+        return out;
+    }
+    let mut groups: std::collections::BTreeMap<String, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for item in accounts {
+        let key = account_badge_mark(raw_account_name_for_badge(item));
+        groups.entry(key).or_default().push(item.account.id.as_str());
+    }
+    for ids in groups.values_mut() {
+        ids.sort_unstable();
+    }
+    for item in accounts {
+        let key = account_badge_mark(raw_account_name_for_badge(item));
+        let ids = &groups[&key];
+        let pos = ids
+            .iter()
+            .position(|id| *id == item.account.id.as_str())
+            .unwrap_or(0);
+        let badge = if key.is_empty() {
+            format!("#{}", pos + 1)
+        } else if ids.len() == 1 {
+            key
+        } else {
+            format!("{key}{}", pos + 1)
+        };
+        out.insert(item.account.id.clone(), badge);
+    }
+    out
+}
+
+pub fn preview_new_account_badge(
+    raw_name: &str,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> String {
+    if same_provider_items.is_empty() {
+        return String::new();
+    }
+    let key = account_badge_mark(raw_name);
+    let same_count = same_provider_items
+        .iter()
+        .filter(|item| account_badge_mark(raw_account_name_for_badge(item)) == key)
+        .count();
+    if key.is_empty() {
+        format!("#{}", same_count + 1)
+    } else if same_count == 0 {
+        key
+    } else {
+        format!("{key}{}", same_count + 1)
+    }
+}
+
 pub fn classify_account_recovery(
     item: &ProviderAccountWithStatus,
     provider_display_name: &str,

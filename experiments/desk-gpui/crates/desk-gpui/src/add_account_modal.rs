@@ -21,7 +21,8 @@ use crate::composer::{
     paint_single_line_input, request_single_line_input_layout, shape_single_line_input,
 };
 use crate::provider_accounts_view::{
-    ACCOUNT_ENDPOINT_PROVIDER_KINDS, localized_provider_name, validate_account_alias,
+    ACCOUNT_ENDPOINT_PROVIDER_KINDS, localized_provider_name, preview_new_account_badge,
+    validate_account_alias, validate_new_account_name,
 };
 use crate::theme::{
     ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
@@ -55,6 +56,7 @@ pub struct AddAccountModalState {
     pub endpoint_composer: ComposerBuffer,
     pub active_field: AddAccountField,
     pub submitting: bool,
+    pub label_touched: bool,
     pub error_message: Option<String>,
     pub existing_accounts: Vec<ProviderAccountWithStatus>,
     pub rename_target: Option<RenameAliasTarget>,
@@ -73,6 +75,7 @@ impl Default for AddAccountModalState {
             endpoint_composer: ComposerBuffer::default(),
             active_field: AddAccountField::Label,
             submitting: false,
+            label_touched: false,
             error_message: None,
             existing_accounts: Vec::new(),
             rename_target: None,
@@ -128,6 +131,24 @@ impl AddAccountModalState {
         self.endpoint_composer.clear();
         self.active_field = AddAccountField::Label;
         self.submitting = false;
+        self.label_touched = false;
+        self.error_message = None;
+    }
+
+    pub fn preset_for_login(&mut self, provider_kind: &str, auth_mode: ProviderAccountAuthMode) {
+        let kinds = self.available_provider_kinds();
+        if let Some(pos) = kinds
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(provider_kind))
+        {
+            self.provider_idx = pos;
+        }
+        self.sync_auth_mode_for_selected_provider();
+        if !self.is_local_http() && self.host_kind != HostDeploymentKind::CloudVm {
+            self.auth_mode = auth_mode;
+        }
+        self.label_composer.clear();
+        self.label_touched = false;
         self.error_message = None;
     }
 
@@ -151,6 +172,7 @@ impl AddAccountModalState {
         self.endpoint_composer.clear();
         self.active_field = AddAccountField::Label;
         self.submitting = false;
+        self.label_touched = false;
         self.error_message = None;
     }
 
@@ -285,8 +307,8 @@ impl AddAccountModalState {
         self.endpoint_composer.unmark_text();
         let kind = self.provider_kind();
         let same_provider = self.same_provider_accounts(&kind);
-        let (validated_alias, _) =
-            validate_account_alias(self.label_composer.text(), None, &same_provider, lang)?;
+        let validated_name =
+            validate_new_account_name(self.label_composer.text(), &same_provider, lang)?;
         let auth_mode = if self.is_local_http() {
             ProviderAccountAuthMode::LocalNone
         } else {
@@ -317,8 +339,8 @@ impl AddAccountModalState {
             .then(|| "isolated_dir".to_string());
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
-            label: validated_alias.clone(),
-            display_alias: validated_alias,
+            label: Some(validated_name.clone()),
+            display_alias: Some(validated_name),
             auth_mode,
             profile_isolation,
             api_key,
@@ -384,7 +406,7 @@ impl AddAccountModal {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.state.submitting {
+        if self.state.submitting || self.state.active_composer().is_composing() {
             return;
         }
         if self.state.is_rename_mode() {
@@ -413,6 +435,7 @@ impl AddAccountModal {
                 cx.notify();
             }
             Err(err) => {
+                self.state.label_touched = true;
                 self.state.error_message = Some(err);
                 cx.notify();
             }
@@ -830,16 +853,34 @@ impl Render for AddAccountModal {
             cx,
         );
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let can_submit = !submitting && !self.state.label_composer.text().trim().is_empty();
+        let is_rename = self.state.is_rename_mode();
+        let label_composing = self.state.label_composer.is_composing();
+        let current_kind = self.state.provider_kind();
+        let same_provider = self.state.same_provider_accounts(&current_kind);
+        let name_validation = if is_rename || label_composing {
+            None
+        } else {
+            Some(validate_new_account_name(
+                self.state.label_composer.text(),
+                &same_provider,
+                lang,
+            ))
+        };
+        let can_submit = if is_rename {
+            !submitting && !label_composing
+        } else {
+            !submitting
+                && !label_composing
+                && matches!(name_validation.as_ref(), Some(Ok(_)))
+        };
         let (action_bg, action_fg) = primary_action_style(palette, can_submit);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
         let provider_label =
-            localized_provider_name(&self.state.registry, &self.state.provider_kind(), lang);
+            localized_provider_name(&self.state.registry, &current_kind, lang);
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
-        let is_rename = self.state.is_rename_mode();
         let card = div()
             .id("add-account-modal")
             .relative()
@@ -1020,6 +1061,56 @@ impl Render for AddAccountModal {
         }
 
         let label_active = self.state.active_field == AddAccountField::Label;
+        let label_hint = if is_rename {
+            None
+        } else if label_composing {
+            Some((
+                lang.text(
+                    "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.",
+                    "Enter a name up to 14 characters to tell this account apart.",
+                )
+                .to_string(),
+                false,
+            ))
+        } else {
+            match &name_validation {
+                Some(Ok(name)) => {
+                    let badge = preview_new_account_badge(name, &same_provider);
+                    let text = if !badge.is_empty() {
+                        match lang {
+                            NaraDisplayLang::Ko => format!("아이콘에 표시할 글자 · {badge}"),
+                            NaraDisplayLang::En => format!("Badge on icon · {badge}"),
+                        }
+                    } else {
+                        match lang {
+                            NaraDisplayLang::Ko => {
+                                format!("모델 선택기에서 '{name}' 이름으로 표시돼요.")
+                            }
+                            NaraDisplayLang::En => {
+                                format!("Shown as '{name}' in the model picker.")
+                            }
+                        }
+                    };
+                    Some((text, false))
+                }
+                Some(Err(msg)) => {
+                    let empty = self.state.label_composer.text().is_empty();
+                    if empty && !self.state.label_touched {
+                        Some((
+                            lang.text(
+                                "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.",
+                                "Enter a name up to 14 characters to tell this account apart.",
+                            )
+                            .to_string(),
+                            false,
+                        ))
+                    } else {
+                        Some((msg.clone(), true))
+                    }
+                }
+                None => None,
+            }
+        };
         body = body.child(
             render_fixed_column_sm()
                 .child(
@@ -1027,7 +1118,11 @@ impl Render for AddAccountModal {
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
-                        .child(lang.text("계정 이름", "Account name")),
+                        .child(if is_rename {
+                            lang.text("계정 이름", "Account name")
+                        } else {
+                            lang.text("계정 이름 (필수)", "Account name (required)")
+                        }),
                 )
                 .child(
                     div()
@@ -1054,10 +1149,14 @@ impl Render for AddAccountModal {
                             modal: cx.entity().clone(),
                             field: AddAccountField::Label,
                             palette,
-                            placeholder: lang.text(
-                                "예: 계정 2 (비워 두면 기본 번호 사용)",
-                                "e.g. Account 2 (leave empty to use the default number)",
-                            ),
+                            placeholder: if is_rename {
+                                lang.text(
+                                    "예) 업무용 (비워 두면 기본 이름)",
+                                    "e.g. Work (leave empty for default name)",
+                                )
+                            } else {
+                                lang.text("예) 업무용", "e.g. Work")
+                            },
                             text: self.state.label_composer.text().to_string(),
                             masked: false,
                             selected: self.state.label_composer.selected_range(),
@@ -1065,7 +1164,17 @@ impl Render for AddAccountModal {
                             is_active: label_active,
                             modal_focused: caret_visible,
                         }),
-                ),
+                )
+                .when_some(label_hint, |col, (hint_text, is_warn)| {
+                    col.child(
+                        div()
+                            .id("add-account-label-hint")
+                            .w_full()
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(if is_warn { palette.amb } else { palette.fg3 }))
+                            .child(hint_text),
+                    )
+                }),
         );
 
         if !is_rename
@@ -1287,7 +1396,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_alias_omits_label_and_rename_validates_nfc_length_and_duplicates() {
+    fn add_requires_name_and_rename_validates_nfc_length_and_duplicates() {
         let mut state = AddAccountModalState::default();
         state.set_registry(ProviderRegistry::new(vec![
             desk_protocol::ProviderDescriptorDto {
@@ -1339,9 +1448,7 @@ mod tests {
         }];
 
         state.reset_with_accounts(HostDeploymentKind::LocalMac, existing.clone());
-        let empty_req = state.build_request().unwrap();
-        assert_eq!(empty_req.label, None);
-        assert_eq!(empty_req.display_alias, None);
+        assert_eq!(state.build_request().unwrap_err(), "계정 이름을 입력해 주세요.");
 
         state
             .label_composer
