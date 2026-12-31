@@ -19,12 +19,11 @@ use crate::ui_components::nara::{
     UsageLimitWindowInput, UsageOverlayRange, UsageOverlayTab, UsageReportInput,
     UsageReportSeriesInput, aggregate_usage_account_report, aggregate_usage_report,
     flatten_limit_accounts, format_remaining_percent_label, format_used_percent_pair,
-    group_limit_accounts, mask_account_id_hint, mask_usage_account_label,
-    previous_calendar_week_dates, primary_usable_account_index, quota_origin_label,
-    quota_scope_label, render_usage_cost_bar, render_usage_daily_bars, render_usage_lift_card,
-    render_usage_limit_bar_with_state, render_usage_loading_skeleton, render_usage_overlay_shell,
-    render_usage_quota_origin_badge, render_usage_reset_badge, render_usage_stale_banner,
-    usage_range_dates,
+    group_limit_accounts, mask_account_id_hint, previous_calendar_week_dates,
+    primary_usable_account_index, quota_origin_label, quota_scope_label, render_usage_cost_bar,
+    render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar_with_state,
+    render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_quota_origin_badge,
+    render_usage_reset_badge, render_usage_stale_banner, usage_range_dates,
 };
 use crate::ui_components::{
     format_provider_display_name, quota_measured_at_label_at, quota_reset_label_at,
@@ -581,23 +580,16 @@ impl UsageOverlayState {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| format_provider_display_name(registry, &prov));
-                let safe_name = crate::provider_accounts_view::non_sensitive_account_name;
-                let raw_account_label = account_status
-                    .and_then(|a| a.account.display_alias.as_deref())
-                    .and_then(safe_name)
-                    .or_else(|| {
-                        summary_entry
-                            .and_then(|e| e.account_label.as_deref())
-                            .and_then(safe_name)
-                    })
-                    .or_else(|| {
-                        wins.iter()
-                            .find_map(|w| w.account_label.as_deref().and_then(safe_name))
-                    })
-                    .or_else(|| account_status.and_then(|a| safe_name(&a.account.label)));
-                let safe_account_id = safe_name(&acc_id).unwrap_or("");
                 let account_label =
-                    mask_usage_account_label(raw_account_label, safe_account_id, lang);
+                    crate::provider_accounts_view::resolve_usage_account_display_name(
+                        registry,
+                        provider_accounts,
+                        account_status,
+                        summary_entry.and_then(|e| e.account_label.as_deref()),
+                        wins.iter().filter_map(|w| w.account_label.as_deref()),
+                        &acc_id,
+                        lang,
+                    );
 
                 let billing_inactive = account_status.is_some_and(|item| {
                     item.status.failure_class.as_deref() == Some("billing_inactive")
@@ -691,6 +683,15 @@ impl UsageOverlayState {
     }
 
     pub fn build_report_inputs(&self, registry: &ProviderRegistry) -> Vec<UsageReportInput> {
+        self.build_report_inputs_with_accounts(registry, &[], NaraDisplayLang::Ko)
+    }
+
+    pub fn build_report_inputs_with_accounts(
+        &self,
+        registry: &ProviderRegistry,
+        provider_accounts: &[ProviderAccountWithStatus],
+        lang: NaraDisplayLang,
+    ) -> Vec<UsageReportInput> {
         let (from, to) = active_report_dates(self.active_range);
         let active_provider = normalize_provider_filter(self.provider_filter.as_deref());
         let prior_week_dates = if self.active_range == UsageOverlayRange::Week {
@@ -956,11 +957,27 @@ impl UsageOverlayState {
                                 .totals
                                 .cache_read_tokens
                                 .saturating_add(b.totals.cache_write_tokens);
+                            let matched_account = provider_accounts.iter().find(|item| {
+                                registry
+                                    .normalize_or_raw(&item.account.provider_kind)
+                                    .eq_ignore_ascii_case(&bp)
+                                    && item.account.id == b.account_id
+                            });
+                            let label =
+                                crate::provider_accounts_view::resolve_usage_account_display_name(
+                                    registry,
+                                    provider_accounts,
+                                    matched_account,
+                                    Some(b.label.as_str()),
+                                    std::iter::empty(),
+                                    &b.account_id,
+                                    lang,
+                                );
                             UsageAccountReportSeriesInput {
                                 host_id: host_id.clone(),
                                 provider: bp,
                                 account_id: b.account_id.clone(),
-                                label: b.label.clone(),
+                                label,
                                 account_source: b.account_source.clone(),
                                 tokens: b.totals.total_tokens,
                                 input_tokens: b.totals.input_tokens,
@@ -991,11 +1008,27 @@ impl UsageOverlayState {
                                 .unwrap_or_default();
                             let norm_p = registry.normalize_or_raw(sp).to_ascii_lowercase();
                             let acc_id = s.account_id.clone().unwrap_or_else(|| s.key.clone());
+                            let matched_account = provider_accounts.iter().find(|item| {
+                                registry
+                                    .normalize_or_raw(&item.account.provider_kind)
+                                    .eq_ignore_ascii_case(&norm_p)
+                                    && item.account.id == acc_id
+                            });
+                            let label =
+                                crate::provider_accounts_view::resolve_usage_account_display_name(
+                                    registry,
+                                    provider_accounts,
+                                    matched_account,
+                                    Some(s.label.as_str()),
+                                    std::iter::empty(),
+                                    &acc_id,
+                                    lang,
+                                );
                             UsageAccountReportSeriesInput {
                                 host_id: host_id.clone(),
                                 provider: norm_p,
                                 account_id: acc_id,
-                                label: s.label.clone(),
+                                label,
                                 account_source: s.account_source.clone(),
                                 tokens: s.tokens,
                                 input_tokens: 0,
@@ -1924,7 +1957,11 @@ impl DeskApp {
             .iter()
             .find(|a| a.accordion_key == selected_key);
 
-        let report_inputs = self.usage_overlay.build_report_inputs(registry);
+        let report_inputs = self.usage_overlay.build_report_inputs_with_accounts(
+            registry,
+            &self.provider_accounts_state.accounts,
+            lang,
+        );
         let report_view = aggregate_usage_account_report(
             &report_inputs,
             self.usage_overlay.active_tab,
@@ -2957,7 +2994,11 @@ impl DeskApp {
                 .child(render_usage_loading_skeleton(palette));
         }
 
-        let report_inputs = self.usage_overlay.build_report_inputs(registry);
+        let report_inputs = self.usage_overlay.build_report_inputs_with_accounts(
+            registry,
+            &self.provider_accounts_state.accounts,
+            lang,
+        );
         let view = aggregate_usage_report(
             &report_inputs,
             tab,

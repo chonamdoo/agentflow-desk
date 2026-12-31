@@ -1,5 +1,6 @@
 use crate::theme::dim;
-use crate::ui_components::nara::NaraDisplayLang;
+use crate::ui_components::nara::{NaraDisplayLang, is_internal_account_identifier};
+pub use crate::ui_components::nara::is_sensitive_account_name;
 use crate::ui_components::{
     render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_tight,
@@ -269,40 +270,21 @@ pub fn default_account_number_label(
     format!("계정 {}", default_account_number(item, same_provider_items))
 }
 
-pub fn is_sensitive_account_name(raw: &str) -> bool {
-    let text = raw.trim();
-    if text.is_empty() {
-        return false;
-    }
-    let lower = text.to_ascii_lowercase();
-    text.contains('@')
-        || text.contains('/')
-        || text.contains('\\')
-        || text.starts_with('~')
-        || text.contains(":\\")
-        || [
-            "sk-", "bearer ", "bearer\t", "basic ", "basic\t", "ghp_", "gho_", "ghu_", "ghs_",
-            "ghr_", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "ya29.",
-        ]
-        .iter()
-        .filter_map(|prefix| lower.strip_prefix(prefix))
-        .any(|value| value.len() >= 12 && value.is_ascii() && !value.contains(' '))
-        || lower
-            .strip_prefix("aiza")
-            .is_some_and(|value| value.len() >= 16 && value.is_ascii() && !value.contains(' '))
-}
-
-pub(crate) fn non_sensitive_account_name(raw: &str) -> Option<&str> {
+fn non_sensitive_account_name(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty() && !is_sensitive_account_name(trimmed)).then_some(trimmed)
+}
+
+pub(crate) fn safe_display_account_name(raw: &str) -> Option<&str> {
+    non_sensitive_account_name(raw).filter(|s| !is_internal_account_identifier(s))
 }
 
 fn safe_account_name(item: &ProviderAccountWithStatus) -> Option<&str> {
     item.account
         .display_alias
         .as_deref()
-        .and_then(non_sensitive_account_name)
-        .or_else(|| non_sensitive_account_name(&item.account.label))
+        .and_then(safe_display_account_name)
+        .or_else(|| safe_display_account_name(&item.account.label))
 }
 
 fn localize_account_name_text(name: &str, lang: NaraDisplayLang) -> String {
@@ -330,7 +312,8 @@ fn localized_account_name(
     localize_account_name_text(&name, lang)
 }
 
-fn localized_account_name_in_accounts(
+pub(crate) fn localized_account_name_in_accounts(
+    registry: &ProviderRegistry,
     item: &ProviderAccountWithStatus,
     all_accounts: &[ProviderAccountWithStatus],
     lang: NaraDisplayLang,
@@ -338,11 +321,49 @@ fn localized_account_name_in_accounts(
     if let Some(name) = safe_account_name(item) {
         return localize_account_name_text(name, lang);
     }
-    let peers = all_accounts
-        .iter()
-        .filter(|entry| entry.account.provider_kind == item.account.provider_kind);
+    let target_provider = registry.normalize_or_raw(&item.account.provider_kind);
+    let include_archived = item.account.archived_at.is_some();
+    let peers = all_accounts.iter().filter(|entry| {
+        (include_archived || entry.account.archived_at.is_none())
+            && registry
+                .normalize_or_raw(&entry.account.provider_kind)
+                .eq_ignore_ascii_case(&target_provider)
+    });
     let num = account_rank(item, peers);
     localize_account_name_text(&format!("계정 {num}"), lang)
+}
+
+pub(crate) fn resolve_usage_account_display_name<'a>(
+    registry: &ProviderRegistry,
+    provider_accounts: &[ProviderAccountWithStatus],
+    matched_account: Option<&ProviderAccountWithStatus>,
+    summary_label: Option<&'a str>,
+    fallback_labels: impl IntoIterator<Item = &'a str>,
+    account_id: &str,
+    lang: NaraDisplayLang,
+) -> String {
+    if let Some(alias) = matched_account
+        .and_then(|a| a.account.display_alias.as_deref())
+        .and_then(safe_display_account_name)
+    {
+        return localize_account_name_text(alias, lang);
+    }
+    if let Some(label) = summary_label.and_then(safe_display_account_name) {
+        return localize_account_name_text(label, lang);
+    }
+    if let Some(label) = fallback_labels
+        .into_iter()
+        .find_map(safe_display_account_name)
+    {
+        return localize_account_name_text(label, lang);
+    }
+    if let Some(item) = matched_account {
+        return localized_account_name_in_accounts(registry, item, provider_accounts, lang);
+    }
+    let masked_input = summary_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_internal_account_identifier(s));
+    crate::ui_components::nara::mask_usage_account_label(masked_input, account_id, lang)
 }
 
 pub fn localized_provider_name(
@@ -1888,7 +1909,8 @@ impl ProviderAccountsViewState {
             } else {
                 status
             };
-            let display_label = localized_account_name_in_accounts(item, &self.accounts, lang);
+            let display_label =
+                localized_account_name_in_accounts(&self.registry, item, &self.accounts, lang);
             meters.push(build_account_meter(
                 &self.registry,
                 MeterAccount {
@@ -1931,22 +1953,29 @@ impl ProviderAccountsViewState {
                         .account
                         .display_alias
                         .as_deref()
-                        .and_then(non_sensitive_account_name)
+                        .and_then(safe_display_account_name)
                         .is_some();
-                    let entry_label_sensitive = entry
+                    let safe_entry_label = entry
                         .account_label
                         .as_deref()
-                        .is_some_and(is_sensitive_account_name);
-                    if has_custom_alias || entry_label_sensitive {
-                        let name = entry.display_name.trim();
-                        let name = if name.is_empty() {
-                            entry.provider.as_str()
-                        } else {
-                            name
-                        };
-                        let display_label =
-                            localized_account_name_in_accounts(item, &self.accounts, lang);
+                        .and_then(safe_display_account_name);
+                    let name = entry.display_name.trim();
+                    let name = if name.is_empty() {
+                        entry.provider.as_str()
+                    } else {
+                        name
+                    };
+                    if has_custom_alias || safe_entry_label.is_none() {
+                        let display_label = localized_account_name_in_accounts(
+                            &self.registry,
+                            item,
+                            &self.accounts,
+                            lang,
+                        );
                         meter.label = format_account_meter_label(name, &display_label);
+                    } else if let Some(entry_label) = safe_entry_label {
+                        let localized = localize_account_name_text(entry_label, lang);
+                        meter.label = format_account_meter_label(name, &localized);
                     }
                 }
                 if let Some(item) = account
@@ -1981,13 +2010,9 @@ impl ProviderAccountsViewState {
                     .find_map(|w| {
                         w.account_label
                             .as_deref()
-                            .and_then(non_sensitive_account_name)
+                            .and_then(safe_display_account_name)
                     })
-                    .or_else(|| {
-                        (!account.starts_with("default:"))
-                            .then(|| non_sensitive_account_name(account.as_ref()))
-                            .flatten()
-                    })
+                    .or_else(|| safe_display_account_name(account.as_ref()))
                     .unwrap_or("");
                 meters.push(build_account_meter(
                     &self.registry,
@@ -2093,9 +2118,10 @@ fn subscription_meter(
     let safe_label = entry
         .account_label
         .as_deref()
-        .and_then(non_sensitive_account_name)
-        .unwrap_or("");
-    let label = format_account_meter_label(name, safe_label);
+        .and_then(safe_display_account_name)
+        .map(|s| localize_account_name_text(s, lang))
+        .unwrap_or_default();
+    let label = format_account_meter_label(name, &safe_label);
     let state = if failed {
         "failed"
     } else if quota_reset_passed(entry.resets_at.as_deref(), now) {
@@ -2831,6 +2857,7 @@ fn render_provider_accounts_settings_observed_internal(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
                                         .child(localized_account_name_in_accounts(
+                                            &state.registry,
                                             item,
                                             &state.accounts,
                                             lang,
