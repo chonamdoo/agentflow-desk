@@ -721,9 +721,10 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static 
         || text
             .match_indices("버그")
             .any(|(i, _)| !text[..i].ends_with('디'))
-        || text
-            .match_indices("장애")
-            .any(|(i, term)| !text[i + term.len()..].starts_with('인'))
+        || text.match_indices("장애").any(|(i, term)| {
+            let tail = &text[i + term.len()..];
+            !tail.starts_with('인') || tail.starts_with("인지") || tail.starts_with("인 것")
+        })
         || ["bug", "crash", "error", "failure", "regression"]
             .iter()
             .any(|w| word(w));
@@ -739,7 +740,33 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static 
     ]) || word("fix")
         || word("diagnose")
         || word("debug");
-    ((fault && investigate || text.contains("디버깅"))
+    let debug_request = text.match_indices("debug").any(|(i, term)| {
+        let before = &text[..i];
+        let after = &text[i + term.len()..];
+        if before.ends_with(char::is_alphanumeric) || after.starts_with(char::is_alphanumeric) {
+            return false;
+        }
+        let next = after
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|word| !word.is_empty());
+        !matches!(
+            next,
+            Some(
+                "build"
+                    | "builds"
+                    | "variant"
+                    | "mode"
+                    | "config"
+                    | "configuration"
+                    | "flag"
+                    | "logging"
+                    | "logs"
+                    | "symbols"
+                    | "output"
+            )
+        )
+    });
+    ((fault && investigate || debug_request || text.contains("디버깅"))
         && !declines_named_skill(&text, "diagnosing-bugs"))
     .then_some("diagnosing-bugs")
 }

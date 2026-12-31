@@ -4424,6 +4424,18 @@ async fn current_turn_routes_work_across_project_tasks() {
             "{prompt}"
         );
     }
+    for prompt in [
+        "Debug the login flow",
+        "Debug this and fix it",
+        "서버 장애인지 원인을 분석해줘",
+        "서버 장애인 것 같아. 원인 분석해줘",
+    ] {
+        assert_eq!(
+            policy(&session, prompt).query_hint.as_deref(),
+            Some("diagnosing-bugs"),
+            "{prompt}"
+        );
+    }
     let mut worker = session.clone();
     worker.purpose = af_desk_db::WORK_SESSION_PURPOSE.to_string();
     let brief =
