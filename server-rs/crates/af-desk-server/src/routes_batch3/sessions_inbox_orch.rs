@@ -267,23 +267,87 @@ async fn handle_get_session_worktree_removal(
     }
 }
 
-async fn refresh_session_effective_autonomy(ctx: &Batch3Context<'_>, session: &mut SessionRecord) {
-    let data_dir = ctx.data_dir.to_path_buf();
-    let mut probe = session.clone();
-    if let Ok(eff) = run_db(ctx.db, move |db| {
-        crate::policy_shadow::populate_session_effective_autonomy_on_db(db, &data_dir, &mut probe);
-        Ok(probe.effective_autonomy)
+fn serialize_session_with_host_login(
+    db: &DeskDb,
+    session: &SessionRecord,
+) -> Result<Value, DbError> {
+    let mut value = serde_json::to_value(session)?;
+    crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, session, &mut value);
+    Ok(value)
+}
+
+async fn serialize_session_with_host_login_async(
+    ctx: &Batch3Context<'_>,
+    session: &SessionRecord,
+) -> Value {
+    let mut value = serde_json::to_value(session).unwrap_or(Value::Null);
+    if session.account_id.is_some() || !value.is_object() {
+        return value;
+    }
+    let probe = session.clone();
+    if let Ok(enriched) = run_db(ctx.db, move |db| {
+        let mut val = serde_json::to_value(&probe)?;
+        crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, &probe, &mut val);
+        Ok(val)
     })
     .await
     {
-        session.effective_autonomy = eff;
-    } else {
-        session.effective_autonomy = Some(
-            af_protocol::policy::AutonomyLevel::ReadOnly
-                .as_str()
-                .to_string(),
-        );
+        value = enriched;
     }
+    value
+}
+
+async fn refresh_session_response_value(
+    ctx: &Batch3Context<'_>,
+    session: &mut SessionRecord,
+    registry: &Registry,
+    refresh_autonomy: bool,
+) -> Value {
+    let host_login_in_use = if refresh_autonomy || session.account_id.is_none() {
+        let data_dir = ctx.data_dir.to_path_buf();
+        let mut probe = session.clone();
+        let res = run_db(ctx.db, move |db| {
+            if refresh_autonomy {
+                crate::policy_shadow::populate_session_effective_autonomy_on_db(
+                    db, &data_dir, &mut probe,
+                );
+            }
+            let mut value = serde_json::to_value(&probe)?;
+            crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, &probe, &mut value);
+            let host_login = value
+                .get("hostLoginInUse")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok((probe.effective_autonomy, host_login))
+        })
+        .await;
+        match res {
+            Ok((eff, host_login)) => {
+                if refresh_autonomy {
+                    session.effective_autonomy = eff;
+                }
+                host_login
+            }
+            Err(_) => {
+                if refresh_autonomy {
+                    session.effective_autonomy = Some(
+                        af_protocol::policy::AutonomyLevel::ReadOnly
+                            .as_str()
+                            .to_string(),
+                    );
+                }
+                false
+            }
+        }
+    } else {
+        false
+    };
+    registry.session(session);
+    let mut value = serde_json::to_value(&*session).unwrap_or(Value::Null);
+    if host_login_in_use && let Some(obj) = value.as_object_mut() {
+        obj.insert("hostLoginInUse".to_string(), Value::Bool(true));
+    }
+    value
 }
 
 async fn handle_post_session_worktree_removal(
@@ -455,12 +519,12 @@ async fn handle_post_session_worktree_removal(
     if result.outcome.is_removed()
         && let Some(mut updated_session) = result.session
     {
-        refresh_session_effective_autonomy(ctx, &mut updated_session).await;
-        registry.session(&mut updated_session);
+        let session_value =
+            refresh_session_response_value(ctx, &mut updated_session, &registry, true).await;
         return json_response_opts(
             StatusCode::OK,
             &json!({
-                "session": updated_session,
+                "session": session_value,
                 "worktree": {
                     "status": "removed",
                     "reason": null,
@@ -4358,10 +4422,11 @@ pub async fn handle(
             });
         }
         registry.session(&mut session);
+        let session_value = serialize_session_with_host_login_async(ctx, &session).await;
         let mut resp_payload = json!({
             "status": "started",
             "sessionId": session.id,
-            "session": session,
+            "session": session_value,
             "seq": seq
         });
         if let Some(applied) = created_applied_quotes {
@@ -4748,7 +4813,7 @@ pub async fn handle(
                     &mut session,
                 );
                 registry.session(&mut session);
-                Ok(session)
+                serialize_session_with_host_login(db, &session)
             })
             .await;
             if res.is_ok() {
@@ -5618,7 +5683,9 @@ pub async fn handle(
                                 &mut session,
                             );
                             registry.session(&mut session);
-                            Ok((session, seq))
+                            let session_id = session.id.clone();
+                            let session_value = serialize_session_with_host_login(db, &session)?;
+                            Ok((session_id, session_value, seq))
                         })
                         .await;
                         match db_res {
@@ -5633,9 +5700,9 @@ pub async fn handle(
                     })
                     .await;
                     match inner_res {
-                        Ok(Ok((session, seq))) => {
+                        Ok(Ok((session_id, session, seq))) => {
                             sync_db_events_and_notify(&db_task, &realtime_task).await;
-                            Ok((session, seq))
+                            Ok((session_id, session, seq))
                         }
                         Ok(Err(err)) => {
                             let pending = cleanup_slot
@@ -5671,10 +5738,10 @@ pub async fn handle(
                 });
 
                 return Some(match detached.await {
-                    Ok(Ok((session, seq))) => json_response_opts(
+                    Ok(Ok((session_id, session, seq))) => json_response_opts(
                         StatusCode::CREATED,
                         &json!({
-                            "sessionId": session.id,
+                            "sessionId": session_id,
                             "session": session,
                             "seq": seq
                         }),
@@ -5942,14 +6009,14 @@ pub async fn handle(
                         ));
                     }
                 };
-                if session.effective_autonomy.is_none() {
-                    refresh_session_effective_autonomy(ctx, &mut session).await;
-                }
-                registry.session(&mut session);
+                let refresh_autonomy = session.effective_autonomy.is_none();
+                let session_value =
+                    refresh_session_response_value(ctx, &mut session, &registry, refresh_autonomy)
+                        .await;
                 return Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
-                        "session": session,
+                        "session": session_value,
                         "worktree": worktree_result.to_json(),
                         "seq": seq
                     }),
@@ -6858,6 +6925,7 @@ async fn handle_session_switch_account(
                     &mut outcome.session,
                 );
                 registry.session(&mut outcome.session);
+                let session_value = serialize_session_with_host_login(db, &outcome.session)?;
                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
                     actor_kind: &actor_label,
                     device_id: mobile_device_id.as_deref(),
@@ -6870,7 +6938,7 @@ async fn handle_session_switch_account(
                     reason_code: None,
                     auth_generation: None,
                 });
-                Ok(Ok(outcome))
+                Ok(Ok((outcome, session_value)))
             }
             Err(crate::account_failover::ManualSwitchError::Blocked {
                 block_reason,
@@ -6895,7 +6963,7 @@ async fn handle_session_switch_account(
     })
     .await;
 
-    let outcome = match db_outcome {
+    let (outcome, session_value) = match db_outcome {
         Ok(Ok(v)) => v,
         Ok(Err((block_reason, message))) => {
             return account_switch_blocked_response(ctx, block_reason, &message);
@@ -6906,10 +6974,10 @@ async fn handle_session_switch_account(
     drop(lock_guard);
 
     if from_patch {
-        return json_response_opts(StatusCode::OK, &outcome.session, ctx.csp_host, ctx.skip_csp);
+        return json_response_opts(StatusCode::OK, &session_value, ctx.csp_host, ctx.skip_csp);
     }
     let mut payload = json!({
-        "session": outcome.session,
+        "session": session_value,
         "switchedFromAccountId": outcome.switched_from_account_id,
         "accountId": outcome.account_id,
         "autoSwitchOnLimit": false,
@@ -7172,11 +7240,12 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
     }
 
     registry.session(&mut side_session);
+    let session_value = serialize_session_with_host_login_async(ctx, &side_session).await;
     json_response_opts(
         StatusCode::CREATED,
         &json!({
             "sessionId": side_session.id,
-            "session": side_session,
+            "session": session_value,
             "seq": seq
         }),
         ctx.csp_host,
@@ -7935,7 +8004,8 @@ async fn handle_orchestration(
         }
         return Some(match res {
             Ok((session, seq, archived_ids)) => {
-                let mut payload = json!({ "session": session, "seq": seq });
+                let session_value = serialize_session_with_host_login_async(ctx, &session).await;
+                let mut payload = json!({ "session": session_value, "seq": seq });
                 if let Some(archived_id) = archived_ids.into_iter().next() {
                     payload["archivedSessionId"] = Value::String(archived_id);
                 }
@@ -8009,7 +8079,15 @@ async fn handle_orchestration(
                 for session in &mut sessions {
                     registry.session(session);
                 }
-                Ok(json!({ "project": project, "sessions": sessions }))
+                let mut sessions_val = serde_json::to_value(&sessions)?;
+                crate::policy_shadow::enrich_sessions_host_login_in_use_on_db(
+                    db,
+                    sessions
+                        .iter()
+                        .map(|s| (s.id.as_str(), s.provider.as_str(), s.account_id.as_deref())),
+                    &mut sessions_val,
+                );
+                Ok(json!({ "project": project, "sessions": sessions_val }))
             })
             .await;
             return Some(match res {
@@ -8084,7 +8162,9 @@ async fn handle_orchestration(
             return Some(match res {
                 Ok((mut session, seq, archived_ids)) => {
                     registry.session(&mut session);
-                    let mut payload = json!({ "session": session, "seq": seq });
+                    let session_value =
+                        serialize_session_with_host_login_async(ctx, &session).await;
+                    let mut payload = json!({ "session": session_value, "seq": seq });
                     if let Some(archived_id) = archived_ids.into_iter().next() {
                         payload["archivedSessionId"] = Value::String(archived_id);
                     }

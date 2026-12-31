@@ -1620,7 +1620,8 @@ fn host_login_flag_key(
     provider: &str,
     account_id: Option<&str>,
 ) -> Option<String> {
-    if account_id.is_some() || session_id.is_empty() || provider.is_empty() {
+    let provider = af_desk_db::settings::normalize_provider_id(provider);
+    if account_id.is_some() || session_id.trim().is_empty() || provider.is_empty() {
         return None;
     }
     Some(af_desk_db::write_sessions::session_login_key(
