@@ -891,22 +891,54 @@ pub(super) fn chosen_content(result: &Value) -> Option<&str> {
     }
 }
 
-fn earlier_result(task: &PmWorkTask) -> String {
+struct EarlierResult {
+    section: String,
+    truncated: bool,
+}
+
+fn earlier_result_label(task: &PmWorkTask) -> String {
+    match task.title.as_deref() {
+        Some(title) if title != task.slice_ref => format!("{title} [{}]", task.slice_ref),
+        _ => task.slice_ref.clone(),
+    }
+}
+
+fn earlier_result(task: &PmWorkTask) -> EarlierResult {
     let title = task.title.as_deref().unwrap_or(&task.slice_ref);
     let Some(result) = &task.result else {
-        return format!("### {title}\n완료됐어요.");
+        return EarlierResult {
+            section: format!("### {title}\n완료됐어요."),
+            truncated: false,
+        };
     };
     let choice = result
         .pointer("/choice/title")
         .and_then(Value::as_str)
         .map(|choice| format!("\n사용자가 고른 것: {choice}"))
         .unwrap_or_default();
-    let content: String = chosen_content(result)
-        .unwrap_or_default()
-        .chars()
-        .take(MAX_EARLIER_RESULT_CHARS)
-        .collect();
-    format!("### {title}{choice}\n{content}")
+    let raw = chosen_content(result).unwrap_or_default();
+    let (content, total_chars) = match raw.char_indices().nth(MAX_EARLIER_RESULT_CHARS) {
+        Some((byte_idx, _)) => (
+            &raw[..byte_idx],
+            Some(MAX_EARLIER_RESULT_CHARS + raw[byte_idx..].chars().count()),
+        ),
+        None => (raw, None),
+    };
+    let notice = total_chars
+        .map(|total| {
+            format!(
+                "\n\n[불완전한 자료] 앞 작업 \"{label}\"의 확정 결과 본문이 잘렸어요. \
+                 전체 {total}자 중 앞 {MAX_EARLIER_RESULT_CHARS}자만 포함됐고 나머지 원문은 생략됐어요. \
+                 원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 요청하지 말고 \
+                 `desk.session.work.ask_owner`로 사용자에게 확인을 먼저 요청해요.",
+                label = earlier_result_label(task),
+            )
+        })
+        .unwrap_or_default();
+    EarlierResult {
+        section: format!("### {title}{choice}\n{content}{notice}"),
+        truncated: total_chars.is_some(),
+    }
 }
 
 fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> String {
@@ -919,17 +951,35 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
         }
     };
     let needed: HashSet<&str> = task.depends_on.iter().map(String::as_str).collect();
-    let earlier: Vec<String> = siblings
+    let earlier_results: Vec<EarlierResult> = siblings
         .iter()
         .filter(|other| {
-            other.slice.plan_id == task.slice.plan_id && needed.contains(other.slice_ref.as_str())
+            other.slice.plan_id == task.slice.plan_id
+                && other.slice.project_id == task.slice.project_id
+                && other.slice.state != SliceState::Withdrawn
+                && needed.contains(other.slice_ref.as_str())
         })
         .map(earlier_result)
         .collect();
-    let earlier = if earlier.is_empty() {
+    let any_truncated = earlier_results.iter().any(|item| item.truncated);
+    let earlier = if earlier_results.is_empty() {
         String::new()
     } else {
-        format!("\n\n## 앞 작업의 결과\n{}", earlier.join("\n\n"))
+        let sections: Vec<&str> = earlier_results
+            .iter()
+            .map(|item| item.section.as_str())
+            .collect();
+        format!("\n\n## 앞 작업의 결과\n{}", sections.join("\n\n"))
+    };
+    let truncated_rule = if any_truncated {
+        format!(
+            "\n- 앞 작업 결과 중 `[불완전한 자료]` 표시가 붙은 본문은 \
+             {MAX_EARLIER_RESULT_CHARS}자 한도로 잘린 상태예요. \
+             원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 \
+             진행하지 말고 `desk.session.work.ask_owner`로 사용자에게 먼저 확인해요."
+        )
+    } else {
+        String::new()
     };
     format!(
         "# {title}\n\n{work}{earlier}\n\n## 일하는 방법\n\
@@ -938,7 +988,7 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
          - 결과를 냈다고 끝난 것이 아니에요. 사용자가 고르거나 승인해야 끝나요.\n\
          - 정할 수 없는 것은 `desk.session.work.ask_owner`로 한 번에 하나만 물어요.\n\
          - 게시나 메일 발송은 `desk.session.work.request_send`로만 요청해요. 직접 보내지 않아요.\n\
-         - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.",
+         - 도구를 부른 뒤에는 턴을 끝내고 기다려요. 답은 다음 메시지로 와요.{truncated_rule}",
         title = task.title.as_deref().unwrap_or(&task.slice_ref),
     )
 }

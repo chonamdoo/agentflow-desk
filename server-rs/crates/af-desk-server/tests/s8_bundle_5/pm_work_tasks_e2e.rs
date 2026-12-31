@@ -5843,3 +5843,149 @@ async fn a_general_project_can_run_non_code_tasks_without_setup() {
         .await;
     assert!(fx.af_calls("start").is_empty());
 }
+
+#[tokio::test]
+async fn earlier_result_truncation_marks_only_over_limit_results() {
+    let fx = Fx::start("trunc-notice").await;
+    let desk = fx.project("alpha").await;
+    let under_body = format!("{}괞", "바".repeat(19_998));
+    let exact_body = format!("{}쀍", "라".repeat(19_999));
+    let over_prefix = format!("{}힣", "가".repeat(19_999));
+    let over_body = format!("{over_prefix}똠");
+    for (name, content) in [
+        ("keep_under", under_body.as_str()),
+        ("keep_exact", exact_body.as_str()),
+        ("unrelated", "UNRELATED_SIBLING_BODY"),
+    ] {
+        fx.rule(
+            &format!("{name} 작업을 해요"),
+            json!([work_tool(
+                "submit_result",
+                json!({ "title": "확인해 주세요", "content": content })
+            )]),
+        );
+    }
+    fx.rule(
+        "pick_over 작업을 해요",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "안건을 골라 주세요",
+                "options": [
+                    { "title": "1안", "content": "UNSELECTED_OVER_BODY" },
+                    { "title": "2안", "content": over_body }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "clean_follow 작업을 해요",
+        json!([work_tool(
+            "submit_result",
+            json!({ "title": "안 잘린 결과", "content": "ok" })
+        )]),
+    );
+    fx.rule(
+        "trunc_follow 작업을 해요",
+        json!([work_tool(
+            "ask_owner",
+            json!({ "question": "잘린 원문을 확인해 주세요" })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                approval_task("keep_under", json!({ "title": "직전 자료" })),
+                approval_task("keep_exact", json!({ "title": "동일 제목" })),
+                slice(
+                    "pick_over",
+                    "claude",
+                    json!({ "title": "동일 제목", "completion": "human_choice" })
+                ),
+                approval_task("unrelated", json!({ "title": "무관 작업" })),
+                approval_task(
+                    "clean_follow",
+                    json!({ "title": "안 잘린 후속", "dependsOn": ["keep_under", "keep_exact"] })
+                ),
+                approval_task(
+                    "trunc_follow",
+                    json!({ "title": "잘린 후속", "dependsOn": ["keep_under", "keep_exact", "pick_over"] })
+                )
+            ]),
+        )
+        .await;
+    assert_eq!(fx.approve(&desk, &plan).await.0, StatusCode::OK);
+    let pending = fx
+        .until_status(
+            &desk,
+            &[
+                ("keep_under", "needs_review", Some("result")),
+                ("keep_exact", "needs_review", Some("result")),
+                ("pick_over", "needs_review", Some("result")),
+                ("unrelated", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    for name in ["keep_under", "keep_exact", "unrelated"] {
+        assert_eq!(
+            fx.answer(
+                &task(&pending, name),
+                json!({ "kind": "approval", "decision": "allow_once" }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    fx.until_status(&desk, &[("clean_follow", "needs_review", Some("result"))])
+        .await;
+    let clean_turn = fx.turn("clean_follow 작업을 해요").await;
+    let clean_prompt = clean_turn["prompt"].as_str().expect("clean prompt");
+    let expected_clean = format!(
+        "## 앞 작업의 결과\n### 직전 자료\n{under_body}\n\n### 동일 제목\n{exact_body}\n\n## 일하는 방법"
+    );
+    assert!(
+        clean_prompt.contains(&expected_clean),
+        "clean earlier results mismatch (len={})",
+        clean_prompt.len()
+    );
+    assert!(!clean_prompt.contains("[불완전한 자료]"));
+    assert!(!clean_prompt.contains("UNSELECTED_OVER_BODY"));
+    assert!(!clean_prompt.contains("UNRELATED_SIBLING_BODY"));
+    assert_eq!(
+        fx.answer(
+            &task(&pending, "pick_over"),
+            json!({ "kind": "answer", "answers": { "choice": ["option-2"] } }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    fx.until_status(&desk, &[("trunc_follow", "needs_review", Some("question"))])
+        .await;
+    let trunc_turn = fx.turn("trunc_follow 작업을 해요").await;
+    let trunc_prompt = trunc_turn["prompt"].as_str().expect("trunc prompt");
+    let expected_notice = "[불완전한 자료] 앞 작업 \"동일 제목 [pick_over]\"의 확정 결과 본문이 잘렸어요. 전체 20001자 중 앞 20000자만 포함됐고 나머지 원문은 생략됐어요. 원문이 모두 필요한 작업이면 일부 본문만으로 결과 제출·승인·발송·완료를 요청하지 말고 `desk.session.work.ask_owner`로 사용자에게 확인을 먼저 요청해요.";
+    let expected_earlier = format!(
+        "## 앞 작업의 결과\n### 직전 자료\n{under_body}\n\n### 동일 제목\n{exact_body}\n\n### 동일 제목\n사용자가 고른 것: 2안\n{over_prefix}\n\n{expected_notice}\n\n## 일하는 방법"
+    );
+    assert!(
+        trunc_prompt.contains(&expected_earlier),
+        "truncated earlier results mismatch (len={})",
+        trunc_prompt.len()
+    );
+    assert!(!trunc_prompt.contains('똠'));
+    assert!(!trunc_prompt.contains("keep_exact]"));
+    assert!(!trunc_prompt.contains("keep_under]"));
+    assert!(!trunc_prompt.contains("UNSELECTED_OVER_BODY"));
+    assert!(!trunc_prompt.contains("UNRELATED_SIBLING_BODY"));
+    let rules_section = trunc_prompt
+        .rsplit_once("\n\n## 일하는 방법\n")
+        .expect("rules section")
+        .1;
+    assert!(rules_section.contains("[불완전한 자료]"));
+    assert!(rules_section.contains("desk.session.work.ask_owner"));
+    assert!(fx.af_calls("start").is_empty());
+    assert!(fx.outbox.bodies.lock().unwrap().is_empty());
+}
