@@ -13,6 +13,7 @@ use crate::auto_resolve::{
 };
 use crate::fs_no_follow::read_regular_file_no_follow;
 use crate::registry::reviewed_releases;
+use crate::tree::sha256_lower_hex;
 
 pub mod low_value_tests;
 
@@ -30,6 +31,7 @@ pub const CHECK_PYTHON_NO_BARE_EXCEPT: &str = "python_no_bare_except";
 pub const CHECK_NO_HARDCODED_SECRET: &str = "no_hardcoded_secret_assignment";
 /// Check ID verifying that production source edits include accompanying test evidence.
 pub const CHECK_TEST_EVIDENCE: &str = "source_changes_have_test_evidence";
+pub const CHECK_TEST_EXECUTION: &str = "test_execution_evidence";
 /// Check ID rejecting low-value test antipatterns (source-file `include_str!`, constant self-mirrors).
 pub const CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN: &str = "no_low_value_test_antipattern";
 /// Check ID verifying that host/MCP loaded-skill receipts were recorded and match immutable bundle digests.
@@ -118,6 +120,84 @@ pub struct SkillComplianceCheck {
     pub evidence: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestDiffStatus {
+    NoProdChanges,
+    TestFileChanged,
+    NoTestFileChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestExecutionStatus {
+    Missing,
+    Passed,
+    Failed,
+    ZeroTests,
+    FilterMismatch,
+    InputMismatch,
+    InvalidRecord,
+}
+
+impl TestExecutionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::ZeroTests => "zero_tests",
+            Self::FilterMismatch => "filter_mismatch",
+            Self::InputMismatch => "input_mismatch",
+            Self::InvalidRecord => "invalid_record",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestExecutionEvidence {
+    #[serde(default)]
+    pub executed: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub passed_count: Option<u64>,
+    #[serde(default)]
+    pub failed_count: Option<u64>,
+    #[serde(default)]
+    pub skipped_count: Option<u64>,
+    #[serde(default)]
+    pub filter_matched: Option<bool>,
+    #[serde(default)]
+    pub input_digest: Option<String>,
+    #[serde(default)]
+    pub pre_fix_exit_code: Option<i32>,
+    #[serde(default)]
+    pub pre_fix_failed_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestEvidenceSummary {
+    pub diff_status: TestDiffStatus,
+    pub execution_status: TestExecutionStatus,
+    pub executed: bool,
+    pub exit_code: Option<i32>,
+    pub passed_count: Option<u64>,
+    pub failed_count: Option<u64>,
+    pub skipped_count: Option<u64>,
+    pub filter_matched: Option<bool>,
+    pub input_digest: String,
+    pub input_matched: Option<bool>,
+    pub defect_reproduced_before_fix: bool,
+    pub execution_verified: bool,
+    pub self_reported: bool,
+    pub file_change_only: bool,
+    pub touched_prod_files: Vec<String>,
+    pub touched_test_files: Vec<String>,
+}
+
 /// Machine-readable report separating host `loadedReceipt`, deterministic `complianceChecks`, and `advisoryOnly` skills.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +209,7 @@ pub struct SkillVerifyReport {
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub compliance_checks: Vec<SkillComplianceCheck>,
     pub advisory_only: Vec<String>,
+    pub test_evidence: TestEvidenceSummary,
     pub verdict: VerifyVerdict,
     pub exit_code: i32,
 }
@@ -140,6 +221,7 @@ pub struct VerifyOptions {
     pub require_test_evidence: bool,
     pub require_loaded_receipt: bool,
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
+    pub test_execution: Option<TestExecutionEvidence>,
     pub max_skills: Option<usize>,
 }
 
@@ -783,48 +865,356 @@ fn line_contains_inline_test_marker(path: &str, content: &str) -> bool {
     }
 }
 
-fn run_check_test_evidence(
-    skill_slug: &str,
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bare = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if bare.len() != 64 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(bare.to_ascii_lowercase())
+}
+
+fn compute_input_digest_hex(
+    diff_text: &str,
+    touched_prod: &BTreeSet<String>,
+    touched_test: &BTreeSet<String>,
+    workspace_root: Option<&Path>,
+) -> String {
+    let diff_hex = sha256_lower_hex(diff_text.as_bytes());
+    let Some(root) = workspace_root else {
+        return diff_hex;
+    };
+    let mut material = format!("diff:{diff_hex}\n");
+    for rel in touched_prod.union(touched_test) {
+        let file_digest = match read_regular_file_no_follow(root, rel, MAX_UNTRACKED_FILE_BYTES) {
+            Ok(bytes) => sha256_lower_hex(&bytes),
+            Err(_) => "unavailable".to_string(),
+        };
+        material.push_str("file:");
+        material.push_str(rel);
+        material.push(':');
+        material.push_str(&file_digest);
+        material.push('\n');
+    }
+    sha256_lower_hex(material.as_bytes())
+}
+
+fn collect_test_evidence_summary(
     lines: &[AddedDiffLine],
-    require_test_evidence: bool,
-) -> SkillComplianceCheck {
-    let mut touched_prod_sources = BTreeSet::new();
-    let mut has_test_edit = false;
+    diff_text: &str,
+    evidence: Option<&TestExecutionEvidence>,
+    workspace_root: Option<&Path>,
+) -> TestEvidenceSummary {
+    let mut touched_prod = BTreeSet::new();
+    let mut touched_test = BTreeSet::new();
 
     for line in lines {
         if !is_source_code_path(&line.path) {
             continue;
         }
         if is_test_path(&line.path) || line_contains_inline_test_marker(&line.path, &line.content) {
-            has_test_edit = true;
+            touched_test.insert(line.path.clone());
         } else {
-            touched_prod_sources.insert(line.path.clone());
+            touched_prod.insert(line.path.clone());
         }
     }
 
-    if touched_prod_sources.is_empty() || has_test_edit {
-        return SkillComplianceCheck {
+    let diff_status = if touched_prod.is_empty() {
+        TestDiffStatus::NoProdChanges
+    } else if !touched_test.is_empty() {
+        TestDiffStatus::TestFileChanged
+    } else {
+        TestDiffStatus::NoTestFileChange
+    };
+
+    let expected_bare =
+        compute_input_digest_hex(diff_text, &touched_prod, &touched_test, workspace_root);
+    let input_digest = format!("sha256:{expected_bare}");
+    let self_reported = evidence.is_some();
+
+    let (
+        execution_status,
+        executed,
+        exit_code,
+        passed_count,
+        failed_count,
+        skipped_count,
+        filter_matched,
+        input_matched,
+        defect_reproduced_before_fix,
+    ) = match evidence {
+        None => (
+            TestExecutionStatus::Missing,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        ),
+        Some(ev) if !ev.executed => {
+            let has_results = ev.exit_code.is_some()
+                || ev.passed_count.is_some()
+                || ev.failed_count.is_some()
+                || ev.skipped_count.is_some()
+                || ev.filter_matched.is_some()
+                || ev.pre_fix_exit_code.is_some()
+                || ev.pre_fix_failed_count.is_some();
+            let status = if has_results {
+                TestExecutionStatus::InvalidRecord
+            } else {
+                TestExecutionStatus::Missing
+            };
+            (
+                status,
+                false,
+                ev.exit_code,
+                ev.passed_count,
+                ev.failed_count,
+                ev.skipped_count,
+                ev.filter_matched,
+                None,
+                false,
+            )
+        }
+        Some(ev) => {
+            let matched = ev
+                .input_digest
+                .as_deref()
+                .and_then(normalize_sha256_hex)
+                .is_some_and(|got| got == expected_bare);
+            if !matched {
+                (
+                    TestExecutionStatus::InputMismatch,
+                    true,
+                    ev.exit_code,
+                    ev.passed_count,
+                    ev.failed_count,
+                    ev.skipped_count,
+                    ev.filter_matched,
+                    Some(false),
+                    false,
+                )
+            } else {
+                let reproduced = matches!(ev.pre_fix_exit_code, Some(code) if code != 0)
+                    && ev.pre_fix_failed_count.is_some_and(|n| n > 0);
+                let status = if ev.filter_matched == Some(false) {
+                    TestExecutionStatus::FilterMismatch
+                } else if ev.exit_code.is_none() {
+                    TestExecutionStatus::InvalidRecord
+                } else if ev.exit_code != Some(0) || ev.failed_count.unwrap_or(0) > 0 {
+                    TestExecutionStatus::Failed
+                } else if ev.passed_count == Some(0) {
+                    TestExecutionStatus::ZeroTests
+                } else if ev.passed_count.is_none()
+                    || ev.failed_count.is_none()
+                    || ev.filter_matched != Some(true)
+                {
+                    TestExecutionStatus::InvalidRecord
+                } else {
+                    TestExecutionStatus::Passed
+                };
+                (
+                    status,
+                    true,
+                    ev.exit_code,
+                    ev.passed_count,
+                    ev.failed_count,
+                    ev.skipped_count,
+                    ev.filter_matched,
+                    Some(true),
+                    reproduced,
+                )
+            }
+        }
+    };
+
+    let execution_verified = execution_status == TestExecutionStatus::Passed;
+    let file_change_only = diff_status == TestDiffStatus::TestFileChanged
+        && execution_status == TestExecutionStatus::Missing;
+
+    TestEvidenceSummary {
+        diff_status,
+        execution_status,
+        executed,
+        exit_code,
+        passed_count,
+        failed_count,
+        skipped_count,
+        filter_matched,
+        input_digest,
+        input_matched,
+        defect_reproduced_before_fix,
+        execution_verified,
+        self_reported,
+        file_change_only,
+        touched_prod_files: touched_prod.into_iter().collect(),
+        touched_test_files: touched_test.into_iter().collect(),
+    }
+}
+
+fn run_check_test_evidence(
+    skill_slug: &str,
+    summary: &TestEvidenceSummary,
+    require_test_evidence: bool,
+) -> SkillComplianceCheck {
+    match summary.diff_status {
+        TestDiffStatus::NoProdChanges => SkillComplianceCheck {
             skill_slug: skill_slug.to_string(),
             check_id: CHECK_TEST_EVIDENCE.to_string(),
             status: CheckStatus::Passed,
-            evidence: Vec::new(),
-        };
+            evidence: vec![
+                "no_prod_source_changes: no production source files modified".to_string(),
+            ],
+        },
+        TestDiffStatus::TestFileChanged => {
+            let note = if summary.execution_verified {
+                let source = if summary.self_reported {
+                    "caller-reported, not runner-verified"
+                } else {
+                    "runner-verified"
+                };
+                format!(
+                    "diff_and_execution: test file or inline marker changed and execution passed ({source}, passed={}, input={})",
+                    summary.passed_count.unwrap_or(0),
+                    summary.input_digest
+                )
+            } else if summary.execution_status == TestExecutionStatus::Missing {
+                "diff_only: test file or inline marker changed; test execution not observed"
+                    .to_string()
+            } else {
+                format!(
+                    "diff_only: test file or inline marker changed; execution evidence did not pass ({})",
+                    summary.execution_status.as_str()
+                )
+            };
+            SkillComplianceCheck {
+                skill_slug: skill_slug.to_string(),
+                check_id: CHECK_TEST_EVIDENCE.to_string(),
+                status: CheckStatus::Passed,
+                evidence: vec![note],
+            }
+        }
+        TestDiffStatus::NoTestFileChange => {
+            if summary.execution_verified && summary.defect_reproduced_before_fix {
+                return SkillComplianceCheck {
+                    skill_slug: skill_slug.to_string(),
+                    check_id: CHECK_TEST_EVIDENCE.to_string(),
+                    status: CheckStatus::Passed,
+                    evidence: vec![format!(
+                        "existing_tests_reproduced_and_passed: no new test file required ({}, passed={}, input={})",
+                        if summary.self_reported {
+                            "caller-reported, not runner-verified"
+                        } else {
+                            "runner-verified"
+                        },
+                        summary.passed_count.unwrap_or(0),
+                        summary.input_digest
+                    )],
+                };
+            }
+            let evidence: Vec<String> = summary
+                .touched_prod_files
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{p}: production source changed without test diff or pre-fix defect reproduction execution evidence"
+                    )
+                })
+                .collect();
+            let status = if require_test_evidence {
+                CheckStatus::Failed
+            } else {
+                CheckStatus::NeedsTestEvidence
+            };
+            SkillComplianceCheck {
+                skill_slug: skill_slug.to_string(),
+                check_id: CHECK_TEST_EVIDENCE.to_string(),
+                status,
+                evidence,
+            }
+        }
     }
+}
 
-    let evidence: Vec<String> = touched_prod_sources
-        .into_iter()
-        .map(|p| format!("{p}: production source changed without accompanying test diff"))
-        .collect();
-    let status = if require_test_evidence {
-        CheckStatus::Failed
-    } else {
-        CheckStatus::NeedsTestEvidence
+fn run_check_test_execution(
+    skill_slug: &str,
+    summary: &TestEvidenceSummary,
+) -> SkillComplianceCheck {
+    let (status, note) = match summary.execution_status {
+        TestExecutionStatus::Missing => {
+            let msg = if summary.diff_status == TestDiffStatus::NoProdChanges {
+                "test execution not observed; no production source files modified"
+            } else {
+                "test execution not observed; file changes alone do not verify runtime behavior"
+            };
+            (CheckStatus::AdvisoryOnly, msg.to_string())
+        }
+        TestExecutionStatus::Passed => {
+            let (check_status, prefix) = if summary.self_reported {
+                (CheckStatus::AdvisoryOnly, "caller_reported_unverified")
+            } else {
+                (CheckStatus::Passed, "executed")
+            };
+            let skipped = summary
+                .skipped_count
+                .map_or_else(|| "none".to_string(), |value| value.to_string());
+            (
+                check_status,
+                format!(
+                    "{prefix}: passed={}, failed={}, skipped={skipped}, exit_code=0, input={}",
+                    summary.passed_count.unwrap_or(0),
+                    summary.failed_count.unwrap_or(0),
+                    summary.input_digest
+                ),
+            )
+        }
+        TestExecutionStatus::Failed => (
+            CheckStatus::Failed,
+            format!(
+                "executed test run failed: exit_code={}, failed={}, input={}",
+                summary
+                    .exit_code
+                    .map_or_else(|| "none".to_string(), |value| value.to_string()),
+                summary
+                    .failed_count
+                    .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
+                summary.input_digest
+            ),
+        ),
+        TestExecutionStatus::ZeroTests => (
+            CheckStatus::Failed,
+            format!(
+                "executed test run reported 0 passed tests: input={}",
+                summary.input_digest
+            ),
+        ),
+        TestExecutionStatus::FilterMismatch => (
+            CheckStatus::Failed,
+            format!(
+                "test filter did not match target tests: input={}",
+                summary.input_digest
+            ),
+        ),
+        TestExecutionStatus::InputMismatch => (
+            CheckStatus::Failed,
+            format!(
+                "execution evidence input digest does not match current diff ({})",
+                summary.input_digest
+            ),
+        ),
+        TestExecutionStatus::InvalidRecord => (
+            CheckStatus::Failed,
+            "execution evidence record is incomplete or contradictory".to_string(),
+        ),
     };
     SkillComplianceCheck {
         skill_slug: skill_slug.to_string(),
-        check_id: CHECK_TEST_EVIDENCE.to_string(),
+        check_id: CHECK_TEST_EXECUTION.to_string(),
         status,
-        evidence,
+        evidence: vec![note],
     }
 }
 
@@ -833,6 +1223,7 @@ fn check_ids_for_skill(skill_id: &str) -> &'static [&'static str] {
         "coding-and-review-principles" => &[
             CHECK_NO_LINT_SUPPRESSION,
             CHECK_TEST_EVIDENCE,
+            CHECK_TEST_EXECUTION,
             CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN,
         ],
         "code-review" => &[CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN],
@@ -933,6 +1324,12 @@ fn evaluate_diff(
     workspace_root: Option<&Path>,
 ) -> SkillVerifyReport {
     let added_lines = parse_unified_diff_added_lines(diff_text);
+    let test_evidence = collect_test_evidence_summary(
+        &added_lines,
+        diff_text,
+        options.test_execution.as_ref(),
+        workspace_root,
+    );
     let mut executed_checks = BTreeSet::new();
     let mut compliance_checks = Vec::new();
     let mut advisory_only = Vec::new();
@@ -994,8 +1391,9 @@ fn evaluate_diff(
                 }
                 CHECK_NO_HARDCODED_SECRET => run_check_no_hardcoded_secret(&skill.id, &added_lines),
                 CHECK_TEST_EVIDENCE => {
-                    run_check_test_evidence(&skill.id, &added_lines, options.require_test_evidence)
+                    run_check_test_evidence(&skill.id, &test_evidence, options.require_test_evidence)
                 }
+                CHECK_TEST_EXECUTION => run_check_test_execution(&skill.id, &test_evidence),
                 CHECK_NO_LOW_VALUE_TEST_ANTIPATTERN => {
                     let (check, found) =
                         low_value_tests::run_check(&skill.id, &added_lines, workspace_root);
@@ -1005,6 +1403,19 @@ fn evaluate_diff(
                 _ => continue,
             };
             compliance_checks.push(result);
+        }
+    }
+
+    if options.test_execution.is_some() && executed_checks.insert(CHECK_TEST_EXECUTION) {
+        if options.disabled_checks.contains(CHECK_TEST_EXECUTION) {
+            compliance_checks.push(SkillComplianceCheck {
+                skill_slug: "test-execution".to_string(),
+                check_id: CHECK_TEST_EXECUTION.to_string(),
+                status: CheckStatus::Disabled,
+                evidence: vec!["Check explicitly disabled by caller options".to_string()],
+            });
+        } else {
+            compliance_checks.push(run_check_test_execution("test-execution", &test_evidence));
         }
     }
 
@@ -1042,6 +1453,7 @@ fn evaluate_diff(
         loaded_receipt: verified_receipts,
         compliance_checks,
         advisory_only,
+        test_evidence,
         verdict,
         exit_code,
     }
