@@ -23,6 +23,7 @@ use crate::features::af_cli::cli::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
+use crate::session_runner::{WORK_INSTRUCTIONS_HEADER, WORK_RESULTS_HEADER};
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
 };
@@ -799,10 +800,10 @@ fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Stri
     let earlier = if earlier.is_empty() {
         String::new()
     } else {
-        format!("\n\n## 앞 작업의 결과\n{}", earlier.join("\n\n"))
+        format!("{WORK_RESULTS_HEADER}{}", earlier.join("\n\n"))
     };
     format!(
-        "# {title}\n\n{work}{earlier}\n\n## 일하는 방법\n\
+        "# {title}\n\n{work}{earlier}{WORK_INSTRUCTIONS_HEADER}\
          - 이 세션은 작업 하나만 맡아요. 저장소 파일은 읽기만 하고 바꾸지 않아요.\n\
          - {finish}\n\
          - 결과를 냈다고 끝난 것이 아니에요. 사용자가 고르거나 승인해야 끝나요.\n\

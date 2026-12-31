@@ -693,6 +693,50 @@ fn named_request(text: &str, name: &str) -> bool {
     })
 }
 
+pub fn requested_task_skill(prompt: &str, development: bool) -> Option<&'static str> {
+    let text = selection_query(prompt);
+    let writing = ["write-for-work", "edit-manuscript"];
+    if opted_out(&text, &writing) {
+        return None;
+    }
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if !development
+        && !has(&[
+            " api",
+            "parser",
+            "모듈",
+            "기능",
+            "endpoint",
+            "email address",
+            "이메일 주소",
+        ])
+        && let Some(name) = writing
+            .into_iter()
+            .find(|name| inferred_request(&text, name))
+    {
+        return (!declines_named_skill(&text, name)).then_some(name);
+    }
+    let word = |s: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == s);
+    let fault = has(&["버그", "오류", "에러", "크래시", "충돌", "장애"])
+        || ["bug", "crash", "error", "failure", "regression"]
+            .iter()
+            .any(|w| word(w));
+    let investigate = has(&[
+        "재현",
+        "원인",
+        "분석",
+        "고쳐",
+        "수정",
+        "해결",
+        "root cause",
+        "reproduce",
+    ]) || word("fix")
+        || word("diagnose");
+    ((fault && investigate || word("debug") || text.contains("디버깅"))
+        && !declines_named_skill(&text, "diagnosing-bugs"))
+    .then_some("diagnosing-bugs")
+}
+
 fn inferred_request(text: &str, name: &str) -> bool {
     let has = |keys: &[&str]| keys.iter().any(|k| text.contains(k));
     if has(&[

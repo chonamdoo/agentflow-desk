@@ -4690,6 +4690,9 @@ fn strip_behavior_qa_intent(raw: &str) -> Option<String> {
     }
 }
 
+pub const WORK_RESULTS_HEADER: &str = "\n\n## 앞 작업의 결과\n";
+pub const WORK_INSTRUCTIONS_HEADER: &str = "\n\n## 일하는 방법\n";
+
 /// Infers the automatic stack-aware skill loading policy for a Desk session turn, defaulting ON for coding/review sessions with caller opt-out and owner-pin merge support.
 pub fn infer_session_auto_skills_policy(
     session: &SessionRecord,
@@ -4759,17 +4762,51 @@ pub fn infer_session_auto_skills_policy(
         .and_then(|m| m.get("taskKind"))
         .and_then(Value::as_str)
         .and_then(AutoSkillTaskKind::parse);
+    let work_task = session.purpose == af_desk_db::WORK_SESSION_PURPOSE;
+    let turn_prompt = turn_prompt.map(|prompt| {
+        if work_task
+            && prompt.starts_with("# ")
+            && let Some((brief, _)) = prompt.split_once(WORK_INSTRUCTIONS_HEADER)
+        {
+            brief
+                .split_once(WORK_RESULTS_HEADER)
+                .map_or(brief, |(task, _)| task)
+        } else {
+            prompt
+        }
+    });
     let prompt_db = turn_prompt.is_some_and(text_mentions_db_schema_design);
     let purpose_db = text_mentions_db_schema_design(&session.purpose);
     let has_db_intent = prompt_db || purpose_db;
     let prompt_code = turn_prompt.is_some_and(text_mentions_code_development);
     let purpose_code = text_mentions_code_development(&session.purpose);
     let pure_db_schema_design = has_db_intent && !prompt_code && !purpose_code;
+    let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
+    let prompt_review = turn_prompt.is_some_and(text_indicates_code_review);
+    let task_skill = turn_prompt
+        .filter(|prompt| {
+            enabled
+                && !is_everyday_session
+                && explicit_task_kind.is_none()
+                && !role_lower.contains("review")
+                && !prompt_review
+                && !prompt_db
+                && !prompt_requests_behavior_qa
+                && !requests_choice_card(prompt)
+        })
+        .and_then(|prompt| crate::skill_mcp::requested_task_skill(prompt, prompt_code));
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
+        if let Some(skill) = task_skill {
+            return if skill == "diagnosing-bugs" {
+                AutoSkillTaskKind::Coding
+            } else {
+                AutoSkillTaskKind::General
+            };
+        }
         if role_lower == "orchestrator" || is_everyday_session || pure_db_schema_design {
             AutoSkillTaskKind::General
         } else if role_lower.contains("review")
-            || turn_prompt.is_some_and(text_indicates_code_review)
+            || prompt_review
             || text_indicates_code_review(&session.purpose)
         {
             AutoSkillTaskKind::CodeReview
@@ -4785,10 +4822,18 @@ pub fn infer_session_auto_skills_policy(
         .map(|v| v.clamp(1, MAX_AUTO_SKILLS_LIMIT))
         .unwrap_or(DEFAULT_MAX_AUTO_SKILLS);
 
-    let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
-    let query_hint = {
+    let query_hint = if let Some(skill) = task_skill {
+        Some(skill.to_owned())
+    } else {
         let p = session.purpose.trim();
-        let purpose_part = if p.is_empty() || p.eq_ignore_ascii_case("session") {
+        let changed_task =
+            (prompt_code || prompt_review || prompt_db || prompt_requests_behavior_qa)
+                && crate::skill_mcp::requested_task_skill(p, purpose_code).is_some();
+        let purpose_part = if work_task
+            || changed_task
+            || p.is_empty()
+            || p.eq_ignore_ascii_case("session")
+        {
             None
         } else if turn_prompt.is_some() && !prompt_requests_behavior_qa && requests_behavior_qa(p) {
             strip_behavior_qa_intent(p)
@@ -4823,8 +4868,13 @@ pub fn infer_session_auto_skills_policy(
         }
     };
 
+    let unclassified_work = work_task
+        && explicit_task_kind.is_none()
+        && task_kind == AutoSkillTaskKind::Coding
+        && !prompt_code
+        && query_hint.is_none();
     AutoSkillsPolicy {
-        enabled,
+        enabled: enabled && !unclassified_work,
         task_kind,
         max_skills,
         byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,

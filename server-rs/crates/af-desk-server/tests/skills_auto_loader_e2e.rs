@@ -662,6 +662,26 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
             "provider={provider} persisted receipt missing pin: {receipt_raw}"
         );
 
+        wait_for_turn_status(port, sid, 1, "completed").await;
+        let (status, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "고객 보고서 작성해줘" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        wait_for_turn_status(port, sid, 2, "completed").await;
+        let capture = fs::read_to_string(&capture_file).unwrap();
+        assert!(capture.contains("write-for-work@sha256:"), "{provider}");
+        let receipts = fs::read_to_string(&receipt_file).unwrap();
+        let latest = receipts.lines().last().unwrap();
+        assert!(
+            latest.contains("write-for-work@sha256:")
+                && !latest.contains("android-clean-architecture@sha256:"),
+            "{provider}"
+        );
+
         srv.shutdown().await;
     }
 }
@@ -4367,6 +4387,102 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
             shadow_t2
                 .effective_prompt
                 .contains("shadowed=local_project:")
+        );
+    }
+}
+
+#[tokio::test]
+async fn current_turn_routes_work_across_project_tasks() {
+    let env = TempEnv::new("turn-routes");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"store\"\nversion = \"0.1.0\"\n",
+    );
+    let db = env.open_empty_db();
+    let (project, _) = db
+        .create_project(&json!({"name":"Store","path": env.workspace}))
+        .unwrap();
+    let (session, _) = db
+        .create_session(
+            &json!({
+                "projectId": project.id, "provider": "codex", "role": "worker", "cwd": env.workspace,
+                "purpose": "고객 보고서 작성해줘"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap();
+    let policy =
+        |session: &_, prompt| infer_session_auto_skills_policy(session, &json!({}), Some(prompt));
+    let mut worker = session.clone();
+    worker.purpose = af_desk_db::WORK_SESSION_PURPOSE.to_string();
+    let brief =
+        "# 자료 조사\n\n자료를 정리해줘\n\n## 일하는 방법\n- 게시나 메일 발송은 요청만 해요.";
+    assert!(!policy(&worker, brief).enabled);
+    let edit = "# 편집\n\n원고를 교정해줘\n\n## 앞 작업의 결과\n코드 리뷰해줘\n\n## 일하는 방법\n- 게시나 메일 발송은 요청만 해요.";
+    assert_eq!(
+        policy(&worker, edit).query_hint.as_deref(),
+        Some("edit-manuscript")
+    );
+    for (prompt, wanted, unwanted) in [
+        (
+            "버그 재현과 원인 분석을 해줘",
+            "diagnosing-bugs",
+            "android-debugging",
+        ),
+        ("고객 보고서 작성해줘", "write-for-work", "codebase-design"),
+        ("로그인 함수 구현해줘", "codebase-design", "write-for-work"),
+        (
+            "업무 메일을 다듬어 줘",
+            "write-for-work",
+            "backend-api-contract",
+        ),
+        ("메일 서버 구현해줘", "codebase-design", "write-for-work"),
+        (
+            "Reproduce the bug in checkout",
+            "diagnosing-bugs",
+            "android-debugging",
+        ),
+        (
+            "Draft a customer email",
+            "write-for-work",
+            "codebase-design",
+        ),
+        ("코드 리뷰해줘", "code-review", "write-for-work"),
+        (
+            "보고서 생성 API 구현해줘",
+            "codebase-design",
+            "write-for-work",
+        ),
+        ("원고를 교정해줘", "edit-manuscript", "codebase-design"),
+        ("db 스키마 설계해줘", "database-design", "write-for-work"),
+        (
+            "에러의 원인을 찾아줘",
+            "diagnosing-bugs",
+            "android-debugging",
+        ),
+    ] {
+        let turn = prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            prompt,
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                false,
+            ),
+            None,
+        )
+        .await;
+        let ids: Vec<_> = turn
+            .skill_delivery_channels
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert!(
+            ids.contains(&wanted) && !ids.contains(&unwanted),
+            "{prompt} -> {ids:?}"
         );
     }
 }

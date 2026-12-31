@@ -2050,11 +2050,17 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
     let detected_stacks = detect_workspace_stacks(workspace_dir);
     let mut truncated_by_budget = false;
     if policy.enabled && candidate_skills.len() < clamped_max {
+        let writing = policy.task_kind == AutoSkillTaskKind::General
+            && matches!(
+                policy.query_hint.as_deref(),
+                Some("write-for-work" | "edit-manuscript")
+            );
         let candidates = releases
             .iter()
             .rev()
             .filter(|r| {
-                !r.release.revoked
+                (!writing || Some(r.id.as_str()) == policy.query_hint.as_deref())
+                    && !r.release.revoked
                     && !r.release.purged
                     && r.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
                     && seen_ids.insert(r.id.as_str())
