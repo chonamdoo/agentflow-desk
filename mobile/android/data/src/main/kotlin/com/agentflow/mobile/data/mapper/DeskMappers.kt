@@ -181,6 +181,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonPrimitive
@@ -1112,6 +1113,11 @@ object DeskMappers {
         val resolvedTitle = firstNonBlank(dto.title, dto.purpose, fallbackTitle)
         val updatedAtEpochMs = parseInstantMs(dto.updatedAt) ?: parseInstantMs(dto.createdAt) ?: 0L
         val resolvedAfRun = (dto.afRun ?: dto.afRunCamel)?.takeIf { it.isNotBlank() }
+        val resolvedProvider = dto.provider?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedAccountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitHostLogin = (dto.hostLoginInUse as? JsonPrimitive)?.let {
+            !it.isString && it.booleanOrNull == true
+        } == true
         return ProjectSessionSummary(
             sessionId = dto.id,
             projectId = resolvedProjectId,
@@ -1119,7 +1125,7 @@ object DeskMappers {
             status = dto.status,
             role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
             provider = dto.provider?.takeIf { it.isNotBlank() },
-            accountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() },
+            accountId = resolvedAccountId,
             model = dto.model?.takeIf { it.isNotBlank() },
             updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
             updatedAtEpochMs = updatedAtEpochMs,
@@ -1136,6 +1142,7 @@ object DeskMappers {
             worktreeRemovedAt = dto.worktreeRemovedAt?.trim()?.takeIf { it.isNotEmpty() },
             serviceTier = dto.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
             purpose = dto.purpose?.trim()?.takeIf { it.isNotEmpty() },
+            hostLoginInUse = explicitHostLogin && resolvedAccountId == null && resolvedProvider != null,
         )
     }
 

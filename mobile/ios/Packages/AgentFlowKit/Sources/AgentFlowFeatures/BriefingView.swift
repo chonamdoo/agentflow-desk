@@ -340,6 +340,7 @@ public struct BriefingView: View {
                             target: target,
                             currentProvider: state.currentProvider,
                             currentAccountId: state.currentAccountId,
+                            currentHostLoginInUse: state.currentHostLoginInUse && state.currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                             currentModel: state.currentModel,
                             autonomy: state.currentAutonomy,
                             selection: Binding(

@@ -51,6 +51,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let parentSessionId: String?
     public let autonomy: SessionAutonomy?
     public let sessionMode: String?
+    public let hostLoginInUse: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -75,6 +76,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         case parentSessionId
         case autonomy
         case sessionMode
+        case hostLoginInUse
     }
 
     public var isWorkTask: Bool {
@@ -122,10 +124,14 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         purpose: String?,
         parentSessionId: String?,
         autonomy: SessionAutonomy?,
-        sessionMode: String?
+        sessionMode: String?,
+        hostLoginInUse: Bool
     ) {
         self.autonomy = autonomy
         self.sessionMode = sessionMode
+        let hasAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        self.hostLoginInUse = hostLoginInUse && !hasAccountId && hasProvider
         self.purpose = purpose
         self.parentSessionId = parentSessionId
         self.id = id
@@ -172,7 +178,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         purpose: String? = nil,
         parentSessionId: String? = nil,
         autonomy: SessionAutonomy? = nil,
-        sessionMode: String? = nil
+        sessionMode: String? = nil,
+        hostLoginInUse: Bool = false
     ) {
         self.init(
             id: id,
@@ -198,7 +205,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -226,7 +234,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: try container.decodeIfPresent(String.self, forKey: .purpose),
             parentSessionId: try container.decodeIfPresent(String.self, forKey: .parentSessionId),
             autonomy: try container.decodeIfPresent(SessionAutonomy.self, forKey: .autonomy),
-            sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode)
+            sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
+            hostLoginInUse: try container.decodeIfPresent(Bool.self, forKey: .hostLoginInUse) ?? false
         )
     }
 
@@ -314,7 +323,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -343,7 +353,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -372,7 +383,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -401,7 +413,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -412,7 +425,14 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         effort: String?,
         serviceTier: String?
     ) -> ProjectSessionSummary {
-        ProjectSessionSummary(
+        let nextAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentProvider = self.provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keepsHostLogin = hostLoginInUse
+            && nextAccountId?.isEmpty != false
+            && nextProvider?.isEmpty == false
+            && nextProvider?.caseInsensitiveCompare(currentProvider ?? "") == .orderedSame
+        return ProjectSessionSummary(
             id: id,
             projectId: projectId,
             title: title,
@@ -436,7 +456,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: keepsHostLogin
         )
     }
 
@@ -467,7 +488,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             purpose: purpose,
             parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 }

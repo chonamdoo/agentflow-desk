@@ -1020,6 +1020,7 @@ mod tests {
             effort: Some("high".into()),
             service_tier: None,
             account_id: None,
+            host_login_in_use: None,
         }
     }
 

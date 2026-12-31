@@ -1646,6 +1646,7 @@ fun ProjectSessionScreen(
                 currentModel = session?.model,
                 currentProvider = session?.provider,
                 currentAccountId = session?.accountId,
+                currentHostLoginInUse = session?.let { it.hostLoginInUse && it.accountId.isNullOrBlank() } == true,
                 selectedModel = state.selectedModel,
                 currentServiceTier = session?.serviceTier,
                 showModelPicker = true,

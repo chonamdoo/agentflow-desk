@@ -435,6 +435,9 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         .and_then(Value::as_object)
         .is_some_and(|obj| obj.contains_key("limitNotification"));
     let mut next_session = session.clone();
+    next_session.host_login_in_use = (next_session.account_id.is_none()
+        && next_session.host_login_in_use == Some(true))
+    .then_some(true);
     if next_session.effective_autonomy.is_none()
         && let Some(existing) = prev.as_ref()
     {
@@ -514,6 +517,7 @@ fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bo
     };
     if existing.archived_at.is_some() {
         existing.pinned_at = None;
+        existing.host_login_in_use = None;
         return true;
     }
     let archived_at = raw
@@ -525,6 +529,7 @@ fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bo
         .to_string();
     existing.archived_at = Some(archived_at);
     existing.pinned_at = None;
+    existing.host_login_in_use = None;
     let role_is_orch = existing.role == "orchestrator";
     let project_id = existing.project_id.clone();
     if !role_is_orch {

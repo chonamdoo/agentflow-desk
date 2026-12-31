@@ -4107,6 +4107,7 @@ public struct ProjectSessionView: View {
                             target: .session(sessionId),
                             currentProvider: session?.provider,
                             currentAccountId: session?.accountId,
+                            currentHostLoginInUse: session?.hostLoginInUse == true && session?.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
                             currentModel: session?.model,
                             currentServiceTier: session?.serviceTier,
                             autonomy: session?.autonomy,

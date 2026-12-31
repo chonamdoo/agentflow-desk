@@ -1191,6 +1191,8 @@ pub struct Session {
     pub service_tier: Option<String>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_login_in_use: Option<bool>,
     #[serde(default)]
     pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

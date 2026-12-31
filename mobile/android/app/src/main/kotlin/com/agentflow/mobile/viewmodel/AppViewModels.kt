@@ -3185,6 +3185,7 @@ class BriefingViewModel internal constructor(
                     currentModel = null,
                     currentProvider = null,
                     currentAccountId = null,
+                    currentHostLoginInUse = false,
                     selectedModel = if (current.sessionId != null) null else current.selectedModel,
                 )
             }

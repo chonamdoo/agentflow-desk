@@ -661,6 +661,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let effectiveAutonomy: String?
         public let limitResume: JsonValue?
         public let sessionMode: String?
+        public let hostLoginInUse: Bool?
 
         public var isSideChat: Bool {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
@@ -701,12 +702,14 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             autonomy: String? = nil,
             effectiveAutonomy: String? = nil,
             limitResume: JsonValue? = nil,
-            sessionMode: String? = nil
+            sessionMode: String? = nil,
+            hostLoginInUse: Bool? = nil
         ) {
             self.autonomy = autonomy
             self.effectiveAutonomy = effectiveAutonomy
             self.limitResume = limitResume
             self.sessionMode = sessionMode
+            self.hostLoginInUse = hostLoginInUse == true ? true : nil
             self.parentSessionId = parentSessionId
             self.id = id
             self.projectId = projectId
@@ -734,6 +737,38 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case afRunSnake = "af_run"
             case forkedFrom, parentSessionId
             case autonomy, effectiveAutonomy, limitResume, sessionMode
+            case hostLoginInUse
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let rawHostLogin = try? container.decode(Bool.self, forKey: .hostLoginInUse)
+            self.init(
+                id: try container.decode(String.self, forKey: .id),
+                projectId: try container.decodeIfPresent(String.self, forKey: .projectId),
+                title: try container.decodeIfPresent(String.self, forKey: .title),
+                purpose: try container.decodeIfPresent(String.self, forKey: .purpose),
+                status: try container.decodeIfPresent(String.self, forKey: .status),
+                role: try container.decodeIfPresent(String.self, forKey: .role),
+                provider: try container.decodeIfPresent(String.self, forKey: .provider),
+                accountId: try container.decodeIfPresent(String.self, forKey: .accountId),
+                model: try container.decodeIfPresent(String.self, forKey: .model),
+                effort: try container.decodeIfPresent(String.self, forKey: .effort),
+                serviceTier: try container.decodeIfPresent(String.self, forKey: .serviceTier),
+                archivedAt: try container.decodeIfPresent(String.self, forKey: .archivedAt),
+                pinnedAt: try container.decodeIfPresent(String.self, forKey: .pinnedAt),
+                updatedAt: try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .updatedAt),
+                createdAt: try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt),
+                afRun: try container.decodeIfPresent(String.self, forKey: .afRun),
+                afRunSnake: try container.decodeIfPresent(String.self, forKey: .afRunSnake),
+                forkedFrom: try container.decodeIfPresent(JsonValue.self, forKey: .forkedFrom),
+                parentSessionId: try container.decodeIfPresent(String.self, forKey: .parentSessionId),
+                autonomy: try container.decodeIfPresent(String.self, forKey: .autonomy),
+                effectiveAutonomy: try container.decodeIfPresent(String.self, forKey: .effectiveAutonomy),
+                limitResume: try container.decodeIfPresent(JsonValue.self, forKey: .limitResume),
+                sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
+                hostLoginInUse: rawHostLogin == true ? true : nil
+            )
         }
     }
 
@@ -2354,14 +2389,16 @@ extension DtoMapper {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         let linkedCardState = afRun.flatMap { afRunCardStates[$0] }
+        let resolvedProvider = dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil
+        let resolvedAccountId = dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil
         return ProjectSessionSummary(
             id: dto.id,
             projectId: resolvedProjectId,
             title: resolvedTitle,
             status: status,
             role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
-            provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
-            accountId: dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil,
+            provider: resolvedProvider,
+            accountId: resolvedAccountId,
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
             effort: dto.effort?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.effort : nil,
             serviceTier: ModelServiceTier.normalizedSelectedId(dto.serviceTier),
@@ -2376,7 +2413,8 @@ extension DtoMapper {
             purpose: dto.purpose?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.purpose : nil,
             parentSessionId: dto.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.parentSessionId : nil,
             autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy),
-            sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil
+            sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil,
+            hostLoginInUse: dto.hostLoginInUse == true && resolvedAccountId == nil && resolvedProvider != nil
         )
     }
 
