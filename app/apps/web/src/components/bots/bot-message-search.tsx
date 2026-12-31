@@ -63,7 +63,7 @@ export function BotMessageSearch({
   hasOlder: boolean;
   triggerClassName?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
-  onBeforeOpen?: () => void;
+  onBeforeOpen?: () => boolean | void;
 }) {
   const ko = useI18n().lang === "ko";
   const title = ko ? "대화에서 찾기" : "Find in conversation";
@@ -106,6 +106,7 @@ export function BotMessageSearch({
       `[data-testid="${CSS.escape(`bot-chat-msg-${match.messageId}`)}"]`,
     );
     if (!row) return;
+    onBeforeOpen?.();
     setCurrent({ id: match.messageId, row });
   };
   const navigate = (event: KeyboardEvent) => {
@@ -151,6 +152,10 @@ export function BotMessageSearch({
           className={triggerClassName}
           onClick={() => {
             if (open) {
+              if (onBeforeOpen?.()) {
+                input.current?.focus();
+                return;
+              }
               close();
               return;
             }

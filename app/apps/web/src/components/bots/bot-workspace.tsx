@@ -834,6 +834,7 @@ function canEditBotPrompt(epoch: number) {
 
 function ActiveComposerVoiceSlot({
   enabled,
+  hiddenByInspector = false,
   baseText,
   draftKey,
   epoch,
@@ -845,6 +846,7 @@ function ActiveComposerVoiceSlot({
   children,
 }: {
   enabled: boolean;
+  hiddenByInspector?: boolean;
   baseText: string;
   draftKey: string;
   epoch: number;
@@ -864,17 +866,25 @@ function ActiveComposerVoiceSlot({
     draftKey,
     epoch,
     enabled,
+    allowStart: !hiddenByInspector,
     onText,
     language: dictationLanguage,
   });
   const active = dictation.phase !== "idle";
+  const isListening = dictation.phase === "listening";
+  const stopDictationRef = useRef(dictation.stop);
+  stopDictationRef.current = dictation.stop;
   const requested = useRef<{ draftKey: string; epoch: number; text: string } | null>(null);
   useLayoutEffect(() => {
+    if (hiddenByInspector && isListening) {
+      stopDictationRef.current();
+    }
     const request = requested.current;
     if (!request) return;
     if (
       busy ||
       !enabled ||
+      hiddenByInspector ||
       !onVoiceSend ||
       request.epoch !== epoch ||
       request.draftKey !== draftKey
@@ -892,7 +902,19 @@ function ActiveComposerVoiceSlot({
     )
       return;
     onVoiceSend();
-  }, [active, baseText, busy, draftKey, enabled, epoch, onVoiceSend]);
+  }, [
+    active,
+    baseText,
+    busy,
+    draftKey,
+    enabled,
+    epoch,
+    hiddenByInspector,
+    isListening,
+    onVoiceSend,
+  ]);
+
+  const inputBlocked = !enabled || hiddenByInspector;
 
   const toolbar = (
     <DictationToolbar
@@ -901,7 +923,7 @@ function ActiveComposerVoiceSlot({
       stopWork={stopWork}
       stopping={stopping}
       send={
-        enabled && onVoiceSend && !busy
+        !inputBlocked && onVoiceSend && !busy
           ? () =>
               dictation.stop((text) => {
                 requested.current = { draftKey, epoch, text };
@@ -911,7 +933,7 @@ function ActiveComposerVoiceSlot({
     />
   );
 
-  const button = <ComposerVoiceButton dictation={dictation} disabled={!enabled} />;
+  const button = <ComposerVoiceButton dictation={dictation} disabled={inputBlocked} />;
 
   return <>{children({ active, toolbar, button })}</>;
 }
@@ -2120,7 +2142,11 @@ export function BotWorkspace({
     () => true,
   );
   const closeInspectorOnCompact = () => {
-    if (!isWideDesktop) setInspectorOpen(false);
+    if (!isWideDesktop && inspectorOpen) {
+      setInspectorOpen(false);
+      return true;
+    }
+    return false;
   };
   const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
   const openMessageMenu = (
@@ -2680,7 +2706,13 @@ export function BotWorkspace({
     wasStopped.current = estopActive;
     if (!triggerChanged && resuming && document.activeElement !== document.body) return;
     if (!triggerChanged && document.activeElement?.closest("[data-keep-focus]")) return;
-    if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
+    if (
+      selectedView !== "bot" ||
+      !activeHandle ||
+      runPromptInputDisabled ||
+      liveBotVoiceGuardRef.current.composerHiddenByInspector
+    )
+      return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
     const el = runPromptRef.current;
@@ -6624,12 +6656,8 @@ export function BotWorkspace({
           </div>
         ) : null}
         <ComposerVoiceSlot
-          enabled={
-            !runPromptInputDisabled &&
-            !composerHiddenByInspector &&
-            Boolean(activeHandle) &&
-            canEditRunPrompt()
-          }
+          enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
+          hiddenByInspector={composerHiddenByInspector}
           baseText={runPrompt}
           draftKey={
             activeHandle
@@ -6645,7 +6673,6 @@ export function BotWorkspace({
               live.activeHandle !== activeHandle ||
               live.runPromptInputDisabled ||
               live.promptLocked ||
-              live.composerHiddenByInspector ||
               composingPrompt.current !== null ||
               useConnectionStore.getState().viewOnly ||
               !canEditBotPrompt(draftEpoch)
@@ -6677,7 +6704,12 @@ export function BotWorkspace({
           stopping={botStopPending}
           onVoiceSend={
             !directSendDisabled && activeBot.status !== "paused"
-              ? () => botRunFormRef.current?.requestSubmit()
+              ? () =>
+                  queueMicrotask(() => {
+                    if (!liveBotVoiceGuardRef.current.composerHiddenByInspector) {
+                      botRunFormRef.current?.requestSubmit();
+                    }
+                  })
               : undefined
           }
         >
