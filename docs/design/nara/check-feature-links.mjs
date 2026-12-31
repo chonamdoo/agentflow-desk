@@ -1091,6 +1091,12 @@ try {
         assert.ok(style.size >= 44, label);
       } else {
         assert.ok(parseFloat(style.border) > 0, label);
+        const confirm = dialog.locator("button.primary");
+        await dismiss.focus();
+        await dismiss.press("Tab");
+        assert.ok(await confirm.evaluate(node => node === document.activeElement), label);
+        await confirm.press("Shift+Tab");
+        assert.ok(await dismiss.evaluate(node => node === document.activeElement), label);
       }
       await dismiss.focus();
       assert.ok(await dismiss.evaluate(node => node.matches(":focus-visible")), label);
@@ -3102,6 +3108,11 @@ try {
               await viewer.getByTestId("desktop-preview-expand").click();
               const expViewer = f.getByTestId("desktop-preview-expanded");
               await expViewer.waitFor();
+              const expandedHeader = await expViewer.locator(".naraPreviewHead").evaluate(node => {
+                const css = getComputedStyle(node);
+                return [css.borderBottomWidth, css.backgroundColor];
+              });
+              assert.deepEqual(expandedHeader, ["0px", "rgba(0, 0, 0, 0)"], label);
               await expViewer.getByTestId("desktop-preview-copy").click();
               const toastInDialog = await f.locator(".app").evaluate(() => {
                 const dlg = document.querySelector(".naraPreviewDialog");

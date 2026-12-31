@@ -1061,6 +1061,11 @@ dialog.previewLarge.naraPreviewDialog[open] {
   flex-direction: column;
 }
 
+dialog.naraPreviewDialog .naraPreviewViewer.htmlResult > header.naraPreviewHead {
+  background: transparent;
+  border-bottom: 0;
+}
+
 dialog.previewLarge.naraPreviewDialog::backdrop {
   background: var(--scrim);
 }
