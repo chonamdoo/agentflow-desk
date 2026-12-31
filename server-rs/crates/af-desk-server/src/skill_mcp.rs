@@ -177,6 +177,640 @@ impl ProductSkillReadState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductSkillDeliveryStatus {
+    Listed,
+    Delivered,
+    Failed,
+    Unobservable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedProductSkillCatalogEvent {
+    pub op: &'static str,
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    pub truncated: bool,
+    pub unobservable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductSkillCatalogSkillSummary {
+    pub skill_id: String,
+    pub status: ProductSkillDeliveryStatus,
+    pub body_status: ProductSkillDeliveryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_status: Option<ProductSkillDeliveryStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_bytes: Option<u64>,
+    pub body_read_allowed_count: u64,
+    pub body_read_denied_count: u64,
+    pub body_delivered_allowed_count: u64,
+    pub body_delivered_denied_count: u64,
+    pub ref_read_allowed_count: u64,
+    pub ref_read_denied_count: u64,
+    pub ref_delivered_allowed_count: u64,
+    pub ref_delivered_denied_count: u64,
+    pub unmatched_delivery_count: u64,
+    pub pending_read_count: u64,
+    pub unobservable: bool,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductSkillCatalogObservation {
+    pub catalog_attached: bool,
+    pub catalog_entry_count: usize,
+    pub status: ProductSkillDeliveryStatus,
+    pub list_allowed_count: u64,
+    pub list_denied_count: u64,
+    pub body_read_allowed_count: u64,
+    pub body_read_denied_count: u64,
+    pub body_delivered_allowed_count: u64,
+    pub body_delivered_denied_count: u64,
+    pub ref_read_allowed_count: u64,
+    pub ref_read_denied_count: u64,
+    pub ref_delivered_allowed_count: u64,
+    pub ref_delivered_denied_count: u64,
+    pub other_read_denied_count: u64,
+    pub other_delivered_denied_count: u64,
+    pub unmatched_delivery_count: u64,
+    pub pending_read_count: u64,
+    pub revoked: bool,
+    pub revoked_with_pending_reads: bool,
+    pub events_truncated: bool,
+    pub event_truncated_count: u64,
+    pub unobservable: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<ProductSkillCatalogSkillSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<ObservedProductSkillCatalogEvent>,
+}
+
+#[derive(Debug, Default)]
+struct SkillEventAccumulator {
+    body_read_allowed: u64,
+    body_read_denied: u64,
+    body_delivered_allowed: u64,
+    body_delivered_denied: u64,
+    ref_read_allowed: u64,
+    ref_read_denied: u64,
+    ref_delivered_allowed: u64,
+    ref_delivered_denied: u64,
+    matched_body_delivered: bool,
+    matched_ref_delivered: bool,
+    matched_body_source: Option<String>,
+    matched_body_version: Option<String>,
+    matched_body_bytes: Option<u64>,
+    matched_ref_bytes: u64,
+    unmatched_body_delivery: u64,
+    unmatched_ref_delivery: u64,
+    body_unobservable: bool,
+    ref_unobservable: bool,
+    event_truncated: bool,
+    reasons: BTreeSet<&'static str>,
+}
+
+fn catalog_op_str(op: ProductSkillCatalogOpKind) -> &'static str {
+    match op {
+        ProductSkillCatalogOpKind::List => "list",
+        ProductSkillCatalogOpKind::Read => "read",
+        ProductSkillCatalogOpKind::Delivered => "delivered",
+        ProductSkillCatalogOpKind::Revoked => "revoked",
+    }
+}
+
+fn catalog_outcome_str(outcome: ProductSkillCatalogOutcome) -> &'static str {
+    match outcome {
+        ProductSkillCatalogOutcome::Allowed => "allowed",
+        ProductSkillCatalogOutcome::Denied => "denied",
+    }
+}
+
+fn catalog_file_kind_str(kind: ProductSkillCatalogFileKind) -> &'static str {
+    match kind {
+        ProductSkillCatalogFileKind::Body => "body",
+        ProductSkillCatalogFileKind::Reference => "reference",
+    }
+}
+
+pub fn summarize_product_catalog_events(
+    events: &[ProductSkillCatalogEvent],
+    events_truncated: bool,
+    catalog_entry_count: usize,
+) -> ProductSkillCatalogObservation {
+    type PendingKey = (String, &'static str, String, String, u64);
+
+    let mut list_allowed_count = 0u64;
+    let mut list_denied_count = 0u64;
+    let mut body_read_allowed_count = 0u64;
+    let mut body_read_denied_count = 0u64;
+    let mut body_delivered_allowed_count = 0u64;
+    let mut body_delivered_denied_count = 0u64;
+    let mut ref_read_allowed_count = 0u64;
+    let mut ref_read_denied_count = 0u64;
+    let mut ref_delivered_allowed_count = 0u64;
+    let mut ref_delivered_denied_count = 0u64;
+    let mut other_read_denied_count = 0u64;
+    let mut other_delivered_denied_count = 0u64;
+    let mut unmatched_delivery_count = 0u64;
+    let mut revoked = false;
+    let mut revoked_with_pending_reads = false;
+    let mut event_truncated_count = 0u64;
+    let mut any_denied = false;
+    let mut any_event_unobservable = false;
+    let mut global_reasons: BTreeSet<&'static str> = BTreeSet::new();
+    let mut pending: BTreeMap<PendingKey, u64> = BTreeMap::new();
+    let mut by_skill: BTreeMap<String, SkillEventAccumulator> = BTreeMap::new();
+    let mut observed_events: Vec<ObservedProductSkillCatalogEvent> =
+        Vec::with_capacity(events.len());
+
+    if events_truncated {
+        global_reasons.insert("events_truncated");
+    }
+
+    for event in events {
+        let skill_id = event
+            .skill_id
+            .as_deref()
+            .filter(|id| is_valid_skill_mcp_name(id))
+            .map(ToOwned::to_owned);
+        let is_allowed_transfer = event.outcome == ProductSkillCatalogOutcome::Allowed
+            && matches!(
+                event.op,
+                ProductSkillCatalogOpKind::Read | ProductSkillCatalogOpKind::Delivered
+            );
+        let raw_source = event
+            .source
+            .as_deref()
+            .filter(|s| catalog_host::validate_catalog_source(s));
+        let raw_version = event
+            .version
+            .as_deref()
+            .filter(|v| catalog_host::validate_catalog_version(v));
+        let out_source = is_allowed_transfer
+            .then_some(raw_source)
+            .flatten()
+            .map(ToOwned::to_owned);
+        let out_version = is_allowed_transfer
+            .then_some(raw_version)
+            .flatten()
+            .map(ToOwned::to_owned);
+        let out_bytes = is_allowed_transfer.then_some(event.bytes).flatten();
+
+        if event.truncated {
+            event_truncated_count = event_truncated_count.saturating_add(1);
+        }
+        if event.unobservable {
+            any_event_unobservable = true;
+        }
+        if event.outcome == ProductSkillCatalogOutcome::Denied {
+            any_denied = true;
+            if let Some(reason) = event.reason {
+                global_reasons.insert(reason);
+            }
+        }
+
+        if let Some(ref sid) = skill_id {
+            let acc = by_skill.entry(sid.clone()).or_default();
+            if event.truncated {
+                acc.event_truncated = true;
+            }
+            if event.unobservable {
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Reference) => acc.ref_unobservable = true,
+                    _ => acc.body_unobservable = true,
+                }
+            }
+            if event.outcome == ProductSkillCatalogOutcome::Denied
+                && let Some(reason) = event.reason
+            {
+                acc.reasons.insert(reason);
+            }
+        }
+
+        match (event.op, event.outcome) {
+            (ProductSkillCatalogOpKind::List, ProductSkillCatalogOutcome::Allowed) => {
+                list_allowed_count = list_allowed_count.saturating_add(1);
+            }
+            (ProductSkillCatalogOpKind::List, ProductSkillCatalogOutcome::Denied) => {
+                list_denied_count = list_denied_count.saturating_add(1);
+            }
+            (ProductSkillCatalogOpKind::Read, ProductSkillCatalogOutcome::Allowed) => {
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Body) => {
+                        body_read_allowed_count = body_read_allowed_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.body_read_allowed = acc.body_read_allowed.saturating_add(1);
+                        }
+                    }
+                    Some(ProductSkillCatalogFileKind::Reference) => {
+                        ref_read_allowed_count = ref_read_allowed_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.ref_read_allowed = acc.ref_read_allowed.saturating_add(1);
+                        }
+                    }
+                    None => {}
+                }
+                if let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
+                    &skill_id,
+                    event.file_kind,
+                    raw_source,
+                    raw_version,
+                    event.bytes,
+                ) {
+                    let key = (
+                        sid.clone(),
+                        catalog_file_kind_str(kind),
+                        src.to_owned(),
+                        ver.to_owned(),
+                        bytes,
+                    );
+                    let slot = pending.entry(key).or_insert(0);
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            (ProductSkillCatalogOpKind::Read, ProductSkillCatalogOutcome::Denied) => {
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Body) => {
+                        body_read_denied_count = body_read_denied_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.body_read_denied = acc.body_read_denied.saturating_add(1);
+                        }
+                    }
+                    Some(ProductSkillCatalogFileKind::Reference) => {
+                        ref_read_denied_count = ref_read_denied_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.ref_read_denied = acc.ref_read_denied.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        other_read_denied_count = other_read_denied_count.saturating_add(1);
+                    }
+                }
+            }
+            (ProductSkillCatalogOpKind::Delivered, ProductSkillCatalogOutcome::Allowed) => {
+                let matched = if let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
+                    &skill_id,
+                    event.file_kind,
+                    raw_source,
+                    raw_version,
+                    event.bytes,
+                ) {
+                    let key = (
+                        sid.clone(),
+                        catalog_file_kind_str(kind),
+                        src.to_owned(),
+                        ver.to_owned(),
+                        bytes,
+                    );
+                    if let Some(count) = pending.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            pending.remove(&key);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Body) => {
+                        body_delivered_allowed_count =
+                            body_delivered_allowed_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.body_delivered_allowed =
+                                acc.body_delivered_allowed.saturating_add(1);
+                            if matched {
+                                acc.matched_body_delivered = true;
+                                acc.matched_body_source = out_source.clone();
+                                acc.matched_body_version = out_version.clone();
+                                acc.matched_body_bytes = out_bytes;
+                            } else {
+                                unmatched_delivery_count =
+                                    unmatched_delivery_count.saturating_add(1);
+                                acc.unmatched_body_delivery =
+                                    acc.unmatched_body_delivery.saturating_add(1);
+                                if !events_truncated {
+                                    acc.reasons.insert("unmatched_delivery");
+                                    global_reasons.insert("unmatched_delivery");
+                                }
+                            }
+                        } else if !matched {
+                            unmatched_delivery_count = unmatched_delivery_count.saturating_add(1);
+                            if !events_truncated {
+                                global_reasons.insert("unmatched_delivery");
+                            }
+                        }
+                    }
+                    Some(ProductSkillCatalogFileKind::Reference) => {
+                        ref_delivered_allowed_count = ref_delivered_allowed_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.ref_delivered_allowed = acc.ref_delivered_allowed.saturating_add(1);
+                            if matched {
+                                acc.matched_ref_delivered = true;
+                                if let Some(b) = out_bytes {
+                                    acc.matched_ref_bytes = acc.matched_ref_bytes.saturating_add(b);
+                                }
+                            } else {
+                                unmatched_delivery_count =
+                                    unmatched_delivery_count.saturating_add(1);
+                                acc.unmatched_ref_delivery =
+                                    acc.unmatched_ref_delivery.saturating_add(1);
+                                if !events_truncated {
+                                    acc.reasons.insert("unmatched_delivery");
+                                    global_reasons.insert("unmatched_delivery");
+                                }
+                            }
+                        } else if !matched {
+                            unmatched_delivery_count = unmatched_delivery_count.saturating_add(1);
+                            if !events_truncated {
+                                global_reasons.insert("unmatched_delivery");
+                            }
+                        }
+                    }
+                    None => {
+                        if !matched {
+                            unmatched_delivery_count = unmatched_delivery_count.saturating_add(1);
+                            if !events_truncated {
+                                global_reasons.insert("unmatched_delivery");
+                            }
+                        }
+                    }
+                }
+            }
+            (ProductSkillCatalogOpKind::Delivered, ProductSkillCatalogOutcome::Denied) => {
+                if matches!(
+                    event.reason,
+                    Some("reply_send_failed" | "pending_read_expired" | "budget_exhausted")
+                ) && let (Some(sid), Some(kind), Some(src), Some(ver), Some(bytes)) = (
+                    &skill_id,
+                    event.file_kind,
+                    raw_source,
+                    raw_version,
+                    event.bytes,
+                ) {
+                    let key = (
+                        sid.clone(),
+                        catalog_file_kind_str(kind),
+                        src.to_owned(),
+                        ver.to_owned(),
+                        bytes,
+                    );
+                    if let Some(count) = pending.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            pending.remove(&key);
+                        }
+                    }
+                }
+                match event.file_kind {
+                    Some(ProductSkillCatalogFileKind::Body) => {
+                        body_delivered_denied_count = body_delivered_denied_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.body_delivered_denied = acc.body_delivered_denied.saturating_add(1);
+                        }
+                    }
+                    Some(ProductSkillCatalogFileKind::Reference) => {
+                        ref_delivered_denied_count = ref_delivered_denied_count.saturating_add(1);
+                        if let Some(ref sid) = skill_id {
+                            let acc = by_skill.entry(sid.clone()).or_default();
+                            acc.ref_delivered_denied = acc.ref_delivered_denied.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        other_delivered_denied_count =
+                            other_delivered_denied_count.saturating_add(1);
+                    }
+                }
+            }
+            (ProductSkillCatalogOpKind::Revoked, _) => {
+                revoked = true;
+                if event.unobservable || event.reason == Some("revoked_with_pending_reads") {
+                    revoked_with_pending_reads = true;
+                    global_reasons.insert("revoked_with_pending_reads");
+                }
+            }
+        }
+
+        observed_events.push(ObservedProductSkillCatalogEvent {
+            op: catalog_op_str(event.op),
+            outcome: catalog_outcome_str(event.outcome),
+            skill_id,
+            file_kind: event.file_kind.map(catalog_file_kind_str),
+            source: out_source,
+            version: out_version,
+            bytes: out_bytes,
+            truncated: event.truncated,
+            unobservable: event.unobservable,
+            reason: event.reason,
+        });
+    }
+
+    let mut pending_by_skill_body: BTreeMap<String, u64> = BTreeMap::new();
+    let mut pending_by_skill_ref: BTreeMap<String, u64> = BTreeMap::new();
+    let mut pending_read_count = 0u64;
+    for ((sid, kind, _, _, _), count) in &pending {
+        pending_read_count = pending_read_count.saturating_add(*count);
+        let target = if *kind == "body" {
+            &mut pending_by_skill_body
+        } else {
+            &mut pending_by_skill_ref
+        };
+        let slot = target.entry(sid.clone()).or_insert(0);
+        *slot = slot.saturating_add(*count);
+    }
+
+    let mut skills = Vec::with_capacity(by_skill.len());
+    for (sid, acc) in by_skill {
+        let pending_body = pending_by_skill_body.get(&sid).copied().unwrap_or(0);
+        let pending_ref = pending_by_skill_ref.get(&sid).copied().unwrap_or(0);
+        let skill_pending = pending_body.saturating_add(pending_ref);
+        let has_body_activity = acc.body_read_allowed > 0
+            || acc.body_read_denied > 0
+            || acc.body_delivered_allowed > 0
+            || acc.body_delivered_denied > 0
+            || acc.unmatched_body_delivery > 0;
+        let has_ref_activity = acc.ref_read_allowed > 0
+            || acc.ref_read_denied > 0
+            || acc.ref_delivered_allowed > 0
+            || acc.ref_delivered_denied > 0
+            || acc.unmatched_ref_delivery > 0;
+
+        let body_error = acc.body_read_denied > 0
+            || acc.body_delivered_denied > 0
+            || (!events_truncated && acc.unmatched_body_delivery > 0);
+        let body_unobs = acc.body_unobservable
+            || pending_body > 0
+            || acc.unmatched_body_delivery > 0
+            || (events_truncated && has_body_activity);
+        let body_status = if body_error {
+            ProductSkillDeliveryStatus::Failed
+        } else if body_unobs {
+            ProductSkillDeliveryStatus::Unobservable
+        } else if acc.matched_body_delivered {
+            ProductSkillDeliveryStatus::Delivered
+        } else {
+            ProductSkillDeliveryStatus::Listed
+        };
+
+        let reference_status = if !has_ref_activity {
+            None
+        } else {
+            let ref_error = acc.ref_read_denied > 0
+                || acc.ref_delivered_denied > 0
+                || (!events_truncated && acc.unmatched_ref_delivery > 0);
+            let ref_unobs = acc.ref_unobservable
+                || pending_ref > 0
+                || acc.unmatched_ref_delivery > 0
+                || events_truncated;
+            Some(if ref_error {
+                ProductSkillDeliveryStatus::Failed
+            } else if ref_unobs {
+                ProductSkillDeliveryStatus::Unobservable
+            } else if acc.matched_ref_delivered {
+                ProductSkillDeliveryStatus::Delivered
+            } else {
+                ProductSkillDeliveryStatus::Listed
+            })
+        };
+
+        let skill_status = if body_status == ProductSkillDeliveryStatus::Failed
+            || reference_status == Some(ProductSkillDeliveryStatus::Failed)
+        {
+            ProductSkillDeliveryStatus::Failed
+        } else if body_status == ProductSkillDeliveryStatus::Unobservable
+            || reference_status == Some(ProductSkillDeliveryStatus::Unobservable)
+            || acc.event_truncated
+            || events_truncated
+        {
+            ProductSkillDeliveryStatus::Unobservable
+        } else if body_status == ProductSkillDeliveryStatus::Delivered {
+            ProductSkillDeliveryStatus::Delivered
+        } else {
+            ProductSkillDeliveryStatus::Listed
+        };
+
+        let body_ok = body_status == ProductSkillDeliveryStatus::Delivered;
+        let ref_ok = reference_status == Some(ProductSkillDeliveryStatus::Delivered);
+        let skill_unobservable = acc.body_unobservable
+            || acc.ref_unobservable
+            || skill_pending > 0
+            || events_truncated
+            || acc.event_truncated;
+
+        skills.push(ProductSkillCatalogSkillSummary {
+            skill_id: sid,
+            status: skill_status,
+            body_status,
+            reference_status,
+            source: body_ok.then_some(acc.matched_body_source).flatten(),
+            version: body_ok.then_some(acc.matched_body_version).flatten(),
+            body_bytes: body_ok.then_some(acc.matched_body_bytes).flatten(),
+            reference_bytes: ref_ok.then_some(acc.matched_ref_bytes),
+            body_read_allowed_count: acc.body_read_allowed,
+            body_read_denied_count: acc.body_read_denied,
+            body_delivered_allowed_count: acc.body_delivered_allowed,
+            body_delivered_denied_count: acc.body_delivered_denied,
+            ref_read_allowed_count: acc.ref_read_allowed,
+            ref_read_denied_count: acc.ref_read_denied,
+            ref_delivered_allowed_count: acc.ref_delivered_allowed,
+            ref_delivered_denied_count: acc.ref_delivered_denied,
+            unmatched_delivery_count: acc
+                .unmatched_body_delivery
+                .saturating_add(acc.unmatched_ref_delivery),
+            pending_read_count: skill_pending,
+            unobservable: skill_unobservable,
+            truncated: acc.event_truncated || events_truncated,
+            reasons: acc.reasons.into_iter().collect(),
+        });
+    }
+
+    let unobservable = any_event_unobservable
+        || revoked_with_pending_reads
+        || pending_read_count > 0
+        || events_truncated
+        || event_truncated_count > 0;
+    let any_skill_failed = skills
+        .iter()
+        .any(|s| s.status == ProductSkillDeliveryStatus::Failed);
+    let any_skill_delivered = skills
+        .iter()
+        .any(|s| s.status == ProductSkillDeliveryStatus::Delivered);
+    let overall_status =
+        if any_denied || any_skill_failed || (!events_truncated && unmatched_delivery_count > 0) {
+            ProductSkillDeliveryStatus::Failed
+        } else if unobservable {
+            ProductSkillDeliveryStatus::Unobservable
+        } else if any_skill_delivered {
+            ProductSkillDeliveryStatus::Delivered
+        } else {
+            ProductSkillDeliveryStatus::Listed
+        };
+
+    ProductSkillCatalogObservation {
+        catalog_attached: true,
+        catalog_entry_count,
+        status: overall_status,
+        list_allowed_count,
+        list_denied_count,
+        body_read_allowed_count,
+        body_read_denied_count,
+        body_delivered_allowed_count,
+        body_delivered_denied_count,
+        ref_read_allowed_count,
+        ref_read_denied_count,
+        ref_delivered_allowed_count,
+        ref_delivered_denied_count,
+        other_read_denied_count,
+        other_delivered_denied_count,
+        unmatched_delivery_count,
+        pending_read_count,
+        revoked,
+        revoked_with_pending_reads,
+        events_truncated,
+        event_truncated_count,
+        unobservable,
+        reasons: global_reasons.into_iter().collect(),
+        skills,
+        events: observed_events,
+    }
+}
+
 #[derive(Debug)]
 struct ProductSkillCatalogState {
     scope_key: String,
@@ -188,6 +822,7 @@ struct ProductSkillCatalogState {
     entries: Vec<SkillCatalogEntry>,
     items_by_id: BTreeMap<String, CatalogItemPlan>,
     shutdown: Arc<AtomicBool>,
+    observation_consumed: AtomicBool,
     socket_paths: Option<HostSocketPaths>,
     read_state: Mutex<ProductSkillReadState>,
 }
@@ -2166,6 +2801,31 @@ impl ActiveSkillMcpSession {
             .is_some_and(|catalog| catalog.events_truncated())
     }
 
+    pub fn take_product_catalog_observation(&self) -> Option<ProductSkillCatalogObservation> {
+        let catalog = self.product_catalog.as_ref()?;
+        if catalog.observation_consumed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (events, events_truncated) = match catalog.read_state.lock() {
+            Ok(state) => (
+                state.events.iter().cloned().collect::<Vec<_>>(),
+                state.events_truncated,
+            ),
+            Err(_) => {
+                return Some(summarize_product_catalog_events(
+                    &[],
+                    true,
+                    catalog.entries.len(),
+                ));
+            }
+        };
+        Some(summarize_product_catalog_events(
+            &events,
+            events_truncated,
+            catalog.entries.len(),
+        ))
+    }
+
     pub fn list_product_catalog_page(
         &self,
         scope_key: &str,
@@ -2410,6 +3070,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             entries: sorted_entries,
             items_by_id,
             shutdown: Arc::clone(&shutdown),
+            observation_consumed: AtomicBool::new(false),
             socket_paths: Some(socket_paths.clone()),
             read_state: Mutex::new(ProductSkillReadState::default()),
         });

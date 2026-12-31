@@ -4946,6 +4946,403 @@ fn turn_requires_full_resumed_skill_reinjection(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedSkillObservationMeta {
+    pub attempt_id: String,
+    pub provider: String,
+    pub skill_transport: &'static str,
+    pub resumed: bool,
+    pub compacted: bool,
+    pub inline_bodies_sent: bool,
+    pub prompt_truncated: bool,
+    pub catalog_attached: bool,
+    pub catalog_unavailable_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillEntryObservation {
+    slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    status: String,
+    reason: String,
+    missing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_channel: Option<&'static str>,
+    host_read: bool,
+    body_delivered_to_worker: bool,
+    worker_read_confirmed: bool,
+    worker_read_status: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shadowed_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillAttemptObservation {
+    attempt_seq: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<String>,
+    attempt_reason: &'static str,
+    attempt_outcome: &'static str,
+    provider: String,
+    skill_transport: &'static str,
+    resumed: bool,
+    compacted: bool,
+    prompt_dispatched: bool,
+    inline_bodies_sent: bool,
+    prompt_truncated: bool,
+    catalog_attached: bool,
+    catalog_status: crate::skill_mcp::ProductSkillDeliveryStatus,
+    catalog_unobservable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_reason: Option<&'static str>,
+    worker_read_confirmed: bool,
+    worker_read_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog: Option<crate::skill_mcp::ProductSkillCatalogObservation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillEntryObservation>,
+}
+
+struct ActiveSkillAttemptState {
+    meta: Option<PreparedSkillObservationMeta>,
+    pin_diagnostics: Vec<SkillPinDiagnostic>,
+    delivery_channels: Vec<(String, SkillDeliveryChannel)>,
+    loaded_receipt: Vec<LoadedSkillReceiptEntry>,
+    attempt_reason: &'static str,
+    captured_catalog: Option<(
+        bool,
+        bool,
+        Option<crate::skill_mcp::ProductSkillCatalogObservation>,
+    )>,
+    recorded: bool,
+}
+
+struct TurnSkillObservationTracker {
+    next_seq: u32,
+    attempts: Vec<SkillAttemptObservation>,
+    current: ActiveSkillAttemptState,
+}
+
+fn sanitize_skill_source_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("..") {
+        return None;
+    }
+    let valid = trimmed.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b':' | b'-')
+    });
+    valid.then(|| trimmed.to_string())
+}
+
+fn sanitize_shadowed_source_labels(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw {
+        let label = entry
+            .split_once(':')
+            .map_or(entry.as_str(), |(k, _)| k)
+            .trim();
+        if !label.is_empty()
+            && label.len() <= 64
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            && !out.iter().any(|existing| existing == label)
+        {
+            out.push(label.to_string());
+        }
+    }
+    out
+}
+
+fn build_skill_entry_observations(
+    pin_diagnostics: &[SkillPinDiagnostic],
+    delivery_channels: &[(String, SkillDeliveryChannel)],
+    loaded_receipt: &[LoadedSkillReceiptEntry],
+    delivered_allowed: bool,
+    inline_bodies_sent: bool,
+) -> Vec<SkillEntryObservation> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(pin_diagnostics.len() + loaded_receipt.len());
+    for diag in pin_diagnostics {
+        seen.insert(diag.slug.clone());
+        let failed = diag.status == "failed";
+        let matched_receipt = if failed {
+            None
+        } else {
+            loaded_receipt.iter().find(|r| r.slug == diag.slug)
+        };
+        let channel = if failed {
+            None
+        } else {
+            diag.delivery_channel.or_else(|| {
+                delivery_channels
+                    .iter()
+                    .find(|(slug, _)| slug == &diag.slug)
+                    .map(|(_, ch)| *ch)
+            })
+        };
+        let source = if failed {
+            None
+        } else {
+            diag.selected_source
+                .as_deref()
+                .and_then(sanitize_skill_source_label)
+                .or_else(|| matched_receipt.and_then(|r| sanitize_skill_source_label(&r.source)))
+        };
+        let version = matched_receipt.map(|r| r.version.clone());
+        let missing = failed || (diag.status == "selected" && channel.is_none());
+        let body_delivered_to_worker = delivered_allowed
+            && inline_bodies_sent
+            && channel == Some(SkillDeliveryChannel::InlineBody);
+        out.push(SkillEntryObservation {
+            slug: diag.slug.clone(),
+            source,
+            version,
+            status: diag.status.clone(),
+            reason: diag.reason.clone(),
+            missing,
+            delivery_channel: channel.map(SkillDeliveryChannel::as_str),
+            host_read: matched_receipt.is_some(),
+            body_delivered_to_worker,
+            worker_read_confirmed: false,
+            worker_read_status: "unobservable",
+            shadowed_sources: sanitize_shadowed_source_labels(&diag.shadowed_sources),
+        });
+    }
+    for receipt in loaded_receipt {
+        if !seen.insert(receipt.slug.clone()) {
+            continue;
+        }
+        let channel = delivery_channels
+            .iter()
+            .find(|(slug, _)| slug == &receipt.slug)
+            .map(|(_, ch)| *ch);
+        let body_delivered_to_worker = delivered_allowed
+            && inline_bodies_sent
+            && channel == Some(SkillDeliveryChannel::InlineBody);
+        out.push(SkillEntryObservation {
+            slug: receipt.slug.clone(),
+            source: sanitize_skill_source_label(&receipt.source),
+            version: Some(receipt.version.clone()),
+            status: "selected".to_string(),
+            reason: "auto_resolved".to_string(),
+            missing: channel.is_none(),
+            delivery_channel: channel.map(SkillDeliveryChannel::as_str),
+            host_read: true,
+            body_delivered_to_worker,
+            worker_read_confirmed: false,
+            worker_read_status: "unobservable",
+            shadowed_sources: Vec::new(),
+        });
+    }
+    out
+}
+
+impl TurnSkillObservationTracker {
+    fn new(prepared: &PreparedSessionTurnContext, attempt_reason: &'static str) -> Self {
+        Self {
+            next_seq: 1,
+            attempts: Vec::new(),
+            current: ActiveSkillAttemptState {
+                meta: prepared.skill_observation_meta.clone(),
+                pin_diagnostics: prepared.skill_pin_diagnostics.clone(),
+                delivery_channels: prepared.skill_delivery_channels.clone(),
+                loaded_receipt: prepared.loaded_receipt.clone(),
+                attempt_reason,
+                captured_catalog: None,
+                recorded: false,
+            },
+        }
+    }
+
+    fn replace_current(
+        &mut self,
+        prepared: &PreparedSessionTurnContext,
+        attempt_reason: &'static str,
+    ) {
+        self.current = ActiveSkillAttemptState {
+            meta: prepared.skill_observation_meta.clone(),
+            pin_diagnostics: prepared.skill_pin_diagnostics.clone(),
+            delivery_channels: prepared.skill_delivery_channels.clone(),
+            loaded_receipt: prepared.loaded_receipt.clone(),
+            attempt_reason,
+            captured_catalog: None,
+            recorded: false,
+        };
+    }
+
+    fn start_retry_with_fresh_attempt(&mut self, attempt_reason: &'static str) {
+        let mut next_meta = self.current.meta.clone();
+        if let Some(meta) = next_meta.as_mut() {
+            meta.attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+            meta.catalog_attached = false;
+        }
+        self.current = ActiveSkillAttemptState {
+            meta: next_meta,
+            pin_diagnostics: self.current.pin_diagnostics.clone(),
+            delivery_channels: self.current.delivery_channels.clone(),
+            loaded_receipt: self.current.loaded_receipt.clone(),
+            attempt_reason,
+            captured_catalog: None,
+            recorded: false,
+        };
+    }
+
+    fn revoke_and_capture_current(
+        &mut self,
+        session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+    ) {
+        if self.current.captured_catalog.is_some() {
+            if let Some(active) = session_skill_mcp.take() {
+                active.revoke_product_catalog();
+            }
+            return;
+        }
+        let snapshot = if let Some(active) = session_skill_mcp.take() {
+            active.revoke_product_catalog();
+            let had_product_catalog = active.has_product_catalog();
+            let obs = active.take_product_catalog_observation();
+            (true, had_product_catalog, obs)
+        } else {
+            (false, false, None)
+        };
+        self.current.captured_catalog = Some(snapshot);
+    }
+
+    fn finish_current(
+        &mut self,
+        session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+        attempt_outcome: &'static str,
+        prompt_dispatched: bool,
+    ) {
+        if self.current.recorded {
+            revoke_and_drop_session_skill_mcp(session_skill_mcp);
+            return;
+        }
+        self.revoke_and_capture_current(session_skill_mcp);
+        self.record_captured_current(attempt_outcome, prompt_dispatched);
+    }
+
+    fn record_captured_current(&mut self, attempt_outcome: &'static str, prompt_dispatched: bool) {
+        use crate::skill_mcp::ProductSkillDeliveryStatus;
+
+        if self.current.recorded {
+            return;
+        }
+        self.current.recorded = true;
+        let (had_mcp, had_product_catalog, catalog_obs) = self
+            .current
+            .captured_catalog
+            .take()
+            .unwrap_or((false, false, None));
+        let meta = self.current.meta.as_ref();
+        let catalog_attached = had_mcp || meta.is_some_and(|m| m.catalog_attached);
+        let cancelled = matches!(
+            attempt_outcome,
+            "cancelled" | "interrupted" | "policy_stopped"
+        );
+        let (catalog_status, catalog_unobservable, catalog_reason, final_catalog) =
+            if let Some(mut obs) = catalog_obs {
+                let (status, unobs, reason) = if cancelled {
+                    let s = if obs.status == ProductSkillDeliveryStatus::Failed {
+                        ProductSkillDeliveryStatus::Failed
+                    } else {
+                        ProductSkillDeliveryStatus::Unobservable
+                    };
+                    let r = if obs.status == ProductSkillDeliveryStatus::Failed {
+                        obs.reasons.first().copied().or(Some("turn_cancelled"))
+                    } else {
+                        Some("turn_cancelled")
+                    };
+                    (s, true, r)
+                } else if !prompt_dispatched {
+                    let s = if obs.status == ProductSkillDeliveryStatus::Failed {
+                        ProductSkillDeliveryStatus::Failed
+                    } else {
+                        ProductSkillDeliveryStatus::Unobservable
+                    };
+                    (s, true, Some("prompt_not_dispatched"))
+                } else {
+                    (obs.status, obs.unobservable, obs.reasons.first().copied())
+                };
+                obs.status = status;
+                obs.unobservable = unobs;
+                (status, unobs, reason, Some(obs))
+            } else if had_mcp && !had_product_catalog {
+                (
+                    ProductSkillDeliveryStatus::Unobservable,
+                    true,
+                    Some("legacy_mcp_unobservable"),
+                    None,
+                )
+            } else {
+                let reason = meta
+                    .and_then(|m| m.catalog_unavailable_reason)
+                    .or(Some("catalog_not_attached"));
+                (ProductSkillDeliveryStatus::Unobservable, true, reason, None)
+            };
+
+        let inline_bodies_sent = meta.is_some_and(|m| m.inline_bodies_sent);
+        let skills = build_skill_entry_observations(
+            &self.current.pin_diagnostics,
+            &self.current.delivery_channels,
+            &self.current.loaded_receipt,
+            prompt_dispatched && !cancelled,
+            inline_bodies_sent,
+        );
+        let attempt_seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.attempts.push(SkillAttemptObservation {
+            attempt_seq,
+            attempt_id: meta.map(|m| m.attempt_id.clone()),
+            attempt_reason: self.current.attempt_reason,
+            attempt_outcome,
+            provider: meta
+                .map(|m| m.provider.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+            skill_transport: meta.map_or("unknown", |m| m.skill_transport),
+            resumed: meta.is_some_and(|m| m.resumed),
+            compacted: meta.is_some_and(|m| m.compacted),
+            prompt_dispatched,
+            inline_bodies_sent,
+            prompt_truncated: meta.is_some_and(|m| m.prompt_truncated),
+            catalog_attached,
+            catalog_status,
+            catalog_unobservable,
+            catalog_reason,
+            worker_read_confirmed: false,
+            worker_read_status: "unobservable",
+            catalog: final_catalog,
+            skills,
+        });
+    }
+
+    fn finalize(mut self, attempt_outcome: &'static str, prompt_dispatched: bool) -> Value {
+        self.record_captured_current(attempt_outcome, prompt_dispatched);
+        let latest = self.attempts.last();
+        json!({
+            "schema": 1,
+            "attemptCount": self.attempts.len(),
+            "latestAttemptSeq": latest.map(|a| a.attempt_seq),
+            "latestStatus": latest.map(|a| a.catalog_status),
+            "workerReadConfirmed": false,
+            "workerReadStatus": "unobservable",
+            "attempts": self.attempts,
+        })
+    }
+}
+
+fn attach_skill_observation(telemetry: &mut Value, skill_observation: Value) {
+    if let Some(obj) = telemetry.as_object_mut() {
+        obj.insert("skillObservation".to_string(), skill_observation);
+    }
+}
+
 /// Prepared per-turn instructions, effective prompt, and host-pinned `slug@sha256` skill receipts surviving resume and compaction.
 #[derive(Debug, Clone)]
 pub struct PreparedSessionTurnContext {
@@ -4962,6 +5359,7 @@ pub struct PreparedSessionTurnContext {
     pub worker_skill_catalog: Option<WorkerSkillCatalogSnapshot>,
     pub skill_pin_diagnostics: Vec<SkillPinDiagnostic>,
     pub skill_delivery_channels: Vec<(String, SkillDeliveryChannel)>,
+    pub skill_observation_meta: Option<PreparedSkillObservationMeta>,
 }
 
 impl PreparedSessionTurnContext {
@@ -5247,6 +5645,17 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog: None,
             skill_pin_diagnostics: Vec::new(),
             skill_delivery_channels: Vec::new(),
+            skill_observation_meta: Some(PreparedSkillObservationMeta {
+                attempt_id: format!("att-{}", uuid::Uuid::new_v4().simple()),
+                provider: session.provider.clone(),
+                skill_transport: "unknown",
+                resumed: false,
+                compacted: false,
+                inline_bodies_sent: false,
+                prompt_truncated: false,
+                catalog_attached: false,
+                catalog_unavailable_reason: Some("unsupported_provider"),
+            }),
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -5341,7 +5750,7 @@ async fn prepare_session_turn_context_with_options(
         .filter(|s| !s.is_empty())
     {
         Some(tid) => format!("{tid}:{catalog_attempt_id}"),
-        None => catalog_attempt_id,
+        None => catalog_attempt_id.clone(),
     };
     let catalog_scope_key = worker_skill_catalog_scope_key(
         session.project_id.as_deref(),
@@ -5698,6 +6107,8 @@ async fn prepare_session_turn_context_with_options(
         (!resumed_instruction_prefix.is_empty()).then(|| resumed_instruction_prefix.join("\n\n"));
 
     let project_path = project_meta.project_path;
+    let skill_transport_label =
+        crate::providers::contract::skill_transport_name(official.skill_transport());
     let Some(mut injection) = auto_injection else {
         let (skill_mcp, worker_skill_catalog, skill_prefix) = if catalog_v2_ready
             && let Some(catalog_for_mcp) = worker_skill_catalog.clone()
@@ -5738,6 +6149,7 @@ async fn prepare_session_turn_context_with_options(
         } else {
             (None, None, None)
         };
+        let catalog_attached = skill_mcp.is_some();
         let catalog_unavailable_note =
             catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
         let skill_prefix = match (skill_prefix, catalog_unavailable_note) {
@@ -5775,6 +6187,17 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: Vec::new(),
             skill_delivery_channels: Vec::new(),
+            skill_observation_meta: Some(PreparedSkillObservationMeta {
+                attempt_id: catalog_attempt_id,
+                provider: official.id().to_string(),
+                skill_transport: skill_transport_label,
+                resumed: has_resume,
+                compacted: compacted_turn,
+                inline_bodies_sent: false,
+                prompt_truncated: false,
+                catalog_attached,
+                catalog_unavailable_reason,
+            }),
         };
     };
 
@@ -5897,6 +6320,13 @@ async fn prepare_session_turn_context_with_options(
                 &current_fp,
                 prior_fp.as_deref(),
             );
+        let inline_bodies_sent = needs_full_injection
+            && injection
+                .delivery_channels
+                .iter()
+                .any(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody);
+        let catalog_attached = skill_mcp.is_some();
+        let prompt_truncated = injection.resolution.truncated_by_budget;
         let skill_prefix = resumed_skill_prefix(&injection, needs_full_injection);
         let combined_prefix = match slash_command_section.as_deref() {
             Some(cmd) => format!("{skill_prefix}\n\n{cmd}"),
@@ -5921,10 +6351,27 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            skill_observation_meta: Some(PreparedSkillObservationMeta {
+                attempt_id: catalog_attempt_id,
+                provider: official.id().to_string(),
+                skill_transport: skill_transport_label,
+                resumed: has_resume,
+                compacted: compacted_turn,
+                inline_bodies_sent,
+                prompt_truncated,
+                catalog_attached,
+                catalog_unavailable_reason,
+            }),
         };
     }
 
     if inst_policy.channel.needs_role_prompt(has_resume) {
+        let inline_bodies_sent = injection
+            .delivery_channels
+            .iter()
+            .any(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody);
+        let catalog_attached = skill_mcp.is_some();
+        let prompt_truncated = injection.resolution.truncated_by_budget;
         PreparedSessionTurnContext {
             instructions: base_instructions.with_section(&injection.prompt_section),
             effective_prompt: assemble_session_turn_prompt(
@@ -5944,6 +6391,17 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            skill_observation_meta: Some(PreparedSkillObservationMeta {
+                attempt_id: catalog_attempt_id,
+                provider: official.id().to_string(),
+                skill_transport: skill_transport_label,
+                resumed: has_resume,
+                compacted: compacted_turn,
+                inline_bodies_sent,
+                prompt_truncated,
+                catalog_attached,
+                catalog_unavailable_reason,
+            }),
         }
     } else {
         let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
@@ -5951,6 +6409,13 @@ async fn prepare_session_turn_context_with_options(
             &current_fp,
             prior_fp.as_deref(),
         );
+        let inline_bodies_sent = needs_full_reinjection
+            && injection
+                .delivery_channels
+                .iter()
+                .any(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody);
+        let catalog_attached = skill_mcp.is_some();
+        let prompt_truncated = injection.resolution.truncated_by_budget;
         let skill_prefix = resumed_skill_prefix(&injection, needs_full_reinjection);
         let combined_prefix = match slash_command_section.as_deref() {
             Some(cmd) => format!("{skill_prefix}\n\n{cmd}"),
@@ -5975,6 +6440,17 @@ async fn prepare_session_turn_context_with_options(
             worker_skill_catalog,
             skill_pin_diagnostics: injection.pin_diagnostics,
             skill_delivery_channels: injection.delivery_channels,
+            skill_observation_meta: Some(PreparedSkillObservationMeta {
+                attempt_id: catalog_attempt_id,
+                provider: official.id().to_string(),
+                skill_transport: skill_transport_label,
+                resumed: has_resume,
+                compacted: compacted_turn,
+                inline_bodies_sent,
+                prompt_truncated,
+                catalog_attached,
+                catalog_unavailable_reason,
+            }),
         }
     }
 }
@@ -8542,11 +9018,15 @@ struct RetrySkillMcpArgs<'a> {
     prompt: &'a str,
     permission: ResolvedPermission,
     turn_id: &'a str,
+    prev_attempt_outcome: &'static str,
+    prev_prompt_dispatched: bool,
+    next_attempt_reason: &'static str,
 }
 
 async fn refresh_session_skill_mcp_for_retry(
     args: RetrySkillMcpArgs<'_>,
     session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+    skill_obs_tracker: &mut TurnSkillObservationTracker,
     effective_prompt: &mut String,
     base_unquoted_effective_prompt: &mut String,
     instructions: &mut TurnInstructions,
@@ -8554,8 +9034,13 @@ async fn refresh_session_skill_mcp_for_retry(
     let old_rule = session_skill_mcp
         .as_ref()
         .map(|active| active.compact_index_section.clone());
-    revoke_and_drop_session_skill_mcp(session_skill_mcp);
+    skill_obs_tracker.finish_current(
+        session_skill_mcp,
+        args.prev_attempt_outcome,
+        args.prev_prompt_dispatched,
+    );
     let Some(old_rule) = old_rule else {
+        skill_obs_tracker.start_retry_with_fresh_attempt(args.next_attempt_reason);
         return false;
     };
     let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
@@ -8589,8 +9074,9 @@ async fn refresh_session_skill_mcp_for_retry(
         .as_deref()
         .is_some_and(|text| text.contains(&old_rule))
     {
-        *instructions = refreshed.instructions;
+        *instructions = refreshed.instructions.clone();
     }
+    skill_obs_tracker.replace_current(&refreshed, args.next_attempt_reason);
     *session_skill_mcp = refreshed.skill_mcp;
     true
 }
@@ -11552,6 +12038,8 @@ pub fn spawn_session_turn_with_provenance(
             ),
         )
         .await;
+        let mut skill_obs_tracker = TurnSkillObservationTracker::new(&prepared_turn, "initial");
+        let mut prev_backup_prompt_dispatched: Option<bool> = None;
         let prepared_project_path = prepared_turn.project_path.clone();
         let mut session_skill_mcp = prepared_turn.skill_mcp;
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
@@ -12453,6 +12941,10 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 }
+                let prev_prompt_dispatched = evidence_sink
+                    .lock()
+                    .ok()
+                    .is_some_and(|ev| ev.prompt_dispatched);
                 let had_skill_mcp = refresh_session_skill_mcp_for_retry(
                     RetrySkillMcpArgs {
                         db: &db,
@@ -12463,8 +12955,12 @@ pub fn spawn_session_turn_with_provenance(
                         prompt: &prompt,
                         permission,
                         turn_id: &turn_id,
+                        prev_attempt_outcome: "replaced_for_retry",
+                        prev_prompt_dispatched,
+                        next_attempt_reason: "claude_auto_fallback",
                     },
                     &mut session_skill_mcp,
+                    &mut skill_obs_tracker,
                     &mut effective_prompt,
                     &mut base_unquoted_effective_prompt,
                     &mut instructions,
@@ -12572,7 +13068,7 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active) = session_inline_report_mcp.take() {
                         active.discard();
                     }
-                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
                 }
             }
         }
@@ -12639,7 +13135,11 @@ pub fn spawn_session_turn_with_provenance(
                 prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
-                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                skill_obs_tracker.finish_current(
+                    &mut session_skill_mcp,
+                    "replaced_for_retry",
+                    ev_snapshot.prompt_dispatched,
+                );
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
                 let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
@@ -12656,6 +13156,7 @@ pub fn spawn_session_turn_with_provenance(
                     ),
                 )
                 .await;
+                skill_obs_tracker.replace_current(&reseed_prepared, "session_not_found_reseed");
                 instructions = reseed_prepared.instructions;
                 prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
                 token_saver_delivery = reseed_prepared.token_saver_delivery;
@@ -12859,10 +13360,14 @@ pub fn spawn_session_turn_with_provenance(
                             }
                         };
                     } else {
-                        revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                        skill_obs_tracker.finish_current(
+                            &mut session_skill_mcp,
+                            "not_launched",
+                            false,
+                        );
                     }
                 } else {
-                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
                 }
             }
         }
@@ -12897,7 +13402,15 @@ pub fn spawn_session_turn_with_provenance(
                     _ = tokio::time::sleep(delay) => false,
                 };
                 if sleep_cancelled {
-                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                    let prev_prompt_dispatched = evidence_sink
+                        .lock()
+                        .ok()
+                        .is_some_and(|ev| ev.prompt_dispatched);
+                    skill_obs_tracker.finish_current(
+                        &mut session_skill_mcp,
+                        "cancelled",
+                        prev_prompt_dispatched,
+                    );
                     maybe_outcome = None;
                     break;
                 }
@@ -12976,6 +13489,10 @@ pub fn spawn_session_turn_with_provenance(
                 if stale_resume_cleared {
                     retry_skill_session.resume_token = None;
                 }
+                let prev_prompt_dispatched = evidence_sink
+                    .lock()
+                    .ok()
+                    .is_some_and(|ev| ev.prompt_dispatched);
                 refresh_session_skill_mcp_for_retry(
                     RetrySkillMcpArgs {
                         db: &db,
@@ -12986,8 +13503,12 @@ pub fn spawn_session_turn_with_provenance(
                         prompt: &prompt,
                         permission,
                         turn_id: &turn_id,
+                        prev_attempt_outcome: "replaced_for_retry",
+                        prev_prompt_dispatched,
+                        next_attempt_reason: "transient_auto_retry",
                     },
                     &mut session_skill_mcp,
+                    &mut skill_obs_tracker,
                     &mut effective_prompt,
                     &mut base_unquoted_effective_prompt,
                     &mut instructions,
@@ -13038,7 +13559,7 @@ pub fn spawn_session_turn_with_provenance(
                         cwd: Some(cli.cwd.as_path()),
                     },
                 ) else {
-                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                    skill_obs_tracker.finish_current(&mut session_skill_mcp, "not_launched", false);
                     break;
                 };
                 active_transport = apply_runtime_launch(retry_base);
@@ -13075,7 +13596,58 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         let Some(mut outcome) = maybe_outcome else {
-            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+            let cancel_prompt_dispatched = evidence_sink
+                .lock()
+                .ok()
+                .is_some_and(|ev| ev.prompt_dispatched);
+            let cancel_outcome = if policy_stop_reason.is_some() {
+                "policy_stopped"
+            } else {
+                "cancelled"
+            };
+            skill_obs_tracker.finish_current(
+                &mut session_skill_mcp,
+                cancel_outcome,
+                cancel_prompt_dispatched,
+            );
+            stage_timing.mark_execution_finished();
+            let cancel_latency = stage_timing.snapshot(first_output_recorder.get());
+            let cancel_error_code = policy_stop_reason
+                .as_ref()
+                .map(|stop_err| stop_err.code("internal_error"));
+            let mut cancel_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                provider: provider.id(),
+                account_id: resolved_account_id.as_deref(),
+                status: if policy_stop_reason.is_some() {
+                    "failed"
+                } else {
+                    "cancelled"
+                },
+                error_code: cancel_error_code,
+                model_requested: model_requested.as_deref(),
+                model_executed: model_executed.as_deref(),
+                model_observed: None,
+                downgraded: false,
+                limit_scope: None,
+                attempted_models: &attempted_models,
+                invocation_id: Some(&trace.invocation_id),
+                parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                latency: Some(&cancel_latency),
+            });
+            attach_skill_observation(
+                &mut cancel_telemetry,
+                skill_obs_tracker.finalize(cancel_outcome, cancel_prompt_dispatched),
+            );
+            let sid_cancel = session.id.clone();
+            let _ = run_db(&db, move |d| {
+                d.append_event(
+                    Some(&sid_cancel),
+                    "provider.model_telemetry",
+                    &cancel_telemetry,
+                )?;
+                Ok(())
+            })
+            .await;
             if let Some(active_sr) = session_secret_request_mcp {
                 active_sr.close().await;
             }
@@ -13598,6 +14170,13 @@ pub fn spawn_session_turn_with_provenance(
                                     }
                                 }
                             }
+                            let prev_prompt_dispatched = prev_backup_prompt_dispatched
+                                .unwrap_or_else(|| {
+                                    evidence_sink
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|ev| ev.prompt_dispatched)
+                                });
                             reset_retry_sinks(
                                 &evidence_sink,
                                 &usage_sink,
@@ -13639,8 +14218,12 @@ pub fn spawn_session_turn_with_provenance(
                                     prompt: &prompt,
                                     permission,
                                     turn_id: &turn_id,
+                                    prev_attempt_outcome: "replaced_for_retry",
+                                    prev_prompt_dispatched,
+                                    next_attempt_reason: "usage_limit_retry",
                                 },
                                 &mut session_skill_mcp,
+                                &mut skill_obs_tracker,
                                 &mut effective_prompt,
                                 &mut base_unquoted_effective_prompt,
                                 &mut instructions,
@@ -13689,7 +14272,11 @@ pub fn spawn_session_turn_with_provenance(
                                     cwd: Some(cli.cwd.as_path()),
                                 },
                             ) else {
-                                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+                                skill_obs_tracker.finish_current(
+                                    &mut session_skill_mcp,
+                                    "not_launched",
+                                    false,
+                                );
                                 break;
                             };
                             let b_transport = apply_runtime_launch(b_base);
@@ -13710,6 +14297,8 @@ pub fn spawn_session_turn_with_provenance(
                                 session_skill_mcp.as_deref(),
                             )
                             .await;
+                            prev_backup_prompt_dispatched =
+                                Some(b_ev_sink.lock().ok().is_some_and(|ev| ev.prompt_dispatched));
                             retry_resolved_id = b_resolved_id;
                             retry_auth_gen = b_auth_gen;
                             cur_acct = retry_resolved_id.clone();
@@ -14086,7 +14675,13 @@ pub fn spawn_session_turn_with_provenance(
                 ));
             }
         }
-        revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
+        let final_prompt_dispatched = prev_backup_prompt_dispatched.unwrap_or_else(|| {
+            evidence_sink
+                .lock()
+                .ok()
+                .is_some_and(|ev| ev.prompt_dispatched)
+        });
+        skill_obs_tracker.revoke_and_capture_current(&mut session_skill_mcp);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
@@ -14106,6 +14701,8 @@ pub fn spawn_session_turn_with_provenance(
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         if let Some(maybe_stop_err) = retry_interrupted_stop {
             reseed_guard.revert_now().await;
+            stage_timing.mark_execution_finished();
+            let interrupt_latency = stage_timing.snapshot(first_output_recorder.get());
             let interrupted_turn = SessionTurn {
                 session: &session,
                 thread_id: &thread_id,
@@ -14115,6 +14712,43 @@ pub fn spawn_session_turn_with_provenance(
                 invocation_id: &trace.invocation_id,
                 emit_native_provider_limit: true,
             };
+            let interrupt_error_code = maybe_stop_err
+                .as_ref()
+                .map(|stop_err| stop_err.code("internal_error"));
+            let mut interrupt_telemetry =
+                interrupted_turn.model_telemetry_payload(ModelTelemetryParams {
+                    provider: provider.id(),
+                    account_id: resolved_account_id.as_deref(),
+                    status: if maybe_stop_err.is_some() {
+                        "failed"
+                    } else {
+                        "cancelled"
+                    },
+                    error_code: interrupt_error_code,
+                    model_requested: model_requested.as_deref(),
+                    model_executed: model_executed.as_deref(),
+                    model_observed: None,
+                    downgraded: model_downgrade_origin.is_some(),
+                    limit_scope: None,
+                    attempted_models: &attempted_models,
+                    invocation_id: Some(&trace.invocation_id),
+                    parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                    latency: Some(&interrupt_latency),
+                });
+            attach_skill_observation(
+                &mut interrupt_telemetry,
+                skill_obs_tracker.finalize("interrupted", final_prompt_dispatched),
+            );
+            let sid_interrupt = session.id.clone();
+            let _ = run_db(&db, move |d| {
+                d.append_event(
+                    Some(&sid_interrupt),
+                    "provider.model_telemetry",
+                    &interrupt_telemetry,
+                )?;
+                Ok(())
+            })
+            .await;
             drop(slot_guard);
             {
                 let lock = state.session_lock(&session.id);
@@ -14231,6 +14865,38 @@ pub fn spawn_session_turn_with_provenance(
             }
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
+            let observed_for_cancel = fallback
+                .as_ref()
+                .and_then(|u| normalize_optional_model(u.model.as_deref()));
+            let mut cancel_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                provider: provider.id(),
+                account_id: resolved_account_id.as_deref(),
+                status: "cancelled",
+                error_code: None,
+                model_requested: model_requested.as_deref(),
+                model_executed: model_executed.as_deref(),
+                model_observed: observed_for_cancel.as_deref(),
+                downgraded: model_downgrade_origin.is_some(),
+                limit_scope: None,
+                attempted_models: &attempted_models,
+                invocation_id: Some(&trace.invocation_id),
+                parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                latency: Some(&turn_latency),
+            });
+            attach_skill_observation(
+                &mut cancel_telemetry,
+                skill_obs_tracker.finalize("cancelled", final_prompt_dispatched),
+            );
+            let sid_cancel = session.id.clone();
+            let _ = run_db(&db, move |d| {
+                d.append_event(
+                    Some(&sid_cancel),
+                    "provider.model_telemetry",
+                    &cancel_telemetry,
+                )?;
+                Ok(())
+            })
+            .await;
             drop(_session_guard);
             if let Some(pending) = pending_turn_results.take() {
                 pending.commit().await;
@@ -14437,7 +15103,7 @@ pub fn spawn_session_turn_with_provenance(
                         .usage
                         .as_ref()
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
-                    let empty_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                    let mut empty_telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                         provider: provider.id(),
                         account_id: resolved_account_id.as_deref(),
                         status: "failed",
@@ -14452,6 +15118,10 @@ pub fn spawn_session_turn_with_provenance(
                         parent_invocation_id: trace.parent_invocation_id.as_deref(),
                         latency: Some(&turn_latency),
                     });
+                    attach_skill_observation(
+                        &mut empty_telemetry,
+                        skill_obs_tracker.finalize("empty_response", final_prompt_dispatched),
+                    );
                     let sid_empty = session.id.clone();
                     let _ = run_db(&db, move |d| {
                         d.append_event(
@@ -14598,21 +15268,26 @@ pub fn spawn_session_turn_with_provenance(
                             let (origin_done, downgrade_done) =
                                 (failover_origin.take(), model_downgrade_origin.take());
                             let downgraded = downgrade_done.is_some();
-                            let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
-                                provider: provider.id(),
-                                account_id: resolved_account_id.as_deref(),
-                                status: "completed",
-                                error_code: None,
-                                model_requested: model_requested.as_deref(),
-                                model_executed: model_executed.as_deref(),
-                                model_observed: observed_for_telemetry.as_deref(),
-                                downgraded,
-                                limit_scope: None,
-                                attempted_models: &attempted_models,
-                                invocation_id: Some(&trace.invocation_id),
-                                parent_invocation_id: trace.parent_invocation_id.as_deref(),
-                                latency: Some(&turn_latency),
-                            });
+                            let mut telemetry =
+                                turn.model_telemetry_payload(ModelTelemetryParams {
+                                    provider: provider.id(),
+                                    account_id: resolved_account_id.as_deref(),
+                                    status: "completed",
+                                    error_code: None,
+                                    model_requested: model_requested.as_deref(),
+                                    model_executed: model_executed.as_deref(),
+                                    model_observed: observed_for_telemetry.as_deref(),
+                                    downgraded,
+                                    limit_scope: None,
+                                    attempted_models: &attempted_models,
+                                    invocation_id: Some(&trace.invocation_id),
+                                    parent_invocation_id: trace.parent_invocation_id.as_deref(),
+                                    latency: Some(&turn_latency),
+                                });
+                            attach_skill_observation(
+                                &mut telemetry,
+                                skill_obs_tracker.finalize("completed", final_prompt_dispatched),
+                            );
                             let _ = run_db(&db, move |d| {
                                 use crate::account_failover::*;
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
@@ -14865,7 +15540,7 @@ pub fn spawn_session_turn_with_provenance(
                     state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
-                let telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
+                let mut telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),
                     status: "failed",
@@ -14880,6 +15555,10 @@ pub fn spawn_session_turn_with_provenance(
                     parent_invocation_id: trace.parent_invocation_id.as_deref(),
                     latency: Some(&turn_latency),
                 });
+                attach_skill_observation(
+                    &mut telemetry,
+                    skill_obs_tracker.finalize("failed", final_prompt_dispatched),
+                );
                 let _ = run_db(&db, move |d| {
                     d.append_event(Some(&sid_err), "provider.model_telemetry", &telemetry)?;
                     Ok(())
