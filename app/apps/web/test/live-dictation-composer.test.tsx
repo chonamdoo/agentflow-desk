@@ -92,7 +92,7 @@ describe("dictation toolbar", () => {
     expect(send).not.toHaveBeenCalled();
   });
   it.each(["unchanged", "edited", "send"])(
-    "finishes only a stopped, unchanged original draft after switching (%s)",
+    "discards late dictation after switching while preserving the original draft (%s)",
     (mode) => {
       const { run, send } = begin();
       fireEvent.click(mode === "send" ? sendButton() : mic());
@@ -105,7 +105,7 @@ describe("dictation toolbar", () => {
       });
       expect(readComposerText(textbox())).toBe("");
       expect(getDraft(useComposerStore.getState(), KEY).text).toBe(
-        mode === "edited" ? "other edit" : mode === "send" ? "Fix" : "Fix last",
+        mode === "edited" ? "other edit" : "Fix",
       );
       expect(send).not.toHaveBeenCalled();
     },

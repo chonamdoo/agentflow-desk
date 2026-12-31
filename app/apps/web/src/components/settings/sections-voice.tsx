@@ -19,13 +19,20 @@ import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { browserSttAvailability, resetBrowserSttAvailability, tts } from "@/lib/voice/engines";
 import { stopManualReadAloud } from "@/lib/voice/manual-read-aloud";
 import { speak, speechQueue } from "@/lib/voice/speak";
-import { localSttCanRun, localSttNeedsSetup, useLocalStt } from "./local-whisper";
+import {
+  installedMultilingualModels,
+  isKoreanLanguage,
+  localSttCanRun,
+  localSttModelIsEnglishOnly,
+  localSttNeedsSetup,
+  useLocalStt,
+} from "./local-whisper";
 import { SecretField, useSecrets, withSecretStorage } from "./secret-field";
 import { LocalWhisperRows } from "./sections-voice-local";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { QuietHoursRow, ShortcutRecorder } from "./voice-controls";
 
-const LANGUAGES = ["auto", "en-US", "en-GB", "en-ZA", "de-DE", "fr-FR", "es-ES", "nl-NL"];
+const LANGUAGES = ["auto", "ko-KR", "en-US", "en-GB", "en-ZA", "de-DE", "fr-FR", "es-ES", "nl-NL"];
 
 /** Browser voices, refreshed when the browser finishes loading them. */
 function useBrowserVoices() {
@@ -84,6 +91,43 @@ export function VoiceSettings() {
   const dictationKey = v.dictation.engine === "openai" ? "openai.apiKey" : "elevenlabs.apiKey";
   const browserAvailable = browserSttAvailability() === "available";
   const local = useLocalStt(v.dictation.engine === "local" || !browserAvailable);
+  const selectedLocalModel = local.data?.models.find((m) => m.id === v.dictation.local.model);
+  const localStatusLabel = !local.data
+    ? t("settings.voice.localStatusUnknown")
+    : localSttNeedsSetup(local.data)
+      ? t("settings.voice.localStatusMissing")
+      : selectedLocalModel?.state === "installed"
+        ? t("settings.voice.localStatusInstalled")
+        : selectedLocalModel?.state === "downloading"
+          ? t("settings.voice.localStatusDownloading")
+          : selectedLocalModel?.state === "failed"
+            ? t("settings.voice.localStatusFailed")
+            : selectedLocalModel?.state === "missing"
+              ? t("settings.voice.localStatusMissing")
+              : t("settings.voice.localStatusUnknown");
+  const dictationTargetText =
+    v.dictation.engine === "browser"
+      ? t("settings.voice.targetBrowser")
+      : v.dictation.engine === "local"
+        ? t("settings.voice.targetLocal", {
+            model: v.dictation.local.model,
+            status: localStatusLabel,
+          })
+        : t("settings.voice.targetExternal", {
+            provider: v.dictation.engine === "openai" ? "OpenAI" : "ElevenLabs",
+          });
+  const koreanEnglishOnlyMismatch =
+    v.dictation.engine === "local" &&
+    isKoreanLanguage(v.dictation.language) &&
+    localSttModelIsEnglishOnly(local.data, v.dictation.local.model);
+  const multilingualInstalled = installedMultilingualModels(local.data);
+  const koreanEnglishOnlyReason = !local.data
+    ? t("settings.voice.koreanEnglishOnlyUnknown")
+    : multilingualInstalled.length > 0
+      ? t("settings.voice.koreanEnglishOnlyInstalled", {
+          models: multilingualInstalled.map((m) => `${m.label} (${m.id})`).join(", "),
+        })
+      : t("settings.voice.koreanEnglishOnlyNone");
 
   return (
     <>
@@ -93,6 +137,28 @@ export function VoiceSettings() {
           shortcut: formatCombo(shortcut("dictate").combo),
         })}
       >
+        <div className="px-[var(--s4u)] py-[var(--s3u)]">
+          <NaraNote
+            testId="dictation-scope-note"
+            title={t("settings.voice.targetNoteTitle")}
+            reason={dictationTargetText}
+            tone="info"
+            iconAlign="start"
+          />
+        </div>
+        {koreanEnglishOnlyMismatch && (
+          <div className="px-[var(--s4u)] pb-[var(--s3u)]">
+            <NaraNote
+              testId="dictation-korean-english-only-note"
+              title={t("settings.voice.koreanEnglishOnlyTitle", {
+                model: v.dictation.local.model,
+              })}
+              reason={koreanEnglishOnlyReason}
+              tone="failed"
+              iconAlign="start"
+            />
+          </div>
+        )}
         <SettingRow
           label={t("settings.voice.engine")}
           help={

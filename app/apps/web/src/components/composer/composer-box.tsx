@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { useSettings } from "@/components/settings/settings-ui";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { hasOpenModalDialog, isSafelyFocusable } from "@/lib/focus-safety";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -41,12 +42,6 @@ import {
   toInputAttachments,
 } from "./attachments";
 import {
-  ComposerFrame,
-  ComposerToolbar,
-  ComposerToolsMenu,
-  type ComposerToolsOverflow,
-} from "./composer-frame";
-import {
   applyDictationToDoc,
   type ComposerDocHistory,
   type ComposerDocument,
@@ -57,11 +52,17 @@ import {
   resolveDocument,
   undoDocHistory,
 } from "./composer-document";
+import {
+  ComposerFrame,
+  ComposerToolbar,
+  ComposerToolsMenu,
+  type ComposerToolsOverflow,
+} from "./composer-frame";
 import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "./inline-chip-editor";
 import { type Dictation, useDictation } from "./use-dictation";
-import { VoiceButton } from "./voice-button";
+import { getDictationTargetHint, VoiceButton } from "./voice-button";
 
 export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
   orchestrator: "composer.placeholder.orchestrator",
@@ -344,7 +345,12 @@ function DraftComposerBox({
     language: dictationLanguage,
     engine: dictationEngine,
   });
+  const { settings } = useSettings();
   const activeVoice = dictation.phase !== "idle";
+  const showDictationNotice = !locked && !activeVoice && dictation.engine.supported;
+  const dictationTarget = showDictationNotice
+    ? getDictationTargetHint(t, settings.voice.dictation)
+    : null;
   const requested = useRef<{
     draftKey: string;
     epoch: number;
@@ -656,21 +662,40 @@ function DraftComposerBox({
       actions={actions}
       footer={footer}
       notice={
-        storageWarning && (draft.text || draft.attachments.length > 0) ? (
-          <div
-            role="status"
-            data-testid="composer-draft-storage-warning"
-            data-warning-kind={storageWarning}
-            className="mb-[var(--s2u)] rounded-[var(--r-md)] bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
-          >
-            {storageWarning === "cap_exceeded"
-              ? lang === "ko"
-                ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
-                : "Attachments over the storage limit won't survive a reload. Send before reloading."
-              : lang === "ko"
-                ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
-                : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
-          </div>
+        (storageWarning && (draft.text || draft.attachments.length > 0)) || dictationTarget ? (
+          <>
+            {storageWarning && (draft.text || draft.attachments.length > 0) ? (
+              <div
+                role="status"
+                data-testid="composer-draft-storage-warning"
+                data-warning-kind={storageWarning}
+                className="mb-[var(--s2u)] rounded-[var(--r-md)] bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
+              >
+                {storageWarning === "cap_exceeded"
+                  ? lang === "ko"
+                    ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
+                    : "Attachments over the storage limit won't survive a reload. Send before reloading."
+                  : lang === "ko"
+                    ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
+                    : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
+              </div>
+            ) : null}
+            {dictationTarget ? (
+              <div
+                data-testid="dictation-target-notice"
+                data-tone={dictationTarget.warning ? "warning" : "info"}
+                title={dictationTarget.text}
+                className={cn(
+                  "text-2xs leading-tight wrap-anywhere",
+                  dictationTarget.warning
+                    ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
+                    : "px-1 pb-0.5 text-muted-foreground",
+                )}
+              >
+                {dictationTarget.text}
+              </div>
+            ) : null}
+          </>
         ) : null
       }
       field={

@@ -643,18 +643,38 @@ export const enSettings = {
   "settings.voice.dictationDesc":
     "Speech to text in the composer. Toggle with {shortcut}, or hold a push-to-talk shortcut.",
   "settings.voice.engine": "Engine",
-  "settings.voice.browserHelp": "The browser engine works in Chrome and Edge.",
+  "settings.voice.browserHelp":
+    "Uses browser speech recognition (Chrome and Edge). On-device-only processing isn't guaranteed; audio may be sent to the browser vendor.",
   "settings.voice.browserUnavailableBefore": "Speech recognition isn't available here.",
   "settings.voice.browserUnavailableAction": "Use Local (Whisper)",
-  "settings.voice.browserUnavailableAfter": ", which runs on this machine, or a cloud engine.",
+  "settings.voice.browserUnavailableAfter":
+    ", which runs on the connected server, or a cloud engine.",
   "settings.voice.browserUnavailableSetup":
     "Pick a cloud engine. Local (Whisper) needs setup first; select it to see how.",
   "settings.voice.localHelp":
-    "Runs Whisper on this machine through the Nara server; audio never leaves it.",
+    "Runs local Whisper on the connected server. Audio isn't sent to an external provider.",
   "settings.voice.localSetup":
     "Not ready yet. Install whisper-cli, give its path and SHA-256 in two environment variables, then restart Nara. The README section on local dictation has the names and steps.",
   "settings.voice.cloudHelp":
-    "Transcribes each phrase through the Nara server as you pause, so text appears while you speak.",
+    "Sends audio through the connected server to the external provider. Transcribes each phrase as you pause.",
+  "settings.voice.targetNoteTitle": "Where dictation is processed",
+  "settings.voice.targetBrowser":
+    "Browser speech · on-device-only isn't guaranteed (may go to the browser vendor)",
+  "settings.voice.targetLocal": "Connected server (local Whisper · {model}) · {status}",
+  "settings.voice.targetExternal":
+    "External provider ({provider}) · sent externally via the connected server",
+  "settings.voice.localStatusInstalled": "installed",
+  "settings.voice.localStatusMissing": "model not installed · unavailable",
+  "settings.voice.localStatusDownloading": "downloading",
+  "settings.voice.localStatusFailed": "download failed · existing installs kept",
+  "settings.voice.localStatusUnknown": "status unconfirmed",
+  "settings.voice.koreanEnglishOnlyTitle": "Korean is paired with English-only model ({model})",
+  "settings.voice.koreanEnglishOnlyInstalled":
+    "The connected server ignores Korean hints on English-only models. Nothing is switched, downloaded, or sent externally. Select an installed multilingual model ({models}) manually below. Actual Korean accuracy is unverified.",
+  "settings.voice.koreanEnglishOnlyNone":
+    "The connected server ignores Korean hints on English-only models. No multilingual model is installed right now. Nothing is switched, downloaded, or sent externally; existing installs stay intact.",
+  "settings.voice.koreanEnglishOnlyUnknown":
+    "The connected server ignores Korean hints on English-only models. Installed multilingual model status is unconfirmed. Nothing is switched, downloaded, or sent externally.",
   "settings.voice.addKeyHelp": "Add the {provider} key below to use this engine.",
   "settings.voice.browser": "Browser",
   "settings.voice.browserUnavailable": "Browser (unavailable)",
@@ -662,7 +682,7 @@ export const enSettings = {
   "settings.voice.language": "Language",
   "settings.voice.languageBrowserHelp": "Leave on auto to follow the browser language.",
   "settings.voice.languageAutoHelp":
-    "Auto detects the spoken language. English-only Whisper models always use English.",
+    "Auto (default) tries to detect the spoken language. English-only Whisper models ignore language hints and always use English.",
   "settings.voice.dictationLanguageAria": "Dictation language",
   "settings.voice.auto": "Auto",
   "settings.voice.pushToTalk": "Push-to-talk",

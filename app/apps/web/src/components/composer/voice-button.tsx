@@ -1,10 +1,42 @@
+import type { Settings } from "@codeden/contracts";
 import { Loader2, Mic, MicOff } from "lucide-react";
+import { isKoreanLanguage, localSttModelIsEnglishOnly } from "@/components/settings/local-whisper";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import type { Dictation } from "./use-dictation";
+
+export function getDictationTargetHint(
+  t: ReturnType<typeof useI18n>["t"],
+  dictationSettings: Settings["voice"]["dictation"],
+): { text: string; warning: boolean } {
+  if (dictationSettings.engine === "browser") {
+    return { text: t("composer.voice.targetBrowser"), warning: false };
+  }
+  if (dictationSettings.engine === "local") {
+    const warning =
+      isKoreanLanguage(dictationSettings.language) &&
+      localSttModelIsEnglishOnly(undefined, dictationSettings.local.model);
+    return {
+      text: [
+        t("composer.voice.targetLocal", { model: dictationSettings.local.model }),
+        warning ? t("composer.voice.koreanEnglishOnlyHint") : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      warning,
+    };
+  }
+  return {
+    text: t("composer.voice.targetExternal", {
+      provider: dictationSettings.engine === "openai" ? "OpenAI" : "ElevenLabs",
+    }),
+    warning: false,
+  };
+}
 
 /**
  * Dictation button (§11.3): toggles dictation (or hold the push-to-talk shortcut) and stays
@@ -13,9 +45,14 @@ import type { Dictation } from "./use-dictation";
  */
 export function VoiceButton({ dictation, disabled }: { dictation: Dictation; disabled?: boolean }) {
   const { t } = useI18n();
+  const { settings } = useSettings();
   const { engine, phase, combo, pushToTalk, toggle } = dictation;
   const recording = phase === "listening";
   const finishing = phase === "finishing";
+  const targetHint =
+    !engine.supported || recording || finishing
+      ? null
+      : getDictationTargetHint(t, settings.voice.dictation).text;
 
   const label = !engine.supported
     ? t("composer.voice.unsupported")
@@ -62,7 +99,10 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
+        <TooltipContent>
+          <div>{label}</div>
+          {targetHint && <div className="text-2xs opacity-80">{targetHint}</div>}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

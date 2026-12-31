@@ -1339,6 +1339,10 @@ export const enPages = {
   "composer.voice.stop": "Stop dictation",
   "composer.voice.dictate": "Dictate · {combo}",
   "composer.voice.dictateWithHold": "Dictate · {combo} · hold {hold}",
+  "composer.voice.targetBrowser": "Browser speech · on-device-only not guaranteed",
+  "composer.voice.targetLocal": "Connected server · local Whisper ({model}) · status unconfirmed",
+  "composer.voice.targetExternal": "External provider ({provider}) · sent externally via server",
+  "composer.voice.koreanEnglishOnlyHint": "Korean hint ignored",
   "composer.commandsAndSkillsTitle": "Commands & skills",
   "composer.commandsGroup": "Commands",
   "composer.skillsGroup": "Skills",
@@ -1537,8 +1541,7 @@ export const enPages = {
     "Reset time is unknown, so no notification was scheduled. Check account usage yourself and send again.",
   "limit.notification.reason.cancelled":
     "Cancelled this notification for this conversation only. Limit settings and other conversations are unchanged.",
-  "limit.notification.reason.stopped":
-    "Stopped or archived, so no notification will be sent.",
+  "limit.notification.reason.stopped": "Stopped or archived, so no notification will be sent.",
   "limit.notification.reason.expired":
     "The notification time passed too long ago. Send again yourself.",
   "limit.notification.reason.account_changed":
