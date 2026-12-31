@@ -538,3 +538,59 @@
     animation: none;
   }
 }
+
+dialog[open] {
+  box-shadow: var(--sh2);
+}
+
+dialog.flowDialog .modalhead {
+  border-bottom: 0;
+}
+
+dialog.botBuilder :is(.bbBody, .bbFoot) {
+  border-top: 0;
+}
+
+:is(.unit, .af-modal-card, .af-lightbox, .n4325-dialog-backdrop, .n4328-popover):is([role="dialog"], [role="alertdialog"]),
+div:not([class])[style]:is([role="dialog"], [role="alertdialog"]):not([aria-label$=" 시트"]) {
+  border: 0 !important;
+}
+
+[role="dialog"]:is([aria-label="비밀번호 삭제 확인"], [aria-label="코드 작업 맡기기 창"], [aria-label="작업 트리 제거 대화상자"]) > [role="alert"],
+[role="dialog"][aria-label="작업 트리 제거 대화상자"] > div:has(> .pair),
+.unit[role="dialog"][aria-label="대화 보관"] > div > .pair {
+  background: transparent !important;
+  border: 0 !important;
+}
+
+.unit[role="dialog"]:is([aria-label="대화 보관"], [aria-label="대화 영구 삭제"]) > .bar {
+  justify-content: flex-end;
+}
+
+.unit[role="dialog"] > .bar > button.cancel {
+  border: var(--border-hairline) solid var(--line);
+  background: transparent;
+}
+
+.unit[role="dialog"]:is([aria-label="대화 보관"], [aria-label="대화 영구 삭제"]) > .bar > button.primary {
+  background: var(--red);
+  color: var(--ink);
+}
+
+.unit[role="dialog"] > .bar > button.cancel:hover:not(:disabled) {
+  background: var(--hov);
+}
+
+.unit[role="dialog"] > .bar > button.primary:hover:not(:disabled) {
+  filter: brightness(0.9);
+}
+
+.flowContent [data-testid="shortcuts-dialog-close-btn"] {
+  border: 0;
+  background: transparent;
+}
+
+.flowContent [data-testid="shortcuts-dialog-close-btn"]:hover {
+  color: var(--fg);
+  background: var(--hov);
+}
