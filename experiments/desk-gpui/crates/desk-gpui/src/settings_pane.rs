@@ -175,6 +175,7 @@ pub struct SettingsPaneCallbacks {
         Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -212,6 +213,7 @@ impl Default for SettingsPaneCallbacks {
             on_set_code_review_floor: Arc::new(|_, _, _| {}),
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
+            on_open_updates: Arc::new(|| {}),
         }
     }
 }
@@ -726,6 +728,7 @@ enum PendingSettingsPatchKind {
     MobileSecretRequests { requested: bool },
     NotificationCategory(NotificationCategoryKey),
     ResponseStyle,
+    UpdateMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -930,6 +933,11 @@ impl PendingPatchQueue {
                     );
                 }
             }
+            PendingSettingsPatchKind::UpdateMode => {
+                if !self.has(PendingSettingsPatchKind::UpdateMode) {
+                    settings.updates = confirmed.updates.clone();
+                }
+            }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
         }
     }
@@ -975,6 +983,12 @@ impl PendingPatchQueue {
                         &mut settings.notifications.categories,
                         category.get(&confirmed.notifications.categories),
                     );
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::UpdateMode) => {
+                if !self.has(PendingSettingsPatchKind::UpdateMode) {
+                    settings.updates = confirmed.updates.clone();
                 }
                 false
             }
@@ -1920,6 +1934,9 @@ impl SettingsPane {
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
+            if kind == PendingSettingsPatchKind::UpdateMode {
+                self.notify_sidebar_update_notice();
+            }
             self.busy = false;
             self.notice = Some((
                 UiCopyKey::SettingsLoadingRetry
@@ -1966,6 +1983,7 @@ impl SettingsPane {
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
+            self.notify_sidebar_update_notice();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
@@ -2152,10 +2170,14 @@ impl SettingsPane {
         let popped_idle = popped_kind == Some(PendingSettingsPatchKind::IdleCompaction);
         let popped_mobile_mgmt =
             popped_kind == Some(PendingSettingsPatchKind::MobileAccountManagement);
+        let popped_update_mode = popped_kind == Some(PendingSettingsPatchKind::UpdateMode);
         let any_idle_remaining = self
             .pending_patch_kinds
             .has(PendingSettingsPatchKind::IdleCompaction);
         let any_mobile_mgmt_remaining = self.is_mobile_account_mgmt_saving();
+        let any_update_mode_remaining = self
+            .pending_patch_kinds
+            .has(PendingSettingsPatchKind::UpdateMode);
         if popped_idle && !any_idle_remaining {
             self.idle_compaction_error = None;
         }
@@ -2163,6 +2185,12 @@ impl SettingsPane {
             self.sync_compaction_input();
             self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
+        }
+        if popped_update_mode || (!from_patch && settled) {
+            self.notify_sidebar_update_notice();
+        }
+        if popped_update_mode && !any_update_mode_remaining {
+            self.request_settled_updates_recheck(cx);
         }
         if from_patch && saved_style {
             self.notice = Some((
@@ -2418,6 +2446,56 @@ impl SettingsPane {
         if let Some(cb) = self.on_app_update_notice_changed.as_ref() {
             cb(self.current_sidebar_update_notice());
         }
+    }
+
+    fn update_mode_label(mode: UpdateMode, lang: NaraDisplayLang) -> &'static str {
+        match mode {
+            UpdateMode::Off => lang.text("끄기", "Off"),
+            UpdateMode::Notify => lang.text("알림 받기", "Notify me"),
+            UpdateMode::Auto => lang.text("버전 확인", "Check for updates"),
+        }
+    }
+
+    fn update_mode_help(mode: UpdateMode, lang: NaraDisplayLang) -> &'static str {
+        match mode {
+            UpdateMode::Off => lang.text(
+                "새 버전을 자동으로 확인하지 않아요. 다시 확인하려면 알림 받기나 버전 확인을 선택하세요.",
+                "Does not check for new versions automatically. Choose Notify me or Check for updates to check again.",
+            ),
+            UpdateMode::Notify => lang.text(
+                "새 버전이 확인되면 설정 옆에 점 하나로 알려요. 자동으로 설치하지 않아요.",
+                "Shows a single dot next to Settings when a new version is confirmed. Does not install automatically.",
+            ),
+            UpdateMode::Auto => lang.text(
+                "주기적으로 새 버전을 확인해요. 설치는 직접 시작해요.",
+                "Checks for new versions periodically. You still start installation yourself.",
+            ),
+        }
+    }
+
+    pub fn select_update_mode(&mut self, mode: UpdateMode, cx: &mut Context<Self>) -> bool {
+        if self.settings.updates.effective_mode() == mode {
+            return false;
+        }
+        self.settings.updates.mode = mode;
+        self.settings.updates.check = None;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "updates": { "mode": mode.as_str() } }),
+            PendingSettingsPatchKind::UpdateMode,
+            None,
+        );
+        self.notify_sidebar_update_notice();
+        cx.notify();
+        accepted
+    }
+
+    pub fn open_updates_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = SettingsTab::UpdatesNetwork;
+        if !self.grouped_navigation {
+            self.refresh_active_tab_data(cx);
+        }
+        (self.callbacks.on_open_updates)();
+        cx.notify();
     }
 
     pub fn trigger_app_update_check(&mut self, refresh: bool, cx: &mut Context<Self>) -> bool {
@@ -5139,52 +5217,34 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 ui_lang.text("업데이트 확인 방식", "Update check mode"),
-                None,
+                Some(
+                    ui_lang
+                        .text(
+                            "업데이트 화면 한 곳에서만 바꿀 수 있어요.",
+                            "You can only change this on the Updates screen.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(space::S1U))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-off",
-                        ui_lang.text("끄기", "Off"),
-                        update_mode == UpdateMode::Off,
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("settings-general-upd-mode-value")
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(Self::update_mode_label(update_mode, ui_lang)),
+                    )
+                    .child(Self::render_action_button(
+                        "settings-general-open-updates",
+                        ui_lang.text("업데이트 화면에서 변경", "Change in Updates"),
+                        false,
                         palette,
                         |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Off;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(json!({ "updates": { "mode": "off" } }));
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-notify",
-                        ui_lang.text("알림", "Notify"),
-                        update_mode == UpdateMode::Notify,
-                        palette,
-                        |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Notify;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(
-                                json!({ "updates": { "mode": "notify" } }),
-                            );
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-auto",
-                        ui_lang.text("버전 확인", "Auto-check"),
-                        update_mode == UpdateMode::Auto,
-                        palette,
-                        |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Auto;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(json!({ "updates": { "mode": "auto" } }));
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
+                            this.open_updates_tab(cx);
                         },
                         cx,
                     )),
@@ -7376,7 +7436,7 @@ this.spawn_computer_action(cx, async move {
                 }),
             },
         );
-        let notice_toggle_on = self.settings.updates.effective_mode() != UpdateMode::Off;
+        let update_mode = self.settings.updates.effective_mode();
         let app_update_section = div()
             .w_full()
             .flex()
@@ -7393,38 +7453,42 @@ this.spawn_computer_action(cx, async move {
             .child(app_update_card)
             .child(Self::render_setting_row(
                 palette,
-                lang.text("새 버전 알림", "New version notice"),
-                Some(
-                    lang.text(
-                        "새 버전이 나오면 설정 위에 표시합니다.",
-                        "Shows a notice above Settings when a new version is out.",
-                    )
-                    .to_string(),
-                ),
-                Self::render_toggle_button(
-                    "settings-app-update-notice-toggle",
-                    notice_toggle_on,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next_on = this.settings.updates.effective_mode() == UpdateMode::Off;
-                        this.settings.updates.mode = if next_on {
-                            UpdateMode::Notify
-                        } else {
-                            UpdateMode::Off
-                        };
-                        this.settings.updates.check = None;
-                        this.dispatch_settings_patch(json!({
-                            "updates": {
-                                "mode": if next_on { "notify" } else { "off" }
-                            }
-                        }));
-                        this.notify_sidebar_update_notice();
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                lang.text("업데이트 확인 방식", "Update check mode"),
+                Some(Self::update_mode_help(update_mode, lang).to_string()),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S1U))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-off",
+                        Self::update_mode_label(UpdateMode::Off, lang),
+                        update_mode == UpdateMode::Off,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Off, cx);
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-notify",
+                        Self::update_mode_label(UpdateMode::Notify, lang),
+                        update_mode == UpdateMode::Notify,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Notify, cx);
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-auto",
+                        Self::update_mode_label(UpdateMode::Auto, lang),
+                        update_mode == UpdateMode::Auto,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Auto, cx);
+                        },
+                        cx,
+                    )),
             ));
         col = col.child(app_update_section);
 
@@ -7534,16 +7598,15 @@ this.spawn_computer_action(cx, async move {
 
         let self_update_avail = self.is_capability_available(CapabilityId::AppSelfUpdate);
         let self_update_reason = self.capability_unavailable_text(CapabilityId::AppSelfUpdate);
-        let upd_mode_label = match self
-            .updates
-            .as_ref()
-            .and_then(|u| u.mode)
-            .unwrap_or_else(|| self.settings.updates.effective_mode())
-        {
-            UpdateMode::Off => lang.text("끄기", "Off"),
-            UpdateMode::Notify => lang.text("알림", "Notify"),
-            UpdateMode::Auto => lang.text("버전 확인", "Auto-check"),
+        let effective_upd_mode = if self.settings_loaded {
+            self.settings.updates.effective_mode()
+        } else {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.mode)
+                .unwrap_or_else(|| self.settings.updates.effective_mode())
         };
+        let upd_mode_label = Self::update_mode_label(effective_upd_mode, lang);
         let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
             Some("desktop") => lang.text("데스크톱 앱", "Desktop app"),
             Some("packaged") => lang.text("패키지", "Package"),
@@ -10629,6 +10692,56 @@ mod tests {
         assert!(!style_ui.pending_patch);
         assert_eq!(current.response_style.preset, "friendly");
         assert!(current.mobile.allow_account_management);
+
+        current.updates.mode = UpdateMode::Auto;
+        current.updates.check = None;
+        settings_sync.confirmed.updates = current.updates.clone();
+
+        current.mobile.allow_account_management = false;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        queue.push(PendingSettingsPatchKind::MobileAccountManagement);
+
+        current.updates.mode = UpdateMode::Off;
+        current.updates.check = None;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        queue.push(PendingSettingsPatchKind::UpdateMode);
+
+        let mut mobile_saved = settings_sync.confirmed.clone();
+        mobile_saved.mobile.allow_account_management = false;
+        let mobile_saved_style = mobile_saved.response_style.clone();
+        settings_sync.apply_settings_document(&mut current, mobile_saved, true);
+        let (popped_mobile, _) = queue.resolve_patch_success(
+            &mut current,
+            &settings_sync.confirmed,
+            &mut style_ui,
+            mobile_saved_style,
+            None,
+            &mut style_input,
+        );
+        assert_eq!(
+            popped_mobile,
+            Some(PendingSettingsPatchKind::MobileAccountManagement)
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Off);
+
+        assert!(settings_sync.apply_settings_error(&mut current, true));
+        let popped_update_err =
+            queue.resolve_patch_error(&mut current, &settings_sync.confirmed, &mut style_ui);
+        assert_eq!(
+            popped_update_err,
+            Some(PendingSettingsPatchKind::UpdateMode)
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Auto);
+
+        current.updates.mode = UpdateMode::Notify;
+        assert!(!settings_sync.apply_patch_dispatch(&mut current, false));
+        queue.resolve_dispatch_failure(
+            PendingSettingsPatchKind::UpdateMode,
+            &mut current,
+            &settings_sync.confirmed,
+            &mut style_ui,
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Auto);
     }
 
     #[test]

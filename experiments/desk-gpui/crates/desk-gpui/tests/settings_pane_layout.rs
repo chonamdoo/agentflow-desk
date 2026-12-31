@@ -2724,6 +2724,93 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
         assert!(!p.app_update.toggle_defer_notice());
         assert_eq!(p.current_sidebar_update_notice().as_deref(), Some("1.1.0"));
     });
+    let recorded_update_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_update_patches_cb = Arc::clone(&recorded_update_patches);
+    let opened_updates_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let opened_updates_cb = Arc::clone(&opened_updates_count);
+    let mode_factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let mode_pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            mode_factory_stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    recorded_update_patches_cb
+                        .lock()
+                        .expect("update patches")
+                        .push(patch);
+                    true
+                }),
+                on_open_updates: Arc::new(move || {
+                    opened_updates_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.active_tab = SettingsTab::General;
+        p
+    });
+    for (raw, expected) in [
+        (
+            json!({ "updates": { "mode": "auto" } }),
+            desk_protocol::UpdateMode::Auto,
+        ),
+        (
+            json!({ "updates": { "mode": "notify" } }),
+            desk_protocol::UpdateMode::Notify,
+        ),
+        (
+            json!({ "updates": { "mode": "off" } }),
+            desk_protocol::UpdateMode::Off,
+        ),
+        (
+            json!({ "updates": { "check": false } }),
+            desk_protocol::UpdateMode::Off,
+        ),
+        (
+            json!({ "updates": { "mode": "auto", "check": false } }),
+            desk_protocol::UpdateMode::Auto,
+        ),
+    ] {
+        mode_pane.update(cx, |p, cx| {
+            p.sync_from_snapshot(&raw, &[], &[], None, "1.0.0", cx);
+            p.active_tab = SettingsTab::General;
+            p.open_updates_tab(cx);
+            assert_eq!(p.active_tab, SettingsTab::UpdatesNetwork);
+            p.sync_from_snapshot(&raw, &[], &[], None, "1.0.0", cx);
+            assert_eq!(p.settings.updates.effective_mode(), expected);
+        });
+    }
+    assert!(
+        recorded_update_patches
+            .lock()
+            .expect("update patches")
+            .is_empty()
+    );
+    assert_eq!(
+        opened_updates_count.load(std::sync::atomic::Ordering::SeqCst),
+        5
+    );
+    mode_pane.update(cx, |p, cx| {
+        assert!(!p.select_update_mode(desk_protocol::UpdateMode::Auto, cx));
+        assert!(p.select_update_mode(desk_protocol::UpdateMode::Off, cx));
+        assert_eq!(
+            p.settings.updates.effective_mode(),
+            desk_protocol::UpdateMode::Off
+        );
+        p.apply_settings_error("rejected".to_string(), true, cx);
+        assert_eq!(
+            p.settings.updates.effective_mode(),
+            desk_protocol::UpdateMode::Auto
+        );
+    });
+    assert_eq!(
+        recorded_update_patches
+            .lock()
+            .expect("update patches")
+            .as_slice(),
+        &[json!({ "updates": { "mode": "off" } })]
+    );
     assert_eq!(
         thread.read(cx).composer.text(),
         "업데이트 확인 전 작성 초안"

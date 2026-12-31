@@ -177,7 +177,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.about.mockBanner": "내장 목(mock) 서버에 연결되어 실행 중입니다.",
   "settings.updateCheck.updateNow": "지금 업데이트",
   "settings.updateCheck.checkNow": "지금 확인",
-  "settings.updateCheck.checksOff": "업데이트 확인이 꺼져 있습니다 (설정 > 일반).",
+  "settings.updateCheck.checksOff": "업데이트 확인이 꺼져 있습니다 (설정 > 기기 · 업데이트).",
   "settings.updateCheck.installing": "{version} 설치 중...",
   "settings.updateCheck.restarting": "{version} 버전으로 재시작 중...",
   "settings.updateCheck.installedVersion": "{version} 버전이 설치되었습니다.",
@@ -412,10 +412,17 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.deployment.reason.dataVolumeChanged": "데이터 디스크가 바뀌었어요.",
   "settings.deployment.reason.other": "이유 코드: {code}",
   "settings.updates.label": "업데이트",
+  "settings.updates.modeLabel": "업데이트 확인 방식",
   "settings.updates.off": "끄기",
   "settings.updates.notify": "알림 받기",
   "settings.updates.auto": "버전 확인",
-  "settings.updates.offHelp": "업데이트 확인을 끕니다.",
+  "settings.updates.offHelp":
+    "새 버전을 자동으로 확인하지 않아요. 다시 확인하려면 알림 받기나 버전 확인을 선택하세요.",
+  "settings.updates.notifyHelp":
+    "새 버전이 확인되면 설정 옆에 점 하나로 알려요. 자동으로 설치하지 않아요.",
+  "settings.updates.autoHelp": "주기적으로 새 버전을 확인해요. 설치는 직접 시작해요.",
+  "settings.updates.editOnlyInUpdatesHelp": "업데이트 화면 한 곳에서만 바꿀 수 있어요.",
+  "settings.updates.openUpdatesAction": "업데이트 화면에서 변경",
   "settings.updates.checkHelp": "업데이트를 확인하면 설정된 배포 주소에서 새 버전을 조회합니다.",
   "settings.updates.sectionHeading": "앱 업데이트",
   "settings.updates.cardAria": "업데이트 정보",
@@ -442,7 +449,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "변경 내용을 확인한 뒤 작업을 보관하고 준비되면 새로고침하세요.",
   "settings.updates.copyError":
     "현재 버전을 계속 사용할 수 있어요. 아래 사유를 확인한 뒤 필요하면 다시 시도하세요.",
-  "settings.updates.copyDisabled": "아래에서 새 버전 알림을 켜면 업데이트를 확인할 수 있어요.",
+  "settings.updates.copyDisabled":
+    "아래 업데이트 확인 방식에서 알림 받기나 버전 확인을 고르면 업데이트를 확인할 수 있어요.",
   "settings.updates.lastSuccessHint": "마지막 확인 버전: {version}",
   "settings.updates.notesSummary": "변경 내용",
   "settings.updates.notesLoading": "변경 내용을 불러오고 있어요.",

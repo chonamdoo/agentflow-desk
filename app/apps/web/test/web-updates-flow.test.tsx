@@ -1,9 +1,20 @@
-import type { UpdateStatus } from "@codeden/contracts";
-import { onlineManager } from "@tanstack/react-query";
-import { act, fireEvent, screen } from "@testing-library/react";
+import { Settings, type UpdateMode, type UpdateStatus } from "@codeden/contracts";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebRefreshGuideDialog } from "@/components/settings/web-refresh-guide-dialog";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import {
   collectConfirmedToolUpdates,
   createUpdateCheckCoordinator,
@@ -15,6 +26,7 @@ import {
   summarizeUnsavedWork,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
+import { SettingsPage } from "@/routes/settings";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
@@ -470,5 +482,167 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
     });
     expect(useUpdateNoticeStore.getState().deferredByItem["host-a|cli:claude"]).toBe("1.1.0");
     expect(useUpdateNoticeStore.getState().deferredVersion).toBe("0.7.15");
+  });
+});
+
+function renderSettingsRoute(
+  client: ReturnType<typeof createMockClient>,
+  initialPath: "/settings/general" | "/settings/updates" | "/settings/about",
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const root = createRootRoute({ component: () => <Outlet /> });
+  const homeRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/",
+    component: () => <div data-testid="home-surface">Home</div>,
+  });
+  const settingsRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/settings/$section",
+    component: function SettingsSectionRoute() {
+      const { section } = settingsRoute.useParams();
+      return <SettingsPage section={section} />;
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([homeRoute, settingsRoute]),
+    history: createMemoryHistory({ initialEntries: [initialPath], initialIndex: 0 }),
+  });
+  const view = render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, queryClient, router };
+}
+
+describe("unified update mode edit location (#4727)", () => {
+  it("parses legacy check=false as off while preserving explicit auto and notify", () => {
+    expect(Settings.parse({ updates: { check: false } }).updates.mode).toBe("off");
+    expect(Settings.parse({ updates: { mode: "auto", check: false } }).updates.mode).toBe("auto");
+    expect(Settings.parse({ updates: { mode: "notify", check: false } }).updates.mode).toBe(
+      "notify",
+    );
+    expect(Settings.parse({}).updates.mode).toBe("notify");
+  });
+
+  it.each([
+    { mode: "off" as UpdateMode, lang: "ko" as const, label: "끄기", link: "업데이트 화면에서 변경" },
+    {
+      mode: "notify" as UpdateMode,
+      lang: "ko" as const,
+      label: "알림 받기",
+      link: "업데이트 화면에서 변경",
+    },
+    {
+      mode: "auto" as UpdateMode,
+      lang: "ko" as const,
+      label: "버전 확인",
+      link: "업데이트 화면에서 변경",
+    },
+    {
+      mode: "auto" as UpdateMode,
+      lang: "en" as const,
+      label: "Check for updates",
+      link: "Change in Updates",
+    },
+  ])(
+    "shows read-only $mode in general/about ($lang) and navigates to updates without auto-saving",
+    async ({ mode, lang, label, link }) => {
+      const client = createMockClient();
+      await client.updateSettings({ appearance: { language: lang }, updates: { mode } });
+      act(() => {
+        useLocaleStore.getState().setLanguage(lang);
+      });
+      const updateSpy = vi.spyOn(client, "updateSettings");
+
+      const view = renderSettingsRoute(client, "/settings/general");
+      await waitFor(() => {
+        expect(screen.getByTestId("update-mode-readonly-value").textContent).toBe(label);
+      });
+      expect(screen.queryByTestId("update-mode")).toBeNull();
+      expect(screen.queryByTestId("web-update-notice-toggle")).toBeNull();
+
+      fireEvent.click(screen.getByRole("link", { name: link }));
+      await waitFor(() => {
+        expect(
+          within(screen.getByTestId("update-mode"))
+            .getByRole("button", { name: label })
+            .getAttribute("aria-pressed"),
+        ).toBe("true");
+      });
+      expect(screen.queryByTestId("web-update-notice-toggle")).toBeNull();
+
+      await view.queryClient.refetchQueries({ queryKey: snapshotKey });
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(
+        within(screen.getByTestId("update-mode"))
+          .getByRole("button", { name: label })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      view.unmount();
+
+      const aboutView = renderSettingsRoute(client, "/settings/about");
+      await waitFor(() => {
+        expect(screen.getByTestId("update-mode-readonly-value").textContent).toBe(label);
+      });
+      expect(screen.queryByTestId("update-mode")).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: link }));
+      await screen.findByTestId("update-mode");
+      expect(updateSpy).not.toHaveBeenCalled();
+      aboutView.unmount();
+    },
+  );
+
+  it("preserves all three modes on updates screen and restores confirmed mode on save rejection", async () => {
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" }, updates: { mode: "auto" } });
+    const updateSpy = vi.spyOn(client, "updateSettings");
+
+    const view = renderSettingsRoute(client, "/settings/updates");
+    const modeEditor = await screen.findByTestId("update-mode");
+    const offBtn = within(modeEditor).getByRole("button", { name: "끄기" });
+    const notifyBtn = within(modeEditor).getByRole("button", { name: "알림 받기" });
+    const autoBtn = within(modeEditor).getByRole("button", { name: "버전 확인" });
+    await waitFor(() => {
+      expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+    });
+
+    fireEvent.click(autoBtn);
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(offBtn);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({ updates: { mode: "off" } });
+      expect(offBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByTestId("web-update-card").getAttribute("data-phase")).toBe("disabled");
+      expect((autoBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    fireEvent.click(autoBtn);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({ updates: { mode: "auto" } });
+      expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+      expect((notifyBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    updateSpy.mockRejectedValueOnce(new Error("rejected"));
+    fireEvent.click(notifyBtn);
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledWith({ updates: { mode: "notify" } });
+    });
+    await waitFor(() => {
+      expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(notifyBtn.getAttribute("aria-pressed")).toBe("false");
+      expect((notifyBtn as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.queryByRole("button", { name: "지금 업데이트" })).toBeNull();
+    view.unmount();
   });
 });

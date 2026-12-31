@@ -66,6 +66,7 @@ import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
 import { UpdateCheck } from "@/components/settings/update-check";
+import { UpdateModeSummaryRow } from "@/components/settings/update-mode";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
@@ -190,6 +191,7 @@ function About() {
           </div>
         </div>
       </div>
+      <UpdateModeSummaryRow />
     </SettingsSection>
   );
 }
