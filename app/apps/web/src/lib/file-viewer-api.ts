@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { z } from "zod";
 import { ApiRequestError } from "@/lib/api/http";
 import { serverOrigin } from "@/lib/api/origin";
+import { useConnectionStore } from "@/stores/connection";
 
 const ViewerKindSchema = z.enum([
   "image",
@@ -182,11 +183,7 @@ export function createFileViewerClient(opts: FileViewerClientOptions = {}) {
       return FileMetaResponseSchema.parse(json);
     },
 
-    async getGallery(
-      projectId: string,
-      dir = "",
-      signal?: AbortSignal,
-    ): Promise<GalleryResponse> {
+    async getGallery(projectId: string, dir = "", signal?: AbortSignal): Promise<GalleryResponse> {
       const endpoint = buildFileViewerEndpoint(projectId, "gallery", dir);
       const res = await request(endpoint, { signal, headers: { accept: "application/json" } });
       const json: unknown = await res.json();
@@ -296,7 +293,8 @@ function revokeObjectUrlSafe(url: string | null): void {
 function classifyViewerError(err: unknown): FileViewerLoadStatus {
   if (err instanceof ApiRequestError) {
     if (err.status === 401 || err.status === 403) return "forbidden";
-    if (err.status === 409 || err.status === 412 || err.code === "preview_changed") return "changed";
+    if (err.status === 409 || err.status === 412 || err.code === "preview_changed")
+      return "changed";
     if (err.status === 404 || err.code === "file_not_found") return "not_found";
     if (err.status === 413 || err.code === "preview_too_large") return "too_large";
     if (err.status === 415 || err.code === "preview_unsupported") return "unsupported";
@@ -358,7 +356,7 @@ function createFileViewerSession({
   let activeController: AbortController | null = null;
   let activeDownloadController: AbortController | null = null;
   let approvedExecEtag: string | null = null;
-  let listeners = new Set<() => void>();
+  const listeners = new Set<() => void>();
 
   const emit = (next: FileViewerSnapshot) => {
     snapshot = next;
@@ -426,7 +424,11 @@ function createFileViewerSession({
         data: null,
         errorMessage: null,
       });
-    } else if (snapshot.status !== "loading" || snapshot.path !== path || snapshot.projectId !== projectId) {
+    } else if (
+      snapshot.status !== "loading" ||
+      snapshot.path !== path ||
+      snapshot.projectId !== projectId
+    ) {
       queueMicrotask(() => {
         if (controller.signal.aborted || sessionGeneration !== generation || listeners.size === 0) {
           return;
@@ -458,7 +460,8 @@ function createFileViewerSession({
 
         if (meta.isExecutable) {
           const isApproved =
-            allowExecutableOverride || (approvedExecEtag !== null && approvedExecEtag === meta.etag);
+            allowExecutableOverride ||
+            (approvedExecEtag !== null && approvedExecEtag === meta.etag);
           if (!isApproved) {
             approvedExecEtag = null;
             emit({
@@ -831,19 +834,57 @@ function createFileViewerSession({
     }
   };
 
+  const revokeUnauthorized = () => {
+    approvedExecEtag = null;
+    sessionGeneration = ++globalViewerGeneration;
+    abortAll();
+    releaseAllUrls();
+    emit({
+      status: "forbidden",
+      generation: sessionGeneration,
+      path: null,
+      projectId,
+      data: null,
+      errorMessage: null,
+    });
+  };
+
+  const reload = () => {
+    if (useConnectionStore.getState().auth === "unauthorized") {
+      revokeUnauthorized();
+      return;
+    }
+    start(false);
+  };
+
+  let unsubConnection: (() => void) | null = null;
+
   return {
     getSnapshot: () => snapshot,
     allowExecutableRead,
     downloadCurrent,
+    reload,
+    revokeUnauthorized,
     subscribe: (listener: () => void) => {
       const wasEmpty = listeners.size === 0;
       listeners.add(listener);
       if (wasEmpty) {
-        start(true);
+        unsubConnection = useConnectionStore.subscribe((state) => {
+          if (state.auth === "unauthorized") {
+            revokeUnauthorized();
+          }
+        });
+        if (useConnectionStore.getState().auth === "unauthorized") {
+          revokeUnauthorized();
+        } else {
+          start(true);
+        }
       }
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) {
+          unsubConnection?.();
+          unsubConnection = null;
           approvedExecEtag = null;
           abortAll();
           releaseAllUrls();
@@ -860,25 +901,29 @@ export function useFileViewerState({
   client = defaultFileViewerClient,
   allowExecutableOverride = false,
 }: UseFileViewerOptions): FileViewerState {
-  const [reloadNonce, setReloadNonce] = useState(0);
+  const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
 
   const session = useMemo(
     () =>
       createFileViewerSession({
         viewerId,
-        projectId,
-        path,
+        projectId: unauthorized ? null : projectId,
+        path: unauthorized ? null : path,
         client,
         allowExecutableOverride,
       }),
-    [viewerId, projectId, path, client, allowExecutableOverride, reloadNonce],
+    [viewerId, projectId, path, client, allowExecutableOverride, unauthorized],
   );
 
-  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
+  const snapshot = useSyncExternalStore(
+    session.subscribe,
+    session.getSnapshot,
+    session.getSnapshot,
+  );
 
   const reload = useCallback(() => {
-    setReloadNonce((n) => n + 1);
-  }, []);
+    session.reload();
+  }, [session]);
 
   const allowExecutableRead = useCallback(() => {
     session.allowExecutableRead();
@@ -890,7 +935,7 @@ export function useFileViewerState({
 
   const matchesActive = snapshot.projectId === projectId && snapshot.path === path;
   const effectiveStatus =
-    snapshot.status === "forbidden"
+    unauthorized || snapshot.status === "forbidden"
       ? "forbidden"
       : matchesActive
         ? snapshot.status

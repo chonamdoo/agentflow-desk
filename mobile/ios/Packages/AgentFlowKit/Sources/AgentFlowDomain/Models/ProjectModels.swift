@@ -47,8 +47,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let createdAtDate: Date?
     public let isSideChat: Bool
     public let sideChatParentSessionId: String?
+    public let purpose: String?
+    public let parentSessionId: String?
     public let autonomy: SessionAutonomy?
     public let sessionMode: String?
+    public let hostLoginInUse: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -69,8 +72,15 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         case createdAt
         case isSideChat
         case sideChatParentSessionId
+        case purpose
+        case parentSessionId
         case autonomy
         case sessionMode
+        case hostLoginInUse
+    }
+
+    public var isWorkTask: Bool {
+        PmWorkTasksContract.isWorkTaskPurpose(purpose)
     }
 
     public var isEverydayMode: Bool {
@@ -111,11 +121,19 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         createdAtDate: Date?,
         isSideChat: Bool,
         sideChatParentSessionId: String?,
+        purpose: String?,
+        parentSessionId: String?,
         autonomy: SessionAutonomy?,
-        sessionMode: String?
+        sessionMode: String?,
+        hostLoginInUse: Bool
     ) {
         self.autonomy = autonomy
         self.sessionMode = sessionMode
+        let hasAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        self.hostLoginInUse = hostLoginInUse && !hasAccountId && hasProvider
+        self.purpose = purpose
+        self.parentSessionId = parentSessionId
         self.id = id
         self.projectId = projectId
         self.title = title
@@ -157,8 +175,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         createdAt: String? = nil,
         isSideChat: Bool = false,
         sideChatParentSessionId: String? = nil,
+        purpose: String? = nil,
+        parentSessionId: String? = nil,
         autonomy: SessionAutonomy? = nil,
-        sessionMode: String? = nil
+        sessionMode: String? = nil,
+        hostLoginInUse: Bool = false
     ) {
         self.init(
             id: id,
@@ -181,8 +202,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: ConversationPinOrdering.parseTimestamp(createdAt),
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -207,8 +231,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAt: try container.decodeIfPresent(String.self, forKey: .createdAt),
             isSideChat: try container.decodeIfPresent(Bool.self, forKey: .isSideChat) ?? false,
             sideChatParentSessionId: try container.decodeIfPresent(String.self, forKey: .sideChatParentSessionId),
+            purpose: try container.decodeIfPresent(String.self, forKey: .purpose),
+            parentSessionId: try container.decodeIfPresent(String.self, forKey: .parentSessionId),
             autonomy: try container.decodeIfPresent(SessionAutonomy.self, forKey: .autonomy),
-            sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode)
+            sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
+            hostLoginInUse: try container.decodeIfPresent(Bool.self, forKey: .hostLoginInUse) ?? false
         )
     }
 
@@ -293,8 +320,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -320,8 +350,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -347,8 +380,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -374,8 +410,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 
@@ -386,7 +425,14 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         effort: String?,
         serviceTier: String?
     ) -> ProjectSessionSummary {
-        ProjectSessionSummary(
+        let nextAccountId = accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentProvider = self.provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keepsHostLogin = hostLoginInUse
+            && nextAccountId?.isEmpty != false
+            && nextProvider?.isEmpty == false
+            && nextProvider?.caseInsensitiveCompare(currentProvider ?? "") == .orderedSame
+        return ProjectSessionSummary(
             id: id,
             projectId: projectId,
             title: title,
@@ -407,8 +453,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: keepsHostLogin
         )
     }
 
@@ -436,8 +485,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAtDate: createdAtDate,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
+            purpose: purpose,
+            parentSessionId: parentSessionId,
             autonomy: autonomy,
-            sessionMode: sessionMode
+            sessionMode: sessionMode,
+            hostLoginInUse: hostLoginInUse
         )
     }
 }
@@ -1313,6 +1365,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let activeTurnId: String?
     public let supplements: SessionDetailSupplements?
     public let activityCards: [SessionActivityCard]
+    public let workTasks: PmWorkTasksView?
 
     public init(
         session: ProjectSessionSummary,
@@ -1329,7 +1382,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         activeTurnStartedAt: Date? = nil,
         activeTurnId: String? = nil,
         supplements: SessionDetailSupplements? = nil,
-        activityCards: [SessionActivityCard] = []
+        activityCards: [SessionActivityCard] = [],
+        workTasks: PmWorkTasksView? = nil
     ) {
         self.supplements = supplements
         self.session = session
@@ -1346,6 +1400,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.activeTurnStartedAt = activeTurnStartedAt
         self.activeTurnId = activeTurnId
         self.activityCards = activityCards
+        self.workTasks = workTasks
     }
 
     public func resolvingCardState(session: ProjectSessionSummary, isResolved: Bool) -> ProjectSessionDetail {
@@ -1364,7 +1419,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
             activeTurnStartedAt: activeTurnStartedAt,
             activeTurnId: activeTurnId,
             supplements: supplements,
-            activityCards: activityCards
+            activityCards: activityCards,
+            workTasks: workTasks
         )
     }
 }

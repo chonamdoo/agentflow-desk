@@ -127,7 +127,7 @@ export function DisconnectButton({
         </div>
         <p
           style={{ fontSize: shellMetrics.glassDialog.labelSize }}
-          className="rounded-[calc(var(--r-lg)-var(--border-hairline))] bg-[color-mix(in_srgb,var(--tile-fg)_8%,var(--bg))] px-[var(--s4u)] py-[calc(var(--s3u)+var(--border-hairline))] text-fg3 leading-[var(--lh-body)]"
+          className="py-[calc(var(--s3u)+var(--border-hairline))] text-fg3 leading-[var(--lh-body)]"
         >
           {t("channels.disconnect.scope")}
         </p>
@@ -141,7 +141,7 @@ export function DisconnectButton({
           <ArrowLeft aria-hidden />
           {t("channels.disconnect.manage")}
         </Button>
-        <div className="flex flex-wrap justify-end gap-[var(--s2u)] border-line border-t pt-[var(--s3u)] pb-[var(--s4u)]">
+        <div className="flex flex-wrap justify-end gap-[var(--s2u)] pt-[var(--s3u)] pb-[var(--s4u)]">
           <Button
             variant="ghost"
             className={actionClass}

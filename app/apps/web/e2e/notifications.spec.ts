@@ -257,18 +257,31 @@ async function approveTool(
  * Runs in the page before the app loads.
  */
 function spyOnAudio() {
-  const w = window as unknown as { __chimeNotes: number; AudioContext: unknown };
+  const w = window as unknown as {
+    __chimeNotes: number;
+    __chimePlays: number;
+    AudioContext: unknown;
+  };
   w.__chimeNotes = 0;
+  w.__chimePlays = 0;
   const param = () => ({ value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} });
   w.AudioContext = class {
     state = "running";
     currentTime = 0;
-    destination = {};
+    destination = { __destination: true };
     resume() {
       return Promise.resolve();
     }
     createGain() {
-      return { gain: param(), connect: (node: unknown) => node };
+      return {
+        gain: param(),
+        connect: (node: unknown) => {
+          if (node && typeof node === "object" && "__destination" in node) {
+            w.__chimePlays += 1;
+          }
+          return node;
+        },
+      };
     }
     createOscillator() {
       return {
@@ -286,6 +299,9 @@ function spyOnAudio() {
 
 const chimeNotes = (page: Page) =>
   page.evaluate(() => (window as unknown as { __chimeNotes: number }).__chimeNotes);
+
+const chimePlays = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __chimePlays: number }).__chimePlays);
 
 /**
  * Open the inbox and wait for the snapshot (the sidebar lists the project), so the approval
@@ -384,6 +400,10 @@ function trackPendingApprovalFetches(page: Page) {
   };
 }
 
+async function enableChime(request: APIRequestContext, server: E2eServer) {
+  await api(request, server, "PATCH", "/settings", { notifications: { sound: true } });
+}
+
 type IsolatedRun = Parameters<typeof withIsolatedServer<void>>[2];
 
 async function withIsolatedServer<T>(
@@ -459,6 +479,7 @@ test("an approval chimes, badges the favicon and keeps a sticky toast until reso
 }) => {
   test.setTimeout(90_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+    await enableChime(request, server);
     await openInbox(page, server);
     const icon = page.locator('link[rel~="icon"]').first();
     const toast = page.getByTestId("attention-toast");
@@ -533,6 +554,9 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
 }) => {
   test.setTimeout(120_000);
   await withIsolatedServer(page, request, async ({ server, projectId, markerDir }) => {
+    expect(await api(request, server, "GET", "/settings")).toMatchObject({
+      notifications: { toasts: true, browser: false, sound: false },
+    });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/projects/${projectId}`);
     const sidebar = page.getByTestId("app-sidebar");
@@ -542,12 +566,18 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
     const tab = page.getByTestId("mobile-tab-inbox-count");
     const heading = (count: number) =>
       page.getByText(`${count} waiting on you`, { exact: true }).first();
-    const expectWide = async (count: number) => {
+    const expectProjectWide = async (count: number) => {
       await expect(badge).toHaveText(`${count}`);
       await expect(statusbar).toHaveText(new RegExp(` ${count}$`));
       await expect(chip).toHaveText(new RegExp(` ${count}$`));
     };
+    const expectInboxSharedBarsAbsent = async () => {
+      await expect(statusbar).toHaveCount(0);
+      await expect(chip).toHaveCount(0);
+    };
+    await expect(badge).toHaveCount(0);
     await expect(statusbar).toHaveText(/ 0$/);
+    await expect(chip).toHaveCount(0);
 
     const { sessionId, toolApproval } = await startApproval(
       request,
@@ -558,7 +588,8 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
     );
     try {
       await test.step("a tool approval alone counts without a reload", async () => {
-        await expectWide(1);
+        await expectProjectWide(1);
+        expect(await chimeNotes(page)).toBe(0);
       });
 
       const { session } = await api<{ session: { workKey: string } }>(
@@ -583,10 +614,11 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
       await page.reload();
 
       await test.step("the list, the wide and narrow sidebars and the phone tab agree", async () => {
-        await expectWide(2);
+        await expectProjectWide(2);
         await page.goto(`${server.url}/inbox`);
         await expect(heading(2)).toBeVisible();
-        await expectWide(2);
+        await expect(badge).toHaveText("2");
+        await expectInboxSharedBarsAbsent();
         await sidebar.getByRole("button", { name: "Collapse sidebar" }).click();
         const rail = page.getByTestId("app-sidebar-rail");
         await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("2");
@@ -604,11 +636,18 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
         await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
+        await expect(heading(0)).toBeAttached();
         await page.setViewportSize({ width: 1440, height: 900 });
         const rail = page.getByTestId("app-sidebar-rail");
+        await expect(heading(0)).toBeVisible();
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
+        await expectInboxSharedBarsAbsent();
+        await page.goto(`${server.url}/projects/${projectId}`);
         await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
         await expect(statusbar).toHaveText(/ 0$/);
         await expect(chip).toHaveCount(0);
+        await rail.getByRole("button", { name: "Expand sidebar" }).click();
+        await expect(badge).toHaveCount(0);
       });
     } finally {
       await api(
@@ -679,6 +718,7 @@ test("resolving an approval while offline clears stale cues on reconnect and a f
       const pendingFetches = trackPendingApprovalFetches(page);
       page.on("websocket", onWebSocket);
       try {
+        await enableChime(request, server);
         await openInbox(page, server, proxy.url);
         await expect.poll(() => hasReadySocket(0), { timeout: 15_000 }).toBe(true);
         const icon = page.locator('link[rel~="icon"]').first();
@@ -902,6 +942,7 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
       };
 
       try {
+        await enableChime(request, server);
         await openInbox(page, server, proxy?.url);
         await expect.poll(() => serverHelloCount, { timeout: 15_000 }).toBeGreaterThan(0);
         await expect
@@ -1127,5 +1168,169 @@ test("hidden tab return reconciles missed approval frames before and after 10s s
         }
       }
     });
+  });
+});
+
+test("delivery channels prioritize active in-app, avoid inactive overlap, fall back on failure, and keep approval cards when off", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await page.addInitScript(() => {
+    const w = window as unknown as {
+      __notifState: {
+        permission: NotificationPermission;
+        throwOnCreate: boolean;
+        requests: { title: string; body?: string; tag?: string }[];
+      };
+      Notification: unknown;
+    };
+    w.__notifState = { permission: "granted", throwOnCreate: false, requests: [] };
+    class StubNotification {
+      static get permission() {
+        return w.__notifState.permission;
+      }
+      static requestPermission() {
+        return Promise.resolve(w.__notifState.permission);
+      }
+      onclick: (() => void) | null = null;
+      constructor(title: string, options: NotificationOptions = {}) {
+        if (w.__notifState.throwOnCreate) {
+          throw new TypeError("Stub notification failure");
+        }
+        w.__notifState.requests.push({ title, body: options.body, tag: options.tag });
+      }
+      close() {}
+    }
+    w.Notification = StubNotification;
+  });
+
+  const browserRequests = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __notifState: { requests: { title: string; body?: string; tag?: string }[] };
+          }
+        ).__notifState.requests,
+    );
+
+  await withIsolatedServer(page, request, async ({ server, projectId }) => {
+    const sessionIds: string[] = [];
+    await api(request, server, "PATCH", "/settings", {
+      notifications: { toasts: true, browser: true, sound: true },
+    });
+    await openInbox(page, server);
+    await page.keyboard.press("Shift");
+    const toast = page.getByTestId("attention-toast");
+
+    try {
+      const first = await startApproval(
+        request,
+        server,
+        projectId,
+        "Active tab in-app first",
+        "chan-active",
+      );
+      sessionIds.push(first.sessionId);
+      await expect(toast).toHaveCount(1);
+      await expect(toast).toHaveAttribute(
+        "data-item-id",
+        `tool-approval:${first.toolApproval.approvalId}`,
+      );
+      await expect.poll(() => chimePlays(page)).toBe(1);
+      expect(await chimeNotes(page)).toBe(2);
+      expect(await browserRequests()).toHaveLength(0);
+      await approveTool(request, server, first.sessionId, first.toolApproval);
+      await expect(toast).toHaveCount(0);
+
+      await page.waitForTimeout(3_100);
+      await page.evaluate(() => {
+        document.hasFocus = () => false;
+        window.dispatchEvent(new Event("blur"));
+      });
+
+      const second = await startApproval(
+        request,
+        server,
+        projectId,
+        "Inactive tab system without overlap",
+        "chan-bg-ok",
+      );
+      sessionIds.push(second.sessionId);
+      await expect.poll(async () => (await browserRequests()).length).toBe(1);
+      expect((await browserRequests())[0]?.tag).toBe(
+        `tool-approval:${second.toolApproval.approvalId}`,
+      );
+      await expect(toast).toHaveCount(0);
+      await expect.poll(() => chimePlays(page)).toBe(2);
+      expect(await chimeNotes(page)).toBe(4);
+      await approveTool(request, server, second.sessionId, second.toolApproval);
+
+      await page.waitForTimeout(3_100);
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __notifState: { permission: NotificationPermission; throwOnCreate: boolean };
+        };
+        w.__notifState.permission = "denied";
+      });
+
+      const third = await startApproval(
+        request,
+        server,
+        projectId,
+        "Inactive tab denied fallback",
+        "chan-bg-denied",
+      );
+      sessionIds.push(third.sessionId);
+      await expect(toast).toHaveCount(1);
+      await expect(toast).toHaveAttribute(
+        "data-item-id",
+        `tool-approval:${third.toolApproval.approvalId}`,
+      );
+      expect(await browserRequests()).toHaveLength(1);
+      await expect.poll(() => chimePlays(page)).toBe(3);
+      await approveTool(request, server, third.sessionId, third.toolApproval);
+      await expect(toast).toHaveCount(0);
+
+      await api(request, server, "PATCH", "/settings", {
+        notifications: { toasts: false, browser: false, sound: false },
+      });
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __notifState: { permission: NotificationPermission };
+        };
+        w.__notifState.permission = "granted";
+        document.hasFocus = () => true;
+        window.dispatchEvent(new Event("focus"));
+      });
+      await page.reload();
+      await expect(page.getByText("demo-repo", { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      await page.keyboard.press("Shift");
+
+      const fourth = await startApproval(
+        request,
+        server,
+        projectId,
+        "All channels off keeps card",
+        "chan-all-off",
+      );
+      sessionIds.push(fourth.sessionId);
+      await expect(page.getByTestId(`approval-card-${fourth.toolApproval.requestId}`)).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(toast).toHaveCount(0);
+      expect(await browserRequests()).toHaveLength(0);
+      expect(await chimePlays(page)).toBe(0);
+      await approveTool(request, server, fourth.sessionId, fourth.toolApproval);
+    } finally {
+      for (const id of sessionIds) {
+        await api(request, server, "POST", `/sessions/${encodeURIComponent(id)}/stop`, {}).catch(
+          () => undefined,
+        );
+      }
+    }
   });
 });

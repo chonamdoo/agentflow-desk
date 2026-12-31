@@ -1,5 +1,10 @@
 export const NARA_TIER_BREAKPOINTS = [600, 860, 1180] as const;
 export const NARA_SHORT_HEIGHT_MAX = 480;
+const NARA_NARROW_DOCK_MAX = 680;
+
+export function isNarrowSingleScreenDock(width: number, isPhone: boolean): boolean {
+  return isPhone || width <= NARA_NARROW_DOCK_MAX;
+}
 
 export type ResponsiveTier = "phone" | "narrow" | "medium" | "wide";
 

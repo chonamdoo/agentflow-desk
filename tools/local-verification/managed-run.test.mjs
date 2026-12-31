@@ -104,6 +104,11 @@ test('no launch on missing installation, no fallback on error, no completion on 
 test('assignment rejects foreign worktrees, CI, conflicting targets, unsupported providers and embedded evidence',t=>{
   const {cwd,folder}=setup(t)
   const args=['run','--project','desk','codex:7:run-1','--evidence',folder,'--']
+  const scoped = [...args.slice(0,6),'--screens','updates,look']
+  const selected = assignment([...scoped,'--','--screens','provider'],{},cwd)
+  assert.deepEqual([selected.screens,selected.options],['updates,look',['--screens','provider']])
+  assert.equal(assignment(scoped.with(0,'finish'),{},cwd).screens,'updates,look')
+  for (const invalid of ['', 'updates,', ' ', '--']) assert.throws(()=>assignment(scoped.with(7,invalid),{},cwd),/invalid_screens/)
   for(const env of [{CI:'1'},{AF_VERIFY_REQUIRED:'1'},{AF_VERIFY_PR:'8',AF_VERIFY_TASK:'run-1'}])
     assert.throws(()=>assignment(args,env,cwd))
   for(const bad of [args.with(3,'other:7:run-1'),args.with(3,'codex:7:run-1@/other'),args.with(5,cwd)])

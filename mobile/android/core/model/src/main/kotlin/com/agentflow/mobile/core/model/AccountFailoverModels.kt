@@ -38,9 +38,12 @@ import kotlin.math.roundToInt
     val lastCheckedAt: String? = null,
     val unavailableReason: String? = null,
     val providerName: String = provider.wire,
+    val profileIsolation: String? = null,
 ) {
     val isSubscriptionCli: Boolean get() = authMode == "subscription_cli"
     val isApiKeyBilling: Boolean get() = authMode == "api_key"
+    val isHostDefaultIsolation: Boolean
+        get() = profileIsolation?.trim()?.equals("host_default", ignoreCase = true) == true
     val displayLabel: String
         get() = displayAlias?.trim()?.takeIf { it.isNotEmpty() }
             ?: defaultDisplayNumber?.let { "계정 $it" }

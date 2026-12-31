@@ -571,12 +571,13 @@ pub fn show_approved_commands_on_triage_start(
     };
     let mut shown = show_approved_commands_on_db(db, feature_enabled, data_dir, session);
     crate::policy_shadow::populate_session_effective_autonomy_on_db(db, data_dir, &mut shown);
-    let Ok(shown) = serialize_session_record_value(&shown) else {
+    let Ok(mut shown_val) = serialize_session_record_value(&shown) else {
         return;
     };
+    crate::policy_shadow::enrich_session_host_login_in_use_on_db(db, &shown, &mut shown_val);
     for path in ["/session", "/start/session"] {
         if let Some(record) = result.pointer_mut(path) {
-            *record = shown.clone();
+            *record = shown_val.clone();
         }
     }
 }

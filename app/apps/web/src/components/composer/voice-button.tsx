@@ -1,10 +1,93 @@
+import type { LocalSttStatus, Settings } from "@codeden/contracts";
 import { Loader2, Mic, MicOff } from "lucide-react";
+import {
+  installedMultilingualModels,
+  isKoreanLanguage,
+  localSttModelIsEnglishOnly,
+  localSttModelStatusKey,
+  localSttNeedsSetup,
+  useLocalStt,
+} from "@/components/settings/local-whisper";
+import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import type { Dictation } from "./use-dictation";
+
+export interface DictationTargetHint {
+  readonly text: string;
+  readonly warning: boolean;
+}
+
+export function getDictationTargetHint(
+  t: ReturnType<typeof useI18n>["t"],
+  dictationSettings: Settings["voice"]["dictation"],
+  localStatus?: LocalSttStatus,
+): DictationTargetHint {
+  if (dictationSettings.engine === "browser") {
+    return { text: t("composer.voice.targetBrowser"), warning: false };
+  }
+  if (dictationSettings.engine === "local") {
+    const modelId = dictationSettings.local.model;
+    const statusLabel = t(localSttModelStatusKey(localStatus, modelId));
+    const warning =
+      isKoreanLanguage(dictationSettings.language) &&
+      localSttModelIsEnglishOnly(localStatus, modelId);
+    const multilingual =
+      warning && localStatus && !localSttNeedsSetup(localStatus)
+        ? installedMultilingualModels(localStatus)
+        : [];
+    const warningText = !warning
+      ? null
+      : multilingual.length > 0
+        ? t("composer.voice.koreanEnglishOnlyRecommend", {
+            models: multilingual.map((m) => m.id).join(", "),
+          })
+        : t("composer.voice.koreanEnglishOnlyHint");
+    return {
+      text: [t("composer.voice.targetLocal", { model: modelId, status: statusLabel }), warningText]
+        .filter(Boolean)
+        .join(" · "),
+      warning,
+    };
+  }
+  return {
+    text: t("composer.voice.targetExternal", {
+      provider: dictationSettings.engine === "openai" ? "OpenAI" : "ElevenLabs",
+    }),
+    warning: false,
+  };
+}
+
+export function useDictationTargetNotice(visible: boolean): DictationTargetHint | null {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const dictationSettings = settings.voice.dictation;
+  const local = useLocalStt(visible && dictationSettings.engine === "local");
+  if (!visible) return null;
+  return getDictationTargetHint(t, dictationSettings, local.data);
+}
+
+export function DictationTargetNotice({ notice }: { notice: DictationTargetHint | null }) {
+  if (!notice) return null;
+  return (
+    <div
+      data-testid="dictation-target-notice"
+      data-tone={notice.warning ? "warning" : "info"}
+      title={notice.text}
+      className={cn(
+        "text-2xs leading-tight wrap-anywhere",
+        notice.warning
+          ? "mb-[var(--s1u)] rounded-[var(--r-sm)] bg-status-waiting/10 px-2 py-0.5 text-status-waiting"
+          : "px-1 pb-0.5 text-muted-foreground",
+      )}
+    >
+      {notice.text}
+    </div>
+  );
+}
 
 /**
  * Dictation button (§11.3): toggles dictation (or hold the push-to-talk shortcut) and stays
@@ -16,6 +99,9 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
   const { engine, phase, combo, pushToTalk, toggle } = dictation;
   const recording = phase === "listening";
   const finishing = phase === "finishing";
+  const targetHint = useDictationTargetNotice(
+    !disabled && engine.supported && !recording && !finishing,
+  )?.text;
 
   const label = !engine.supported
     ? t("composer.voice.unsupported")
@@ -62,7 +148,10 @@ export function VoiceButton({ dictation, disabled }: { dictation: Dictation; dis
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent>{label}</TooltipContent>
+        <TooltipContent>
+          <div>{label}</div>
+          {targetHint && <div className="text-2xs opacity-80">{targetHint}</div>}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );

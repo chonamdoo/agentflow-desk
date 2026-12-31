@@ -175,9 +175,11 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub provider: String,
+    pub host_login_in_use: Option<bool>,
     pub autonomy: Option<String>,
     pub effective_autonomy: Option<String>,
     pub limit_resume: Option<desk_protocol::LimitResume>,
+    pub limit_notification: Option<desk_protocol::LimitNotification>,
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
     pub item_error_resets_at: HashMap<String, String>,
@@ -334,6 +336,13 @@ pub enum MetaRequestTarget {
     LightboxSlide { lightbox_generation: u64 },
 }
 
+#[derive(Debug, Clone)]
+pub struct CreatedProviderAccountInfo {
+    pub id: String,
+    pub provider_kind: String,
+    pub auth_mode: desk_protocol::ProviderAccountAuthMode,
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -400,6 +409,8 @@ pub enum BackendMsg {
     StateUpdated(Box<DeskState>),
     ConnectionSnapshotUpdated(u64, Box<DeskState>),
     StateError(String),
+    RoleDefaultsSaved,
+    RoleDefaultsFailed(String),
     RealtimeConnectionBound,
     RealtimeGapResynced,
     RealtimeResynced,
@@ -449,6 +460,31 @@ pub enum BackendMsg {
         connection: u64,
         session_id: String,
         result: Result<UsageSessionSummary, String>,
+    },
+    LimitResumeCancelFinished {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+    },
+    LimitResumeChangeFinished {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        target_mode: desk_protocol::LimitResumeChangeMode,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+    },
+    RecheckSessionLimitStatus {
+        connection: u64,
+        session_id: String,
     },
     SessionExported {
         session_id: String,
@@ -541,6 +577,51 @@ pub enum BackendMsg {
         result: Result<(), SwarmDecisionAnswerError>,
     },
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
+    WorkTasksRealtime(desk_protocol::WorkTasksRealtimeEvent),
+    PmWorkTasksLoaded {
+        connection: u64,
+        parent_session_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::WorkTaskListResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskDetailLoaded {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::WorkTaskDetailResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskMutated {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        mutation_seq: u64,
+        action: crate::pm_work_tasks::PmWorkTaskMutationAction,
+        result: Result<
+            desk_protocol::WorkTaskMutationResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskQuestionSubmit {
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        response: desk_protocol::RuntimeResponse,
+    },
+    PmWorkTaskDecisionResult {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        result: Result<(), crate::pm_work_tasks::PmWorkTaskActionError>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -554,6 +635,7 @@ pub enum BackendMsg {
     NavigateSettingsGeneral,
     NavigateSettingsModels,
     NavigateSettingsUpdates,
+    NavigateSettingsIncidents,
     SyncSidebarUpdateNotice(Option<String>),
     NavigateConnections,
     NavigateAutomations,
@@ -807,6 +889,7 @@ pub enum BackendMsg {
     SessionUnarchived {
         session_id: String,
         session_title: Option<String>,
+        worktree_removed: bool,
         result: Result<(), &'static str>,
         queued: UnarchiveQueueState,
     },
@@ -934,8 +1017,17 @@ pub enum BackendMsg {
     FileViewerQuickLook,
     FileViewerPageTable(usize),
     FileViewerPageCode(usize),
+    FileViewerFindChanged {
+        epoch: u64,
+        query: String,
+    },
+    FileViewerFindStep {
+        epoch: u64,
+        delta: isize,
+    },
     FileViewerRetry,
     FileViewerOpenActiveLightbox,
+    FileViewerToggleExpand,
     FileViewerClose,
     FileViewerMetaLoaded {
         project_id: String,
@@ -973,6 +1065,7 @@ pub enum BackendMsg {
         result: Result<(String, String), desk_protocol::file_viewer::FileViewerClientError>,
     },
     FileViewerRevoked,
+    SessionArtifactViewerAction(crate::overview_rail::SessionArtifactViewerAction),
     OpenLiveSurfaceRightPanel,
     CloseLiveSurfaceRightPanel,
     SessionStarted(Result<StartSessionOutcome, String>),
@@ -1126,6 +1219,7 @@ pub enum BackendMsg {
         effort: Option<String>,
         service_tier: Option<String>,
         account_id: Option<String>,
+        host_login_in_use: Option<bool>,
         idle: bool,
     },
     SessionModelPatchFailed {
@@ -1409,7 +1503,7 @@ pub enum BackendMsg {
         connection: u64,
     },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
-    ProviderAccountCreated(u64, Result<(), String>),
+    ProviderAccountCreated(u64, Result<CreatedProviderAccountInfo, String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
@@ -1512,6 +1606,7 @@ pub enum BackendMsg {
     OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
+    OpenLimitSettings,
     DismissFailoverToast,
     OpenAfWorkflowModal {
         project_id: String,
@@ -1623,6 +1718,19 @@ pub enum BackendMsg {
         result: Result<Box<SettingsDocument>, String>,
     },
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
+    PolicyEvaluated {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        result: Result<desk_protocol::PolicyEvaluateResponse, String>,
+    },
+    PermissionScopeSessionLoaded {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+        result: Result<Option<String>, String>,
+    },
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
     KillSwitchUpdated {
@@ -1774,6 +1882,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::ComputerStatusLoaded(_)
                 | Self::RealtimeStartFailed { .. }
                 | Self::WorkItemsUpdated { .. }
                 | Self::WorkItemHistoryLoaded { .. }
@@ -1867,6 +1976,8 @@ impl BackendMsg {
                 | Self::SessionOverviewChanged { .. }
                 | Self::LoadSessionHtmlPreview(_)
                 | Self::BotsActionResult(_)
+                | Self::VoiceLocalLoaded(_)
+                | Self::VoicesLoaded(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
                 | Self::BotsError(_)
@@ -1975,6 +2086,18 @@ impl BackendMsg {
                 connection: generation,
                 ..
             }
+            | Self::LimitResumeCancelFinished {
+                connection: generation,
+                ..
+            }
+            | Self::LimitResumeChangeFinished {
+                connection: generation,
+                ..
+            }
+            | Self::RecheckSessionLimitStatus {
+                connection: generation,
+                ..
+            }
             | Self::AccountLoginCommandLoaded(generation, ..)
             | Self::ConnectionSnapshotUpdated(generation, _)
             | Self::SetupStatusLoaded(generation, ..)
@@ -2017,6 +2140,14 @@ impl BackendMsg {
                 ..
             }
             | Self::AfReviewFloorSaved {
+                connection: generation,
+                ..
+            }
+            | Self::PolicyEvaluated {
+                connection: generation,
+                ..
+            }
+            | Self::PermissionScopeSessionLoaded {
                 connection: generation,
                 ..
             }
@@ -3038,6 +3169,7 @@ pub struct BackendController {
     read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
     mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
+    last_accepted_http_snapshot: Arc<Mutex<Option<(u64, u64, u64)>>>,
     room_outbox_dir: OnceLock<std::path::PathBuf>,
 }
 
@@ -3420,6 +3552,7 @@ impl BackendController {
             read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
             mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
+            last_accepted_http_snapshot: Arc::new(Mutex::new(None)),
             room_outbox_dir: OnceLock::new(),
         }
     }
@@ -4776,9 +4909,13 @@ impl BackendController {
                     };
                     let forked_from = snap.session.forked_from.clone();
                     let provider = snap.session.provider.clone();
+                    let host_login_in_use = (snap.session.account_id.is_none()
+                        && snap.session.host_login_in_use == Some(true))
+                    .then_some(true);
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
                     let limit_resume = snap.session.limit_resume.clone();
+                    let limit_notification = snap.session.limit_notification.clone();
                     let (item_error_resets_at, latest_turn_id, latest_limit_resets_at) =
                         extract_error_resets_at(&snap);
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
@@ -4806,9 +4943,11 @@ impl BackendController {
                         title,
                         status,
                         provider,
+                        host_login_in_use,
                         autonomy,
                         effective_autonomy,
                         limit_resume,
+                        limit_notification,
                         latest_turn_id,
                         latest_limit_resets_at,
                         item_error_resets_at,
@@ -5052,6 +5191,108 @@ impl BackendController {
             if let Err(err) = client.stop_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
             }
+        });
+    }
+
+    pub fn cancel_session_limit_resume(
+        &self,
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .cancel_session_limit_resume(&session_id, &failed_turn_id)
+                .await
+            {
+                Ok(receipt) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    Ok(receipt)
+                }
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::LimitResumeCancelFinished {
+                    connection,
+                    session_id,
+                    failed_turn_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn change_session_limit_resume(
+        &self,
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        mode: desk_protocol::LimitResumeChangeMode,
+        expected_revision: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                target_mode: mode,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .change_session_limit_resume(&session_id, &failed_turn_id, mode, &expected_revision)
+                .await
+            {
+                Ok(receipt) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    Ok(receipt)
+                }
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::LimitResumeChangeFinished {
+                    connection,
+                    session_id,
+                    failed_turn_id,
+                    request_seq,
+                    target_mode: mode,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -6237,6 +6478,195 @@ impl BackendController {
         });
     }
 
+    pub fn load_pm_work_tasks(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        request_seq: u64,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client
+                    .get_pm_work_tasks(&parent_session_id)
+                    .await
+                    .map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    }),
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTasksLoaded {
+                    connection,
+                    parent_session_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_pm_work_task_detail(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        request_seq: u64,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client
+                    .get_pm_work_task_detail(&parent_session_id, &task_id)
+                    .await
+                    .map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    }),
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskDetailLoaded {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn mutate_pm_work_task(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        mutation_seq: u64,
+        action: crate::pm_work_tasks::PmWorkTaskMutationAction,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    let call = match action {
+                        crate::pm_work_tasks::PmWorkTaskMutationAction::Pause => {
+                            client
+                                .pause_pm_work_task(&parent_session_id, &task_id)
+                                .await
+                        }
+                        crate::pm_work_tasks::PmWorkTaskMutationAction::Resume => {
+                            client
+                                .resume_pm_work_task(&parent_session_id, &task_id)
+                                .await
+                        }
+                    };
+                    call.map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    })
+                }
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskMutated {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    mutation_seq,
+                    action,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn respond_pm_work_task_decision(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        response: desk_protocol::RuntimeResponse,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    let call = client
+                        .respond_session_request_receipt(&task_session_id, &request_id, response)
+                        .await;
+                    match call {
+                        Ok(_) => {
+                            refresh_snapshot_and_emit(
+                                &client,
+                                &backend.realtime_slot,
+                                &backend.ui_tx,
+                            )
+                            .await;
+                            Ok(())
+                        }
+                        Err(err) => Err(
+                            crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(
+                                &err, lang,
+                            ),
+                        ),
+                    }
+                }
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskDecisionResult {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    task_session_id,
+                    request_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub fn inspect_swarm_batch(
         self: &Arc<Self>,
         project_id: String,
@@ -6669,6 +7099,7 @@ impl BackendController {
                 }
                 Err(err) => Err(err.to_string()),
             };
+            let failed = result.is_err();
             let _ = tx
                 .send(BackendMsg::SessionPinUpdated {
                     session_id,
@@ -6678,6 +7109,10 @@ impl BackendController {
                     result,
                 })
                 .await;
+            if failed && rt_gen.load(Ordering::Acquire) == active_connection {
+                refresh_after_failed_edit(&client, &rt_slot, &ui_tx, (&rt_gen, active_connection))
+                    .await;
+            }
         });
     }
 
@@ -7119,6 +7554,9 @@ impl BackendController {
                     result: usage_result,
                 })
                 .await;
+            let host_login_in_use = (updated.account_id.is_none()
+                && updated.host_login_in_use == Some(true))
+            .then_some(true);
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
                     connection,
@@ -7129,6 +7567,7 @@ impl BackendController {
                     effort: updated.effort,
                     service_tier: updated.service_tier,
                     account_id: updated.account_id,
+                    host_login_in_use,
                     idle: updated.status == SessionStatus::Idle,
                 })
                 .await;
@@ -7142,9 +7581,10 @@ impl BackendController {
         model: Option<String>,
         effort: Option<String>,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             return;
         };
+        let rt_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
@@ -7158,10 +7598,31 @@ impl BackendController {
                 }
             });
             if let Err(err) = client.patch_settings(&patch).await {
-                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                let _ = tx
+                    .send(BackendMsg::Scoped {
+                        connection,
+                        msg: Box::new(BackendMsg::RoleDefaultsFailed(err.to_string())),
+                    })
+                    .await;
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
                 return;
             }
-            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::Scoped {
+                    connection,
+                    msg: Box::new(BackendMsg::RoleDefaultsSaved),
+                })
+                .await;
+            if rt_gen.load(Ordering::Acquire) == connection {
+                let _ = fetch_and_emit_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&rt_gen, connection)),
+                    false,
+                )
+                .await;
+            }
         });
     }
 
@@ -7275,9 +7736,16 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.create_provider_account(&req).await {
-                Ok(_) => {
+                Ok(created) => {
                     let _ = tx
-                        .send(BackendMsg::ProviderAccountCreated(generation, Ok(())))
+                        .send(BackendMsg::ProviderAccountCreated(
+                            generation,
+                            Ok(CreatedProviderAccountInfo {
+                                id: created.account.id,
+                                provider_kind: created.account.provider_kind,
+                                auth_mode: created.account.auth_mode,
+                            }),
+                        ))
                         .await;
                 }
                 Err(err) => {
@@ -8403,7 +8871,8 @@ impl BackendController {
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-            if res.is_ok() {
+            let failed = res.is_err();
+            if !failed {
                 refresh_connection_snapshot(
                     &client,
                     &rt_slot,
@@ -8422,16 +8891,21 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+            if failed {
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&active_connection, connection))
+                    .await;
+            }
         });
     }
 
     pub fn patch_project_settings(&self, project_id: String, patch: ProjectSettingsPatch) {
-        let Some(client) = self.current_desk_client() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectSettingsPatched(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
+        let rt_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
@@ -8439,10 +8913,87 @@ impl BackendController {
                 .patch_project_settings(&project_id, &patch)
                 .await
                 .map_err(|e| e.to_string());
-            if res.is_ok() {
+            let failed = res.is_err();
+            if !failed {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
             let _ = tx.send(BackendMsg::ProjectSettingsPatched(res)).await;
+            if failed {
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
+            }
+        });
+    }
+
+    pub fn evaluate_policy(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        req: desk_protocol::PolicyEvaluateRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::PolicyEvaluated {
+                connection,
+                seq,
+                target,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .evaluate_policy(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::PolicyEvaluated {
+                    connection,
+                    seq,
+                    target,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_permission_scope_session(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        session_id: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
+                    result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client.get_session_snapshot(&session_id, Some(1)).await {
+                Ok(snapshot) if snapshot.session.id == session_id => {
+                    Ok(snapshot.session.effective_autonomy)
+                }
+                Ok(_) => Err("대화 응답이 요청한 대화와 일치하지 않습니다.".to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::PermissionScopeSessionLoaded {
+                    connection,
+                    seq,
+                    target,
+                    session_id,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -8564,15 +9115,27 @@ impl BackendController {
         let rt_slot = self.realtime_slot.clone();
         let tx = self.ui_tx.clone();
         let active_connection = self.realtime_gen.clone();
+        let accepted_snapshot = self.last_accepted_http_snapshot.clone();
         self.runtime.spawn(async move {
-            refresh_connection_snapshot(
+            fetch_and_emit_snapshot_with_accepted(
                 &client,
                 &rt_slot,
                 &tx,
                 Some((&active_connection, connection)),
+                false,
+                Some(&accepted_snapshot),
             )
             .await;
         });
+    }
+
+    pub(crate) fn last_accepted_http_snapshot_stamp(&self, connection: u64) -> Option<(u64, u64)> {
+        self.last_accepted_http_snapshot
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .filter(|(conn, _, _)| *conn == connection)
+            .map(|(_, resync_count, seq)| (resync_count, seq))
     }
 
     pub fn refresh_resolved_inbox(&self) {
@@ -8598,13 +9161,13 @@ impl BackendController {
     }
 
     pub fn refresh_computer_status(&self) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ComputerStatusLoaded(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::ComputerStatusLoaded(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_computer_status()
@@ -8615,13 +9178,13 @@ impl BackendController {
     }
 
     pub fn set_bot_computer_takeover(&self, bot_id: String, mode: String) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::BotComputerActionDone(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = match client.set_bot_computer_takeover(&bot_id, &mode).await {
                 Ok(_) => {
@@ -8643,13 +9206,13 @@ impl BackendController {
     }
 
     pub fn stop_bot_computer(&self, bot_id: String) {
-        let Some(client) = self.current_desk_client() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotComputerActionDone(Err(
+        let (client_opt, tx) = self.scoped_client();
+        let Some(client) = client_opt else {
+            let _ = tx.try_send(BackendMsg::BotComputerActionDone(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = match client.stop_bot_computer(&bot_id).await {
                 Ok(_) => {
@@ -8790,10 +9353,9 @@ impl BackendController {
     }
 
     pub fn refresh_voice_inventory(&self) {
-        let Some(client) = self.current_desk_client() else {
+        let (Some(client), tx) = self.scoped_client() else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let local_res = client
                 .get_local_voice_status()
@@ -14171,6 +14733,10 @@ impl BackendController {
         });
     }
 
+    pub fn accepts_network_status(&self, request_gen: u64) -> bool {
+        request_gen == 0 || request_gen == self.network_status_gen.load(Ordering::Acquire)
+    }
+
     /// Fetches network status, paired devices, Tailscale status, and VPN probe.
     pub fn refresh_network_status(&self) {
         let net_gen = self.network_status_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -15324,23 +15890,23 @@ fn format_host_resume_error(err: &DeskError) -> String {
 }
 
 fn format_archive_session_error(err: &DeskError) -> String {
+    let unknown = "대화를 보관했는지 확인하지 못했어요. 연결한 뒤 보관함을 확인해 주세요.";
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
-        DeskError::Transport(_) => {
-            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
-        }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("af_run_not_ended") {
-                return "진행 중인 작업은 삭제할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
-                    .to_string();
+            match err.api_error_code().as_deref().unwrap_or(message.as_str()) {
+                "af_run_not_ended" => {
+                    "진행 중인 작업은 보관할 수 없습니다. 먼저 작업을 중단하거나 완료해 주세요."
+                        .to_string()
+                }
+                "not_archivable" => "이 대화는 보관할 수 없습니다.".to_string(),
+                "capability_unavailable" => "이 서버에서는 대화를 보관할 수 없어요.".to_string(),
+                _ if *status >= 500 || *status == 408 => unknown.to_string(),
+                _ => "대화를 보관하지 못했어요.".to_string(),
             }
-            if lower.contains("not_archivable") {
-                return "이 대화는 삭제할 수 없습니다.".to_string();
-            }
-            format!("대화를 삭제하지 못했습니다 (HTTP {status}).")
         }
-        _ => "대화를 삭제하지 못했습니다.".to_string(),
+        DeskError::InvalidConfig(_) => "서버 연결 설정을 확인해 주세요.".to_string(),
+        _ => unknown.to_string(),
     }
 }
 
@@ -16042,6 +16608,26 @@ async fn refresh_snapshot_and_emit(
     let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None, false).await;
 }
 
+async fn refresh_after_failed_edit(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    (current, connection): (&AtomicU64, u64),
+) {
+    if current.load(Ordering::Acquire) != connection {
+        return;
+    }
+    let offline = rt_slot
+        .lock()
+        .expect("realtime slot")
+        .as_ref()
+        .is_some_and(|handle| handle.state().borrow().connection != ConnectionState::Open);
+    if !offline {
+        let scope = Some((current, connection));
+        let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+    }
+}
+
 async fn refresh_resolved_inbox_and_emit(
     client: &DeskClient,
     generation: u64,
@@ -16079,6 +16665,17 @@ async fn fetch_and_emit_snapshot(
     scope: Option<(&AtomicU64, u64)>,
     capture_projects: bool,
 ) -> Option<Vec<desk_protocol::Project>> {
+    fetch_and_emit_snapshot_with_accepted(client, rt_slot, tx, scope, capture_projects, None).await
+}
+
+async fn fetch_and_emit_snapshot_with_accepted(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    capture_projects: bool,
+    accepted_snapshot: Option<&Arc<Mutex<Option<(u64, u64, u64)>>>>,
+) -> Option<Vec<desk_protocol::Project>> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -16087,6 +16684,7 @@ async fn fetch_and_emit_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let snap = client.get_snapshot().await.ok()?;
+    let snap_seq = snap.seq;
     let captured_projects = if capture_projects {
         snap.projects.clone()
     } else {
@@ -16119,6 +16717,22 @@ async fn fetch_and_emit_snapshot(
             }
         }
     };
+    let next_resync = next_state.resync_count;
+    if next_state.last_seq == snap_seq
+        && let Some((_, generation)) = scope
+        && let Some(slot) = accepted_snapshot
+        && let Ok(mut guard) = slot.lock()
+    {
+        let should_store = match *guard {
+            Some((prev_gen, prev_resync, prev_seq)) => {
+                (generation, next_resync, snap_seq) >= (prev_gen, prev_resync, prev_seq)
+            }
+            None => true,
+        };
+        if should_store {
+            *guard = Some((generation, next_resync, snap_seq));
+        }
+    }
     let state = Box::new(next_state);
     let message = match scope {
         Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),
@@ -16397,6 +17011,7 @@ pub fn map_realtime_notice_to_backend_msg(
             device_id,
         }),
         RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
+        RealtimeNotice::WorkTasksUpdated(ev) => Some(BackendMsg::WorkTasksRealtime(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }
@@ -19531,6 +20146,184 @@ mod tests {
     }
 
     #[test]
+    fn failed_optimistic_edits_refetch_snapshot_once_after_the_pending_mask_clears() {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client =
+                    DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let connection =
+                    install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let snapshot = r#"{"seq":7,"runner":{"state":"connected"}}"#;
+                let fail = async |route: &str| {
+                    let socket = settings_http(&listener, route).await.0;
+                    settings_reply(socket, "500 Internal Server Error", "{}").await;
+                };
+                let serve_snapshot = async || {
+                    let socket = settings_http(&listener, "GET /api/snapshot").await.0;
+                    settings_reply(socket, "200 OK", snapshot).await;
+                };
+
+                backend.patch_settings_document(connection, serde_json::json!({}));
+                fail("PATCH /api/settings").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded {
+                        from_patch: true,
+                        result: Err(_),
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.set_session_pinned("s1".into(), true, connection, 1);
+                fail("PATCH /api/sessions/s1").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SessionPinUpdated { result: Err(_), .. }
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.update_role_provider_defaults("orchestrator", "codex".into(), None, None);
+                fail("PATCH /api/settings").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsFailed(_))
+                ));
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.update_role_provider_defaults("orchestrator", "codex".into(), None, None);
+                let ok_patch = settings_http(&listener, "PATCH /api/settings").await.0;
+                settings_reply(ok_patch, "200 OK", "{}").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsSaved)
+                ));
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.patch_project_settings("p1".into(), ProjectSettingsPatch::default());
+                fail("PATCH /api/projects/p1").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProjectSettingsPatched(Err(_))
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                let edit_home = || {
+                    backend.update_role_provider_defaults(
+                        "orchestrator",
+                        "codex".into(),
+                        None,
+                        None,
+                    )
+                };
+                let edit_project =
+                    || backend.patch_project_settings("p1".into(), ProjectSettingsPatch::default());
+                let edits: [(&dyn Fn(), &str); 2] = [
+                    (&edit_home, "PATCH /api/settings"),
+                    (&edit_project, "PATCH /api/projects/p1"),
+                ];
+                let switch_host =
+                    || install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                for (edit, route) in edits {
+                    edit();
+                    let patch = settings_http(&listener, route).await.0;
+                    switch_host();
+                    settings_reply(patch, "500 Internal Server Error", "{}").await;
+                    rx.recv().await.unwrap();
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                            .await
+                            .is_err(),
+                        "{route}: a replaced connection must not refetch"
+                    );
+
+                    edit();
+                    fail(route).await;
+                    rx.recv().await.unwrap();
+                    let get = settings_http(&listener, "GET /api/snapshot").await.0;
+                    switch_host();
+                    settings_reply(get, "200 OK", snapshot).await;
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                            .await
+                            .is_err(),
+                        "{route}: a snapshot from a replaced connection must be dropped"
+                    );
+                }
+
+                let connection = switch_host();
+                let realtime = RealtimeClient::with_options(
+                    client.clone(),
+                    desk_protocol::RealtimeOptions {
+                        initial_backoff: Duration::from_secs(60),
+                        max_backoff: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                );
+                let (handle, ()) = tokio::join!(realtime.start(), serve_snapshot());
+                let handle = handle.unwrap();
+                let mut state = handle.state();
+                fail("GET /ws").await;
+                state
+                    .wait_for(|s| s.connection == ConnectionState::Disconnected)
+                    .await
+                    .unwrap();
+                *backend.realtime_slot.lock().unwrap() = Some(handle);
+                backend.patch_settings_document(connection, serde_json::json!({}));
+                fail("PATCH /api/settings").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded { result: Err(_), .. }
+                ));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                        .await
+                        .is_err(),
+                    "an offline desk must not refetch"
+                );
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn factory_stop_bypasses_pending_settings_get_patch_and_snapshot() {
         use crate::ui_components::factory_stop::{FactoryCommand, FactoryRequest};
         let runtime = Arc::new(
@@ -19689,9 +20482,11 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            host_login_in_use: None,
             autonomy: None,
             effective_autonomy: None,
             limit_resume: None,
+            limit_notification: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,
@@ -20616,8 +21411,19 @@ Idle: 2
         };
         assert_eq!(
             format_archive_session_error(&non_archivable),
-            "이 대화는 삭제할 수 없습니다."
+            "이 대화는 보관할 수 없습니다."
         );
+
+        for err in [
+            DeskError::Transport("network".into()),
+            DeskError::HttpStatus {
+                status: 500,
+                message: "internal".into(),
+            },
+            DeskError::Decode(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+        ] {
+            assert!(format_archive_session_error(&err).contains("보관했는지 확인하지 못했어요"));
+        }
 
         let revoked = format_archive_session_error(&DeskError::SessionRevoked);
         assert!(revoked.contains("세션이 만료"));

@@ -77,6 +77,7 @@ pub struct SessionRuntimeState {
     pub bot: Arc<BotRuntimeState>,
     pub automation_admission: Mutex<()>,
     pub active_turns: Mutex<HashMap<String, ActiveTurnHandle>>,
+    pub pm_turn_closers: Mutex<HashMap<String, (String, Arc<std::sync::atomic::AtomicBool>)>>,
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub cli_clear_drain_waiters: Mutex<HashSet<String>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
@@ -115,6 +116,7 @@ impl SessionRuntimeState {
             bot,
             automation_admission: Mutex::default(),
             active_turns: Mutex::default(),
+            pm_turn_closers: Mutex::default(),
             session_locks: Mutex::default(),
             cli_clear_drain_waiters: Mutex::default(),
             shutdown_rx: Mutex::default(),
@@ -420,6 +422,50 @@ impl SessionRuntimeState {
     pub fn set_local_mcp_endpoint(&self, endpoint: Option<String>) {
         if let Ok(mut guard) = self.local_mcp_endpoint.lock() {
             *guard = endpoint;
+        }
+    }
+
+    pub fn register_pm_turn_close_flag(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let active = self
+            .active_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .get(session_id)
+            .is_none_or(|handle| handle.turn_id != turn_id)
+        {
+            drop(active);
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            return false;
+        }
+        self.pm_turn_closers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_owned(), (turn_id.to_owned(), flag));
+        true
+    }
+
+    pub fn take_pm_turn_close_flag(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let mut closers = self
+            .pm_turn_closers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if closers
+            .get(session_id)
+            .is_some_and(|(stored_turn_id, _)| stored_turn_id == turn_id)
+        {
+            closers.remove(session_id).map(|(_, flag)| flag)
+        } else {
+            None
         }
     }
 

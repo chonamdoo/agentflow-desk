@@ -9,7 +9,11 @@ use crate::task_pane::{
     SidebarSelection, TaskListPane,
 };
 
-const SOURCES: &[&str] = &["task_pane.rs", "features/workflows/review_slots_panel.rs"];
+const SOURCES: &[&str] = &[
+    "task_pane.rs",
+    "task_pane/project_window.rs",
+    "features/workflows/review_slots_panel.rs",
+];
 const LONG_SIDEBAR_ERROR: &str = "https://desk.internal.example.com/api/events/stream 연결이 끊어져 프로젝트 목록 동기화를 다시 시도하는 중입니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
@@ -127,6 +131,9 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             is_primary: true,
             permission_hint: Some("읽기".into()),
             avatar_seed: None,
+            approval_mode: Some("ask_every_time".into()),
+            autonomy_level: 0,
+            archived: false,
         }];
         p.rooms = vec![RoomSidebarItem {
             room_id: "room-1".into(),

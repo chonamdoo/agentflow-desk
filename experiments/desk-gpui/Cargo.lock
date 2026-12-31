@@ -301,6 +301,7 @@ dependencies = [
  "compression-core",
  "futures-io",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -1476,14 +1477,15 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
- "desk-gpui",
  "desk-pane-bots",
  "desk-pane-chat",
  "desk-pane-ops",
  "desk-protocol",
+ "desk-test-support-guard",
  "desk-ui-kit",
  "gpui",
  "image",
+ "resvg",
  "ring",
  "serde",
  "serde_json",
@@ -1542,6 +1544,10 @@ dependencies = [
  "tokio-tungstenite",
  "url",
 ]
+
+[[package]]
+name = "desk-test-support-guard"
+version = "0.1.0"
 
 [[package]]
 name = "desk-ui-kit"
@@ -6174,12 +6180,17 @@ version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
+ "async-compression",
  "bitflags 2.13.2",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",

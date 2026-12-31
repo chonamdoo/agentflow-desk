@@ -5,6 +5,7 @@ import SwiftUI
 
 private struct ProviderDirectoryKey: EnvironmentKey { static let defaultValue = ProviderDirectory() }
 private struct ProviderDirectoryScopeKey: EnvironmentKey { static let defaultValue: ProviderDirectoryScope? = nil }
+private struct ComposerAccountDirectoryKey: EnvironmentKey { static let defaultValue = ComposerAccountDirectory.unloaded }
 
 extension EnvironmentValues {
     var providerDirectory: ProviderDirectory {
@@ -15,6 +16,11 @@ extension EnvironmentValues {
     var providerDirectoryScope: ProviderDirectoryScope? {
         get { self[ProviderDirectoryScopeKey.self] }
         set { self[ProviderDirectoryScopeKey.self] = newValue }
+    }
+
+    var composerAccountDirectory: ComposerAccountDirectory {
+        get { self[ComposerAccountDirectoryKey.self] }
+        set { self[ComposerAccountDirectoryKey.self] = newValue }
     }
 }
 

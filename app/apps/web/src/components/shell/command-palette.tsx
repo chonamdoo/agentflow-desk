@@ -51,6 +51,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "./bots-status";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
 import { usePaletteWindow, useRankedRows, windowGroupProps } from "./palette-window";
 import { ProjectTile } from "./sidebar/project-group";
@@ -246,6 +247,9 @@ function CommandPaletteContent({
   onSearchChange: (search: string) => void;
 }) {
   const { data } = useSnapshot();
+  const botsStatus = useBotsStatus();
+  const estopActive = botsStatus.data?.estop === true;
+  const estopUnavailable = botsStatus.isError;
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
   const visibleSettings = utilityModelAvailable
     ? SETTINGS
@@ -254,7 +258,7 @@ function CommandPaletteContent({
   const layout = useLayoutStore();
   const togglePanel = useToggleRightPanel();
   const toggleTheme = useThemeStore((s) => s.toggle);
-  const { lang, setLanguage, t } = useI18n();
+  const { lang, t } = useI18n();
   const { update } = useSettings();
   // The session page that's open, if any: "Make an automation from this session…" and "Fork this
   // session" act on it.
@@ -268,7 +272,6 @@ function CommandPaletteContent({
   };
   const switchLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
-    setLanguage(next);
     update({ appearance: { language: next } });
   };
   const projectNames = useMemo(
@@ -448,14 +451,16 @@ function CommandPaletteContent({
                 }),
             )}
           />
-          <Row
-            testId="palette-global-estop"
-            icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
-            label={t("palette.globalEstop")}
-            hint={t("palette.globalEstopHint")}
-            value="global estop emergency stop halt all bots"
-            onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
-          />
+          {estopActive || estopUnavailable ? (
+            <Row
+              testId="palette-global-estop"
+              icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
+              label={t(estopActive ? "ambient.releaseEstop" : "stopAll.statusFailed")}
+              hint={t(estopActive ? "stopAll.activeTitle" : "stopAll.retry")}
+              value="global estop emergency stop release retry halt all bots"
+              onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
+            />
+          ) : null}
           <Row
             icon={<FolderPlus />}
             label={t("palette.addProject")}

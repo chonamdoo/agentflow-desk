@@ -4690,3 +4690,273 @@ async fn fork_creates_dedicated_worktree_with_snapshot_checkpoint_guards_and_cle
 
     harness.shutdown().await;
 }
+
+struct BusyFolder {
+    harness: DerivedHarness,
+    db: af_desk_db::DeskDb,
+    source_id: String,
+    checkpoint: String,
+    checkpoint_tree: String,
+    branch_tip: String,
+    _lease: af_desk_server::workspace_isolation::WorkspaceWriteLease,
+}
+
+async fn busy_folder_after_a_checkpoint(name: &str) -> BusyFolder {
+    let harness = DerivedHarness::start(name).await;
+    let repo = harness.repo_dir.clone();
+    init_git_repo(&repo);
+    let (st, project) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": name, "path": repo.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let (st, source) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project["project"]["id"],
+                "role": "agent",
+                "provider": "claude",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{source}");
+    let source_id = source["sessionId"].as_str().expect("source id").to_string();
+
+    fs::write(repo.join("at-turn.txt"), "checkpoint\n").expect("write checkpoint file");
+    run_git_sync(&repo, &["add", "-A"]);
+    let checkpoint_tree = run_git_sync(&repo, &["write-tree"]);
+    let checkpoint = run_git_sync(
+        &repo,
+        &["commit-tree", &checkpoint_tree, "-p", "HEAD", "-m", "turn"],
+    );
+    let db =
+        af_desk_db::DeskDb::open(&harness.data_dir.join("agentflow.db"), None).expect("open db");
+    let thread_id = db.get_session(&source_id).expect("source").root_thread_id;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, 'turn-1', ?2, 'completed', '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:01.000Z')",
+            af_desk_db::rusqlite::params![source_id, thread_id],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn");
+    let checkpoint_ref =
+        af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&source_id, 0);
+    run_git_sync(&repo, &["update-ref", &checkpoint_ref, &checkpoint]);
+    db.insert_session_checkpoint(
+        &source_id,
+        0,
+        &checkpoint_ref,
+        &checkpoint,
+        Some("turn-1"),
+        "2026-12-27T00:00:01.000Z",
+    )
+    .expect("insert checkpoint");
+
+    fs::write(repo.join("at-turn.txt"), "later commit\n").expect("write later commit");
+    run_git_sync(&repo, &["commit", "-am", "later"]);
+    let branch_tip = run_git_sync(&repo, &["rev-parse", "refs/heads/main"]);
+    fs::write(repo.join("src/lib.rs"), "half-written\n").expect("write live edit");
+    fs::write(repo.join("live.txt"), "live\n").expect("write live file");
+
+    let state = harness.server().state();
+    state
+        .batch3_state
+        .set_workspace_write_lease_timeout(Some(Duration::from_millis(80)));
+    let busy = af_desk_server::workspace_isolation::acquire_workspace_write_lease(&repo).await;
+
+    BusyFolder {
+        harness,
+        db,
+        source_id,
+        checkpoint,
+        checkpoint_tree,
+        branch_tip,
+        _lease: busy,
+    }
+}
+
+#[tokio::test]
+async fn fork_from_turn_skips_a_busy_folder_only_while_head_is_on_a_branch() {
+    let BusyFolder {
+        harness,
+        source_id,
+        checkpoint_tree,
+        branch_tip,
+        _lease: busy,
+        ..
+    } = busy_folder_after_a_checkpoint("fork-busy-folder").await;
+    let repo = harness.repo_dir.clone();
+    let fork_path = format!("/api/sessions/{source_id}/fork");
+    let from_turn = json!({ "turnId": "turn-1" });
+
+    let (st, fork) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "busy folder, HEAD on main: {fork}");
+    let fork_dir = PathBuf::from(fork["session"]["worktreePath"].as_str().expect("worktree"));
+    assert_eq!(run_git_sync(&fork_dir, &["rev-parse", "HEAD"]), branch_tip);
+    run_git_sync(&fork_dir, &["add", "-A"]);
+    assert_eq!(
+        run_git_sync(&fork_dir, &["write-tree"]),
+        checkpoint_tree,
+        "the fork must hold the checkpoint, not the live folder"
+    );
+
+    let (st, latest) = harness
+        .call(Method::POST, &fork_path, Some(json!({})))
+        .await;
+    assert_eq!(
+        (st, latest["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, no turnId: {latest}"
+    );
+
+    run_git_sync(&repo, &["branch", "docs/site"]);
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/docs"]);
+    let (st, unborn) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(
+        (st, unborn["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, HEAD on a branch without commits next to docs/site: {unborn}"
+    );
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    run_git_sync(&repo, &["checkout", "--detach"]);
+    let (st, detached) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(
+        (st, detached["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, detached HEAD: {detached}"
+    );
+
+    drop(busy);
+    let (st, after_wait) = harness
+        .call(Method::POST, &fork_path, Some(from_turn))
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "free folder, detached HEAD: {after_wait}"
+    );
+
+    harness.shutdown().await;
+}
+
+async fn assert_handoff_and_review_wait(harness: &DerivedHarness, source_id: &str, label: &str) {
+    for kind in ["handoff", "review"] {
+        let (st, body) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{source_id}/{kind}"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        assert_eq!(
+            (st, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+            "{kind}, {label}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handoff_and_review_skip_a_busy_folder_only_when_nothing_live_is_needed() {
+    let BusyFolder {
+        harness,
+        db,
+        source_id,
+        checkpoint,
+        checkpoint_tree,
+        branch_tip,
+        _lease,
+    } = busy_folder_after_a_checkpoint("derived-busy-folder").await;
+    harness.install_provider(SupportedProvider::Claude);
+    let repo = harness.repo_dir.clone();
+    let set_source = |assignment: &str| {
+        db.with_conn(|conn| {
+            conn.execute(
+                &format!("UPDATE sessions SET {assignment} WHERE id = ?1"),
+                [&source_id],
+            )?;
+            Ok(())
+        })
+        .expect("update source");
+    };
+    set_source("status = 'idle'");
+
+    for kind in ["handoff", "review"] {
+        let (st, body) = harness
+            .call(
+                Method::POST,
+                &format!("/api/sessions/{source_id}/{kind}"),
+                Some(json!({ "provider": "claude" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{kind}, HEAD on main: {body}");
+        let child_id = body["sessionId"].as_str().expect("child id");
+        wait_for_session_idle(&harness, child_id).await;
+        let child = db.get_session(child_id).expect("child");
+        let folder = PathBuf::from(child.worktree_path.expect("worktree"));
+        assert_eq!(
+            run_git_sync(&folder, &["rev-parse", "HEAD"]),
+            branch_tip,
+            "{kind}"
+        );
+        run_git_sync(&folder, &["add", "-A"]);
+        assert_eq!(
+            run_git_sync(&folder, &["write-tree"]),
+            checkpoint_tree,
+            "{kind} must hold the checkpoint, not the live folder"
+        );
+        assert_eq!(child.base_branch.as_deref(), Some("main"), "{kind}");
+        if kind == "review" {
+            let from = child.forked_from.expect("forked from");
+            assert_eq!(from["reviewedSha"], json!(checkpoint));
+        }
+    }
+
+    let config = repo.join(".codeden/project.json");
+    fs::create_dir_all(repo.join(".codeden")).expect("mkdir config");
+    fs::write(&config, r#"{ "setupFiles": ["local.txt"] }"#).expect("write config");
+    assert_handoff_and_review_wait(&harness, &source_id, "setupFiles set").await;
+    fs::write(&config, r#"{ "setupFiles": ["#).expect("write half a config");
+    assert_handoff_and_review_wait(&harness, &source_id, "half-written config").await;
+    fs::remove_file(&config).expect("remove config");
+
+    set_source(&format!("worktree_path = '{}'", repo.display()));
+    assert_handoff_and_review_wait(&harness, &source_id, "own worktree").await;
+    set_source("worktree_path = NULL, worktree_removed_at = '2026-12-27T00:00:02.000Z'");
+    assert_handoff_and_review_wait(&harness, &source_id, "removed worktree").await;
+    set_source("worktree_removed_at = NULL");
+
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    assert_handoff_and_review_wait(&harness, &source_id, "HEAD on an unborn branch").await;
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    run_git_sync(&repo, &["checkout", "--detach"]);
+    assert_handoff_and_review_wait(&harness, &source_id, "detached HEAD").await;
+    run_git_sync(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            [&source_id],
+        )?;
+        Ok(())
+    })
+    .expect("delete checkpoints");
+    assert_handoff_and_review_wait(&harness, &source_id, "no checkpoint").await;
+
+    harness.shutdown().await;
+}

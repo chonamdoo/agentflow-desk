@@ -260,7 +260,7 @@ fn cli_resolve_and_verify_work_offline_on_real_git_workspace() {
         String::from_utf8_lossy(&verified_out.stdout)
     );
     let verified: Value = serde_json::from_slice(&verified_out.stdout).expect("verified json");
-    assert_eq!(verified["verdict"], "verified");
+    assert_eq!(verified["verdict"], "advisory_only");
     assert_eq!(verified["exitCode"], 0);
     assert_eq!(verified["loadedReceipt"].as_array().expect("receipts").len(), 1);
 
@@ -391,7 +391,7 @@ fn discovery_receipts_do_not_satisfy_verify_while_mcp_load_receipts_match_host_t
         String::from_utf8_lossy(&after_load.stdout)
     );
     let after_json: Value = serde_json::from_slice(&after_load.stdout).expect("json");
-    assert_eq!(after_json["verdict"], "verified");
+    assert_eq!(after_json["verdict"], "advisory_only");
 }
 
 #[cfg(unix)]
@@ -509,7 +509,7 @@ fn legacy_search_skills_receipts_skip_cleanly_and_store_mode_emits_canonical_tre
         String::from_utf8_lossy(&verify_legacy.stdout)
     );
     let legacy_json: Value = serde_json::from_slice(&verify_legacy.stdout).expect("json");
-    assert_eq!(legacy_json["verdict"], "verified");
+    assert_eq!(legacy_json["verdict"], "advisory_only");
     assert_eq!(
         legacy_json["loadedReceipt"].as_array().expect("receipts").len(),
         1

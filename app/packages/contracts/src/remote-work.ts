@@ -22,6 +22,12 @@ export const FixedMacExecutor = z.enum([
 ]);
 export type FixedMacExecutor = z.infer<typeof FixedMacExecutor>;
 
+export const FixedCloudExecutor = z.enum(["cloud.web.e2e"]);
+export type FixedCloudExecutor = z.infer<typeof FixedCloudExecutor>;
+
+export const RemoteLeaseExecutor = z.union([FixedMacExecutor, FixedCloudExecutor]);
+export type RemoteLeaseExecutor = z.infer<typeof RemoteLeaseExecutor>;
+
 export const WorkerNodeRole = z.enum(["mac_worker", "mac_qa_node", "mac_surface", "cloud_sandbox"]);
 export type WorkerNodeRole = z.infer<typeof WorkerNodeRole>;
 
@@ -52,6 +58,20 @@ export const RemoteWorkerSummary = z.object({
 });
 export type RemoteWorkerSummary = z.infer<typeof RemoteWorkerSummary>;
 
+export const RemoteCloudWorkerSummary = z.object({
+  nodeId: z.string().min(1),
+  role: z.literal("cloud_sandbox"),
+  hostKeyEpoch: z.number().int().nonnegative(),
+  deviceKeyEpoch: z.number().int().nonnegative(),
+  permissionEpoch: z.number().int().nonnegative(),
+  capabilities: z.array(WorkerCapabilityTag),
+  allowedExecutors: z.array(FixedCloudExecutor),
+  online: z.boolean(),
+  lastHeartbeatMs: z.number().int().nonnegative(),
+  expiresAtMs: z.number().int().nonnegative(),
+});
+export type RemoteCloudWorkerSummary = z.infer<typeof RemoteCloudWorkerSummary>;
+
 export const RemoteWorkLeaseCounts = z.object({
   total: z.number().int().nonnegative(),
   active: z.number().int().nonnegative(),
@@ -65,6 +85,7 @@ export const RemoteWorkStatusResponse = z.object({
   hostId: z.string().min(1),
   hostKeyEpoch: z.number().int().nonnegative(),
   workers: z.array(RemoteWorkerSummary),
+  cloudWorkers: z.array(RemoteCloudWorkerSummary).optional(),
   leaseCounts: RemoteWorkLeaseCounts,
   isAfRunDone: z.literal(false),
 });
@@ -76,7 +97,7 @@ export const RemoteApprovedPlan = z.object({
   projectId: z.string().min(1),
   planSha: z.string().min(1),
   estopEpoch: z.number().int().nonnegative(),
-  allowedExecutors: z.array(FixedMacExecutor),
+  allowedExecutors: z.array(RemoteLeaseExecutor),
   allowedCommitSha: z.string().min(1),
   ownerDeviceId: z.string().min(1),
   ownerKeyEpoch: z.number().int().nonnegative(),
@@ -125,7 +146,7 @@ export const RemoteWorkLease = z.object({
   planSha: z.string().min(1),
   projectId: z.string().nullable().optional(),
   sliceId: z.string().min(1),
-  executor: FixedMacExecutor,
+  executor: RemoteLeaseExecutor,
   commitSha: z.string().min(1),
   bundleSha256: z.string().min(1),
   bundleMaxBytes: z.number().int().nonnegative(),
@@ -289,7 +310,7 @@ export interface WorkerRecommendationResult {
 
 export function evaluateManualWorkerSelection(input: {
   readonly lane: RemoteWorkLane;
-  readonly worker: RemoteWorkerSummary | null;
+  readonly worker: RemoteWorkerSummary | RemoteCloudWorkerSummary | null;
   readonly requiredCapabilities: readonly WorkerCapabilityTag[];
   readonly requiredExecutor?: FixedMacExecutor | null;
   readonly nowMs: number;
@@ -302,6 +323,9 @@ export function evaluateManualWorkerSelection(input: {
     return { eligible: false, reason: "no_executor_contract" };
   }
   if (!isWorkerInLane(input.worker, input.lane)) {
+    return { eligible: false, reason: "no_workers_in_lane" };
+  }
+  if (input.worker.role === "cloud_sandbox") {
     return { eligible: false, reason: "no_workers_in_lane" };
   }
   if (!input.worker.online) {

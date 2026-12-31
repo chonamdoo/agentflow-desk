@@ -24,8 +24,8 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features tes
   --test qa_mobile_local_e2e --test qa_summary_e2e --test runtime_reliability_hardening
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features test-support --test s8_bundle_4 -- bot_resume_reseed_e2e::
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --features skills-sync,test-support --test skills_sync_e2e
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --tests
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --test pane_layout_audit
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --tests
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --test pane_layout_audit
 ANDROID_HOME="$HOME/Library/Android/sdk" ./mobile/android/gradlew -p mobile/android \
   :core:model:test :core:network:testDebugUnitTest :domain:test :data:testDebugUnitTest :app:assembleDebug
 (cd mobile/ios/Packages/AgentFlowKit && swift test)

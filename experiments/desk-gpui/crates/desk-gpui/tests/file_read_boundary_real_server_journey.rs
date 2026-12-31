@@ -1,10 +1,11 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{DeskClient, DeskConfig, DiffScope};
+use gpui::observe::ObservedNode;
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowBounds, WindowOptions,
@@ -17,6 +18,7 @@ use crate::bots_pane::LayoutProbe;
 use crate::diff_pane::{
     DiffPane, DiffPaneCallbacks, DiffScopeChoice, FileOpenTarget, InspectorTab,
 };
+use crate::theme::ThemeMode;
 
 const SUMMARY_TILE_PROBE_KEYS: [&str; 4] = [
     "summary-changed-file[0]",
@@ -112,7 +114,7 @@ pub fn run() {
             check_changed_file_click_boundaries(cx, &fixture).await;
             drop(fixture);
             println!(
-                "file_read_boundary_real_server_journey: PASSED (hidden GPUI, real af-desk-server, gallery-observe clicks, nested same-name projectPath, sibling disabled, separate worktree sessionPath, begin_session_load origin reset while file open, toggle_dir verbatim keys)"
+                "file_read_boundary_real_server_journey: PASSED (hidden GPUI, real af-desk-server, gallery-observe clicks, nested same-name projectPath, sibling disabled, separate worktree sessionPath, begin_session_load origin reset while file open, toggle_dir verbatim keys, Dark+Light project markdown/image preview lifecycle, image release, project switch isolation)"
             );
             std::process::exit(0);
         })
@@ -145,6 +147,22 @@ async fn check_changed_file_click_boundaries(cx: &mut AsyncApp, fixture: &Fixtur
     fs::write(nested_dir.join("lib.rs"), "NESTED-API-MOD-4630\n").unwrap();
     fs::write(api_v2_dir.join("lib.rs"), "SIBLING-V2-MOD-4630\n").unwrap();
     fs::write(wt_dir.join("packages/api/src/lib.rs"), "WT-ONLY-MOD-4630\n").unwrap();
+    fs::write(
+        api_dir.join("README.md"),
+        "# REAL-MD-PREVIEW-4477\n\n실서버 마크다운 본문 4477\n",
+    )
+    .unwrap();
+    fs::write(api_dir.join("session-note.txt"), "SESSION-BODY-4477\n").unwrap();
+    fs::write(
+        api_dir.join("img-a.png"),
+        encode_solid_png([220, 40, 40, 255]),
+    )
+    .unwrap();
+    fs::write(
+        api_dir.join("img-b.png"),
+        encode_solid_png([40, 90, 230, 255]),
+    )
+    .unwrap();
 
     let url = fixture.url.as_str();
     let token = fixture.token.as_str();
@@ -484,4 +502,324 @@ async fn check_changed_file_click_boundaries(cx: &mut AsyncApp, fixture: &Fixtur
             assert!(!view.expanded_dirs.contains(" lead_dir"));
         })
         .unwrap();
+
+    check_project_preview_lifecycle_and_image_release(
+        cx,
+        PreviewJourneyCtx {
+            window: &click_window,
+            pane: &click_pane,
+            client: &click_client,
+            runtime: &runtime,
+            sub_proj: &sub_proj,
+            root_proj: &root_proj,
+            sub_sid: &sub_sid,
+        },
+    )
+    .await;
+}
+
+fn encode_solid_png(rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
+    let mut bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .expect("encode png");
+    bytes
+}
+
+fn observe_window_nodes(window: &AnyWindowHandle, cx: &mut AsyncApp) -> Vec<ObservedNode> {
+    window
+        .update(cx, |_, window, cx| {
+            window.observe_begin();
+            window.draw(cx).clear();
+            window.observe_take()
+        })
+        .unwrap()
+}
+
+fn node_has_text(nodes: &[ObservedNode], needle: &str) -> bool {
+    nodes.iter().any(|n| {
+        n.text
+            .as_ref()
+            .is_some_and(|t| t.text.contains(needle) || t.shown.contains(needle))
+    })
+}
+
+fn node_has_id(nodes: &[ObservedNode], id: &str) -> bool {
+    nodes.iter().any(|n| n.id.as_deref() == Some(id))
+}
+
+fn sample_texts(nodes: &[ObservedNode]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter_map(|n| n.text.as_ref().map(|t| t.shown.clone()))
+        .take(40)
+        .collect()
+}
+
+fn assert_no_empty_placeholder(nodes: &[ObservedNode], label: &str) {
+    assert!(
+        !node_has_text(nodes, "볼 것이 없어요.") && !node_has_text(nodes, "Nothing to show."),
+        "{label}: rendered empty placeholder instead of viewer content; texts={:?}",
+        sample_texts(nodes)
+    );
+}
+
+struct PreviewJourneyCtx<'a> {
+    window: &'a AnyWindowHandle,
+    pane: &'a gpui::Entity<DiffPane>,
+    client: &'a DeskClient,
+    runtime: &'a Arc<tokio::runtime::Runtime>,
+    sub_proj: &'a str,
+    root_proj: &'a str,
+    sub_sid: &'a str,
+}
+
+async fn load_project_file_via_server(
+    cx: &mut AsyncApp,
+    ctx: &PreviewJourneyCtx<'_>,
+    project_id: &str,
+    path: &str,
+    theme_label: &str,
+) {
+    let req_gen = ctx
+        .pane
+        .update(cx, |view, cx| {
+            view.open_file_with_target(FileOpenTarget::Project(path.to_string()), cx);
+            view.file_viewer_state.request_generation
+        })
+        .unwrap();
+
+    let loading_nodes = observe_window_nodes(ctx.window, cx);
+    assert_no_empty_placeholder(&loading_nodes, &format!("{theme_label} loading {path}"));
+    assert!(
+        node_has_text(&loading_nodes, "파일을 불러오는 중이에요..."),
+        "{theme_label} loading {path}: missing loading text; texts={:?}",
+        sample_texts(&loading_nodes)
+    );
+
+    let meta = ctx
+        .runtime
+        .block_on(ctx.client.file_viewer_meta(project_id, path))
+        .unwrap();
+    let expected_etag = meta.etag.clone();
+    let max_bytes = meta.max_preview_bytes;
+    ctx.pane
+        .update(cx, |view, cx| {
+            let _ = view.file_viewer_state.apply_meta_result(req_gen, Ok(meta));
+            view.clear_loaded_file_cache();
+            cx.notify();
+        })
+        .unwrap();
+
+    let raw = ctx
+        .runtime
+        .block_on(ctx.client.file_viewer_raw(
+            project_id,
+            path,
+            &expected_etag,
+            max_bytes,
+            None,
+            false,
+        ))
+        .unwrap();
+    ctx.pane
+        .update(cx, |view, cx| {
+            let _ = view.file_viewer_state.apply_raw_result_and_take_pending(
+                req_gen,
+                &expected_etag,
+                Ok((raw.etag, raw.bytes)),
+                false,
+            );
+            cx.notify();
+        })
+        .unwrap();
+}
+
+async fn check_project_preview_lifecycle_and_image_release(
+    cx: &mut AsyncApp,
+    ctx: PreviewJourneyCtx<'_>,
+) {
+    let window = ctx.window;
+    let pane = ctx.pane;
+    let client = ctx.client;
+    let runtime = ctx.runtime;
+    let sub_proj = ctx.sub_proj;
+    let root_proj = ctx.root_proj;
+    let sub_sid = ctx.sub_sid;
+    for (theme, theme_label) in [(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")] {
+        pane.update(cx, |view, cx| {
+            view.theme_mode = theme;
+            view.set_workspace_context(Some("api".to_string()), Some("main".to_string()), None);
+            view.set_inspector_context(true, Some(sub_proj), cx);
+            view.begin_session_load(sub_sid);
+            view.set_tab(InspectorTab::Files, cx);
+            view.open_file_with_target(FileOpenTarget::Session("session-note.txt".to_string()), cx);
+        })
+        .unwrap();
+        let session_note = runtime
+            .block_on(client.read_session_file(sub_sid, "session-note.txt"))
+            .unwrap();
+        pane.update(cx, |view, cx| {
+            view.apply_file_content("session-note.txt", session_note);
+            cx.notify();
+        })
+        .unwrap();
+        let session_nodes = observe_window_nodes(window, cx);
+        assert_no_empty_placeholder(&session_nodes, &format!("{theme_label} session file"));
+        assert!(
+            node_has_text(&session_nodes, "SESSION-BODY-4477"),
+            "{theme_label} session file: missing body; texts={:?}",
+            sample_texts(&session_nodes)
+        );
+
+        load_project_file_via_server(cx, &ctx, sub_proj, "README.md", theme_label).await;
+        let md_nodes = observe_window_nodes(window, cx);
+        assert_no_empty_placeholder(&md_nodes, &format!("{theme_label} project markdown"));
+        assert!(
+            node_has_text(&md_nodes, "REAL-MD-PREVIEW-4477")
+                && node_has_text(&md_nodes, "실서버 마크다운 본문 4477"),
+            "{theme_label} project markdown: missing body; texts={:?}",
+            sample_texts(&md_nodes)
+        );
+        assert!(
+            !node_has_text(&md_nodes, "SESSION-BODY-4477"),
+            "{theme_label} project markdown: stale session body remained"
+        );
+        pane.update(cx, |view, cx| {
+            view.apply_session_file_content(
+                "README.md",
+                desk_protocol::types::SessionFileContentResponse {
+                    path: "README.md".to_string(),
+                    content: "STALE-SESSION-REPLY-4477\n".to_string(),
+                    size_bytes: 25,
+                    binary: false,
+                    truncated: false,
+                },
+            );
+            view.apply_session_file_error("README.md", "STALE-SESSION-ERR-4477".to_string());
+            assert!(view.loaded_file.is_none());
+            assert!(view.file_error.is_none());
+            cx.notify();
+        })
+        .unwrap();
+
+        load_project_file_via_server(cx, &ctx, sub_proj, "img-a.png", theme_label).await;
+        let weak_a = pane
+            .read_with(cx, |view, _| {
+                Arc::downgrade(
+                    view.file_viewer_state
+                        .decoded_image
+                        .as_ref()
+                        .expect("img-a decoded"),
+                )
+            })
+            .unwrap();
+        let img_a_nodes = observe_window_nodes(window, cx);
+        assert_no_empty_placeholder(&img_a_nodes, &format!("{theme_label} project img-a"));
+        assert!(
+            node_has_id(&img_a_nodes, "fv-image-stage"),
+            "{theme_label} project img-a: missing fv-image-stage"
+        );
+        assert!(weak_a.upgrade().is_some());
+
+        load_project_file_via_server(cx, &ctx, sub_proj, "img-b.png", theme_label).await;
+        let weak_b = pane
+            .read_with(cx, |view, _| {
+                Arc::downgrade(
+                    view.file_viewer_state
+                        .decoded_image
+                        .as_ref()
+                        .expect("img-b decoded"),
+                )
+            })
+            .unwrap();
+        let img_b_nodes = observe_window_nodes(window, cx);
+        assert_no_empty_placeholder(&img_b_nodes, &format!("{theme_label} project img-b"));
+        assert!(
+            node_has_id(&img_b_nodes, "fv-image-stage"),
+            "{theme_label} project img-b: missing fv-image-stage"
+        );
+        assert!(
+            weak_a.upgrade().is_none(),
+            "{theme_label} img-a Arc stayed retained after switching to img-b"
+        );
+        assert!(weak_b.upgrade().is_some());
+
+        pane.update(cx, |view, cx| {
+            view.close_file(cx);
+        })
+        .unwrap();
+        let after_close_nodes = observe_window_nodes(window, cx);
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.selected_file_path, None);
+            assert!(view.file_viewer_state.decoded_image.is_none());
+        })
+        .unwrap();
+        assert!(
+            weak_b.upgrade().is_none(),
+            "{theme_label} img-b Arc stayed retained after close_file"
+        );
+        assert!(!node_has_id(&after_close_nodes, "fv-image-stage"));
+
+        load_project_file_via_server(cx, &ctx, sub_proj, "img-a.png", theme_label).await;
+        let weak_a_switch = pane
+            .read_with(cx, |view, _| {
+                Arc::downgrade(
+                    view.file_viewer_state
+                        .decoded_image
+                        .as_ref()
+                        .expect("img-a decoded before project switch"),
+                )
+            })
+            .unwrap();
+        let before_switch_nodes = observe_window_nodes(window, cx);
+        assert!(node_has_id(&before_switch_nodes, "fv-image-stage"));
+
+        pane.update(cx, |view, cx| {
+            view.set_inspector_context(true, Some(root_proj), cx);
+        })
+        .unwrap();
+        let after_switch_nodes = observe_window_nodes(window, cx);
+        pane.read_with(cx, |view, _| {
+            assert_eq!(
+                view.selected_file_path, None,
+                "{theme_label}: project switch left stale project file path"
+            );
+            assert!(view.file_viewer_state.decoded_image.is_none());
+        })
+        .unwrap();
+        assert!(
+            weak_a_switch.upgrade().is_none(),
+            "{theme_label} img-a Arc stayed retained after project switch"
+        );
+        assert_no_empty_placeholder(
+            &after_switch_nodes,
+            &format!("{theme_label} project switch"),
+        );
+        assert!(!node_has_id(&after_switch_nodes, "fv-image-stage"));
+
+        pane.update(cx, |view, cx| {
+            view.set_inspector_context(true, Some(sub_proj), cx);
+            view.open_file_with_target(FileOpenTarget::Session("session-note.txt".to_string()), cx);
+        })
+        .unwrap();
+        let session_note_keep = runtime
+            .block_on(client.read_session_file(sub_sid, "session-note.txt"))
+            .unwrap();
+        pane.update(cx, |view, cx| {
+            view.apply_file_content("session-note.txt", session_note_keep);
+            view.set_inspector_context(true, Some(root_proj), cx);
+            cx.notify();
+        })
+        .unwrap();
+        let keep_nodes = observe_window_nodes(window, cx);
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.selected_file_path.as_deref(), Some("session-note.txt"));
+        })
+        .unwrap();
+        assert!(
+            node_has_text(&keep_nodes, "SESSION-BODY-4477"),
+            "{theme_label}: session file should stay visible on browser_project change"
+        );
+    }
 }

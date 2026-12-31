@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use af_desk_db::DbError;
 use af_desk_db::migrate::refuse_unknown_migrations;
+use af_desk_db::write::{
+    LegacyServerRollbackPlan, execute_legacy_server_rollback_offline,
+    inspect_legacy_server_rollback_offline, verify_legacy_server_rollback_offline,
+};
 use af_protocol::host_mode::EXIT_UNKNOWN_MIGRATIONS;
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -30,7 +34,7 @@ use crate::host_adopt::{
     OfflineBackupRestoreOptions, QaAdoptSanitizationReport, adopt_restored_host,
     resolve_adopt_lock_home, restore_backup_offline,
 };
-use crate::lock::is_pid_alive;
+use crate::lock::{DeskServerLock, is_pid_alive};
 use crate::routes_batch2::af_cli::{AfCallKind, AfInvokeOptions, invoke_af_with_options};
 
 pub const DEFAULT_PORT: u16 = 4317;
@@ -47,7 +51,7 @@ const HOSTCTL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ROOT_HELP: &str = "\
 Usage:
-  af-desk-host host <status|resume|adopt|restore|check-db> [options]
+  af-desk-host host <status|resume|adopt|restore|check-db|prepare-legacy-rollback> [options]
   af-desk-host session issue [options]
 
 Run \"af-desk-host host help\" or \"af-desk-host session help\" for details.
@@ -61,6 +65,7 @@ Usage:
   af-desk-host host adopt --commit [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host restore --backup <fileName|path> [--json] [--home <dir>] [--lock-home <dir>]
   af-desk-host host check-db --migrations-dir <dir> [--home <dir>]
+  af-desk-host host prepare-legacy-rollback [--inspect | --verify-only | --plan-json <json>] [--json] [--home <dir>] [--lock-home <dir>]
 
 Options:
   --json                         Print JSON output
@@ -68,6 +73,9 @@ Options:
   --original-retired <id>        Record retired original instance ID before entering adopting mode
   --backup <fileName|path>       Backup file name under <home>/backups or explicit SQLite backup path
   --migrations-dir <dir>         Migrations of the release to compare with <home>/agentflow.db (exit 78 when the database is newer)
+  --inspect                      Capture pre-rollback policy plan without modifying DB or settings
+  --verify-only                  Verify an already prepared legacy rollback record and settings.json
+  --plan-json <json>             Apply a previously inspected rollback plan after DB restore
   --mode-file <path>             Override host mode file path (default /run/afdesk/mode)
   --hostctl <path>               Override afdesk-hostctl binary path
   --url <baseUrl>                Override local loopback Nara server URL
@@ -205,6 +213,9 @@ struct ParsedArgs {
     positionals: Vec<String>,
     json: bool,
     commit: bool,
+    inspect: bool,
+    verify_only: bool,
+    plan_json: Option<String>,
     original_retired: Option<String>,
     backup: Option<String>,
     migrations_dir: Option<PathBuf>,
@@ -275,6 +286,15 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "-h" | "--help" => parsed.help = true,
             "--json" => parsed.json = true,
             "--commit" => parsed.commit = true,
+            "--inspect" => parsed.inspect = true,
+            "--verify-only" => parsed.verify_only = true,
+            "--plan-json" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                if raw.trim().is_empty() {
+                    return Err("Missing value for --plan-json.".to_string());
+                }
+                parsed.plan_json = Some(raw);
+            }
             "--original-retired" => {
                 parsed.original_retired = Some(next_flag_value(args, &mut idx, arg)?);
             }
@@ -755,6 +775,7 @@ async fn handle_host_command(
         "adopt" => host_adopt_command(home, parsed, deps).await,
         "restore" => host_restore_command(home, parsed, deps).await,
         "check-db" => host_check_db_command(home, parsed),
+        "prepare-legacy-rollback" => host_prepare_legacy_rollback_command(home, parsed, deps).await,
         other => CliOutput::err(
             2,
             format!("Unknown host subcommand \"{other}\".\n\n{HOST_HELP}"),
@@ -1449,6 +1470,149 @@ fn host_check_db_command(home: &Path, parsed: &ParsedArgs) -> CliOutput {
             CliOutput::err(i32::from(EXIT_UNKNOWN_MIGRATIONS), err.to_string())
         }
         Err(err) => CliOutput::err(1, format!("Cannot check the database: {err}")),
+    }
+}
+
+fn acquire_offline_server_locks(
+    lock_home: &Path,
+    home: &Path,
+) -> Result<Vec<DeskServerLock>, String> {
+    let mut locks = Vec::with_capacity(2);
+    let primary = DeskServerLock::acquire(lock_home)
+        .map_err(|err| format!("Failed to acquire desk.server.lock: {err}"))?;
+    locks.push(primary);
+    if !paths_refer_to_same_dir(lock_home, home) {
+        let secondary = DeskServerLock::acquire(home)
+            .map_err(|err| format!("Failed to acquire desk.server.lock: {err}"))?;
+        locks.push(secondary);
+    }
+    Ok(locks)
+}
+
+async fn host_prepare_legacy_rollback_command(
+    home: &Path,
+    parsed: &ParsedArgs,
+    deps: &CliDeps,
+) -> CliOutput {
+    let mode_count = usize::from(parsed.inspect)
+        + usize::from(parsed.verify_only)
+        + usize::from(parsed.plan_json.is_some());
+    if mode_count > 1 {
+        return CliOutput::err(
+            2,
+            "Flags --inspect, --verify-only, and --plan-json are mutually exclusive.",
+        );
+    }
+    let plan = match parsed.plan_json.as_deref() {
+        Some(raw) => match serde_json::from_str::<LegacyServerRollbackPlan>(raw) {
+            Ok(plan) => Some(plan),
+            Err(err) => {
+                return CliOutput::err(2, format!("Invalid --plan-json payload: {err}"));
+            }
+        },
+        None => None,
+    };
+
+    let lock_home = resolve_adopt_lock_home(parsed.lock_home.as_deref(), home);
+    if let Some(reason) = find_active_server_for_adopt(home, &lock_home, deps).await {
+        return CliOutput::err(
+            1,
+            format!("Cannot prepare legacy server rollback while Nara server is active: {reason}"),
+        );
+    }
+
+    let db_path = home.join("agentflow.db");
+    if !db_path.is_file() {
+        return CliOutput::err(
+            1,
+            format!("Database \"{}\" does not exist.", db_path.display()),
+        );
+    }
+
+    let _locks = match acquire_offline_server_locks(&lock_home, home) {
+        Ok(locks) => locks,
+        Err(msg) => return CliOutput::err(1, msg),
+    };
+
+    if parsed.inspect {
+        return match inspect_legacy_server_rollback_offline(&db_path, home) {
+            Ok(plan) => {
+                let out = if parsed.json {
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string())
+                    )
+                } else {
+                    format!(
+                        "Legacy server rollback plan verified (origin={}, mode={}, combinedAutoRetry={}).\n",
+                        plan.origin,
+                        plan.pre_rollback_limit_resume_mode.as_str(),
+                        plan.combined_legacy_auto_retry
+                    )
+                };
+                CliOutput::ok(out)
+            }
+            Err(err) => CliOutput::err(1, format!("Legacy server rollback inspect failed: {err}")),
+        };
+    }
+
+    if parsed.verify_only {
+        return match verify_legacy_server_rollback_offline(&db_path, home) {
+            Ok(record) => {
+                let out = if parsed.json {
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "verified": true,
+                            "record": record,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string())
+                    )
+                } else {
+                    format!(
+                        "Legacy server rollback verified (origin={}, combinedAutoRetry={}, generation={}).\n",
+                        record.origin,
+                        record.combined_legacy_auto_retry,
+                        record.settings_generation
+                    )
+                };
+                CliOutput::ok(out)
+            }
+            Err(err) => CliOutput::err(
+                1,
+                format!("Legacy server rollback verification failed: {err}"),
+            ),
+        };
+    }
+
+    match execute_legacy_server_rollback_offline(&db_path, home, plan.as_ref()) {
+        Ok(report) => {
+            let out = if parsed.json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "verified": true,
+                        "closedUnconsentedExecResumes": report.closed_unconsented_exec_resumes,
+                        "record": report.record,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                )
+            } else {
+                format!(
+                    "Legacy server rollback prepared and verified (origin={}, combinedAutoRetry={}, closedResumes={}).\n",
+                    report.record.origin,
+                    report.record.combined_legacy_auto_retry,
+                    report.closed_unconsented_exec_resumes
+                )
+            };
+            CliOutput::ok(out)
+        }
+        Err(err) => CliOutput::err(
+            1,
+            format!("Legacy server rollback preparation failed: {err}"),
+        ),
     }
 }
 

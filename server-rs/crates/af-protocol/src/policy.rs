@@ -40,6 +40,109 @@ pub fn is_allowed_home_config_relative_path(normalized_rel: &str) -> bool {
 
 const AGENTFLOW_INSTRUCTIONS_FILE: &str = "INSTRUCTIONS.md";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAutonomyLevel {
+    ReadOnly,
+    Supervised,
+    Auto,
+    Full,
+}
+
+impl PolicyAutonomyLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Supervised => "supervised",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl From<AutonomyLevel> for PolicyAutonomyLevel {
+    fn from(level: AutonomyLevel) -> Self {
+        match level {
+            AutonomyLevel::ReadOnly => Self::ReadOnly,
+            AutonomyLevel::Supervised => Self::Supervised,
+            AutonomyLevel::WorkspaceAuto => Self::Auto,
+            AutonomyLevel::Full => Self::Full,
+        }
+    }
+}
+
+impl From<PolicyAutonomyLevel> for AutonomyLevel {
+    fn from(level: PolicyAutonomyLevel) -> Self {
+        match level {
+            PolicyAutonomyLevel::ReadOnly => Self::ReadOnly,
+            PolicyAutonomyLevel::Supervised => Self::Supervised,
+            PolicyAutonomyLevel::Auto => Self::WorkspaceAuto,
+            PolicyAutonomyLevel::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAutonomySource {
+    Request,
+    ProjectOverride,
+    GlobalDefault,
+    RoleDefault,
+    AutomationApproved,
+    SurfaceDefault,
+}
+
+impl PolicyAutonomySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::ProjectOverride => "project_override",
+            Self::GlobalDefault => "global_default",
+            Self::RoleDefault => "role_default",
+            Self::AutomationApproved => "automation_approved",
+            Self::SurfaceDefault => "surface_default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyAutonomyRestrictionReason {
+    PlanMode,
+    RoleReadOnly,
+    OwnerCap,
+    UnattendedCap,
+    BlackboxCap,
+    ParentCap,
+    NonOwnerGrant,
+}
+
+impl PolicyAutonomyRestrictionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanMode => "plan_mode",
+            Self::RoleReadOnly => "role_read_only",
+            Self::OwnerCap => "owner_cap",
+            Self::UnattendedCap => "unattended_cap",
+            Self::BlackboxCap => "blackbox_cap",
+            Self::ParentCap => "parent_cap",
+            Self::NonOwnerGrant => "non_owner_grant",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyAutonomyRestriction {
+    pub reason: PolicyAutonomyRestrictionReason,
+    pub cap: PolicyAutonomyLevel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigWriteRoot {
@@ -562,5 +665,74 @@ mod tests {
         let same = is_shared_with_data_volume(&data, &data, &parts);
         let _ = fs::remove_dir_all(&base);
         assert_eq!((linked, same), (false, true));
+    }
+
+    #[test]
+    fn policy_autonomy_explanation_wire_shapes_roundtrip() {
+        for (level, wire) in [
+            (AutonomyLevel::ReadOnly, "read_only"),
+            (AutonomyLevel::Supervised, "supervised"),
+            (AutonomyLevel::WorkspaceAuto, "auto"),
+            (AutonomyLevel::Full, "full"),
+        ] {
+            let mapped = PolicyAutonomyLevel::from(level);
+            assert_eq!(mapped.as_str(), wire);
+            assert_eq!(AutonomyLevel::from(mapped), level);
+            let encoded = serde_json::to_value(mapped).expect("serialize level");
+            assert_eq!(encoded, serde_json::json!(wire));
+            let decoded: PolicyAutonomyLevel =
+                serde_json::from_value(encoded).expect("deserialize level");
+            assert_eq!(decoded, mapped);
+        }
+        for (source, wire) in [
+            (PolicyAutonomySource::Request, "request"),
+            (PolicyAutonomySource::ProjectOverride, "project_override"),
+            (PolicyAutonomySource::GlobalDefault, "global_default"),
+            (PolicyAutonomySource::RoleDefault, "role_default"),
+            (
+                PolicyAutonomySource::AutomationApproved,
+                "automation_approved",
+            ),
+            (PolicyAutonomySource::SurfaceDefault, "surface_default"),
+        ] {
+            assert_eq!(source.as_str(), wire);
+            let encoded = serde_json::to_value(source).expect("serialize source");
+            assert_eq!(encoded, serde_json::json!(wire));
+            let decoded: PolicyAutonomySource =
+                serde_json::from_value(encoded).expect("deserialize source");
+            assert_eq!(decoded, source);
+        }
+        for (reason, wire) in [
+            (PolicyAutonomyRestrictionReason::PlanMode, "plan_mode"),
+            (
+                PolicyAutonomyRestrictionReason::RoleReadOnly,
+                "role_read_only",
+            ),
+            (PolicyAutonomyRestrictionReason::OwnerCap, "owner_cap"),
+            (
+                PolicyAutonomyRestrictionReason::UnattendedCap,
+                "unattended_cap",
+            ),
+            (PolicyAutonomyRestrictionReason::BlackboxCap, "blackbox_cap"),
+            (PolicyAutonomyRestrictionReason::ParentCap, "parent_cap"),
+            (
+                PolicyAutonomyRestrictionReason::NonOwnerGrant,
+                "non_owner_grant",
+            ),
+        ] {
+            assert_eq!(reason.as_str(), wire);
+            let restriction = PolicyAutonomyRestriction {
+                reason,
+                cap: PolicyAutonomyLevel::Supervised,
+            };
+            let encoded = serde_json::to_value(restriction).expect("serialize restriction");
+            assert_eq!(
+                encoded,
+                serde_json::json!({ "reason": wire, "cap": "supervised" })
+            );
+            let decoded: PolicyAutonomyRestriction =
+                serde_json::from_value(encoded).expect("deserialize restriction");
+            assert_eq!(decoded, restriction);
+        }
     }
 }

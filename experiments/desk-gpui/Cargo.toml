@@ -8,6 +8,9 @@ members = [
     "crates/desk-pane-ops",
     "crates/desk-gpui",
 ]
+exclude = [
+    "crates/desk-test-support-guard",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +27,15 @@ codegen-units = 256
 [profile.test]
 debug = "line-tables-only"
 codegen-units = 256
+
+[profile.dev.package.af-protocol]
+incremental = true
+
+[profile.dev.package.desk-protocol]
+incremental = true
+
+[profile.dev.package.desk-ui-kit]
+incremental = true
 
 [profile.dev.package.desk-gpui]
 debug = 0

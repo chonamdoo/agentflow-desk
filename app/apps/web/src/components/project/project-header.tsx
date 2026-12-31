@@ -231,7 +231,7 @@ export function ProjectHeader({
             size="icon"
             variant="ghost"
             data-testid="project-more-btn"
-            data-opens-stop-all=""
+            data-opens-stop-all={estopActive ? "" : undefined}
             aria-label={t("project.more")}
             className="size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
             onClick={onOpenMore}

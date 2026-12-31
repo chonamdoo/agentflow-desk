@@ -89,9 +89,10 @@ VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "
                 "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
                 "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
                 "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET",
-                "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
+                "CODEX_THREAD_ID", "CODEX_TOOL_CALL_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SESSION_ID",
                 "SCCACHE_DIR", "SCCACHE_CACHE_SIZE", "SCCACHE_IDLE_TIMEOUT",
-                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT"}
+                "SCCACHE_LOG", "SCCACHE_ERROR_LOG", "SCCACHE_SERVER_PORT",
+                "SCCACHE_BASEDIRS", "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS"}
 VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX", "T3_", "T3CODE_", "OTEL_", "VSCODE_", "ITERM_", "XPC_")
 GIT_SHIM = "/usr/bin/git"
 XCRUN_BIN = "/usr/bin/xcrun"
@@ -99,6 +100,10 @@ _DIRECT_GIT_UNSET = object()
 _DIRECT_GIT = _DIRECT_GIT_UNSET
 
 SCCACHE_TASKS = ("server", "server-check", "gpui", "build")
+RUSTC_WRAPPER_SCRIPT = "tools/rustc-wrapper/sccache"
+RUSTC_THREADS = 8
+MAX_BUILD_JOBS = 12
+UNOPTIMIZED_LINTS = ("af-adr-lint", "af-arch-lint")
 LEAF_INCREMENTAL_TASKS = ("server", "server-check", "gpui")
 LEAF_PACKAGE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 NIGHTLY_TASKS = ("server", "server-check", "gpui")
@@ -108,7 +113,7 @@ NIGHTLY_DATE_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-|$)")
 CLASS_B_ENV = "AFDESK_B_OFF"
 CLASS_B_ALT_ENV = "AF_B_OFF"
 UNSHIP_TRIGGER = (
-    "Remove sccache wrapper, leaf incremental config, and nightly -Zthreads opt-in "
+    "Remove sccache wrapper, leaf incremental config, tools/rustc-wrapper, and nightly -Zthreads opt-in "
     "when Cargo natively shares non-incremental external crate artifacts across worktrees "
     "and stabilizes parallel frontend threads."
 )
@@ -130,7 +135,7 @@ CACHE_FOLDERS = ("incremental", "deps")
 SWEEP_EVERY = 1800
 CACHE_IDLE = 12 * 3600
 CACHE_GRACE = 3600
-CACHE_BUDGET = 100 * 2**30
+CACHE_BUDGET = 60 * 2**30
 
 
 def rust_slots(cpus, memory):
@@ -163,17 +168,79 @@ def client_scope_lock_path(folder, scope):
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
-def rust_target_scope(task, env=None):
+def check_cargo_config(base, value):
+    source = base / value
+    if "=" not in value or (len(os.fsencode(value)) <= 255 and source.is_file()):
+        config = tomllib.loads(source.read_text(encoding="utf-8"))
+    else:
+        config = tomllib.loads(value)
+    build = config.get("build", {})
+    if not isinstance(build, dict) or "target-dir" in build or "build-dir" in build or "include" in config:
+        raise ValueError("Cargo output paths in --config are not supported; use --target-dir")
+
+
+def explicit_target_dir(args, base):
+    flags = args[:args.index("--")] if "--" in args else args
+    found = None
+    it = iter(flags)
+    for flag in it:
+        if flag == "--config":
+            check_cargo_config(base, next(it, ""))
+        elif flag.startswith("--config="):
+            check_cargo_config(base, flag.split("=", 1)[1])
+        elif flag == "--target-dir":
+            value = next(it, "")
+            if value:
+                found = value
+        elif flag.startswith("--target-dir="):
+            value = flag.split("=", 1)[1]
+            if value:
+                found = value
+        elif flag in CARGO_VALUE_FLAGS:
+            next(it, None)
+    return found
+
+
+def rust_target_scope(task, env=None, args=()):
     if TASKS[task][0] != "rust":
         return None
     directory = TASKS[task][1]
     base = ROOT / directory if directory else ROOT
     source = os.environ if env is None else env
-    explicit = source.get("CARGO_TARGET_DIR", "").strip()
+    explicit = explicit_target_dir(args, base) or source.get("CARGO_TARGET_DIR") or source.get("CARGO_BUILD_TARGET_DIR")
     target = Path(explicit) if explicit else base / "target"
     if not target.is_absolute():
         target = base / target
-    return os.path.realpath(target), "rust-target"
+    target = os.path.realpath(target)
+    build_dir = source.get("CARGO_BUILD_BUILD_DIR")
+    if task in NIGHTLY_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
+        raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
+    return target, "rust-target"
+
+
+def check_target_owner(task, scope, *, claim=True):
+    target = Path(scope[0])
+    workspace = (ROOT / (TASKS[task][1] or "")).resolve()
+    marker = target / ".af-dev-check-worktree"
+    owner = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()
+    if marker.is_symlink():
+        raise ValueError(f"unsafe workspace marker: {marker}")
+    if marker.exists():
+        if not marker.is_file() or marker.stat().st_size != len(owner) or marker.read_bytes() != owner.encode():
+            raise ValueError(f"Cargo target belongs to another workspace or has an invalid marker: {marker}; choose an empty CARGO_TARGET_DIR or --target-dir for server/gpui")
+        return
+    if target != workspace / "target" and target.exists() and any(target.iterdir()):
+        raise ValueError(f"unverified Cargo target: {target}; use the workspace target or an empty CARGO_TARGET_DIR")
+    if not claim:
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target) as stamp:
+        stamp.write(owner.encode("ascii"))
+        stamp.flush()
+        try:
+            os.link(stamp.name, marker)
+        except OSError as exc:
+            raise ValueError(f"cannot claim {target}: {exc}. Choose an empty CARGO_TARGET_DIR on a filesystem with hard link support") from exc
 
 
 def scope_lock_path(folder, lane, scope):
@@ -272,6 +339,27 @@ def cargo_build_jobs(parallel, cpus=None, slots=None):
     total_cpus = os.cpu_count() or 1 if cpus is None else cpus
     slot_count = LANE_SLOTS.get("rust", 1) if slots is None else slots
     return str(min(6, max(2, total_cpus // max(1, slot_count))))
+
+
+def claim_job_slot(stack, folder):
+    others = 0
+    claimed = False
+    for number in range(1, LANE_SLOTS.get("rust", 1) + 1):
+        handle = stack.enter_context(lock_file(folder / f"af-desk-{os.getuid()}-rust-jobs-{number}.lock"))
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            others += 1
+            continue
+        if claimed:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        claimed = True
+    return others + 1
+
+
+def idle_build_jobs(running, cpus=None):
+    total = (os.cpu_count() or 1) if cpus is None else cpus
+    return str(max(int(cargo_build_jobs(True, cpus=total)), min(MAX_BUILD_JOBS, total // running)))
 
 
 def has_glob(value):
@@ -409,6 +497,30 @@ def configure_sccache(task, env):
     env.setdefault("CARGO_PROFILE_DEV_CODEGEN_UNITS", "256")
     env.setdefault("CARGO_PROFILE_TEST_CODEGEN_UNITS", "256")
     return True
+
+
+def configure_rustc_threads(task, args, env):
+    script = ROOT / RUSTC_WRAPPER_SCRIPT
+    if (task not in NIGHTLY_TASKS or env.get("AF_RUST_NIGHTLY") == "1" or release_profile_requested(args)
+            or class_b_disabled(env, "AF_RUSTC_THREADS_OFF") or not script.is_file()):
+        return False
+    env["AF_SCCACHE_BIN"] = env["RUSTC_WRAPPER"]
+    env["AF_RUSTC_WORKSPACE"] = os.path.realpath(ROOT)
+    env["AF_RUSTC_THREADS"] = str(RUSTC_THREADS)
+    env["RUSTC_WRAPPER"] = str(script)
+    return True
+
+
+def unoptimized_lint_args(task, args):
+    if task not in ("server", "server-check") or release_profile_requested(args):
+        return []
+    return [part for name in UNOPTIMIZED_LINTS
+            for part in ("--config", f'profile.dev.package."{name}".opt-level=0')]
+
+
+def share_external_crates(target, env):
+    env.setdefault("SCCACHE_BASEDIRS", str(target))
+    env.setdefault("SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS", "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH")
 
 
 def extract_leaf_packages(args):
@@ -571,15 +683,23 @@ def linked_worktrees():
             if not any(field.split(b" ")[0] == b"locked" for field in fields)]
 
 
+def cache_locks(profile):
+    return tuple(name for name in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+                 if (profile / name).is_file() and not (profile / name).is_symlink())
+
+
 def cache_profiles(root):
     root = Path(os.path.realpath(root))
-    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release", "dist")]
+    folders = [root / name / subdir / profile for name in RUST_TARGETS
+               for subdir in ("", ".af-dev-check") for profile in ("debug", "release", "dist")]
     return [folder for folder in folders
-            if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
+            if os.path.realpath(folder) == str(folder) and cache_locks(folder)]
 
 
 def caches(profile):
-    return [profile / name for name in CACHE_FOLDERS if (profile / name).is_dir()]
+    split_layout = profile.parent.name == ".af-dev-check" or (profile / ".cargo-build-lock").is_file()
+    names = (*CACHE_FOLDERS, "build") if split_layout else CACHE_FOLDERS
+    return [profile / name for name in names if (profile / name).is_dir() and not (profile / name).is_symlink()]
 
 
 def last_use(profile):
@@ -607,14 +727,19 @@ def clean_profile(root, profile, idle):
     with ExitStack() as stack:
         folder = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
-        handle = stack.enter_context(lock_file(".cargo-lock", create=False, folder=folder))
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        locks = cache_locks(profile)
+        if not locks:
             return False
+        for name in locks:
+            handle = stack.enter_context(lock_file(name, create=False, folder=folder))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
         if root not in linked_worktrees() or time.time() - last_use(profile) <= idle or in_use(root):
             return False
-        if profile not in cache_profiles(root) or not os.path.samestat(os.fstat(folder), profile.stat()):
+        if (profile not in cache_profiles(root) or cache_locks(profile) != locks
+                or not os.path.samestat(os.fstat(folder), profile.stat())):
             return False
         for cache in caches(profile):
             shutil.rmtree(cache.name, dir_fd=folder)
@@ -1214,12 +1339,14 @@ def select_server_steps(files):
     by_rel = sorted(((info["rel"], name) for name, info in crates.items()), key=lambda item: -len(item[0]))
     root_to_crate = {}
     file_to_owner = {}
+    sharing_crates = {}
     for name, info in sorted(crates.items(), key=lambda item: (not item[1]["is_custom_lib"], item[0])):
         root_rel = info.get("lib_root_rel")
         if root_rel and info["is_custom_lib"]:
             root_to_crate[root_rel] = name
         for owned_rel, (parts, req_feats) in info.get("owned_files", {}).items():
             file_to_owner.setdefault(owned_rel, (name, parts, req_feats))
+            sharing_crates.setdefault(owned_rel, set()).add(name)
     direct = set()
     check_all = False
     full_reasons = []
@@ -1230,6 +1357,7 @@ def select_server_steps(files):
     standalone = set()
     src_stems = []
     for path in server_files:
+        direct |= sharing_crates.get(path, set())
         if path in root_to_crate:
             direct.add(root_to_crate[path])
             full_reasons.append(path)
@@ -1454,8 +1582,14 @@ def cacheable(task, args):
         names = [arg for arg in args if not arg.startswith("-")]
         return bool(names) and len(names) == len(args) and all(
             name.rsplit(":", 1)[-1].startswith("test") for name in names)
+    if task == "server":
+        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR", "")
+        if migrations:
+            default_migrations = ROOT / "server-rs/crates/af-desk-db/migrations"
+            if not os.path.isabs(migrations) or os.path.realpath(migrations) != os.path.realpath(default_migrations):
+                return False
     if task in ("server", "gpui"):
-        return "--no-run" not in args
+        return "--no-run" not in args and "--list" not in args
     return True
 
 
@@ -1592,6 +1726,12 @@ def server_test_features(task, args):
     return ["--features", "af-desk-server/test-support"]
 
 
+def gpui_test_features(task, args):
+    if task != "gpui" or not selects_package("desk-gpui", args, TASKS[task][1]):
+        return []
+    return ["--features", "desk-gpui/test-support"]
+
+
 def gpui_observe_required(task, args):
     if task != "gpui" or sys.platform != "darwin" or not selects_package("desk-gpui", args, TASKS[task][1]):
         return False
@@ -1603,6 +1743,10 @@ def gpui_observe_required(task, args):
             return False
         if flag in ("-p", "--package", "--exclude", "--manifest-path"):
             next(flags, None)
+        elif flag in ("-F", "--features") or flag.startswith(("--features=", "-F")):
+            features = next(flags, "") if flag in ("-F", "--features") else flag.split("=", 1)[-1].removeprefix("-F")
+            if {"gallery-observe", "desk-gpui/gallery-observe"}.intersection(re.split(r"[,\s]+", features)):
+                all_tests = True
         elif flag in ("--all-targets", "--tests"):
             all_tests = True
         elif flag == "--test":
@@ -1728,6 +1872,8 @@ def fingerprint(task, args, tools=None, require_passed=False):
     observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
     material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
+    if task in ("server", "gpui"):
+        material.append([os.path.realpath(ROOT), rust_target_scope(task, args=args)[0], "rust-isolated-build-v3"])
     if observe is not None:
         material.append(observe)
     if require_passed:
@@ -2419,10 +2565,14 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     sccache_enabled = False
     leaf_args = []
     if lane == "rust":
+        auto_jobs = parallel and "CARGO_BUILD_JOBS" not in env
         env.setdefault("CARGO_BUILD_JOBS", cargo_build_jobs(parallel))
         env.pop("CARGO_INCREMENTAL", None)
         sccache_enabled = configure_sccache(task, env)
-        leaf_args = leaf_incremental_args(task, args, env)
+        first_build = sccache_enabled and configure_rustc_threads(task, args, env)
+        if first_build:
+            leaf_args = unoptimized_lint_args(task, args)
+        leaf_args += leaf_incremental_args(task, args, env)
         command = configure_nightly(task, command, args, env)
     prev_scope = _CURRENT_SCOPE
     _CURRENT_SCOPE = _infer_scope(task, args) if _ACTIVE_CALL is None else _ACTIVE_CALL["scope"]
@@ -2437,6 +2587,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 if record and force:
                     clear(record)
                 elif record and passed(record):
+                    if task in NIGHTLY_TASKS:
+                        check_target_owner(task, rust_target_scope(task, env, args), claim=False)
                     waited = round(time.monotonic() - start, 3)
                     if spent is not None:
                         spent.append(waited)
@@ -2448,7 +2600,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     observe_dest = gpui_observe_dest()
                     lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                     acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env, args)
                 level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
             except TimeoutError as exc:
                 reported = True
@@ -2459,9 +2611,20 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 spent.append(admitted - start)
             if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
                 record = None
+            if task in NIGHTLY_TASKS:
+                check_target_owner(task, scope)
+                env["CARGO_BUILD_BUILD_DIR"] = str(Path(scope[0]) / ".af-dev-check")
+                if first_build:
+                    share_external_crates(scope[0], env)
+            if lane == "rust" and parallel:
+                running = claim_job_slot(stack, folder)
+                if auto_jobs and level == 1:
+                    env["CARGO_BUILD_JOBS"] = idle_build_jobs(running)
+            count_tests = task in ("server", "gpui") and "--no-run" not in args and "--list" not in args
             extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
+            extra += gpui_test_features(task, args)
             code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
-                                          capture_stdout=require_passed)
+                                          capture_stdout=require_passed or count_tests)
             if require_passed and code == 0:
                 missing = missing_passed_filters(out, args)
                 if missing:
@@ -2472,6 +2635,11 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     code = 1
                 elif passed_test_count(out) == 0:
                     print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
+                    code = 1
+            elif count_tests and code == 0 and passed_test_count(out) == 0:
+                record = None
+                if TEST_RESULT_RE.search(out):
+                    print(f"dev-check: {task} test step passed 0 tests", file=sys.stderr, flush=True)
                     code = 1
             if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
                 mark(record)

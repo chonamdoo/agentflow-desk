@@ -147,6 +147,8 @@ export const LIMIT_RESUME_REASONS = [
   "expired",
   "account_changed",
   "policy_denied",
+  "notify_only",
+  "cancelled",
 ] as const;
 export const LimitResumeReason = z.enum(LIMIT_RESUME_REASONS);
 export type LimitResumeReason = z.infer<typeof LimitResumeReason>;
@@ -157,6 +159,7 @@ export const LimitResume = z.discriminatedUnion("state", [
     failedTurnId: Id,
     resumeAt: Timestamp,
     reason: z.null().optional(),
+    revision: z.string().min(1).optional(),
   }),
   z.object({
     state: z.literal("not_scheduled"),
@@ -166,6 +169,45 @@ export const LimitResume = z.discriminatedUnion("state", [
   }),
 ]);
 export type LimitResume = z.infer<typeof LimitResume>;
+
+export const LIMIT_NOTIFICATION_REASONS = [
+  "setting_off",
+  "reset_unknown",
+  "cancelled",
+  "stopped",
+  "expired",
+  "account_changed",
+  "policy_denied",
+  "auto_resume_active",
+] as const;
+export const LimitNotificationReason = z.enum(LIMIT_NOTIFICATION_REASONS);
+export type LimitNotificationReason = z.infer<typeof LimitNotificationReason>;
+
+export const LimitNotification = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("scheduled"),
+    failedTurnId: Id,
+    notifyAt: Timestamp,
+    notifiedAt: z.null().optional(),
+    reason: z.null().optional(),
+    revision: z.string().min(1).optional(),
+  }),
+  z.object({
+    state: z.literal("notified"),
+    failedTurnId: Id,
+    notifyAt: z.null().optional(),
+    notifiedAt: Timestamp,
+    reason: z.null().optional(),
+  }),
+  z.object({
+    state: z.literal("not_scheduled"),
+    failedTurnId: Id,
+    notifyAt: z.null().optional(),
+    notifiedAt: z.null().optional(),
+    reason: z.string().min(1),
+  }),
+]);
+export type LimitNotification = z.infer<typeof LimitNotification>;
 
 /** An agent session of any role (§8.1). */
 export const Session = z.object({
@@ -182,6 +224,7 @@ export const Session = z.object({
   title: z.string().nullable(),
   provider: ProviderId,
   accountId: ProviderAccountId.nullable().optional(),
+  hostLoginInUse: z.boolean().optional(),
   model: z.string().nullable(),
   effort: ReasoningEffort.nullable(),
   serviceTier: z.string().min(1).nullable().optional(),
@@ -242,6 +285,7 @@ export const Session = z.object({
   af_run: z.string().nullable().optional(),
   afScope: AfScope.nullable().optional(),
   limitResume: LimitResume.nullable().optional(),
+  limitNotification: LimitNotification.nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
   endedAt: Timestamp.nullable(),

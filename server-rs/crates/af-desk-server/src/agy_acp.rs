@@ -5635,6 +5635,13 @@ where
         {
             allowed_loopback_ports.push(port);
         }
+        let allow_skill_catalog_unix_socket = request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && request
+                .plan
+                .skill_mcp
+                .as_deref()
+                .is_some_and(|mcp| mcp.server_name == crate::skill_mcp::SKILL_MCP_SERVER_NAME);
         let turn_inputs = crate::providers::agy_sandbox_profile::AgyPmSandboxTurnInputs {
             attachment_paths: request
                 .plan
@@ -5654,6 +5661,7 @@ where
                 .skill_mcp
                 .as_deref()
                 .and_then(|mcp| mcp.mcp_config_path.clone()),
+            allow_skill_catalog_unix_socket,
             staged_skills_dir_name: Some(
                 crate::agent_instructions::READONLY_STAGED_SKILLS_DIR_NAME.to_string(),
             ),

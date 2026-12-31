@@ -68,6 +68,23 @@ impl Default for TurnBookmarkFile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStamp {
+    Absent,
+    Present { modified: SystemTime, len: u64 },
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(FileStamp::Present {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(FileStamp::Absent),
+        Err(_) => None,
+    }
+}
+
 struct LoadedBookmarkFile {
     records_by_key: BTreeMap<String, TurnBookmarkRecord>,
     read_only_unknown_version: bool,
@@ -308,6 +325,7 @@ pub struct TurnBookmarkStore {
     in_flight_keys: HashSet<String>,
     read_only_unknown_version: bool,
     load_error: bool,
+    seen_on_disk: Option<FileStamp>,
 }
 
 impl TurnBookmarkStore {
@@ -319,6 +337,7 @@ impl TurnBookmarkStore {
             in_flight_keys: HashSet::new(),
             read_only_unknown_version: false,
             load_error: false,
+            seen_on_disk: None,
         };
         if store.reload_from_disk().is_err() {
             store.load_error = true;
@@ -363,6 +382,7 @@ impl TurnBookmarkStore {
             &mut HashSet<String>,
         ) -> (bool, T),
     ) -> std::io::Result<T> {
+        self.seen_on_disk = None;
         let Some(path) = self.path.clone() else {
             if self.read_only_unknown_version {
                 return Ok(on_unknown_version);
@@ -371,6 +391,7 @@ impl TurnBookmarkStore {
             return Ok(outcome);
         };
         with_file_lock(&path, || {
+            let on_disk = file_stamp(&path);
             let mut loaded = match load_file_from_disk(&path) {
                 Ok(loaded) => loaded,
                 Err(err) => {
@@ -382,11 +403,14 @@ impl TurnBookmarkStore {
                 self.records_by_key.clear();
                 self.read_only_unknown_version = true;
                 self.load_error = false;
+                self.seen_on_disk = on_disk;
                 return Ok(on_unknown_version);
             }
             let (dirty, outcome) = mutator(&mut loaded.records_by_key, &mut self.in_flight_keys);
             if dirty {
                 persist_records(&path, &loaded.records_by_key)?;
+            } else {
+                self.seen_on_disk = on_disk;
             }
             self.records_by_key = loaded.records_by_key;
             self.read_only_unknown_version = false;
@@ -454,6 +478,13 @@ impl TurnBookmarkStore {
             message_id: message_id.to_string(),
         };
         let old_key = bookmark_key(&profile_id, scope, &old_target);
+        let on_disk = self.path.as_deref().and_then(file_stamp);
+        if on_disk.is_some()
+            && on_disk == self.seen_on_disk
+            && !self.records_by_key.contains_key(&old_key)
+        {
+            return Ok(false);
+        }
         let new_target = BookmarkTarget::Turn {
             turn_id: turn_id.to_string(),
         };
@@ -992,5 +1023,143 @@ mod tests {
             reloaded_after_handle.toggle(room_b, msg).unwrap(),
             BookmarkToggleOutcome::Locked
         );
+    }
+
+    fn session_scope() -> BookmarkScope {
+        BookmarkScope::Session {
+            session_id: "s1".to_string(),
+            thread_id: "th1".to_string(),
+        }
+    }
+
+    fn turn_target(turn_id: &str) -> BookmarkTarget {
+        BookmarkTarget::Turn {
+            turn_id: turn_id.to_string(),
+        }
+    }
+
+    fn open_shared(path: &Path) -> TurnBookmarkStore {
+        let mut store = TurnBookmarkStore::open(Some(path.to_path_buf()));
+        store.set_active_profile_id(Some("p-shared".to_string()));
+        store
+    }
+
+    #[test]
+    fn upgrade_check_leaves_an_unchanged_file_and_its_lock_alone() {
+        let (_dir, path) = temp_bookmarks_path("unchanged");
+        let scope = session_scope();
+        let mut store = open_shared(&path);
+        for saved in [false, true] {
+            if saved {
+                store.toggle(scope.clone(), turn_target("t1")).unwrap();
+            }
+            assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+            std::fs::remove_file(lock_path_for(&path)).unwrap();
+            assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+            assert!(!lock_path_for(&path).exists(), "saved={saved}");
+        }
+    }
+
+    #[test]
+    fn upgrade_check_picks_up_what_another_store_wrote() {
+        let (_dir, path) = temp_bookmarks_path("other-store");
+        let scope = session_scope();
+        let message = BookmarkTarget::Message {
+            message_id: "m5".to_string(),
+        };
+        let mut other = open_shared(&path);
+        let mut store = open_shared(&path);
+        let check = |store: &mut TurnBookmarkStore, turns: [bool; 2]| {
+            assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+            for (turn_id, saved) in ["t1", "t2"].into_iter().zip(turns) {
+                let shown = store.saved_at_ms(&scope, &turn_target(turn_id));
+                assert_eq!(shown.is_some(), saved, "{turn_id}");
+            }
+        };
+        check(&mut store, [false, false]);
+
+        other.toggle(scope.clone(), turn_target("t1")).unwrap();
+        check(&mut store, [true, false]);
+        let one_record = std::fs::metadata(&path).unwrap();
+
+        other.toggle(scope.clone(), turn_target("t1")).unwrap();
+        other.toggle(scope.clone(), turn_target("t2")).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), one_record.len());
+        check(&mut store, [false, true]);
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        other.toggle(scope.clone(), turn_target("t1")).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        check(&mut store, [true, true]);
+
+        other.toggle(scope.clone(), message.clone()).unwrap();
+        let saved_at_ms = other.saved_at_ms(&scope, &message);
+        assert!(saved_at_ms.is_some());
+        check(&mut store, [true, true]);
+        assert!(store.upgrade_message_to_turn(&scope, "m5", "t5").unwrap());
+        assert!(!other.upgrade_message_to_turn(&scope, "m5", "t5").unwrap());
+        for upgraded in [&store, &other, &open_shared(&path)] {
+            assert_eq!(upgraded.saved_at_ms(&scope, &message), None);
+            assert_eq!(
+                upgraded.saved_at_ms(&scope, &turn_target("t5")),
+                saved_at_ms
+            );
+        }
+
+        let mut opened_before_removal = open_shared(&path);
+        std::fs::remove_file(&path).unwrap();
+        check(&mut store, [false, false]);
+        check(&mut opened_before_removal, [false, false]);
+
+        store.toggle(scope.clone(), turn_target("t1")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        check(&mut store, [false, false]);
+
+        assert_eq!(file_stamp(&path), Some(FileStamp::Absent));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(file_stamp(&path.join("inside-a-file")), None);
+    }
+
+    #[test]
+    fn upgrade_check_recovers_after_repair_and_stops_at_a_newer_version() {
+        let (_dir, path) = temp_bookmarks_path("repair");
+        let scope = session_scope();
+        let target = turn_target("t1");
+        open_shared(&path)
+            .toggle(scope.clone(), target.clone())
+            .unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let write_at_same_time = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+
+        let corrupt = vec![b'{'; good.len()];
+        write_at_same_time(&corrupt);
+        let mut store = open_shared(&path);
+        assert!(store.upgrade_message_to_turn(&scope, "m0", "t0").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        write_at_same_time(&good);
+        assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+        assert!(!store.load_error);
+        assert!(store.saved_at_ms(&scope, &target).is_some());
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(store.upgrade_message_to_turn(&scope, "m0", "t0").is_err());
+        write_at_same_time(&good);
+        assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+        assert!(!store.load_error);
+
+        let newer = r#"{"version": 99, "records": []}"#;
+        std::fs::write(&path, newer).unwrap();
+        for _ in 0..2 {
+            assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+            assert!(store.read_only_unknown_version);
+            assert!(store.saved_at_ms(&scope, &target).is_none());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 }

@@ -107,7 +107,7 @@ related:
    ```
 4. **macOS GPUI 데스크톱 앱 전체 테스트**:
    ```bash
-   cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml
+   cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support
    ```
 5. **웹 앱 검증 (`app/apps/web` 변경 시 필수, [`ADR-0008`](0008-design-system-ssot-and-shared-components.md) 디자인 시스템 SSOT 준수)**:
    ```bash

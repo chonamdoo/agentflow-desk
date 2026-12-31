@@ -771,4 +771,579 @@ final class NaraUsageSheetTests: XCTestCase {
         cache.clearIfDifferent(from: hostB)
         XCTAssertEqual(cache.preferences(for: hostA), .empty)
     }
+
+    func testZeroCostAndUnpricedTurnsMatchBetweenBodyAndAccountBreakdown() throws {
+        let reportJSON = """
+        {
+          "timezone": "Asia/Seoul",
+          "days": ["2026-12-23", "2026-12-24"],
+          "totals": {"costUsd": 0.0, "totalTokens": 3000, "costStatus": "partial", "unpricedTurns": 1, "turns": 2},
+          "series": {
+            "provider": [
+              {
+                "key": "claude",
+                "label": "Claude",
+                "costUsd": 0.0,
+                "resolvedCostUsd": null,
+                "costStatus": "partial",
+                "unpricedTurns": 1,
+                "tokens": 3000,
+                "dailyCostUsd": [0.0, 0.0],
+                "dailyResolvedCostUsd": [0.0, null],
+                "dailyTokens": [1000, 2000]
+              }
+            ]
+          },
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-23","provider":"claude","accountId":"acc-zero","label":"무료","totals":{"totalTokens":1000,"resolvedCostUsd":0.0,"costStatus":"reported","turns":1}},
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-zero","label":"무료","totals":{"totalTokens":2000,"costStatus":"unknown","unpricedTurns":1,"turns":1}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let overview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: reportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let summary = NaraUsageSeriesSliceSummary.evaluate(series: try XCTUnwrap(overview.providerSeries.first), indices: [0, 1])
+        XCTAssertTrue(summary.hasKnownCost)
+        XCTAssertTrue(summary.isPartial)
+        XCTAssertFalse(summary.isUnpriced)
+        let costState = NaraUsageMetricsNotice.sliceCostState(
+            isTokens: false,
+            hasUnpricedActivity: summary.isUnpriced || summary.isPartial,
+            hasKnownCost: summary.hasKnownCost
+        )
+        XCTAssertTrue(costState.isPartial)
+        XCTAssertFalse(costState.isUnpriced)
+
+        let accountResult = NaraUsageAccountBreakdown.compute(
+            overview: overview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-23", "2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(accountResult.rows, [.init(label: "무료", value: "$0.00 (일부)")])
+        XCTAssertEqual(accountResult.totalLabel, "확인된 비용 $0.00")
+        XCTAssertTrue(accountResult.hasPartialUnpriced)
+
+        let unknownMissingUnpricedJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 0.0, "totalTokens": 2000, "costStatus": "unknown", "turns": 2},
+          "series": {},
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-u","label":"미산정","totals":{"totalTokens":2000,"costUsd":0.0,"costStatus":"unknown","turns":2}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let unknownOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: unknownMissingUnpricedJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let unknownAccount = NaraUsageAccountBreakdown.compute(
+            overview: unknownOverview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(unknownAccount.rows, [.init(label: "미산정", value: "가격 모름")])
+        XCTAssertEqual(unknownAccount.totalLabel, "가격을 몰라요")
+        XCTAssertFalse(unknownAccount.hasPartialUnpriced)
+
+        let unknownPositiveJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 1.25, "totalTokens": 2000, "costStatus": "unknown", "turns": 2},
+          "series": {},
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-u","label":"혼합","totals":{"totalTokens":2000,"costUsd":1.25,"costStatus":"unknown","unpricedTurns":1,"turns":2}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let unknownPositiveOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: unknownPositiveJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let unknownPositiveAccount = NaraUsageAccountBreakdown.compute(
+            overview: unknownPositiveOverview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(unknownPositiveAccount.rows, [.init(label: "혼합", value: "$1.25 (일부)")])
+        XCTAssertEqual(unknownPositiveAccount.totalLabel, "확인된 비용 $1.25")
+        XCTAssertTrue(unknownPositiveAccount.hasPartialUnpriced)
+
+        let directPartial = NaraUsageSeriesSliceSummary(costUsd: 0.0, tokens: 100, isUnpriced: false, isPartial: true)
+        XCTAssertTrue(directPartial.hasKnownCost)
+
+        let sameDayMixedJSON = """
+        {
+          "timezone": "Asia/Seoul",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 0.0, "totalTokens": 2000, "costStatus": "partial", "unpricedTurns": 1, "turns": 2},
+          "series": {
+            "provider": [
+              {
+                "key": "claude",
+                "label": "Claude",
+                "costUsd": 0.0,
+                "resolvedCostUsd": null,
+                "costStatus": "partial",
+                "unpricedTurns": 1,
+                "tokens": 2000,
+                "dailyCostUsd": [0.0],
+                "dailyResolvedCostUsd": [null],
+                "dailyTokens": [2000]
+              }
+            ]
+          },
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-zero","label":"무료","totals":{"totalTokens":2000,"costUsd":0.0,"resolvedCostUsd":null,"costStatus":"partial","unpricedTurns":1,"turns":2}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let sameDayOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: sameDayMixedJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let sameDayAccount = NaraUsageAccountBreakdown.compute(
+            overview: sameDayOverview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        let sameDaySeries = try XCTUnwrap(sameDayOverview.providerSeries.first)
+        let sameDaySummary = NaraUsageSeriesSliceSummary.evaluate(
+            series: sameDaySeries,
+            indices: [0],
+            accountHasKnownCost: sameDayAccount.knownCostProviders.contains("claude"),
+            accountHasUnpriced: sameDayAccount.unpricedProviders.contains("claude")
+        )
+        XCTAssertTrue(sameDaySummary.hasKnownCost)
+        XCTAssertTrue(sameDaySummary.isPartial)
+        XCTAssertFalse(sameDaySummary.isUnpriced)
+        let sameDayBodyState = NaraUsageMetricsNotice.evaluateSeriesSliceCostState(
+            overview: sameDayOverview,
+            matchingSeries: [sameDaySeries],
+            seriesSummaries: [sameDaySeries.id: sameDaySummary],
+            indices: [0],
+            isTokens: false,
+            accountResult: sameDayAccount
+        )
+        XCTAssertTrue(sameDayBodyState.isPartial)
+        XCTAssertFalse(sameDayBodyState.isUnpriced)
+        XCTAssertEqual(sameDayAccount.totalLabel, "확인된 비용 $0.00")
+        XCTAssertEqual(sameDayAccount.rows, [.init(label: "무료", value: "$0.00 (일부)")])
+
+        let earlyFallbackJSON = """
+        {
+          "timezone": "UTC",
+          "days": [],
+          "totals": {"costUsd": 0.0, "resolvedCostUsd": null, "totalTokens": 2000, "costStatus": "partial", "unpricedTurns": 1, "turns": 2},
+          "series": {},
+          "billing": {},
+          "byAccount": [
+            {"key":"claude:acc-z","provider":"claude","accountId":"acc-z","label":"무료","totals":{"totalTokens":2000,"costUsd":0.0,"resolvedCostUsd":null,"costStatus":"partial","unpricedTurns":1,"turns":2}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let earlyFallbackOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: earlyFallbackJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let earlyAccount = NaraUsageAccountBreakdown.compute(
+            overview: earlyFallbackOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: [],
+            hasAllDays: false,
+            isFullRange: true
+        )
+        let fallbackState = NaraUsageMetricsNotice.evaluateFallbackCostState(
+            overview: earlyFallbackOverview,
+            isTokens: false,
+            accountResult: earlyAccount
+        )
+        XCTAssertTrue(fallbackState.isPartial)
+        XCTAssertFalse(fallbackState.isUnpriced)
+        XCTAssertEqual(earlyAccount.totalLabel, "확인된 비용 $0.00")
+        XCTAssertEqual(earlyAccount.rows, [.init(label: "claude · 무료", value: "$0.00 (일부)")])
+
+        let legacyA = UsageSeriesBreakdown(
+            id: "provider:p1",
+            key: "p1",
+            label: "P1",
+            provider: "p1",
+            costUsd: 0.0,
+            resolvedCostUsd: 0.0,
+            costStatus: "reported",
+            tokens: 1000,
+            dailyCostUsd: [0.0],
+            dailyResolvedCostUsd: [],
+            dailyTokens: [1000]
+        )
+        let legacyB = UsageSeriesBreakdown(
+            id: "provider:p2",
+            key: "p2",
+            label: "P2",
+            provider: "p2",
+            costUsd: 0.0,
+            resolvedCostUsd: nil,
+            costStatus: "unknown",
+            unpricedTurns: 1,
+            tokens: 2000,
+            dailyCostUsd: [0.0],
+            dailyResolvedCostUsd: [],
+            dailyTokens: [2000]
+        )
+        let evalA = NaraUsageSeriesSliceSummary.evaluate(series: legacyA, indices: [0])
+        let evalB = NaraUsageSeriesSliceSummary.evaluate(series: legacyB, indices: [0])
+        XCTAssertTrue(evalA.hasKnownCost)
+        XCTAssertFalse(evalA.isUnpriced)
+        XCTAssertFalse(evalB.hasKnownCost)
+        XCTAssertTrue(evalB.isUnpriced)
+        let legacyBodyState = NaraUsageMetricsNotice.evaluateSeriesSliceCostState(
+            overview: earlyFallbackOverview,
+            matchingSeries: [legacyA, legacyB],
+            seriesSummaries: [legacyA.id: evalA, legacyB.id: evalB],
+            indices: [0],
+            isTokens: false,
+            accountResult: .init(totalLabel: "", rows: [], emptyMessage: nil)
+        )
+        XCTAssertTrue(legacyBodyState.isPartial)
+        XCTAssertFalse(legacyBodyState.isUnpriced)
+
+        let earlyNoAccountJSON = """
+        {
+          "timezone": "UTC",
+          "days": [],
+          "totals": {"costUsd": 0.0, "resolvedCostUsd": null, "totalTokens": 2000, "costStatus": "partial", "unpricedTurns": 1, "turns": 2},
+          "series": {},
+          "billing": {}
+        }
+        """.data(using: .utf8)!
+        let earlyNoAccountOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: earlyNoAccountJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let emptyAccount = NaraUsageAccountBreakdown.compute(
+            overview: earlyNoAccountOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: [],
+            hasAllDays: false,
+            isFullRange: true
+        )
+        let earlyNoAccountState = NaraUsageMetricsNotice.evaluateFallbackCostState(
+            overview: earlyNoAccountOverview,
+            isTokens: false,
+            accountResult: emptyAccount
+        )
+        XCTAssertTrue(earlyNoAccountState.isPartial)
+        XCTAssertFalse(earlyNoAccountState.isUnpriced)
+
+        let oldReport = """
+        {
+          "days": ["2026-12-23", "2026-12-24"],
+          "totals": {"costUsd": 5.0, "totalTokens": 2000},
+          "byDay": [
+            {"key": "2026-12-23", "totals": {"costUsd": 3.5, "turns": 1}},
+            {"key": "2026-12-24", "totals": {"costUsd": 1.5, "turns": 1}}
+          ]
+        }
+        """
+        var legacy = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: Data(oldReport.utf8)),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let today = ["2026-12-24"]
+        func periodCost(_ labels: [String]) -> (cost: Double, state: NaraUsageSliceCostState) {
+            NaraUsageMetricsNotice.periodFallback(
+                overview: legacy, labels: labels, accountResult: emptyAccount, isTokens: false
+            )
+        }
+        XCTAssertEqual(periodCost(legacy.fullDailyLabels).cost, 5)
+        XCTAssertEqual(periodCost(today).cost, 1.5)
+        XCTAssertFalse(periodCost(today).state.isUnpriced)
+        legacy.dailyTotals = [:]
+        XCTAssertTrue(periodCost(today).state.isUnpriced)
+        XCTAssertEqual(periodCost(legacy.fullDailyLabels).cost, 5)
+
+        let positiveAccountFallback = NaraUsageAccountBreakdown.Result(
+            totalLabel: "확인된 비용 $1.50",
+            rows: [.init(label: "개인", value: "$1.50 (일부)")],
+            emptyMessage: nil,
+            hasPartialUnpriced: true,
+            hasKnownCost: true,
+            knownCostTotal: 1.50,
+            knownCostProviders: ["claude"],
+            unpricedProviders: ["claude"]
+        )
+        XCTAssertEqual(
+            NaraUsageMetricsNotice.resolvedFallbackCost(overview: earlyNoAccountOverview, accountResult: positiveAccountFallback),
+            1.50
+        )
+
+        for resolvedDaily: [Double?] in [[nil], []] {
+            let fullRangePartial = UsageSeriesBreakdown(
+                id: "provider:p-full",
+                key: "p-full",
+                label: "P Full",
+                provider: "p-full",
+                costUsd: 0.0,
+                resolvedCostUsd: nil,
+                costStatus: "partial",
+                unpricedTurns: 1,
+                tokens: 1000,
+                dailyCostUsd: [0.0],
+                dailyResolvedCostUsd: resolvedDaily,
+                dailyTokens: [1000]
+            )
+            let fullEval = NaraUsageSeriesSliceSummary.evaluate(series: fullRangePartial, indices: [0], isFullRange: true)
+            XCTAssertTrue(fullEval.hasKnownCost)
+            XCTAssertTrue(fullEval.isPartial)
+            XCTAssertFalse(fullEval.isUnpriced)
+        }
+
+        let legacyPartialZeroDay = UsageSeriesBreakdown(
+            id: "provider:p-zero",
+            key: "p-zero",
+            label: "P Zero",
+            provider: "p-zero",
+            costUsd: 1.0,
+            resolvedCostUsd: nil,
+            costStatus: "partial",
+            unpricedTurns: 1,
+            tokens: 2000,
+            dailyCostUsd: [1.0, 0.0],
+            dailyResolvedCostUsd: [],
+            dailyTokens: [2000, 0]
+        )
+        let zeroDayEval = NaraUsageSeriesSliceSummary.evaluate(series: legacyPartialZeroDay, indices: [1], isFullRange: false)
+        XCTAssertFalse(zeroDayEval.hasKnownCost)
+        XCTAssertFalse(zeroDayEval.isPartial)
+        XCTAssertFalse(zeroDayEval.isUnpriced)
+
+        let allUnknownZeroTokenJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 0.0, "totalTokens": 0, "costStatus": "unknown", "unpricedTurns": 1, "turns": 1},
+          "series": {},
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-u","label":"미산정","totals":{"totalTokens":0,"costStatus":"unknown","unpricedTurns":1,"turns":1}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let allUnknownOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: allUnknownZeroTokenJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let allUnknownAccount = NaraUsageAccountBreakdown.compute(
+            overview: allUnknownOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        let allUnknownBodyState = NaraUsageMetricsNotice.evaluateSeriesSliceCostState(
+            overview: allUnknownOverview,
+            matchingSeries: [],
+            seriesSummaries: [:],
+            indices: [0],
+            isTokens: false,
+            accountResult: allUnknownAccount
+        )
+        XCTAssertTrue(allUnknownBodyState.isUnpriced)
+        XCTAssertFalse(allUnknownBodyState.isPartial)
+    }
+
+    @MainActor
+    func testComposerModelLoadStateClearsErrorAndIsolatesServerSwitches() async throws {
+        final class FakeModelRepo: ComposerModelRepository, @unchecked Sendable {
+            var nextModels: (ComposerModelTarget) async throws -> [ComposerModel]
+            var nextPreferences: () async throws -> ModelPreferences = { .empty }
+
+            init(nextModels: @escaping (ComposerModelTarget) async throws -> [ComposerModel]) {
+                self.nextModels = nextModels
+            }
+
+            func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
+                try await nextModels(target)
+            }
+
+            func fetchModelPreferences() async throws -> ModelPreferences {
+                try await nextPreferences()
+            }
+        }
+
+        let hostA = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-a", label: "A", baseURL: URL(string: "https://a.example")!, environmentId: "env-a")],
+                activeProfileId: "host-a"
+            )
+        )
+        let hostB = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-b", label: "B", baseURL: URL(string: "https://b.example")!, environmentId: "env-b")],
+                activeProfileId: "host-b"
+            )
+        )
+        let target1 = ComposerModelTarget.session("s-1")
+        let target2 = ComposerModelTarget.session("s-2")
+        let modelA = ComposerModel(accountId: "acc-a", provider: "codex", model: "gpt-a", label: "GPT A")
+        let modelB = ComposerModel(accountId: "acc-b", provider: "codex", model: "gpt-b", label: "GPT B")
+
+        var activeScope = hostA
+        var activeTarget = target1
+        var state = ComposerModelLoadState()
+        let repo = FakeModelRepo { _ in
+            throw DomainError.serverRefused(code: "http_500", message: "서버 오류")
+        }
+
+        state.beginLoad(scope: hostA, target: target1)
+        let failOutcome = await ComposerModelPicker.fetchOutcome(
+            repository: repo,
+            scope: hostA,
+            target: target1,
+            selection: nil,
+            currentModel: nil,
+            currentProvider: nil,
+            currentAccountId: nil,
+            cachedPreferences: .empty,
+            isCurrent: { activeScope == hostA && activeTarget == target1 }
+        )
+        XCTAssertTrue(state.apply(failOutcome, scope: hostA, target: target1))
+        XCTAssertNotNil(state.error)
+
+        repo.nextModels = { _ in [modelA] }
+        state.beginLoad(scope: hostA, target: target1)
+        XCTAssertNil(state.error)
+        let okOutcome = await ComposerModelPicker.fetchOutcome(
+            repository: repo,
+            scope: hostA,
+            target: target1,
+            selection: nil,
+            currentModel: nil,
+            currentProvider: nil,
+            currentAccountId: nil,
+            cachedPreferences: .empty,
+            isCurrent: { activeScope == hostA && activeTarget == target1 }
+        )
+        XCTAssertTrue(state.apply(okOutcome, scope: hostA, target: target1))
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.models, [modelA])
+
+        repo.nextModels = { _ in throw DomainError.serverRefused(code: "http_404", message: "없음") }
+        let notFoundOutcome = await ComposerModelPicker.fetchOutcome(
+            repository: repo,
+            scope: hostA,
+            target: target1,
+            selection: nil,
+            currentModel: nil,
+            currentProvider: nil,
+            currentAccountId: nil,
+            cachedPreferences: .empty,
+            isCurrent: { activeScope == hostA && activeTarget == target1 }
+        )
+        XCTAssertTrue(state.apply(notFoundOutcome, scope: hostA, target: target1))
+        XCTAssertNil(state.error)
+        XCTAssertEqual(state.models, [])
+
+        var releaseStale: CheckedContinuation<[ComposerModel], Error>?
+        let staleStarted = expectation(description: "stale started")
+        repo.nextModels = { target in
+            if target == target1 {
+                staleStarted.fulfill()
+                return try await withCheckedThrowingContinuation { continuation in
+                    releaseStale = continuation
+                }
+            }
+            return [modelB]
+        }
+
+        state.beginLoad(scope: hostA, target: target1)
+        let staleTask = Task { @MainActor in
+            await ComposerModelPicker.fetchOutcome(
+                repository: repo,
+                scope: hostA,
+                target: target1,
+                selection: nil,
+                currentModel: nil,
+                currentProvider: nil,
+                currentAccountId: nil,
+                cachedPreferences: .empty,
+                isCurrent: { activeScope == hostA && activeTarget == target1 }
+            )
+        }
+        await fulfillment(of: [staleStarted], timeout: 2.0)
+
+        activeScope = hostB
+        activeTarget = target2
+        state.beginLoad(scope: hostB, target: target2)
+        XCTAssertNil(state.models)
+        XCTAssertNil(state.error)
+        let bOutcome = await ComposerModelPicker.fetchOutcome(
+            repository: repo,
+            scope: hostB,
+            target: target2,
+            selection: nil,
+            currentModel: nil,
+            currentProvider: nil,
+            currentAccountId: nil,
+            cachedPreferences: .empty,
+            isCurrent: { activeScope == hostB && activeTarget == target2 }
+        )
+        XCTAssertTrue(state.apply(bOutcome, scope: hostB, target: target2))
+        XCTAssertEqual(state.models, [modelB])
+
+        releaseStale?.resume(returning: [modelA])
+        let staleResult = await staleTask.value
+        XCTAssertEqual(staleResult, .ignored)
+        XCTAssertFalse(state.apply(staleResult, scope: hostA, target: target1))
+        XCTAssertEqual(state.models, [modelB])
+        XCTAssertNil(state.error)
+
+        state.beginLoad(scope: hostB, target: target1)
+        XCTAssertNil(state.models)
+        XCTAssertFalse(state.applyFailure(scope: hostB, target: target2, message: "이전 target 오류"))
+        XCTAssertNil(state.error)
+
+        let sessionWithoutAccountJSON = #"{"id":"s-no-acc","provider":"codex","model":"gpt-5.4-mini"}"#.data(using: .utf8)!
+        let decodedSession = try JSONDecoder().decode(SnapshotResponseDTO.SessionDTO.self, from: sessionWithoutAccountJSON)
+        XCTAssertNil(decodedSession.accountId)
+    }
 }

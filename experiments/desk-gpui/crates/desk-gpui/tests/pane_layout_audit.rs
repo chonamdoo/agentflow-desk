@@ -33,9 +33,9 @@ use desk_protocol::{
     ScheduleUpcomingItem, SessionWorkItem,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, size,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -82,7 +82,7 @@ use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
     SidebarSelection, TaskListPane, TaskSessionItem,
 };
-use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
+use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll, space};
 use crate::thread_pane::{
     ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
     thread_list_has_top_overflow,
@@ -3196,6 +3196,9 @@ fn measure_task_pane(
         is_primary: false,
         permission_hint: perm.map(str::to_string),
         avatar_seed: Some(id.to_string()),
+        approval_mode: None,
+        autonomy_level: 0,
+        archived: false,
     })
     .collect();
     let sample_rooms: Vec<RoomSidebarItem> = vec![
@@ -3441,6 +3444,9 @@ fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some(format!("b{b}")),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         })
         .collect();
     pane.rooms = (0..SIDEBAR_SCROLL_ROOM_COUNT)
@@ -4272,6 +4278,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-consent".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
         BotSidebarItem {
             bot_id: "b-deposit".to_string(),
@@ -4283,6 +4292,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-deposit".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
     ];
 }
@@ -4337,6 +4349,785 @@ fn measure_sidebar_scroll_regions(
     check_sidebar_no_overflow(theme, window, cx, failures);
     check_sidebar_stale_frame_clip(threshold - 32.0, theme, window, cx, failures);
     check_sidebar_pinned_and_bot_label_widths(theme, window, cx, failures);
+    for (width, height) in [(SIDEBAR_W, 900.0), (400.0, 380.0)] {
+        check_sidebar_offscreen_projects(theme, width, height, cx, failures);
+    }
+    check_sidebar_offscreen_growth(theme, window, cx, failures);
+}
+
+const OFFSCREEN_PROJECT_COUNT: usize = 50;
+
+fn sidebar_offscreen_fixture(pane: &mut TaskListPane) {
+    sidebar_scroll_fixture(pane);
+    let template = pane.projects[0].clone();
+    pane.projects = (0..OFFSCREEN_PROJECT_COUNT)
+        .map(|p| {
+            let mut project = template.clone();
+            project.id = format!("p{p}");
+            project.name = format!("프로젝트 {p}");
+            project.tasks.truncate(p % 6);
+            for (t, task) in project.tasks.iter_mut().enumerate() {
+                task.id = format!("p{p}-t{t}");
+                task.project_id = project.id.clone();
+                task.session_id = Some(format!("s-{p}-{t}"));
+            }
+            project
+        })
+        .collect();
+    let session = |id: String, project_id: Option<String>, pinned: bool| TaskSessionItem {
+        id,
+        title: "대화".to_string(),
+        status: "idle".to_string(),
+        project_id,
+        updated_at: "2026-12-28T12:00:00Z".to_string(),
+        pinned_at: pinned.then(|| "2026-12-28T12:00:00Z".to_string()),
+    };
+    pane.sessions = (0..20)
+        .map(|n| session(format!("pin-{n}"), None, true))
+        .chain((0..40).map(|n| session(format!("chat-{n}"), None, false)))
+        .chain((0..OFFSCREEN_PROJECT_COUNT).flat_map(|p| {
+            (0..p % 6).map(move |t| session(format!("s-{p}-{t}"), Some(format!("p{p}")), false))
+        }))
+        .collect();
+    pane.pinned_section_collapsed = true;
+    pane.general_sessions_section_collapsed = true;
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+fn press_and_release(_: &mut Window, _: &mut App, _: gpui::Point<Pixels>) {
+    panic!("pane_layout_audit requires gallery-observe for pointer input")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn press_and_release(win: &mut Window, cx: &mut App, position: gpui::Point<Pixels>) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let modifiers = Modifiers::default();
+    win.observe_dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+struct SidebarHost {
+    pane: Entity<TaskListPane>,
+    outside: gpui::FocusHandle,
+}
+
+impl Render for SidebarHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu = self.pane.update(cx, |pane, cx| {
+            let palette = ThemePalette::for_mode(pane.theme_mode);
+            pane.render_sidebar_context_menu(palette, window, cx)
+        });
+        div()
+            .size_full()
+            .child(self.pane.clone())
+            .child(div().track_focus(&self.outside))
+            .children(menu)
+    }
+}
+
+struct SidebarBuilt {
+    blocks: Vec<(usize, Bounds<Pixels>)>,
+    offset: Pixels,
+    max_offset: Pixels,
+    view: Bounds<Pixels>,
+}
+
+impl SidebarBuilt {
+    fn header(&self, pane: &Entity<TaskListPane>, project_id: &str, cx: &App) -> Bounds<Pixels> {
+        let projects = &pane.read(cx).projects;
+        let ix = projects.iter().position(|p| p.id == project_id).unwrap();
+        let empty = projects.iter().position(|p| p.tasks.is_empty()).unwrap();
+        Bounds::new(
+            self.blocks[ix].1.origin,
+            size(self.view.size.width, self.blocks[empty].1.size.height),
+        )
+    }
+
+    fn task_row(
+        &self,
+        pane: &Entity<TaskListPane>,
+        project_id: &str,
+        row: usize,
+        cx: &App,
+    ) -> Bounds<Pixels> {
+        let project = &pane.read(cx).projects;
+        let ix = project.iter().position(|p| p.id == project_id).unwrap();
+        let header = self.header(pane, project_id, cx);
+        let rows = project[ix].tasks.len() as f32;
+        let gap = px(space::S0_5U);
+        let top = header.bottom() + gap * 2.0;
+        let bottom = self.blocks[ix].1.bottom() - px(space::S1U);
+        let height = (bottom + gap - top) / rows - gap;
+        Bounds::new(
+            point(
+                header.left() + px(space::S6U),
+                top + (height + gap) * row as f32,
+            ),
+            size(header.size.width / 2.0, height),
+        )
+    }
+}
+
+fn sidebar_built(pane: &Entity<TaskListPane>, cx: &App) -> SidebarBuilt {
+    let pane = pane.read(cx);
+    let scroll = &pane.sidebar_scroll;
+    SidebarBuilt {
+        blocks: pane.project_window.built_probe.borrow().clone(),
+        offset: scroll.offset().y,
+        max_offset: scroll.max_offset().height,
+        view: scroll.bounds(),
+    }
+}
+
+fn compare_sidebar_with_full_build(
+    case: &str,
+    expect_partial: bool,
+    shown: &SidebarBuilt,
+    full: &SidebarBuilt,
+    failures: &mut Vec<String>,
+) {
+    let (built, all) = (shown.blocks.len(), full.blocks.len());
+    println!(
+        "[sidebar_offscreen] {case}: built {built} of {all}, offset {} of {}",
+        shown.offset, shown.max_offset
+    );
+    if all != OFFSCREEN_PROJECT_COUNT || (built < all) != expect_partial {
+        failures.push(format!(
+            "sidebar_offscreen {case}: built {built} of {all}, expected partial={expect_partial}"
+        ));
+    }
+    if (shown.offset - full.offset).abs() >= px(1.0)
+        || (shown.max_offset - full.max_offset).abs() >= px(1.0)
+    {
+        failures.push(format!(
+            "sidebar_offscreen {case}: scroll {} of {}, full build {} of {}",
+            shown.offset, shown.max_offset, full.offset, full.max_offset
+        ));
+    }
+    let in_view = full
+        .blocks
+        .iter()
+        .filter(|(_, block)| block.bottom() > full.view.top() && block.top() < full.view.bottom());
+    for (ix, want) in in_view {
+        let got = shown.blocks.iter().find(|(built_ix, _)| built_ix == ix);
+        if got.is_none_or(|(_, block)| {
+            (block.top() - want.top()).abs() >= px(1.0)
+                || (block.size.height - want.size.height).abs() >= px(1.0)
+        }) {
+            failures.push(format!(
+                "sidebar_offscreen {case}: project {ix} should be at {want:?}, got {got:?}"
+            ));
+        }
+    }
+}
+
+fn check_sidebar_offscreen_projects(
+    theme: ThemeMode,
+    width: f32,
+    height: f32,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let clicked = Arc::new(Mutex::new(String::new()));
+    let record = || -> Arc<dyn Fn(String) + Send + Sync> {
+        let clicked = Arc::clone(&clicked);
+        Arc::new(move |id| *clicked.lock().expect("clicked") = id)
+    };
+    let mut callbacks = sidebar_scroll_callbacks();
+    callbacks.on_select_project = record();
+    callbacks.on_select_room = record();
+    callbacks.on_select_bot = record();
+    let on_task = record();
+    callbacks.on_select_project_task = Arc::new(move |_, id| on_task(id.unwrap_or_default()));
+    let pane = cx.new(|cx| {
+        let mut pane = TaskListPane::new(cx, callbacks);
+        pane.theme_mode = theme;
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.external_context_menu = true;
+        sidebar_offscreen_fixture(&mut pane);
+        pane
+    });
+    let outside = cx.focus_handle();
+    let root = cx.new(|_| SidebarHost {
+        pane: pane.clone(),
+        outside: outside.clone(),
+    });
+    let host: gpui::AnyWindowHandle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(width), px(height)),
+                ))),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |_, _| root,
+        )
+        .expect("sidebar window")
+        .into();
+    host.update(cx, |_, window, cx| {
+        let size = format!("{width:.0}x{height:.0} {theme:?}");
+        let mut draws = |count: usize, cx: &mut App| {
+            for _ in 0..count {
+                window.draw(cx).clear();
+            }
+        };
+        draws(4, cx);
+        let max_offset = px_f(pane.read(cx).sidebar_scroll.max_offset().height);
+        let mut target_failures = Vec::new();
+        let mut check = |case: &str,
+                         offset: f32,
+                         expect_partial: bool,
+                         change: &dyn Fn(&mut TaskListPane, &mut Context<TaskListPane>),
+                         cx: &mut App| {
+            sidebar_set_offset(&pane, cx, offset);
+            draws(2, cx);
+            pane.update(cx, |pane, cx| change(pane, cx));
+            let frames = match case.split(' ').next() {
+                Some("settled") => 3,
+                Some("after") => 2,
+                _ => 1,
+            };
+            draws(frames, cx);
+            let shown = sidebar_built(&pane, cx);
+            pane.read(cx).project_window.forget();
+            draws(1, cx);
+            let full = sidebar_built(&pane, cx);
+            let case = format!("{size} {case}");
+            compare_sidebar_with_full_build(&case, expect_partial, &shown, &full, failures);
+            full
+        };
+        let mut in_view = |case: &str, row: Bounds<Pixels>, view: Bounds<Pixels>| {
+            println!("[sidebar_offscreen] {size} {case}: row {row:?} in {view:?}");
+            if row.size.height < px(10.0)
+                || row.top() < view.top() - px(1.0)
+                || row.bottom() > view.bottom() + px(1.0)
+            {
+                target_failures.push(format!(
+                    "sidebar_offscreen {size} {case}: row {row:?} is outside {view:?}"
+                ));
+            }
+        };
+        let scroll_to = |offset: f32| {
+            move |pane: &mut TaskListPane, _: &mut Context<TaskListPane>| {
+                pane.sidebar_scroll.set_offset(point(px(0.0), px(offset)));
+            }
+        };
+        for part in [0.0, 0.1, 0.35, 0.5, 0.8, 1.0] {
+            let offset = -max_offset * part;
+            check(&format!("at {part}"), offset, true, &scroll_to(offset), cx);
+        }
+        check("jump to end", 0.0, true, &scroll_to(-max_offset), cx);
+        check(
+            "past the end",
+            -max_offset,
+            true,
+            &scroll_to(-max_offset - 1600.0),
+            cx,
+        );
+        check(
+            "same height content",
+            -900.0,
+            true,
+            &|pane, _| {
+                pane.projects[12].working_count = 1;
+                pane.unread_session_ids.insert("s-11-0".to_string());
+            },
+            cx,
+        );
+        check(
+            "pinned opened",
+            -900.0,
+            false,
+            &|pane, _| pane.pinned_section_collapsed = false,
+            cx,
+        );
+        check(
+            "pinned closed",
+            -2400.0,
+            false,
+            &|pane, _| pane.pinned_section_collapsed = true,
+            cx,
+        );
+        check(
+            "fewer bots",
+            -2400.0,
+            false,
+            &|pane, _| pane.bots.truncate(1),
+            cx,
+        );
+        check(
+            "reordered",
+            -2400.0,
+            false,
+            &|pane, _| pane.projects.rotate_left(13),
+            cx,
+        );
+        check(
+            "projects collapsed",
+            -2400.0,
+            false,
+            &|pane, _| {
+                pane.collapsed_projects = (0..40).map(|p| format!("p{p}")).collect();
+            },
+            cx,
+        );
+        check(
+            "projects expanded",
+            -900.0,
+            false,
+            &|pane, _| pane.collapsed_projects.clear(),
+            cx,
+        );
+        check(
+            "pin buttons gone",
+            -2400.0,
+            false,
+            &|pane, _| {
+                pane.pending_archiving_session_ids = pane
+                    .sessions
+                    .iter()
+                    .filter(|session| session.id.starts_with("s-"))
+                    .map(|session| session.id.clone())
+                    .collect();
+            },
+            cx,
+        );
+        check(
+            "title with a line break",
+            -2400.0,
+            false,
+            &|pane, _| {
+                pane.projects[2].tasks[0].title = "첫 줄\n둘째 줄".to_string();
+            },
+            cx,
+        );
+        check(
+            "rooms closed",
+            -2400.0,
+            false,
+            &|pane, _| {
+                pane.rooms_section_collapsed = true;
+            },
+            cx,
+        );
+        pane.update(cx, |pane, _| {
+            pane.general_sessions_section_collapsed = false
+        });
+        check(
+            "chats closed",
+            -100_000.0,
+            false,
+            &|pane, _| {
+                pane.general_sessions_section_collapsed = true;
+            },
+            cx,
+        );
+        check("past the start", 0.0, true, &scroll_to(1600.0), cx);
+        let full = check(
+            "after a reveal",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p17".to_string());
+                pane.active_session_id = Some("s-17-0".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "revealed task",
+            full.task_row(&pane, "p17", 0, cx),
+            full.view,
+        );
+        let full = check(
+            "after a restored session",
+            -6000.0,
+            true,
+            &|pane, cx| assert!(pane.show_session("s-17-1", cx)),
+            cx,
+        );
+        in_view(
+            "restored task",
+            full.task_row(&pane, "p17", 1, cx),
+            full.view,
+        );
+        let full = check(
+            "settled after choosing a session that never arrives",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p22".to_string());
+                pane.active_session_id = Some("never".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "project of a missing task",
+            full.header(&pane, "p22", cx),
+            full.view,
+        );
+        let full = check(
+            "settled after scrolling away from it",
+            -1200.0,
+            true,
+            &scroll_to(-4800.0),
+            cx,
+        );
+        assert_eq!(full.offset, px(-4800.0), "the view moved back");
+        let full = check(
+            "settled after choosing a session not listed yet",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p17".to_string());
+                pane.active_session_id = Some("late".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "project of a late task",
+            full.header(&pane, "p17", cx),
+            full.view,
+        );
+        let full = check(
+            "after the session arrived",
+            -6000.0,
+            false,
+            &|pane, _| {
+                let project = pane.projects.iter_mut().find(|p| p.id == "p17").unwrap();
+                project.tasks[2].session_id = Some("late".to_string());
+            },
+            cx,
+        );
+        in_view("late task", full.task_row(&pane, "p17", 2, cx), full.view);
+        let full = check(
+            "after choosing another project",
+            -100.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p0".to_string());
+                pane.active_session_id = None;
+            },
+            cx,
+        );
+        in_view("other project", full.header(&pane, "p0", cx), full.view);
+        let full = check(
+            "after choosing the late session again",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p17".to_string());
+                pane.active_session_id = Some("late".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "late task again",
+            full.task_row(&pane, "p17", 2, cx),
+            full.view,
+        );
+        let pin = |pane: &mut TaskListPane, pinned: bool| {
+            let session = pane.sessions.iter_mut().find(|s| s.id == "s-17-3").unwrap();
+            session.pinned_at = pinned.then(|| "2026-12-28T12:00:00Z".to_string());
+        };
+        pane.update(cx, |pane, _| {
+            pane.pending_archiving_session_ids.clear();
+            pin(pane, true);
+        });
+        check(
+            "after showing a pinned session",
+            -6000.0,
+            true,
+            &|pane, cx| assert!(pane.show_session("s-17-3", cx)),
+            cx,
+        );
+        let full = check(
+            "after the shown session was unpinned",
+            -6000.0,
+            false,
+            &|pane, _| pin(pane, false),
+            cx,
+        );
+        in_view(
+            "unpinned task",
+            full.task_row(&pane, "p17", 3, cx),
+            full.view,
+        );
+        check(
+            "after choosing a bot that is not listed",
+            -6000.0,
+            true,
+            &|pane, _| pane.active_selection = SidebarSelection::Bot("gone".to_string()),
+            cx,
+        );
+        check(
+            "after choosing a room in a closed section",
+            -6000.0,
+            true,
+            &|pane, _| pane.active_selection = SidebarSelection::Room("r0".to_string()),
+            cx,
+        );
+        let full = check(
+            "after the room section opened",
+            -6000.0,
+            false,
+            &|pane, _| pane.rooms_section_collapsed = false,
+            cx,
+        );
+        let room = probe.lock().expect("probe")["sidebar-room-0"];
+        in_view("revealed room", room, full.view);
+        pane.update(cx, |pane, _| pane.rooms_overflow_expanded = false);
+        check(
+            "active room past the limit",
+            -2400.0,
+            height > 820.0,
+            &|pane, _| pane.rooms.rotate_left(1),
+            cx,
+        );
+        check(
+            "projects under pinned names",
+            -2400.0,
+            false,
+            &|pane, _| {
+                for session in &mut pane.sessions {
+                    if session.pinned_at.is_some() {
+                        session.project_id = Some("p1".to_string());
+                    }
+                }
+            },
+            cx,
+        );
+
+        pane.update(cx, |pane, _| pane.pinned_section_collapsed = false);
+        let mut recovers = |case: &str, change: &dyn Fn(&mut TaskListPane)| {
+            sidebar_set_offset(&pane, cx, -2400.0);
+            draws(2, cx);
+            pane.update(cx, |pane, _| change(pane));
+            let counts = [(); 4].map(|_| {
+                draws(1, cx);
+                pane.read(cx).project_window.built_probe.borrow().len()
+            });
+            println!("[sidebar_offscreen] {size} {case}: built {counts:?}");
+            let full = counts.map(|built| built == OFFSCREEN_PROJECT_COUNT);
+            if full != [false, true, false, false] {
+                failures.push(format!(
+                    "sidebar_offscreen {size} {case}: want one full build, got {counts:?}"
+                ));
+            }
+        };
+        recovers("wrong saved height", &|pane| {
+            let shown = pane.project_window.built_probe.borrow()[1].0;
+            pane.project_window.stretch_saved(shown, px(80.0));
+        });
+        recovers("taller room rows", &|pane| {
+            pane.rooms[0].name = "첫 줄\n둘째 줄\n셋째 줄".to_string();
+        });
+        recovers("jump during layout", &|pane| {
+            pane.sidebar_scroll.scroll_to_bottom();
+        });
+        recovers("jump up during layout", &|pane| {
+            pane.sidebar_scroll.scroll_to_item(0);
+        });
+        failures.append(&mut target_failures);
+    })
+    .expect("sidebar checks");
+    host.update(cx, |_, window, cx| {
+        let built = |cx: &App| pane.read(cx).project_window.built_probe.borrow().len();
+        let draw = |count: usize, window: &mut Window, cx: &mut App| {
+            for _ in 0..count {
+                window.draw(cx).clear();
+            }
+            built(cx)
+        };
+        let in_sidebar = |window: &Window, cx: &App| {
+            let pane = &pane.read(cx).focus_handle;
+            !pane.is_focused(window) && pane.contains_focused(window, cx)
+        };
+        let size = format!("{width:.0}x{height:.0} {theme:?}");
+        for (target, id) in [("task", "s-17-0"), ("project", "p17"), ("room", "r1"), ("bot", "b0")] {
+            window.blur();
+            pane.update(cx, |pane, _| {
+                pane.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
+                pane.pinned_section_collapsed = true;
+            });
+            draw(3, window, cx);
+            pane.read(cx).project_window.forget();
+            draw(1, window, cx);
+            let full = sidebar_built(&pane, cx);
+            let row = match target {
+                "task" => full.task_row(&pane, "p17", 0, cx),
+                "project" => full.header(&pane, "p17", cx),
+                "room" => probe.lock().expect("probe")["sidebar-room-0"],
+                _ => probe.lock().expect("probe")["sidebar-bot-0"],
+            };
+            let scroll = (full.view.center().y - row.center().y).min(px(0.0));
+            pane.read(cx).sidebar_scroll.set_offset(point(px(0.0), scroll));
+            draw(2, window, cx);
+            let before = built(cx);
+            let scrolled = pane.read(cx).sidebar_scroll.offset().y;
+            press_and_release(window, cx, row.center() + point(px(0.0), scrolled));
+            let chosen = std::mem::take(&mut *clicked.lock().expect("clicked"));
+            let after = draw(3, window, cx);
+            let kept = in_sidebar(window, cx);
+            let on_pane = pane.read(cx).focus_handle.is_focused(window);
+            println!(
+                "[sidebar_offscreen] {size} click {target}: built {before} -> {after}, row keeps focus {kept}, pane has focus {on_pane}, chose {chosen}"
+            );
+            if chosen != id
+                || kept
+                || before >= OFFSCREEN_PROJECT_COUNT || after >= OFFSCREEN_PROJECT_COUNT {
+                failures.push(format!(
+                    "sidebar_offscreen {size} click {target}: built {before} -> {after}, row keeps focus {kept}, chose {chosen}"
+                ));
+            }
+        }
+
+        window.blur();
+        pane.read(cx)
+            .sidebar_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        let before = draw(3, window, cx);
+        window.focus_next();
+        let inside = draw(1, window, cx);
+        let stops = |window: &mut Window, cx: &mut App| {
+            let first = window.focused(cx);
+            let mut stops = Vec::new();
+            while stops.len() < 1000 {
+                stops.push(window.focused(cx));
+                window.focus_next();
+                if window.focused(cx) == first {
+                    break;
+                }
+            }
+            stops
+        };
+        let order = stops(window, cx);
+        pane.read(cx).project_window.forget();
+        draw(1, window, cx);
+        let full_order = stops(window, cx);
+        let rows: usize = pane.read(cx).projects.iter().map(|p| p.tasks.len()).sum();
+        println!(
+            "[sidebar_offscreen] {size} focus: built {before} -> {inside}, stops {}, rows {rows}",
+            order.len()
+        );
+        if before >= OFFSCREEN_PROJECT_COUNT
+            || inside != OFFSCREEN_PROJECT_COUNT
+            || order.len() < rows
+            || order != full_order
+        {
+            failures.push(format!(
+                "sidebar_offscreen {size} focus: built {before} -> {inside}, stops {} and {} in a full build, rows {rows}",
+                order.len(),
+                full_order.len()
+            ));
+        }
+
+        for case in ["bot menu", "settings stand-in"] {
+            window.blur();
+            draw(2, window, cx);
+            window.focus_next();
+            draw(1, window, cx);
+            let order = stops(window, cx);
+            let far = order.len() * 3 / 4;
+            let row = order[far].clone().expect("far row");
+            row.focus(window);
+            draw(2, window, cx);
+            let held = if case == "bot menu" {
+                pane.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "b0".to_string(),
+                        point(px(40.0), px(40.0)),
+                        window,
+                        cx,
+                    );
+                });
+                let held = draw(3, window, cx);
+                window.dispatch_keystroke(gpui::Keystroke::parse("escape").expect("escape"), cx);
+                held
+            } else {
+                pane.update(cx, |pane, _| pane.return_focus_held = true);
+                outside.focus(window);
+                let held = draw(3, window, cx);
+                pane.update(cx, |pane, _| pane.return_focus_held = false);
+                row.focus(window);
+                held
+            };
+            draw(2, window, cx);
+            let back = window.focused(cx).as_ref() == Some(&row) && in_sidebar(window, cx);
+            window.focus_next();
+            let next = window.focused(cx) == order[(far + 1) % order.len()];
+            outside.focus(window);
+            let left = draw(2, window, cx);
+            println!(
+                "[sidebar_offscreen] {size} {case}: built {held} while open, {left} after leaving, focus back {back}, next stop {next}"
+            );
+            if !back || !next || left >= OFFSCREEN_PROJECT_COUNT {
+                failures.push(format!(
+                    "sidebar_offscreen {size} {case}: built {held} while open, {left} after leaving, focus back {back}, next stop {next}"
+                ));
+            }
+        }
+        window.remove_window();
+    })
+    .expect("sidebar focus");
+}
+
+fn check_sidebar_offscreen_growth(
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let pane = new_sidebar_scroll_pane(cx, theme, &probe, |pane| {
+        sidebar_offscreen_fixture(pane);
+        pane.sessions.clear();
+    });
+    let grown = px_f(window.viewport_size().height);
+    for (place, offset) in [("middle", -2400.0), ("end", -100_000.0)] {
+        let [shown, full] = [false, true].map(|build_all| {
+            sidebar_draw(&pane, &probe, 260.0, 3, window, cx);
+            sidebar_set_offset(&pane, cx, offset);
+            sidebar_draw(&pane, &probe, 260.0, 3, window, cx);
+            if build_all {
+                pane.read(cx).project_window.forget();
+            }
+            sidebar_draw(&pane, &probe, grown, 1, window, cx);
+            sidebar_built(&pane, cx)
+        });
+        let case = format!("260 -> {grown:.0} high, {place} {theme:?}");
+        compare_sidebar_with_full_build(&case, true, &shown, &full, failures);
+    }
 }
 
 fn measure_working_card(
@@ -8087,6 +8878,650 @@ fn measure_regular_thread_floating_dock(
     }
 }
 
+struct BotControlsAuditResult {
+    b1_window: gpui::AnyWindowHandle,
+    selected_bots: Arc<Mutex<Vec<String>>>,
+    kb_menu_window: gpui::AnyWindowHandle,
+    menu_actions: Arc<Mutex<Vec<crate::task_pane::BotMenuAction>>>,
+}
+
+fn measure_bot_controls(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) -> Option<BotControlsAuditResult> {
+    let make_task_pane = |cx: &mut App,
+                          on_select_bot: Arc<dyn Fn(String) + Send + Sync>,
+                          on_menu_action: Option<
+        Arc<dyn Fn(crate::task_pane::BotMenuAction, &mut App) + Send + Sync>,
+    >| {
+        cx.new(|cx| {
+            let callbacks = SidebarCallbacks {
+                on_select_session: Arc::new(|_| {}),
+                on_new_session: Arc::new(|| {}),
+                on_select_project: Arc::new(|_| {}),
+                on_select_project_task: Arc::new(|_, _| {}),
+                on_new_task_for_project: Arc::new(|_| {}),
+                on_delete_project: Arc::new(|_| {}),
+                on_delete_project_task: Arc::new(|_, _| {}),
+                on_discard_draft: Arc::new(|_| {}),
+                on_add_project: Arc::new(|| {}),
+                on_select_bot,
+                on_delete_bot: Arc::new(|_| {}),
+                on_select_room: Arc::new(|_| {}),
+                on_create_room: Arc::new(|| {}),
+                on_add_bot: Arc::new(|| {}),
+                on_select_home: Arc::new(|| {}),
+                on_select_confirm: Arc::new(|| {}),
+                on_select_connections: Arc::new(|| {}),
+                on_open_workflows: Arc::new(|| {}),
+                on_select_schedule: Arc::new(|| {}),
+                on_select_settings: Arc::new(|| {}),
+                on_open_web: Arc::new(|| {}),
+                on_toggle_theme: Arc::new(|| {}),
+                on_open_task_qa: Arc::new(|_| {}),
+            };
+            let mut pane = TaskListPane::new(cx, callbacks);
+            if let Some(handler) = on_menu_action {
+                pane.set_on_bot_menu_action(handler);
+            }
+            pane.bots = vec![
+                BotSidebarItem {
+                    bot_id: "bot-a".into(),
+                    title: "알파 봇".into(),
+                    working: false,
+                    needs_confirm: false,
+                    paused: false,
+                    estopped: false,
+                    is_primary: true,
+                    permission_hint: None,
+                    avatar_seed: None,
+                    approval_mode: Some("ask_every_time".into()),
+                    autonomy_level: 0,
+                    archived: false,
+                },
+                BotSidebarItem {
+                    bot_id: "bot-b".into(),
+                    title: "아주 긴 한글 이름 봇".into(),
+                    working: false,
+                    needs_confirm: false,
+                    paused: false,
+                    estopped: false,
+                    is_primary: false,
+                    permission_hint: None,
+                    avatar_seed: None,
+                    approval_mode: Some("auto_review".into()),
+                    autonomy_level: 1,
+                    archived: false,
+                },
+            ];
+            pane
+        })
+    };
+
+    let selected_bots = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sel_for_cb = selected_bots.clone();
+    let task_pane = make_task_pane(
+        cx,
+        Arc::new(move |id| {
+            sel_for_cb.lock().expect("sel").push(id);
+        }),
+        None,
+    );
+
+    struct B1Host(Entity<TaskListPane>);
+    impl Render for B1Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+    let _ = window.resize(size(px(400.0), px(380.0)));
+    let task_pane_for_b1 = task_pane.clone();
+    let b1_handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                let tp = task_pane_for_b1.clone();
+                tp.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu("bot-b".into(), point(px(170.0), px(220.0)), w, cx);
+                });
+                cx.new(|_| B1Host(tp))
+            },
+        )
+        .expect("b1 window");
+    let b1_any: gpui::AnyWindowHandle = b1_handle.into();
+    let b1_enter = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 enter");
+    }));
+    match b1_enter {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Enter in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Enter dispatched without panic");
+        }
+    }
+    let tp_for_space = task_pane.clone();
+    let b1_space = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                tp_for_space.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "bot-b".into(),
+                        point(px(170.0), px(220.0)),
+                        window,
+                        cx,
+                    );
+                });
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("space").expect("space"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 space");
+    }));
+    match b1_space {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Space in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Space dispatched without panic");
+        }
+    }
+
+    let menu_actions = Arc::new(Mutex::new(Vec::<crate::task_pane::BotMenuAction>::new()));
+    let act_for_cb = menu_actions.clone();
+    let kb_menu_pane = make_task_pane(
+        cx,
+        Arc::new(|_| {}),
+        Some(Arc::new(move |action, _| {
+            act_for_cb.lock().expect("act").push(action);
+        })),
+    );
+    let kb_menu_pane_for_open = kb_menu_pane.clone();
+    let kb_menu_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                let tp = kb_menu_pane_for_open.clone();
+                tp.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu("bot-b".into(), point(px(170.0), px(220.0)), w, cx);
+                });
+                cx.new(|_| B1Host(tp))
+            },
+        )
+        .expect("kb menu window");
+    let kb_menu_any: gpui::AnyWindowHandle = kb_menu_win.into();
+    kb_menu_any
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            for _ in 0..7 {
+                window.dispatch_keystroke(gpui::Keystroke::parse("down").expect("down"), cx);
+                window.draw(cx).clear();
+            }
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+            window.draw(cx).clear();
+        })
+        .expect("kb menu pause select");
+
+    struct M1Host {
+        task_pane: Entity<TaskListPane>,
+        palette: &'static ThemePalette,
+        win_w: f32,
+        win_h: f32,
+        sidebar_w: f32,
+        drawer_w: f32,
+        drawer_hit: Arc<Mutex<bool>>,
+    }
+    impl Render for M1Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let drawer_hit = self.drawer_hit.clone();
+            let mut root = div().relative().w(px(self.win_w)).h(px(self.win_h)).child(
+                div()
+                    .w(px(self.sidebar_w))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.task_pane.clone()),
+            );
+            if self.drawer_w > 0.0 {
+                root = root.child(crate::wrap_narrow_sidebar_drawer(
+                    self.drawer_w,
+                    div()
+                        .id("audit-m1-drawer-blocker")
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                            *drawer_hit.lock().expect("dh") = true;
+                        })
+                        .into_any_element(),
+                    self.palette,
+                ));
+            }
+            if let Some(menu_overlay) = self.task_pane.update(cx, |pane, cx| {
+                pane.render_sidebar_context_menu(self.palette, window, cx)
+            }) {
+                root = root.child(crate::wrap_sidebar_context_menu_overlay(menu_overlay));
+            }
+            root
+        }
+    }
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        for (win_w, win_h, sidebar_w, click_x) in [
+            (900.0f32, 640.0f32, 248.0f32, 170.0f32),
+            (400.0f32, 380.0f32, 216.0f32, 170.0f32),
+        ] {
+            let drawer_w = if win_w < 860.0 {
+                crate::ui_components::nara::NaraDesktopTier::from_viewport(win_w, win_h)
+                    .sidebar_drawer_width(win_w)
+            } else {
+                0.0
+            };
+            let menu_probe = Arc::new(Mutex::new(None::<(Bounds<Pixels>, Bounds<Pixels>)>));
+            let drawer_hit = Arc::new(Mutex::new(false));
+            let m1_selected = Arc::new(Mutex::new(Vec::<String>::new()));
+            let m1_sel_cb = m1_selected.clone();
+            let m1_tp = make_task_pane(
+                cx,
+                Arc::new(move |id| {
+                    m1_sel_cb.lock().expect("m1_sel").push(id);
+                }),
+                None,
+            );
+            m1_tp.update(cx, |pane, _| {
+                pane.theme_mode = theme;
+                pane.external_context_menu = true;
+                pane.bot_menu_bounds_probe = Some(menu_probe.clone());
+            });
+            let tp_clone = m1_tp.clone();
+            let dh_clone = drawer_hit.clone();
+            let m1_win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(win_w), px(win_h)),
+                        ))),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |w, cx| {
+                        tp_clone.update(cx, |pane, cx| {
+                            pane.open_bot_context_menu(
+                                "bot-b".into(),
+                                point(px(click_x), px(220.0)),
+                                w,
+                                cx,
+                            );
+                        });
+                        cx.new(|_| M1Host {
+                            task_pane: tp_clone,
+                            palette,
+                            win_w,
+                            win_h,
+                            sidebar_w,
+                            drawer_w,
+                            drawer_hit: dh_clone,
+                        })
+                    },
+                )
+                .expect("m1 window");
+            let m1_any: gpui::AnyWindowHandle = m1_win.into();
+            m1_any
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                    let (mb, clip) = menu_probe.lock().expect("mp").unwrap_or_default();
+                    println!(
+                        "[bot_controls] M1 root overlay {win_w:.0}x{win_h:.0} sidebar={sidebar_w:.0} drawer={drawer_w:.0} ({theme:?}): card=({:.1}..{:.1}, {:.1}..{:.1}) w={:.1} h={:.1} clip=({:.1}..{:.1}, {:.1}..{:.1})",
+                        px_f(mb.origin.x),
+                        right_of(mb),
+                        px_f(mb.origin.y),
+                        bottom_of(mb),
+                        px_f(mb.size.width),
+                        px_f(mb.size.height),
+                        px_f(clip.origin.x),
+                        right_of(clip),
+                        px_f(clip.origin.y),
+                        bottom_of(clip),
+                    );
+                    let expected_w = crate::theme::settings_layout::MENU_WIDTH.min(win_w - 16.0);
+                    if px_f(mb.size.width) + EPS < expected_w {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu width {:.1} < expected {:.1}",
+                            px_f(mb.size.width),
+                            expected_w
+                        ));
+                    }
+                    if px_f(mb.origin.x) < 8.0 - EPS
+                        || right_of(mb) > win_w - 8.0 + EPS
+                        || px_f(mb.origin.y) < 8.0 - EPS
+                        || bottom_of(mb) > win_h - 8.0 + EPS
+                    {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu out of viewport bounds"
+                        ));
+                    }
+                    if px_f(clip.origin.x) > px_f(mb.origin.x) + EPS
+                        || right_of(clip) + EPS < right_of(mb)
+                        || px_f(clip.origin.y) > px_f(mb.origin.y) + EPS
+                        || bottom_of(clip) + EPS < bottom_of(mb)
+                    {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu clipped by mask"
+                        ));
+                    }
+                    if drawer_w > 0.0 {
+                        let click_pt = point(mb.origin.x + px(24.0), mb.origin.y + px(20.0));
+                        if px_f(click_pt.x) >= drawer_w {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): test point {:.1} outside drawer {:.1}",
+                                px_f(click_pt.x),
+                                drawer_w
+                            ));
+                        }
+                        press_and_release(window, cx, click_pt);
+                        window.draw(cx).clear();
+                        if *drawer_hit.lock().expect("dh") {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): narrow drawer blocked bot menu click"
+                            ));
+                        }
+                        if m1_selected.lock().expect("m1_sel").as_slice() != ["bot-b"] {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): expected menu click to select bot-b, got {:?}",
+                                *m1_selected.lock().expect("m1_sel")
+                            ));
+                        }
+                    }
+                    window.remove_window();
+                })
+                .expect("m1 draw");
+        }
+    }
+
+    struct M5Host {
+        palette: &'static ThemePalette,
+        confirm: crate::PendingDeleteConfirm,
+        focus: crate::ui_components::decision::DecisionFocus,
+        drawer_w: f32,
+        drawer_hit: Arc<Mutex<bool>>,
+        finished: Arc<Mutex<Vec<bool>>>,
+    }
+    impl M5Host {
+        fn finish(&mut self, confirm: bool, _: &mut Window, cx: &mut Context<Self>) {
+            self.finished.lock().expect("m5_fin").push(confirm);
+            cx.notify();
+        }
+    }
+    impl Render for M5Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let drawer_hit = self.drawer_hit.clone();
+            let mut root = div().relative().w(px(400.0)).h(px(380.0));
+            if self.drawer_w > 0.0 {
+                root = root.child(crate::wrap_narrow_sidebar_drawer(
+                    self.drawer_w,
+                    div()
+                        .id("audit-m5-drawer-blocker")
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                            *drawer_hit.lock().expect("m5_dh") = true;
+                        })
+                        .into_any_element(),
+                    self.palette,
+                ));
+            }
+            root.child(crate::render_delete_confirm_modal(
+                &self.confirm,
+                &self.focus,
+                self.palette,
+                Self::finish,
+                window,
+                cx,
+            ))
+        }
+    }
+
+    let drawer_w_400 = crate::ui_components::nara::NaraDesktopTier::from_viewport(400.0, 380.0)
+        .sidebar_drawer_width(400.0);
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        let modal_probe = Arc::new(Mutex::new(
+            None::<crate::ui_components::decision::DecisionLayoutBounds>,
+        ));
+        let drawer_hit = Arc::new(Mutex::new(false));
+        let finished = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let mp = modal_probe.clone();
+        let dh = drawer_hit.clone();
+        let fin = finished.clone();
+        let m5_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(400.0), px(380.0)),
+                    ))),
+                    show: false,
+                    focus: true,
+                    ..Default::default()
+                },
+                |w, cx| {
+                    cx.new(|cx| {
+                        let mut focus = crate::ui_components::decision::DecisionFocus::new(cx, 0);
+                        focus.layout_probe = Some(mp);
+                        focus.root.focus(w);
+                        M5Host {
+                            palette,
+                            confirm: crate::PendingDeleteConfirm::Bot {
+                                bot_id: "bot-long".into(),
+                                bot_name: "아주아주 긴 한글 이름을 가진 임시 테스트 봇 확인용"
+                                    .into(),
+                            },
+                            focus,
+                            drawer_w: drawer_w_400,
+                            drawer_hit: dh,
+                            finished: fin,
+                        }
+                    })
+                },
+            )
+            .expect("m5 window");
+        let m5_any: gpui::AnyWindowHandle = m5_win.into();
+        m5_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                let b = modal_probe.lock().expect("mp").unwrap_or_default();
+                let cb = b.card;
+                let fb = b.footer;
+                let cancel_b = b.cancel;
+                let submit_b = b.submit;
+                let clip_b = b.clip;
+                println!(
+                    "[bot_controls] M5 modal 400x380 ({theme:?}): card={:.1}x{:.1} x=({:.1}..{:.1}) y=({:.1}..{:.1}) cancel_x=({:.1}..{:.1}) submit_b={:.1} drawer_w={drawer_w_400:.1}",
+                    px_f(cb.size.width),
+                    px_f(cb.size.height),
+                    px_f(cb.origin.x),
+                    right_of(cb),
+                    px_f(cb.origin.y),
+                    bottom_of(cb),
+                    px_f(cancel_b.origin.x),
+                    right_of(cancel_b),
+                    bottom_of(submit_b),
+                );
+                if px_f(cb.size.width) <= 0.0 || px_f(cb.size.height) <= 0.0 {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): missing layout probe bounds"
+                    ));
+                }
+                if px_f(cb.size.width) > 352.0 + EPS {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): card width {:.1} > available 352.0",
+                        px_f(cb.size.width)
+                    ));
+                }
+                if px_f(cb.size.height) > 332.0 + EPS {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): card height {:.1} > available 332.0",
+                        px_f(cb.size.height)
+                    ));
+                }
+                if bottom_of(fb) > bottom_of(cb) + EPS
+                    || bottom_of(submit_b) > bottom_of(cb) + EPS
+                    || right_of(submit_b) > right_of(cb) + EPS
+                    || px_f(cancel_b.origin.x) < px_f(cb.origin.x) - EPS
+                {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): footer/buttons clipped outside card"
+                    ));
+                }
+                if px_f(clip_b.origin.x) > px_f(cb.origin.x) + EPS
+                    || right_of(clip_b) + EPS < right_of(cb)
+                    || px_f(clip_b.origin.y) > px_f(cb.origin.y) + EPS
+                    || bottom_of(clip_b) + EPS < bottom_of(cb)
+                {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): modal clipped by mask"
+                    ));
+                }
+                let cancel_pt = point(
+                    cancel_b.origin.x + px(px_f(cancel_b.size.width) * 0.5),
+                    cancel_b.origin.y + px(px_f(cancel_b.size.height) * 0.5),
+                );
+                if px_f(cancel_pt.x) >= drawer_w_400 {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): cancel center {:.1} outside drawer {:.1}",
+                        px_f(cancel_pt.x),
+                        drawer_w_400
+                    ));
+                }
+                press_and_release(window, cx, cancel_pt);
+                window.draw(cx).clear();
+                if *drawer_hit.lock().expect("m5_dh") {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): narrow drawer blocked confirm cancel click"
+                    ));
+                }
+                if finished.lock().expect("m5_fin").as_slice() != [false] {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): expected cancel click -> [false], got {:?}",
+                        *finished.lock().expect("m5_fin")
+                    ));
+                }
+                press_and_release(window, cx, point(px(4.0), px(4.0)));
+                if *drawer_hit.lock().expect("m5_dh")
+                    || finished.lock().expect("m5_fin").as_slice() != [false, false]
+                {
+                    failures.push(format!(
+                        "M5 scrim 400x380 ({theme:?}): outside click must only cancel"
+                    ));
+                }
+                window.remove_window();
+            })
+            .expect("m5 draw");
+    }
+
+    let kb_finished = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let kb_fin_cb = kb_finished.clone();
+    let kb_confirm_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                cx.new(|cx| {
+                    let focus = crate::ui_components::decision::DecisionFocus::new(cx, 0);
+                    focus.root.focus(w);
+                    M5Host {
+                        palette: ThemePalette::for_mode(ThemeMode::Dark),
+                        confirm: crate::PendingDeleteConfirm::PauseBot {
+                            bot_id: "bot-b".into(),
+                            bot_name: "아주 긴 한글 이름 봇".into(),
+                        },
+                        focus,
+                        drawer_w: 0.0,
+                        drawer_hit: Arc::new(Mutex::new(false)),
+                        finished: kb_fin_cb,
+                    }
+                })
+            },
+        )
+        .expect("kb confirm window");
+    let kb_confirm_any: gpui::AnyWindowHandle = kb_confirm_win.into();
+    kb_confirm_any
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab1"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab2"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab3"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab4"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter2"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").expect("esc"), cx);
+            window.draw(cx).clear();
+            window.remove_window();
+        })
+        .expect("kb confirm keys");
+    let kb_results = kb_finished.lock().expect("kb_fin").clone();
+    println!("[bot_controls] M1(R2) Decision keyboard results={kb_results:?}");
+    if kb_results != vec![true, false, false] {
+        failures.push(format!(
+            "M1(R2) Decision keyboard expected [true (Tab+Tab+Enter), false (cancel via Tab+Tab+Enter), false (Escape)], got {kb_results:?}"
+        ));
+    }
+
+    Some(BotControlsAuditResult {
+        b1_window: b1_any,
+        selected_bots,
+        kb_menu_window: kb_menu_any,
+        menu_actions,
+    })
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
@@ -8125,6 +9560,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
         measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
     }
     if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
+        return failures;
+    }
+    let _ = measure_bot_controls(window, cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "bot_controls") {
         return failures;
     }
     check_schedule_load_states(cx, &mut failures);
@@ -8202,6 +9641,12 @@ impl Render for AuditRoot {
                     }
                     return;
                 }
+                if std::env::args()
+                    .skip(1)
+                    .any(|arg| arg == "bot_controls_only")
+                {
+                    return;
+                }
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_audit(window, cx)));
                 match outcome {
                     Ok(failures) if failures.is_empty() => {
@@ -8228,6 +9673,63 @@ impl Render for AuditRoot {
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
+        if std::env::args()
+            .skip(1)
+            .any(|arg| arg == "bot_controls_only")
+        {
+            let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| AuditRoot),
+                )
+                .expect("audit window");
+            let any: gpui::AnyWindowHandle = handle.into();
+            let mut failures = Vec::new();
+            let deferred_check = any
+                .update(cx, |_, window, cx| {
+                    measure_bot_controls(window, cx, &mut failures)
+                })
+                .expect("measure");
+            cx.defer(move |cx| {
+                if let Some(res) = deferred_check {
+                    let _keep = (res.b1_window, res.kb_menu_window);
+                    let sel = res.selected_bots.lock().expect("sel").clone();
+                    println!("[bot_controls] B1 deferred selected={sel:?}");
+                    if sel != vec!["bot-b".to_string(), "bot-b".to_string()] {
+                        failures.push(format!(
+                            "B1 deferred Enter/Space expected [bot-b, bot-b], got {sel:?}"
+                        ));
+                    }
+                    let actions = res.menu_actions.lock().expect("act").clone();
+                    println!("[bot_controls] M1(R2) deferred menu_actions={actions:?}");
+                    if actions
+                        != vec![crate::task_pane::BotMenuAction::RequestPause(
+                            "bot-b".to_string(),
+                        )]
+                    {
+                        failures.push(format!(
+                            "M1(R2) menu keyboard expected [RequestPause(bot-b)], got {actions:?}"
+                        ));
+                    }
+                }
+                if failures.is_empty() {
+                    println!("pane_layout_audit bot_controls_only: all checks passed");
+                    cx.quit();
+                } else {
+                    for f in &failures {
+                        eprintln!("FAIL: {f}");
+                    }
+                    std::process::exit(1);
+                }
+            });
+            return;
+        }
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(
             WindowOptions {

@@ -42,6 +42,7 @@ import com.agentflow.mobile.ui.components.ScreenList
 
 internal fun canResolveInboxEntry(entry: NotificationEntry): Boolean {
     if (!entry.isOpen) return false
+    if (entry.isWorkTaskRequest) return false
     if (entry.id.trim().startsWith("af:", ignoreCase = true)) return false
     return !NaraInboxSiftPolicy.isProtectedKind(entry.rawKind)
 }

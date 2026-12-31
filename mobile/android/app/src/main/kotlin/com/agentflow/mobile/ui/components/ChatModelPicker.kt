@@ -51,10 +51,260 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.AccountBadgeInput
+import com.agentflow.mobile.core.model.AccountDisplayEntry
+import com.agentflow.mobile.core.model.AccountNameRules
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ModelServiceTier
+import com.agentflow.mobile.core.model.ProviderAccountDirectory
 import com.agentflow.mobile.core.model.ProviderDirectory
 import kotlinx.coroutines.ensureActive
+
+private const val SERVER_DEFAULT_LOGIN_LABEL = "서버 기본 로그인"
+private const val SERVER_DEFAULT_LOGIN_BADGE = "@"
+
+internal fun isHostDiscoveryAccountId(providerKey: String, accountId: String): Boolean {
+    val cleanId = accountId.trim().lowercase()
+    return providerKey.isNotEmpty() && cleanId == "host:$providerKey"
+}
+
+internal fun isExplicitLegacyDefaultAccountId(providerKey: String, accountId: String): Boolean {
+    val cleanId = accountId.trim()
+    return providerKey.isNotEmpty() && cleanId == "default:$providerKey"
+}
+
+internal fun isExplicitSessionHostDefault(
+    provider: String?,
+    accountId: String?,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    hostLoginInUse: Boolean,
+): Boolean {
+    val providerKey = providers.keyOf(provider)
+    if (providerKey.isEmpty()) return false
+    val cleanAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
+    return (cleanAccountId == null && hostLoginInUse) ||
+        (cleanAccountId != null &&
+            isExplicitLegacyDefaultAccountId(providerKey, cleanAccountId) &&
+            accountDirectory.accountsFor(providerKey, providers).none { it.id == cleanAccountId })
+}
+
+internal data class ResolvedActiveAccount(
+    val providerKey: String? = null,
+    val accountId: String? = null,
+    val badge: String? = null,
+    val displayName: String? = null,
+    val isMultiAccount: Boolean = false,
+    val isUnknown: Boolean = false,
+    val isHostDefault: Boolean = false,
+)
+
+internal fun rawAccountLabelsFor(
+    option: ChatModelOption,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+): List<String> {
+    val pKey = providers.keyOf(option.provider)
+    val item = accountDirectory.accountsFor(pKey, providers)
+        .firstOrNull { it.id == option.accountId }
+        ?: return emptyList()
+    return listOfNotNull(
+        item.label.trim().takeIf { it.isNotEmpty() },
+        item.displayAlias?.trim()?.takeIf { it.isNotEmpty() },
+    ).distinct()
+}
+
+internal fun buildProviderAccountEntries(
+    providerKey: String,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    choices: List<ChatModelOption> = emptyList(),
+): List<AccountDisplayEntry> {
+    if (providerKey.isEmpty()) return emptyList()
+    val choiceAccountIds = choices
+        .filter { providers.keyOf(it.provider) == providerKey }
+        .mapNotNull { it.accountId.trim().takeIf(String::isNotEmpty) }
+        .toSet()
+    val serverAccounts = accountDirectory.accountsFor(providerKey, providers)
+        .filter { item ->
+            (item.enabled && item.isSubscriptionCli && item.verificationState != "needs_login") ||
+                item.id in choiceAccountIds
+        }
+    val rawEntries = mutableListOf<Triple<String, String?, String>>()
+    val seenIds = mutableSetOf<String>()
+    serverAccounts.forEachIndexed { index, item ->
+        if (seenIds.add(item.id)) {
+            val alias = AccountNameRules.badgeAlias(item)
+            val displayName = AccountNameRules.displayName(item, index + 1)
+            rawEntries.add(Triple(item.id, alias, displayName))
+        }
+    }
+    choices.forEach { option ->
+        if (providers.keyOf(option.provider) != providerKey) return@forEach
+        val id = option.accountId.trim()
+        if (id.isEmpty() || !seenIds.add(id)) return@forEach
+        if (!accountDirectory.isLoaded && !accountDirectory.isHostDefaultAccount(providerKey, id, providers)) {
+            rawEntries.add(Triple(id, null, "#${rawEntries.size + 1}"))
+        }
+    }
+    val badges = AccountNameRules.badges(rawEntries.map { AccountBadgeInput(it.first, it.second) })
+    return rawEntries.map { (id, alias, displayName) ->
+        AccountDisplayEntry(
+            id = id,
+            providerKey = providerKey,
+            alias = alias,
+            displayName = displayName,
+            badge = badges[id].orEmpty(),
+        )
+    }
+}
+
+private fun resolveSyntheticOrDirectAccount(
+    providerKey: String,
+    accountId: String,
+    alias: String?,
+    displayName: String,
+    entries: List<AccountDisplayEntry>,
+): ResolvedActiveAccount {
+    val badgeInputs = entries.map { AccountBadgeInput(it.id, it.alias) } + AccountBadgeInput(accountId, alias)
+    val computedBadge = AccountNameRules.badges(badgeInputs)[accountId].orEmpty()
+    val isMulti = entries.isNotEmpty()
+    return ResolvedActiveAccount(
+        providerKey = providerKey,
+        accountId = accountId,
+        badge = computedBadge.takeIf { it.isNotEmpty() },
+        displayName = displayName.takeIf { isMulti },
+        isMultiAccount = isMulti,
+        isUnknown = false,
+    )
+}
+
+internal fun resolveActiveAccountInfo(
+    activeProvider: String?,
+    activeAccountId: String?,
+    providers: ProviderDirectory,
+    accountDirectory: ProviderAccountDirectory,
+    choices: List<ChatModelOption> = emptyList(),
+    hostLoginInUse: Boolean = false,
+    allowHostDiscoveryAccount: Boolean = false,
+): ResolvedActiveAccount {
+    val cleanProvider = activeProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanAccountId = activeAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanProvider == null && cleanAccountId == null) {
+        return ResolvedActiveAccount()
+    }
+    if (cleanProvider == null) {
+        return ResolvedActiveAccount(
+            accountId = cleanAccountId,
+            displayName = AccountNameRules.UNKNOWN_LABEL.takeIf { accountDirectory.isLoaded },
+            badge = "?".takeIf { accountDirectory.isLoaded },
+            isUnknown = accountDirectory.isLoaded,
+        )
+    }
+    val providerKey = providers.keyOf(cleanProvider)
+    val entries = buildProviderAccountEntries(providerKey, providers, accountDirectory, choices)
+    val isMulti = entries.size >= 2
+    val providerAccounts = accountDirectory.accountsFor(providerKey, providers)
+    if (cleanAccountId == null) {
+        if (hostLoginInUse) {
+            if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
+                return ResolvedActiveAccount(providerKey = providerKey)
+            }
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                badge = SERVER_DEFAULT_LOGIN_BADGE,
+                displayName = SERVER_DEFAULT_LOGIN_LABEL,
+                isMultiAccount = true,
+                isUnknown = false,
+                isHostDefault = true,
+            )
+        }
+        return if (isMulti) {
+            ResolvedActiveAccount(
+                providerKey = providerKey,
+                badge = "?",
+                displayName = AccountNameRules.UNKNOWN_LABEL,
+                isMultiAccount = true,
+                isUnknown = true,
+            )
+        } else {
+            ResolvedActiveAccount(providerKey = providerKey)
+        }
+    }
+    val hasRegisteredSameId = providerAccounts.any { it.id == cleanAccountId }
+    val isExplicitLegacyDefault = isExplicitLegacyDefaultAccountId(providerKey, cleanAccountId)
+    if (!isExplicitLegacyDefault || hasRegisteredSameId) {
+        val matched = entries.firstOrNull { it.id == cleanAccountId }
+        if (matched != null) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = matched.id,
+                badge = matched.badge.takeIf { it.isNotEmpty() },
+                displayName = matched.displayName.takeIf { isMulti },
+                isMultiAccount = isMulti,
+                isUnknown = false,
+            )
+        }
+    }
+    val directActive = providerAccounts.firstOrNull { it.id == cleanAccountId && it.enabled }
+    if (directActive != null) {
+        return resolveSyntheticOrDirectAccount(
+            providerKey = providerKey,
+            accountId = directActive.id,
+            alias = AccountNameRules.badgeAlias(directActive),
+            displayName = AccountNameRules.displayName(directActive, entries.size + 1),
+            entries = entries,
+        )
+    }
+    if (!hasRegisteredSameId && allowHostDiscoveryAccount && isHostDiscoveryAccountId(providerKey, cleanAccountId)) {
+        if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = cleanAccountId,
+            )
+        }
+        if (hostLoginInUse) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = cleanAccountId,
+                badge = SERVER_DEFAULT_LOGIN_BADGE,
+                displayName = SERVER_DEFAULT_LOGIN_LABEL,
+                isMultiAccount = true,
+                isUnknown = false,
+                isHostDefault = true,
+            )
+        }
+    }
+    if (!hasRegisteredSameId && isExplicitLegacyDefault) {
+        if (!accountDirectory.isLoaded || providerAccounts.isEmpty()) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = cleanAccountId,
+            )
+        }
+        return ResolvedActiveAccount(
+            providerKey = providerKey,
+            accountId = cleanAccountId,
+            badge = SERVER_DEFAULT_LOGIN_BADGE,
+            displayName = SERVER_DEFAULT_LOGIN_LABEL,
+            isMultiAccount = true,
+            isUnknown = false,
+            isHostDefault = true,
+        )
+    }
+    val canJudgeUnknown = accountDirectory.isLoaded || entries.isNotEmpty()
+    if (!canJudgeUnknown) {
+        return ResolvedActiveAccount(providerKey = providerKey, accountId = cleanAccountId)
+    }
+    return ResolvedActiveAccount(
+        providerKey = providerKey,
+        accountId = cleanAccountId,
+        badge = "?",
+        displayName = AccountNameRules.UNKNOWN_LABEL,
+        isMultiAccount = isMulti,
+        isUnknown = true,
+    )
+}
 
 internal fun formatProviderDisplayName(
     provider: String,
@@ -295,6 +545,8 @@ internal fun rememberChatModelPickerSession(
     onLoad: suspend (String) -> Result<List<ChatModelOption>>,
     onSelect: (ChatModelOption?) -> Unit,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)?,
+    skipInitialLoad: Boolean = false,
+    onConsumeSkipInitialLoad: () -> Unit = {},
 ): ChatModelPickerSession {
     val providers = LocalProviderDirectory.current
     val cacheKey = chatModelPickerCacheKey(threadId)
@@ -304,6 +556,8 @@ internal fun rememberChatModelPickerSession(
     val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
     val latestOnResultChange by rememberUpdatedState(onResultChange)
     val latestResult by rememberUpdatedState(cachedResult)
+    val latestSkipInitialLoad by rememberUpdatedState(skipInitialLoad)
+    val latestOnConsumeSkipInitialLoad by rememberUpdatedState(onConsumeSkipInitialLoad)
     var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
     var refreshing by remember(cacheKey) { mutableStateOf(false) }
     var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
@@ -311,6 +565,13 @@ internal fun rememberChatModelPickerSession(
     var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
 
     LaunchedEffect(cacheKey, reloadNonce) {
+        if (reloadNonce == 0 && latestSkipInitialLoad && latestResult?.isSuccess == true) {
+            latestOnConsumeSkipInitialLoad()
+            latestResult?.getOrNull()?.let { choices ->
+                reconcileSelectedModelWithCatalog(latestSelected, choices)?.let(latestOnSelect)
+            }
+            return@LaunchedEffect
+        }
         val epoch = ++loadEpoch
         if (latestResult?.isFailure == true) {
             latestOnResultChange(null)
@@ -427,11 +688,61 @@ internal fun ChatModelPickerChips(
     onOpenEffort: () -> Unit,
     modifier: Modifier = Modifier,
     currentServiceTier: String? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
+    choices: List<ChatModelOption> = emptyList(),
+    showAccountContext: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
-    val labelText = selected?.label?.let(::localizedModelLabel)
-        ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
+    val accountDirectory = LocalProviderAccounts.current
+    val activeProviderRaw = selected?.provider ?: currentProvider
+    val activeAccountIdRaw = selected?.accountId ?: currentAccountId
+    val allowHostDiscoveryAccount = selected != null
+    val isSessionExplicitHostDefault = isExplicitSessionHostDefault(
+        provider = currentProvider,
+        accountId = currentAccountId,
+        providers = providers,
+        accountDirectory = accountDirectory,
+        hostLoginInUse = currentHostLoginInUse,
+    )
+    val activeHostLoginInUse = if (selected == null) {
+        currentHostLoginInUse && currentAccountId.isNullOrBlank()
+    } else {
+        isSessionExplicitHostDefault && providers.keyOf(selected.provider) == providers.keyOf(currentProvider)
+    }
+    val activeAccount = remember(
+        showAccountContext,
+        activeProviderRaw,
+        activeAccountIdRaw,
+        activeHostLoginInUse,
+        allowHostDiscoveryAccount,
+        providers,
+        accountDirectory,
+        choices,
+    ) {
+        if (!showAccountContext) {
+            ResolvedActiveAccount()
+        } else {
+            resolveActiveAccountInfo(
+                activeProvider = activeProviderRaw,
+                activeAccountId = activeAccountIdRaw,
+                providers = providers,
+                accountDirectory = accountDirectory,
+                choices = choices,
+                hostLoginInUse = activeHostLoginInUse,
+                allowHostDiscoveryAccount = allowHostDiscoveryAccount,
+            )
+        }
+    }
+    val labelText = selected?.let {
+        formatModelOptionTitle(
+            option = it,
+            providerName = formatProviderDisplayName(it.provider, it.providerLabel, providers),
+            rawAccountLabels = rawAccountLabelsFor(it, providers, accountDirectory),
+        )
+    } ?: currentModel?.takeIf { it.isNotBlank() }?.let(::localizedModelLabel)
         ?: "자동"
 
     BoxWithConstraints(modifier) {
@@ -454,10 +765,12 @@ internal fun ChatModelPickerChips(
         } else {
             labelText
         }
-        val actionLabel = if (!showEffort && !selected?.efforts.isNullOrEmpty()) {
-            "모델 및 생각하는 정도 선택, ${formatEffortLabelKo(selected?.effort)}"
-        } else {
-            "모델 선택"
+        val actionLabel = when {
+            !showEffort && !selected?.efforts.isNullOrEmpty() ->
+                "모델 및 생각하는 정도 선택, ${formatEffortLabelKo(selected?.effort)}"
+            activeAccount.isMultiAccount || activeAccount.isUnknown ->
+                "모델과 계정 선택"
+            else -> "모델 선택"
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -465,6 +778,8 @@ internal fun ChatModelPickerChips(
         ) {
             val selectedProviderName = selected?.let {
                 formatProviderDisplayName(it.provider, it.providerLabel, providers)
+            } ?: currentProvider?.takeIf { it.isNotBlank() && (activeAccount.isMultiAccount || activeAccount.isUnknown) }?.let {
+                formatProviderDisplayName(it, null, providers)
             }
             val effortKo = selected?.effort?.takeIf { it.isNotBlank() }?.let(::formatEffortLabelKo)
             val rawWithoutProvider = if (selected != null && !selectedProviderName.isNullOrBlank()) {
@@ -489,12 +804,30 @@ internal fun ChatModelPickerChips(
             } else {
                 null
             }
-            val pillMeta = when {
+            val accountMeta = when {
+                activeAccount.isUnknown -> AccountNameRules.UNKNOWN_LABEL
+                activeAccount.isMultiAccount -> activeAccount.displayName
+                else -> null
+            }
+            val baseMeta = when {
                 effortMeta != null && speedKo != null -> "$effortMeta · $speedKo"
                 speedKo != null -> "· $speedKo"
                 else -> effortMeta
             }
-            val pillAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
+            val pillMeta = when {
+                accountMeta != null && baseMeta != null -> "· $accountMeta · ${baseMeta.trimStart('·', ' ')}"
+                accountMeta != null -> "· $accountMeta"
+                else -> baseMeta
+            }
+            val baseAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
+            val pillAccessibleLabel = when {
+                accountMeta != null && !selectedProviderName.isNullOrBlank() && !baseAccessibleLabel.contains(selectedProviderName, ignoreCase = true) ->
+                    "$selectedProviderName · $baseAccessibleLabel · $accountMeta"
+                accountMeta != null -> "$baseAccessibleLabel · $accountMeta"
+                else -> baseAccessibleLabel
+            }
+            val chipProviderId = selected?.provider
+                ?: currentProvider?.takeIf { it.isNotBlank() && (activeAccount.isMultiAccount || activeAccount.isUnknown) }
             ComposerPickerChip(
                 label = modelDisplayTitle,
                 accessibleLabel = pillAccessibleLabel,
@@ -502,10 +835,12 @@ internal fun ChatModelPickerChips(
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
-                providerId = selected?.provider,
+                providerId = chipProviderId,
                 providerName = selectedProviderName,
                 metaLabel = pillMeta,
                 showChevron = false,
+                accountBadge = activeAccount.badge.takeIf { activeAccount.isMultiAccount && !activeAccount.isUnknown },
+                isUnknownAccount = activeAccount.isUnknown,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,
             )
@@ -578,14 +913,43 @@ internal fun ChatModelPicker(
     currentAccountId: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
+    currentHostLoginInUse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
+    val providers = LocalProviderDirectory.current
+    val accountDirectory = LocalProviderAccounts.current
     val cacheKey = chatModelPickerCacheKey(threadId)
+    val latestOnLoad by rememberUpdatedState(onLoad)
     var open by remember(cacheKey) { mutableStateOf(false) }
     var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
     var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    var skipInitialSheetLoad by remember(cacheKey) { mutableStateOf(false) }
     val snackbar = remember(cacheKey) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
+    val activeProviderKey = providers.keyOf(selected?.provider ?: currentProvider)
+    val needsPreloadForAccountContext = remember(chipEnabled, activeProviderKey, providers, accountDirectory) {
+        if (!chipEnabled || activeProviderKey.isEmpty() || !accountDirectory.isLoaded) {
+            false
+        } else {
+            val providerAccounts = accountDirectory.accountsFor(activeProviderKey, providers)
+            providerAccounts.any { it.enabled && it.isSubscriptionCli } &&
+                providerAccounts.none { it.isSubscriptionCli && it.isHostDefaultIsolation }
+        }
+    }
+
+    LaunchedEffect(cacheKey, needsPreloadForAccountContext, open) {
+        if (!needsPreloadForAccountContext || open || result != null) {
+            return@LaunchedEffect
+        }
+        val loaded = latestOnLoad(threadId)
+        ensureActive()
+        if (result == null) {
+            result = loaded
+            if (loaded.isSuccess) {
+                skipInitialSheetLoad = true
+            }
+        }
+    }
 
     ChatModelPickerChips(
         selected = selected,
@@ -597,6 +961,10 @@ internal fun ChatModelPicker(
         onOpenEffort = { effortSheetOpen = true },
         modifier = modifier,
         currentServiceTier = currentServiceTier,
+        currentProvider = currentProvider,
+        currentAccountId = currentAccountId,
+        choices = result?.getOrNull().orEmpty(),
+        currentHostLoginInUse = currentHostLoginInUse,
     )
 
     if (open) {
@@ -610,6 +978,8 @@ internal fun ChatModelPicker(
             onLoad = onLoad,
             onSelect = onSelect,
             onRefreshModels = onRefreshModels,
+            skipInitialLoad = skipInitialSheetLoad,
+            onConsumeSkipInitialLoad = { skipInitialSheetLoad = false },
         )
         ChatModelPickerSheet(
             result = session.result,
@@ -633,6 +1003,7 @@ internal fun ChatModelPicker(
             currentAccountId = currentAccountId,
             currentServiceTier = currentServiceTier,
             showServiceTier = showServiceTier,
+            currentHostLoginInUse = currentHostLoginInUse,
         )
     }
 

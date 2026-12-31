@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
+import { webThirdPartyNoticesPlugin } from "./vite-notices-plugin";
 
 const DOM_TS_TESTS = [
   "test/attention.test.ts",
@@ -31,6 +32,7 @@ const DOM_TS_TESTS = [
 ];
 
 export default defineConfig({
+  plugins: [webThirdPartyNoticesPlugin(import.meta.dirname)],
   resolve: { alias: { "@": resolve(import.meta.dirname, "src") } },
   server: {
     fs: {

@@ -947,9 +947,15 @@ fn is_standard_remote_route(method: &Method, parts: &[&str], is_read: bool) -> b
             sid,
             "steer" | "interrupt" | "stop" | "archive" | "resume" | "live-surfaces",
         ]
-        | ["", "api", "sessions", sid, "git", "commit" | "push"] => {
-            *method == Method::POST && is_safe_single_segment(sid)
-        }
+        | ["", "api", "sessions", sid, "git", "commit" | "push"]
+        | [
+            "",
+            "api",
+            "sessions",
+            sid,
+            "limit-resume",
+            "cancel" | "change",
+        ] => *method == Method::POST && is_safe_single_segment(sid),
         ["", "api", "inbox"] | ["", "api", "artifacts"] | ["", "api", "tool-approvals"] => is_read,
         ["", "api", "inbox" | "artifacts" | "tool-approvals", id] => {
             is_read && is_safe_single_segment(id)
@@ -6065,6 +6071,49 @@ mod tests {
                 .authorize_tunnel_http_open(&session, HostMode::Normal, &switch_open, 1_000)
                 .unwrap_err(),
             RemoteIngressError::ForbiddenRoute("unregistered_route")
+        );
+
+        for target in [
+            "/api/sessions/s1/limit-resume/cancel",
+            "/api/sessions/s1/limit-resume/change",
+        ] {
+            let allowed_open = TunnelHttpOpen {
+                method: "POST".to_owned(),
+                target: target.to_owned(),
+                headers: vec![],
+            };
+            assert!(
+                fx.hub
+                    .authorize_tunnel_http_open(&session, HostMode::Normal, &allowed_open, 1_000)
+                    .is_ok(),
+                "expected POST {target} allowed for mobile:standard"
+            );
+            let get_open = TunnelHttpOpen {
+                method: "GET".to_owned(),
+                target: target.to_owned(),
+                headers: vec![],
+            };
+            assert_eq!(
+                fx.hub
+                    .authorize_tunnel_http_open(&session, HostMode::Normal, &get_open, 1_000)
+                    .unwrap_err(),
+                RemoteIngressError::ForbiddenRoute("unregistered_route")
+            );
+            assert!(
+                check_remote_route_policy(&Method::POST, target, REMOTE_SCOPE_MOBILE_READONLY)
+                    .is_err()
+            );
+            assert!(
+                check_remote_route_policy(&Method::POST, target, REMOTE_SCOPE_QA_NODE).is_err()
+            );
+        }
+        assert!(
+            check_remote_route_policy(
+                &Method::POST,
+                "/api/sessions/s1/limit-resume/other",
+                REMOTE_SCOPE_MOBILE_STANDARD
+            )
+            .is_err()
         );
 
         let post_order = TunnelHttpOpen {

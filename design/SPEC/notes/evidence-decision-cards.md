@@ -987,7 +987,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 - 매트릭스: `DEFAULT_VIEWPORTS` 5종(`900x640`, `1024x700`, `1120x720`, `1280x800`, `1440x900`) × `DEFAULT_THEMES` 2종(`Dark`, `Light`).
 - 판정: `L01 window-overflow`, `L02 text-crush`, `L03 text-clipped` 위반 0건(`gallery/rules.rs:13-28`, `TOLERANCE = 0.5`).
 - 픽스처는 `sources: &["genui_view.rs", "evidence_decision_card.rs"]`를 등록하고 `gallery/unregistered-sources.txt:23`의 `genui_view.rs` 줄을 제거한다(`gallery_pending.rs:67-76` shrink-only 규칙 준수; 신규 파일 `evidence_decision_card.rs`는 `unregistered-sources.txt`에 절대 추가하지 않는다).
-- 수락 명령: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui`, `--features gallery`, `sh tools/gallery-gate.sh --only '*'`.
+- 수락 명령: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --locked -p desk-protocol -p desk-gpui`, `--features gallery`, `sh tools/gallery-gate.sh --only '*'`.
 
 | ID | 점검 | 끄면 실패하는 장치 |
 |---|---|---|
@@ -1109,7 +1109,7 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
   - **후속 확정 (2026-12-06 승인 완료, `approved-2026-12-06-n.md`):** 비차단 미결정으로 남았던 **Q2=Q2-A**(옵션 없는 결정 블록의 `recommendation` 미허용 및 호스트 제거·`unverified` 이동 `option_mismatch` 정식화)와 **Q4=Q4-A**(1:1 봇·데스크 코어에 새 MCP 결정 도구 미신설, 프롬프트 안내 + 인라인 `choice_list` JSON 정규화 유지)가 모두 확정됐다. 병합된 `dc1-server-protocol` 정규화 로직과 충돌이 없으며 추가 코드·`CONTRACTS.md` 변경이 필요하지 않다.
 - 수락 명령:
   - 서버/DB: `cargo test --manifest-path server-rs/Cargo.toml --locked -p af-desk-db -p af-desk-server`
-  - 프로토콜/GPUI: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui` (및 `--features gallery`), `sh tools/gallery-gate.sh --only '*'`
+  - 프로토콜/GPUI: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --features desk-gpui/test-support --locked -p desk-protocol -p desk-gpui` (및 `--features gallery`), `sh tools/gallery-gate.sh --only '*'`
 - `CONTRACTS.md`와 다르게 구현해야 할 것 같으면 멈추고 `/tmp/af-handover/decisions/`로 라우팅한다.
 
 ## 11. `[미확인]`

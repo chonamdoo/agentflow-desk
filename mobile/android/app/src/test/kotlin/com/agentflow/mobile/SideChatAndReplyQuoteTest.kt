@@ -1,18 +1,42 @@
 package com.agentflow.mobile
 
+import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
+import android.view.WindowManager
+import android.widget.Magnifier
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuData
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
+import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
+import androidx.compose.foundation.text.contextmenu.provider.LocalTextContextMenuToolbarProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuDataProvider
+import androidx.compose.foundation.text.contextmenu.provider.TextContextMenuProvider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.NativeClipboard
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -23,9 +47,16 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerActionSurface
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageActionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionQuoteScope
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
+import com.agentflow.mobile.core.designsystem.components.nara.rememberNaraSelectionController
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -54,9 +85,12 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -75,6 +109,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -331,8 +367,18 @@ class SideChatAndReplyQuoteTest {
         compose.onAllNodesWithText("PM 대화에 알려 주기", substring = true).assertCountEquals(0)
     }
 
+    private fun openAnswerMenu(tag: String = "nara-assistant-msg", label: String = "답변 메뉴 열기") {
+        val actions = compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        val action = actions.firstOrNull { it.label == label }
+        assertNotNull("Missing custom action '$label' on $tag", action)
+        compose.runOnIdle {
+            assertTrue(requireNotNull(action).action())
+        }
+        compose.waitForIdle()
+    }
+
     @Test
-    fun assistantMoreMenuHasOnlyQuoteAndSideChatWith44dpTargetAndHidesOnUserAndError() {
+    fun assistantUsesContextMenuWithoutInlineMoreAndUserHas48dpCopyIconOnly() {
         var quoted = ""
         val assistantMsg = ProjectSessionMessage("m-a", BotChatRole.ASSISTANT, "핵심 답변 내용")
         val userMsg = ProjectSessionMessage("m-u", BotChatRole.USER, "내 질문")
@@ -353,14 +399,506 @@ class SideChatAndReplyQuoteTest {
             }
         }
 
+        compose.onAllNodesWithTag("assistant-msg-more-m-a").assertCountEquals(0)
         compose.onAllNodesWithTag("assistant-msg-more-m-u").assertCountEquals(0)
         compose.onAllNodesWithTag("assistant-msg-more-m-e").assertCountEquals(0)
-        val moreBounds = compose.onNodeWithTag("assistant-msg-more-m-a").assertIsDisplayed().getUnclippedBoundsInRoot()
-        assertTrue((moreBounds.bottom - moreBounds.top) >= 44.dp)
+        compose.onAllNodesWithText("더 보기").assertCountEquals(0)
+        compose.onAllNodesWithTag("sent-msg-copy-btn-m-a").assertCountEquals(0)
+        compose.onAllNodesWithTag("sent-msg-copy-btn-m-e").assertCountEquals(0)
+        val copyBounds = compose.onNodeWithTag("sent-msg-copy-btn-m-u").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue((copyBounds.right - copyBounds.left) >= 48.dp)
+        assertTrue((copyBounds.bottom - copyBounds.top) >= 48.dp)
 
-        compose.onNodeWithTag("assistant-msg-more-m-a").performClick()
+        openAnswerMenu("nara-assistant-msg")
         compose.onNodeWithText("이 답변으로 이어 묻기").assertIsDisplayed().performClick()
         assertEquals("원래 글\n\n> 핵심 답변 내용", quoted)
+    }
+
+    @Test
+    fun sentMessageCopyExcludesAttachmentSummaryAndHidesForAttachmentOnly() {
+        val copied = mutableListOf<String>()
+        val msgWithAttachment = ProjectSessionMessage(
+            messageId = "u-with-file",
+            role = BotChatRole.USER,
+            content = "첨부 메모\n\n첨부 파일: shot.png",
+            hasAttachments = true,
+            rawUserText = "첨부 메모",
+        )
+        val msgAttachmentOnly = ProjectSessionMessage(
+            messageId = "u-file-only",
+            role = BotChatRole.USER,
+            content = "첨부 파일: shot.png",
+            hasAttachments = true,
+            rawUserText = null,
+        )
+        compose.setContent {
+            val baseClipboard = LocalClipboard.current
+            val recordingClipboard = remember(baseClipboard) {
+                object : Clipboard {
+                    override suspend fun getClipEntry(): ClipEntry? = baseClipboard.getClipEntry()
+                    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                        clipEntry?.clipData?.getItemAt(0)?.text?.toString()?.let(copied::add)
+                    }
+
+                    override val nativeClipboard: NativeClipboard
+                        get() = baseClipboard.nativeClipboard
+                }
+            }
+            CompositionLocalProvider(LocalClipboard provides recordingClipboard) {
+                AgentFlowTheme(darkTheme = false) {
+                    androidx.compose.foundation.layout.Column {
+                        SessionMessageRow(message = msgWithAttachment, onChoiceSubmit = null)
+                        SessionMessageRow(message = msgAttachmentOnly, onChoiceSubmit = null)
+                    }
+                }
+            }
+        }
+
+        compose.onAllNodesWithTag("sent-msg-copy-btn-u-file-only").assertCountEquals(0)
+        compose.onNodeWithTag("sent-msg-copy-btn-u-with-file").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("첨부 메모"), copied)
+    }
+
+    @Test
+    fun selectionContextMenuCapturesAsyncClipWithoutOverwritingClipboardAndSnapshotsForMenu() {
+        val copiedToReal = mutableListOf<String>()
+        val toasts = mutableListOf<Pair<Boolean, String>>()
+        val quoted = mutableListOf<String>()
+        val sideQuoted = mutableListOf<String>()
+        var toolbarProvider: TextContextMenuProvider? = null
+        var innerClipboard: Clipboard? = null
+        var scopeRef: CoroutineScope? = null
+        var clipGate: CompletableDeferred<Unit>? = null
+        val closedSessions = mutableListOf<Unit>()
+        var controllerRef: com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionController? = null
+
+        compose.setContent {
+            val baseClipboard = LocalClipboard.current
+            val recordingClipboard = remember(baseClipboard) {
+                object : Clipboard {
+                    override suspend fun getClipEntry(): ClipEntry? = baseClipboard.getClipEntry()
+                    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                        clipEntry?.clipData?.getItemAt(0)?.text?.toString()?.let(copiedToReal::add)
+                    }
+
+                    override val nativeClipboard: NativeClipboard
+                        get() = baseClipboard.nativeClipboard
+                }
+            }
+            val selectionController = rememberNaraSelectionController()
+            controllerRef = selectionController
+            val scope = rememberCoroutineScope()
+            scopeRef = scope
+            CompositionLocalProvider(LocalClipboard provides recordingClipboard) {
+                AgentFlowTheme(darkTheme = false) {
+                    val groups = listOf(
+                        NaraAnswerMenuGroup(
+                            title = "복사하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-sel",
+                                    label = "선택 영역 복사",
+                                    enabled = selectionController.hasActiveSelection,
+                                    onClick = {
+                                        selectionController.copySelectedText()
+                                        selectionController.hide()
+                                    },
+                                ),
+                            ),
+                        ),
+                    )
+                    NaraAnswerActionSurface(
+                        messageId = "sel-1",
+                        groups = groups,
+                        selectionActive = selectionController.hasActiveSelection,
+                        onMenuOpened = { selectionController.snapshotSelection() },
+                        onMenuClosed = { selectionController.clearMenuSnapshot() },
+                        modifier = Modifier.testTag("nara-assistant-msg"),
+                    ) {
+                        NaraSelectionQuoteScope(
+                            controller = selectionController,
+                            onQuoteSelected = { text -> quoted += text },
+                            onSideChatSelected = { text -> sideQuoted += text },
+                            onCopyResult = { ok, msg -> toasts += ok to msg },
+                        ) {
+                            toolbarProvider = LocalTextContextMenuToolbarProvider.current
+                            innerClipboard = LocalClipboard.current
+                            Text("선택 가능한 답변 본문")
+                        }
+                    }
+                }
+            }
+        }
+
+        val semanticsConfig = compose.onNodeWithTag("nara-assistant-msg").fetchSemanticsNode().config
+        assertFalse(SemanticsActions.OnClick in semanticsConfig)
+        assertTrue(SemanticsActions.OnLongClick in semanticsConfig)
+        assertTrue(SemanticsActions.CustomActions in semanticsConfig)
+
+        fun buildDataProvider(): TextContextMenuDataProvider = object : TextContextMenuDataProvider {
+            override fun position(destinationCoordinates: LayoutCoordinates): Offset = Offset(20f, 40f)
+            override fun contentBounds(destinationCoordinates: LayoutCoordinates): Rect = Rect(10f, 20f, 180f, 60f)
+            override fun data(): TextContextMenuData = TextContextMenuData(
+                listOf(
+                    TextContextMenuItem(
+                        key = TextContextMenuKeys.CopyKey,
+                        label = "복사",
+                        leadingIcon = 0,
+                        onClick = {
+                            val gate = clipGate
+                            val targetClipboard = requireNotNull(innerClipboard)
+                            requireNotNull(scopeRef).launch {
+                                gate?.await()
+                                targetClipboard.setClipEntry(ClipEntry(ClipData.newPlainText("sel", "선택 구절")))
+                            }
+                            closedSessions += Unit
+                            close()
+                        },
+                    ),
+                    TextContextMenuItem(
+                        key = TextContextMenuKeys.SelectAllKey,
+                        label = "전체 선택",
+                        leadingIcon = 0,
+                        onClick = {},
+                    ),
+                ),
+            )
+        }
+
+        val provider = requireNotNull(toolbarProvider)
+        val controller = requireNotNull(controllerRef)
+
+        clipGate = CompletableDeferred()
+        compose.runOnIdle {
+            requireNotNull(scopeRef).launch { provider.showTextContextMenu(buildDataProvider()) }
+        }
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+        compose.onNodeWithTag("nara-sel-quote").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertFalse(controller.isShown)
+        assertEquals(1, closedSessions.size)
+        assertTrue(quoted.isEmpty())
+        compose.runOnIdle { requireNotNull(clipGate).complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(listOf("선택 구절"), quoted)
+        assertTrue(copiedToReal.isEmpty())
+        assertTrue(toasts.isEmpty())
+
+        clipGate = CompletableDeferred()
+        compose.runOnIdle {
+            requireNotNull(scopeRef).launch { provider.showTextContextMenu(buildDataProvider()) }
+        }
+        compose.onNodeWithTag("nara-sel-side-chat").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertFalse(controller.isShown)
+        compose.runOnIdle { requireNotNull(clipGate).complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(listOf("선택 구절"), sideQuoted)
+        assertTrue(copiedToReal.isEmpty())
+        assertTrue(toasts.isEmpty())
+
+        clipGate = CompletableDeferred()
+        compose.runOnIdle {
+            requireNotNull(scopeRef).launch { provider.showTextContextMenu(buildDataProvider()) }
+        }
+        compose.waitForIdle()
+        openAnswerMenu("nara-assistant-msg")
+        compose.onNodeWithTag("answer-menu-item-msg-sel").assertIsDisplayed().assertIsEnabled()
+        compose.runOnIdle { requireNotNull(clipGate).complete(Unit) }
+        compose.waitForIdle()
+        compose.onNodeWithTag("answer-menu-item-msg-sel").assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("선택 구절"), copiedToReal)
+        assertEquals(listOf(true to NaraMessageActionCopy.COPY_SUCCESS), toasts)
+    }
+
+    @Implements(Magnifier::class)
+    class SafeMagnifierShadow {
+        @Implementation
+        fun show(sourcePosX: Float, sourcePosY: Float) = Unit
+
+        @Implementation
+        fun show(
+            sourcePosX: Float,
+            sourcePosY: Float,
+            magnifierCenterX: Float,
+            magnifierCenterY: Float,
+        ) = Unit
+
+        @Implementation
+        fun dismiss() = Unit
+
+        @Implementation
+        fun update() = Unit
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(shadows = [SafeMagnifierShadow::class])
+    fun touchLongPressOpensFullAnswerMenuAndLongPressDragKeepsSelectionPopover() {
+        val fullAnswer = "첫번째 두번째 세번째 네번째 다섯번째"
+        val quoted = mutableListOf<String>()
+        val copiedToReal = mutableListOf<String>()
+
+        compose.setContent {
+            val baseClipboard = LocalClipboard.current
+            val recordingClipboard = remember(baseClipboard) {
+                object : Clipboard {
+                    override suspend fun getClipEntry(): ClipEntry? = baseClipboard.getClipEntry()
+                    override suspend fun setClipEntry(clipEntry: ClipEntry?) {
+                        clipEntry?.clipData?.getItemAt(0)?.text?.toString()?.let(copiedToReal::add)
+                    }
+
+                    override val nativeClipboard: NativeClipboard
+                        get() = baseClipboard.nativeClipboard
+                }
+            }
+            val selectionController = rememberNaraSelectionController()
+            CompositionLocalProvider(LocalClipboard provides recordingClipboard) {
+                AgentFlowTheme(darkTheme = false) {
+                    val groups = listOf(
+                        NaraAnswerMenuGroup(
+                            title = "이어서 하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-quote",
+                                    label = "이 답변으로 이어 묻기",
+                                    onClick = {
+                                        if (selectionController.hasActiveSelection) {
+                                            selectionController.captureSelectedText { selected ->
+                                                selectionController.hide()
+                                                quoted += selected
+                                            }
+                                        } else {
+                                            quoted += fullAnswer
+                                        }
+                                    },
+                                ),
+                            ),
+                        ),
+                        NaraAnswerMenuGroup(
+                            title = "복사하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-sel",
+                                    label = "선택 영역 복사",
+                                    enabled = selectionController.hasActiveSelection,
+                                    onClick = {
+                                        selectionController.copySelectedText()
+                                        selectionController.hide()
+                                    },
+                                ),
+                            ),
+                        ),
+                    )
+                    NaraAnswerActionSurface(
+                        messageId = "touch-sel-1",
+                        groups = groups,
+                        selectionActive = selectionController.hasActiveSelection,
+                        onMenuOpened = { selectionController.snapshotSelection() },
+                        onMenuClosed = { selectionController.clearMenuSnapshot() },
+                        modifier = Modifier.testTag("nara-assistant-msg"),
+                    ) {
+                        NaraSelectionQuoteScope(
+                            controller = selectionController,
+                            onQuoteSelected = { text -> quoted += text },
+                            onSideChatSelected = null,
+                            onCopyResult = { _, _ -> },
+                        ) {
+                            Text(
+                                text = fullAnswer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp)
+                                    .testTag("sel-touch-text"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithTag("sel-touch-text").performTouchInput {
+            val start = Offset(width * 0.15f, height * 0.5f)
+            down(start)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100L)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("answer-context-menu").assertIsDisplayed()
+        compose.onAllNodesWithTag("nara-selection-popover").assertCountEquals(0)
+        compose.onNodeWithTag("answer-menu-item-msg-sel").assertIsNotEnabled()
+        compose.onNodeWithTag("answer-menu-item-msg-quote").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(fullAnswer), quoted)
+        assertTrue(copiedToReal.isEmpty())
+
+        compose.onNodeWithTag("sel-touch-text").performTouchInput {
+            val start = Offset(width * 0.08f, height * 0.5f)
+            val end = Offset(width * 0.5f, height * 0.5f)
+            down(start)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100L)
+            for (step in 1..6) {
+                moveTo(start + (end - start) * (step / 6f), delayMillis = 30L)
+            }
+            advanceEventTime(60L)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("answer-context-menu").assertCountEquals(0)
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+        compose.onNodeWithTag("nara-sel-quote").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals(2, quoted.size)
+        val draggedQuote = quoted.last()
+        assertTrue(draggedQuote.isNotBlank())
+        assertTrue(draggedQuote.length < fullAnswer.length)
+        assertTrue(fullAnswer.contains(draggedQuote))
+        assertTrue(copiedToReal.isEmpty())
+    }
+
+    @Test
+    fun selectionPopoverTracksContentBoundsAndIgnoresStaleSessionClose() {
+        var toolbarProvider: TextContextMenuProvider? = null
+        var scopeRef: CoroutineScope? = null
+        var controllerRef: com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionController? = null
+        var bounds by mutableStateOf(Rect(10f, 400f, 180f, 440f))
+        val sessionAClosed = CompletableDeferred<Unit>()
+
+        compose.setContent {
+            val selectionController = rememberNaraSelectionController()
+            controllerRef = selectionController
+            val scope = rememberCoroutineScope()
+            scopeRef = scope
+            AgentFlowTheme(darkTheme = false) {
+                NaraSelectionQuoteScope(
+                    controller = selectionController,
+                    onQuoteSelected = {},
+                    onSideChatSelected = null,
+                    onCopyResult = { _, _ -> },
+                ) {
+                    toolbarProvider = LocalTextContextMenuToolbarProvider.current
+                    Text("스크롤 위치 추적 본문")
+                }
+            }
+        }
+
+        fun buildProvider(onCopy: () -> Unit): TextContextMenuDataProvider = object : TextContextMenuDataProvider {
+            override fun position(destinationCoordinates: LayoutCoordinates): Offset = bounds.topLeft
+            override fun contentBounds(destinationCoordinates: LayoutCoordinates): Rect = bounds
+            override fun data(): TextContextMenuData = TextContextMenuData(
+                listOf(
+                    TextContextMenuItem(
+                        key = TextContextMenuKeys.CopyKey,
+                        label = "복사",
+                        leadingIcon = 0,
+                        onClick = { onCopy() },
+                    ),
+                ),
+            )
+        }
+
+        val provider = requireNotNull(toolbarProvider)
+        val controller = requireNotNull(controllerRef)
+        val scope = requireNotNull(scopeRef)
+
+        val jobA = scope.launch {
+            try {
+                provider.showTextContextMenu(buildProvider {})
+            } finally {
+                sessionAClosed.complete(Unit)
+            }
+        }
+        compose.waitForIdle()
+        fun selectionPopoverWindowY(): Int {
+            val node = compose.onNodeWithTag("nara-selection-popover").fetchSemanticsNode()
+            val view = requireNotNull(node.root as? View) {
+                "Expected View root for selection popover popup"
+            }
+            val params = requireNotNull(view.rootView.layoutParams as? WindowManager.LayoutParams) {
+                "Expected WindowManager.LayoutParams on selection popover popup root"
+            }
+            return params.y
+        }
+
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+        val initialTopY = selectionPopoverWindowY()
+
+        compose.runOnIdle { bounds = Rect(10f, 600f, 180f, 640f) }
+        compose.waitForIdle()
+        val movedTopY = selectionPopoverWindowY()
+        assertTrue("Expected popup window y ($movedTopY) > initial ($initialTopY)", movedTopY > initialTopY)
+        assertEquals(200, movedTopY - initialTopY)
+
+        val jobB = scope.launch {
+            provider.showTextContextMenu(buildProvider {})
+        }
+        compose.waitForIdle()
+        assertTrue(sessionAClosed.isCompleted)
+        assertTrue(jobA.isCompleted)
+        assertTrue(controller.isShown)
+        compose.onNodeWithTag("nara-selection-popover").assertIsDisplayed()
+
+        compose.runOnIdle { controller.hide() }
+        compose.waitForIdle()
+        assertFalse(controller.isShown)
+        assertTrue(jobB.isCompleted)
+    }
+
+    @Test
+    fun sideChatSheetDisablesSendWhenCapabilityOrSideChatChangesWhileOpen() {
+        var sideChatAvailable by mutableStateOf(true)
+        var isSideChat by mutableStateOf(false)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                com.agentflow.mobile.ui.screens.ProjectSessionScreen(
+                    state = com.agentflow.mobile.viewmodel.ProjectSessionUiState(
+                        sessionId = "s-main",
+                        projectName = "proj",
+                        session = ProjectSessionSummary(
+                            sessionId = "s-main",
+                            projectId = "p-1",
+                            title = "메인 대화",
+                            status = "idle",
+                            role = "agent",
+                            forkKind = if (isSideChat) "side_chat" else null,
+                        ),
+                        sideChat = com.agentflow.mobile.viewmodel.SideChatUiState(
+                            isOpen = true,
+                            draft = "추가 질문",
+                        ),
+                    ),
+                    scope = com.agentflow.mobile.core.model.MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = com.agentflow.mobile.core.model.HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    sideChatAvailable = sideChatAvailable,
+                    providerSupportsReadOnly = true,
+                    onOpenSideChat = {},
+                )
+            }
+        }
+
+        compose.onNodeWithText("보내기").assertIsDisplayed().assertIsEnabled()
+
+        compose.runOnIdle { sideChatAvailable = false }
+        compose.waitForIdle()
+        compose.onNodeWithText("보내기").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("side_chat", substring = true).assertIsDisplayed()
+
+        compose.runOnIdle {
+            sideChatAvailable = true
+            isSideChat = true
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("보내기").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요.").assertIsDisplayed()
     }
 
     @Test
@@ -412,19 +950,20 @@ class SideChatAndReplyQuoteTest {
         }
 
         compose.onAllNodesWithTag("answer-menu-m-1").assertCountEquals(0)
-        compose.onNodeWithTag("assistant-msg-more-m-1").assertIsDisplayed().performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
-        compose.onAllNodesWithText("곁가지 질문").assertCountEquals(0)
+        compose.onAllNodesWithTag("assistant-msg-more-m-1").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
+        compose.onAllNodesWithText("봇 ID 복사").assertCountEquals(0)
         compose.onNodeWithText("PM에게 전달").assertIsDisplayed()
-        compose.onNodeWithText("JSON 복사").assertIsDisplayed().performClick()
+        compose.onNodeWithText("대화 전체 · JSON").assertIsDisplayed().performClick()
         assertEquals(1, exportedCount)
 
         compose.runOnIdle {
             sideChatAvailable = true
             providerSupportsReadOnly = false
         }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
         compose.onNodeWithText("PM에게 전달").performClick()
         assertEquals("통합 메뉴 답변", toldPm)
 
@@ -432,13 +971,13 @@ class SideChatAndReplyQuoteTest {
             providerSupportsReadOnly = true
             isSideChat = true
         }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+        openAnswerMenu("nara-assistant-msg")
+        compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
         compose.onNodeWithText("답변 복사").performClick()
 
         compose.runOnIdle { isSideChat = false }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed().performClick()
+        openAnswerMenu("nara-assistant-msg")
+        compose.onNodeWithText("사이드 채팅에서 질문").assertIsDisplayed().performClick()
         assertEquals("> 통합 메뉴 답변", openedSideChatPrefill)
     }
 
@@ -947,14 +1486,14 @@ class SideChatAndReplyQuoteTest {
 
         listOf(null, snapshot(0, "available"), snapshot(2, "available"), snapshot(1, "unavailable")).forEach { closed ->
             compose.runOnIdle { capabilities = closed }
-            compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-            compose.onAllNodesWithText("하던 일은 두고 잠깐 물어보기").assertCountEquals(0)
+            openAnswerMenu("nara-assistant-msg")
+            compose.onAllNodesWithText("사이드 채팅에서 질문").assertCountEquals(0)
             compose.onNodeWithText("답변 복사").performClick()
         }
 
         compose.runOnIdle { capabilities = snapshot(1, "available") }
-        compose.onNodeWithTag("assistant-msg-more-m-1").performClick()
-        compose.onNodeWithText("하던 일은 두고 잠깐 물어보기").assertIsDisplayed()
+        openAnswerMenu("nara-assistant-msg")
+        compose.onNodeWithText("사이드 채팅에서 질문").assertIsDisplayed()
         compose.onNodeWithText("답변 복사").performClick()
 
         savePng(renderView { hostView }, File(outDir, "project-session-side-chat-light-320.png"))

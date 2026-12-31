@@ -151,7 +151,8 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
                 path: "/api/usage/report",
                 queryItems: [
                     URLQueryItem(name: "from", value: fromString),
-                    URLQueryItem(name: "to", value: toString)
+                    URLQueryItem(name: "to", value: toString),
+                    URLQueryItem(name: "tzOffsetMinutes", value: String(calendar.timeZone.secondsFromGMT(for: now) / 60))
                 ],
                 bearerToken: context.token
             )

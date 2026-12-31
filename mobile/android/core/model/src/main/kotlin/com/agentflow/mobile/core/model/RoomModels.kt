@@ -416,6 +416,10 @@ sealed interface DeskRealtimeEvent {
         val hasSessionPatch: Boolean = false,
         val hasPinnedField: Boolean = false,
         val hasArchivedField: Boolean = false,
+        val provider: String? = null,
+        val accountId: String? = null,
+        val hasAccountIdField: Boolean = false,
+        val hostLoginInUse: Boolean = false,
     ) : DeskRealtimeEvent {
         val isActiveTurn: Boolean
             get() = ProjectSessionSummary.isActiveTurnStatus(status)
@@ -470,6 +474,16 @@ sealed interface DeskRealtimeEvent {
         val batchId: String? = null,
         val planSha: String? = null,
         val state: String? = null,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class WorkTasksUpdated(
+        val action: String? = null,
+        val projectId: String? = null,
+        val sessionId: String? = null,
+        val revision: String? = null,
+        val at: String? = null,
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent
 

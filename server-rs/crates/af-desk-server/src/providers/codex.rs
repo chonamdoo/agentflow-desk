@@ -307,6 +307,7 @@ impl ProviderAdapter for CodexAdapter {
         super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
     ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
+    const SUPPORTS_SESSION_WORK_TOOLS_MCP: bool = true;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =

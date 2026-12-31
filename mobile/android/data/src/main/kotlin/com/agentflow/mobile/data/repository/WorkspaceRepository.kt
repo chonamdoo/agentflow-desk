@@ -1,6 +1,8 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.FavoriteModel
+import com.agentflow.mobile.core.model.AccountNameRules
+import com.agentflow.mobile.core.model.AccountNameValidation
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionCheckpoint
@@ -507,13 +509,20 @@ class WorkspaceRepository @Inject constructor(
                     api.archiveSession(binding, change.session).value().session.id
                 }
             }
-            is WorkspaceEdit.Account -> api.addAccount(binding, buildJsonObject {
-                put("providerKind", change.provider.wire)
-                put("label", change.label.trim())
-                put("authMode", "subscription_cli")
-                put("profileIsolation", "isolated_dir")
-                put("enabled", false)
-            }).value().account.id
+            is WorkspaceEdit.Account -> {
+                val accountName = when (val validated = AccountNameRules.validate(change.label, emptyList())) {
+                    is AccountNameValidation.Invalid -> throw Rejected(validated.message)
+                    is AccountNameValidation.Valid -> validated.name
+                }
+                api.addAccount(binding, buildJsonObject {
+                    put("providerKind", change.provider.wire)
+                    put("label", accountName)
+                    put("displayAlias", accountName)
+                    put("authMode", "subscription_cli")
+                    put("profileIsolation", "isolated_dir")
+                    put("enabled", false)
+                }).value().account.id
+            }
             is WorkspaceEdit.Image -> {
                 api.updateSettings(binding, buildJsonObject {
                     putJsonObject("imageGeneration") { put("engine", change.engine) }

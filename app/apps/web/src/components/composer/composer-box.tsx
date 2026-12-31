@@ -41,12 +41,6 @@ import {
   toInputAttachments,
 } from "./attachments";
 import {
-  ComposerFrame,
-  ComposerToolbar,
-  ComposerToolsMenu,
-  type ComposerToolsOverflow,
-} from "./composer-frame";
-import {
   applyDictationToDoc,
   type ComposerDocHistory,
   type ComposerDocument,
@@ -57,11 +51,17 @@ import {
   resolveDocument,
   undoDocHistory,
 } from "./composer-document";
+import {
+  ComposerFrame,
+  ComposerToolbar,
+  ComposerToolsMenu,
+  type ComposerToolsOverflow,
+} from "./composer-frame";
 import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "./inline-chip-editor";
 import { type Dictation, useDictation } from "./use-dictation";
-import { VoiceButton } from "./voice-button";
+import { DictationTargetNotice, useDictationTargetNotice, VoiceButton } from "./voice-button";
 
 export const composerPlaceholderKeys: Record<Session["role"], MessageKey> = {
   orchestrator: "composer.placeholder.orchestrator",
@@ -158,6 +158,7 @@ function ComposerBoxLayout({
           aria-label={label}
           data-testid={frameTestId}
           data-dragging={dragging ? "true" : undefined}
+          data-has-suggestion={!recording && suggestionRow ? "true" : undefined}
           {...dragHandlers}
           className={cn(pinnedBanner && "rounded-t-none")}
         >
@@ -344,6 +345,9 @@ function DraftComposerBox({
     engine: dictationEngine,
   });
   const activeVoice = dictation.phase !== "idle";
+  const dictationTarget = useDictationTargetNotice(
+    !locked && !activeVoice && dictation.engine.supported,
+  );
   const requested = useRef<{
     draftKey: string;
     epoch: number;
@@ -655,21 +659,26 @@ function DraftComposerBox({
       actions={actions}
       footer={footer}
       notice={
-        storageWarning && (draft.text || draft.attachments.length > 0) ? (
-          <div
-            role="status"
-            data-testid="composer-draft-storage-warning"
-            data-warning-kind={storageWarning}
-            className="mb-[var(--s2u)] rounded-[var(--r-md)] bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
-          >
-            {storageWarning === "cap_exceeded"
-              ? lang === "ko"
-                ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
-                : "Attachments over the storage limit won't survive a reload. Send before reloading."
-              : lang === "ko"
-                ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
-                : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
-          </div>
+        (storageWarning && (draft.text || draft.attachments.length > 0)) || dictationTarget ? (
+          <>
+            {storageWarning && (draft.text || draft.attachments.length > 0) ? (
+              <div
+                role="status"
+                data-testid="composer-draft-storage-warning"
+                data-warning-kind={storageWarning}
+                className="mb-[var(--s2u)] rounded-[var(--r-md)] bg-status-waiting/10 px-3 py-1.5 text-2xs text-status-waiting"
+              >
+                {storageWarning === "cap_exceeded"
+                  ? lang === "ko"
+                    ? "저장 한도를 넘은 첨부 파일은 새로고침하면 사라집니다. 새로고침 전에 전송해 주세요."
+                    : "Attachments over the storage limit won't survive a reload. Send before reloading."
+                  : lang === "ko"
+                    ? "임시 저장 공간을 사용할 수 없어 최근 변경사항은 새로고침하면 사라집니다."
+                    : "Temporary storage is unavailable. Your latest changes won't survive a reload."}
+              </div>
+            ) : null}
+            {dictationTarget ? <DictationTargetNotice notice={dictationTarget} /> : null}
+          </>
         ) : null
       }
       field={

@@ -22,7 +22,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +45,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -64,6 +64,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraBackHandler
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
@@ -410,14 +411,16 @@ internal fun NextSessionApprovedMemoriesCard(
     val pendingRevoke = recall.pendingRevokeMemory
     if (pendingRevoke != null) {
         val isRevoking = recall.revokingMemoryId != null
-        AlertDialog(
+        NaraAlert(
             onDismissRequest = { if (!isRevoking) actions.onDismissRevokeMemoryDialog() },
             modifier = Modifier.testTag("recall-session-revoke-dialog"),
-            title = { Text("승인한 기억 철회") },
+            title = { Text("승인한 기억 철회", modifier = Modifier.semantics { heading() }) },
             text = {
-                Text(
-                    "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -878,10 +881,10 @@ private fun ApprovePersistentMemoryDialog(
     onConfirm: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    AlertDialog(
+    NaraAlert(
         onDismissRequest = { if (!isApproving) onDismiss() },
         modifier = Modifier.testTag("recall-approve-dialog"),
-        title = { Text("다음 대화에서도 사용 승인") },
+        title = { Text("다음 대화에서도 사용 승인", modifier = Modifier.semantics { heading() }) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1225,14 +1228,16 @@ internal fun ApprovedMemoriesScreen(
 
     val pendingRevoke = state.pendingRevokeMemory
     if (pendingRevoke != null) {
-        AlertDialog(
+        NaraAlert(
             onDismissRequest = actions.onDismissRevokeDialog,
             modifier = Modifier.testTag("approved-memories-revoke-dialog"),
-            title = { Text("승인한 기억 철회") },
+            title = { Text("승인한 기억 철회", modifier = Modifier.semantics { heading() }) },
             text = {
-                Text(
-                    "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
+                    )
+                }
             },
             confirmButton = {
                 TextButton(

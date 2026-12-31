@@ -34,9 +34,9 @@ export function WebRefreshGuideDialog({
       <DialogContent
         showCloseButton={false}
         data-testid="web-refresh-guide-dialog"
-        className="max-h-[calc(100dvh-var(--s6u))] w-[min(590px,calc(100%-var(--s7u)))] gap-0 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-popover p-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg,var(--foreground))] shadow-[var(--lift-3)] [word-break:keep-all] sm:max-w-147.5"
+        className="max-h-[calc(100dvh-var(--s6u))] w-[min(590px,calc(100%-var(--s7u)))] gap-0 overflow-y-auto rounded-[var(--r-xl)] bg-popover p-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg,var(--foreground))] shadow-[var(--lift-3)] [word-break:keep-all] sm:max-w-147.5"
       >
-        <div className="flex items-center justify-between border-b border-[var(--line-2,var(--border))] px-[var(--s5u)] py-[var(--s3_5u)]">
+        <div className="flex items-center justify-between px-[var(--s5u)] py-[var(--s3_5u)]">
           <DialogTitle className="text-[length:var(--t-h2)] leading-[var(--lh-h2)] font-bold tracking-[-0.03em] text-[var(--fg,var(--foreground))]">
             {t("settings.updates.guideTitle")}
           </DialogTitle>
@@ -73,7 +73,7 @@ export function WebRefreshGuideDialog({
             {unsaved.hasUnsavedWork && (
               <div
                 data-testid="web-refresh-guide-unsaved"
-                className="mb-[var(--s3u)] rounded-[var(--r-lg)] bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--ember)]"
+                className="mb-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--ember)]"
               >
                 {t("settings.updates.guideUnsavedWarning", {
                   drafts: unsaved.draftCount,
@@ -81,7 +81,7 @@ export function WebRefreshGuideDialog({
                 })}
               </div>
             )}
-            <div className="border-t border-[var(--line-2,var(--border))] pt-[var(--s3_5u)] text-[var(--fg3,var(--muted-foreground))]">
+            <div className="pt-[var(--s3_5u)] text-[var(--fg3,var(--muted-foreground))]">
               {t("settings.updates.guideFootnote")}
             </div>
           </div>

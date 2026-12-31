@@ -265,8 +265,22 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("web-update-later-btn").click();
     await expect(page.getByTestId("web-update-deferred-note")).toHaveCount(0);
 
-    const noticeToggle = page.getByTestId("web-update-notice-toggle");
-    await noticeToggle.click();
+    const updateMode = page.getByTestId("update-mode");
+    await updateMode.getByRole("button", { name: "버전 확인" }).click();
+    await expect(updateMode.getByRole("button", { name: "버전 확인" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/general"]').click();
+    await expect(page.getByTestId("update-mode")).toHaveCount(0);
+    await expect(page.getByTestId("update-mode-readonly-value")).toHaveText("버전 확인");
+    await page.getByRole("link", { name: "업데이트 화면에서 변경" }).click();
+    await expect(page.getByTestId("web-update-card")).toBeVisible();
+    await expect(
+      page.getByTestId("update-mode").getByRole("button", { name: "버전 확인" }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    await page.getByTestId("update-mode").getByRole("button", { name: "끄기" }).click();
     await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
     await page.getByTestId("settings-exit-btn").click();
     await expect(page.getByTestId("sidebar-update-notice")).toHaveCount(0);
@@ -274,7 +288,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.locator('a[href="/settings"]').first().click();
     await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
-    await page.getByTestId("web-update-notice-toggle").click();
+    await page.getByTestId("update-mode").getByRole("button", { name: "알림 받기" }).click();
     await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "available");
 
     await page.getByTestId("settings-exit-btn").click();

@@ -4,7 +4,9 @@ import type {
   BotBrowserStepKind,
   BotBrowserWallEvent,
 } from "@codeden/contracts";
+import { X } from "lucide-react";
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
 import { serverOrigin } from "@/lib/api";
 import { BotBrowserWallCard, type BotBrowserWallError } from "./bot-browser-wall-card";
 import {
@@ -537,10 +539,10 @@ export function BotBrowserCard({
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
-            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-popover text-foreground"
+            className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[var(--r-xl,16px)] bg-popover text-foreground"
             style={{ boxShadow: "var(--lift-3)" }}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-4 py-3">
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div className="min-w-0">
                 <div className="truncate text-[length:var(--t-ui)] font-semibold text-foreground">
                   {verifiedOrigin || "내장 브라우저 화면"}
@@ -551,16 +553,18 @@ export function BotBrowserCard({
                   </div>
                 ) : null}
               </div>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="닫기"
                 data-testid="bot-browser-lightbox-close-btn"
                 onClick={() => setLightboxOpen(false)}
-                className={AF_BTN_SECONDARY}
               >
-                닫기
-              </button>
+                <X className="size-4" />
+              </Button>
             </div>
-            <div className="overflow-auto bg-[var(--sunk,var(--panel))] p-4">
+            <div className="overflow-auto p-4">
               <img
                 src={screenshotSrc}
                 crossOrigin="use-credentials"

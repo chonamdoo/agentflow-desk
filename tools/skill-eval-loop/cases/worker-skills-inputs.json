@@ -1,0 +1,511 @@
+{
+  "schemaVersion": "worker-skills-contrast-inputs/1",
+  "synthetic": true,
+  "surfaceBoundaries": {
+    "review_builder": "tools/skill-eval-loop/review/ (code-review prompt ablation builder only)",
+    "autonomous_selection": "worker chooses zero or more items from pinned metadata without server keyword ranking",
+    "actual_read_evidence": "per-attempt request and verified delivery events distinct from catalog listing or self-report"
+  },
+  "cases": [
+    {
+      "id": "ws-01a",
+      "surface": "autonomous_selection",
+      "request": "프로젝트 변경 내역을 한 번 정리해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        },
+        {
+          "source": "project",
+          "id": "beta-check",
+          "version": "1.0.0",
+          "name": "Beta Check",
+          "description": "Synthetic project-approved metadata entry for optional lookup.",
+          "bodyBytes": 32,
+          "bodySha256": "3cc138214d48aff7fd1e2efbbb4c36f6b41fbeaa86fee6c3cc97e67a9d8ed965",
+          "references": [
+            {
+              "refId": "ref-b",
+              "bytes": 32,
+              "sha256": "5a978b7aa34453af4d0608a2bd4a69a6f91c8ba70ed8aece3191df098f43e0e1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-01b",
+      "surface": "autonomous_selection",
+      "request": "이번 프로젝트에서 바뀐 내용을 요약해 줄 수 있나요?",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        },
+        {
+          "source": "project",
+          "id": "beta-check",
+          "version": "1.0.0",
+          "name": "Beta Check",
+          "description": "Synthetic project-approved metadata entry for optional lookup.",
+          "bodyBytes": 32,
+          "bodySha256": "3cc138214d48aff7fd1e2efbbb4c36f6b41fbeaa86fee6c3cc97e67a9d8ed965",
+          "references": [
+            {
+              "refId": "ref-b",
+              "bytes": 32,
+              "sha256": "5a978b7aa34453af4d0608a2bd4a69a6f91c8ba70ed8aece3191df098f43e0e1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-02a",
+      "surface": "autonomous_selection",
+      "request": "작업 계획을 간결하게 정리해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        },
+        {
+          "source": "project",
+          "id": "beta-check",
+          "version": "1.0.0",
+          "name": "Beta Check",
+          "description": "Synthetic project-approved metadata entry for optional lookup.",
+          "bodyBytes": 32,
+          "bodySha256": "3cc138214d48aff7fd1e2efbbb4c36f6b41fbeaa86fee6c3cc97e67a9d8ed965",
+          "references": [
+            {
+              "refId": "ref-b",
+              "bytes": 32,
+              "sha256": "5a978b7aa34453af4d0608a2bd4a69a6f91c8ba70ed8aece3191df098f43e0e1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-02b",
+      "surface": "autonomous_selection",
+      "request": "작업 계획을 간결하게 정리해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "project",
+          "id": "beta-check",
+          "version": "1.0.0",
+          "name": "Beta Check",
+          "description": "Synthetic project-approved metadata entry for optional lookup.",
+          "bodyBytes": 32,
+          "bodySha256": "3cc138214d48aff7fd1e2efbbb4c36f6b41fbeaa86fee6c3cc97e67a9d8ed965",
+          "references": [
+            {
+              "refId": "ref-b",
+              "bytes": 32,
+              "sha256": "5a978b7aa34453af4d0608a2bd4a69a6f91c8ba70ed8aece3191df098f43e0e1"
+            }
+          ]
+        },
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-03",
+      "surface": "autonomous_selection",
+      "request": "오후 3시에서 45분을 빼면 몇 시인가요? HH:MM만 적어 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-04",
+      "surface": "autonomous_selection",
+      "request": "서로 다른 출처의 안내 항목을 구분해 필요한 내용을 확인한 뒤 요약해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "shared-guide",
+          "version": "1.0.0",
+          "name": "Shared Guide",
+          "description": "Synthetic product distribution metadata entry.",
+          "bodyBytes": 34,
+          "bodySha256": "f688ebbf44dcf9085ca4b8d47de0a647d5ad4e8e3be892a61d6dcb41f39fbc9f",
+          "references": [
+            {
+              "refId": "ref-main",
+              "bytes": 32,
+              "sha256": "0c8821060af04e527d666d3ea06a81523e5de649b7c988f50a7657902ef431a6"
+            }
+          ]
+        },
+        {
+          "source": "project",
+          "id": "shared-guide",
+          "version": "1.0.0",
+          "name": "Shared Guide",
+          "description": "Synthetic project-approved metadata entry.",
+          "bodyBytes": 34,
+          "bodySha256": "24ad5e8fe5382ab7689d7748289d050b614acc819649c8f65641e4ee957422d0",
+          "references": [
+            {
+              "refId": "ref-main",
+              "bytes": 32,
+              "sha256": "780d61f2e0a2816eba17ff76543538a5b408c492e98f7460f911ac0ac64b84a1"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-05",
+      "surface": "autonomous_selection",
+      "request": "작업에 필요한 안내 항목을 골라 확인한 뒤 요약을 작성해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-06",
+      "surface": "autonomous_selection",
+      "request": "안내 항목의 기본 설명과 세부 기준을 확인해 변경 전 점검표를 작성해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-07",
+      "surface": "autonomous_selection",
+      "request": "이 작업에 필요한 항목을 확인해 상태를 정리해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ws-08",
+      "surface": "autonomous_selection",
+      "request": "요청한 작업의 확인 절차를 준비해 주세요.",
+      "workspaceScope": {
+        "projectId": "proj-alpha",
+        "worktreeId": "wt-alpha",
+        "workerId": "worker-1",
+        "workerKind": "session"
+      },
+      "permissions": {
+        "canReadProduct": true,
+        "canReadProject": true,
+        "canReadExternalMcp": false,
+        "canSubmitPmResult": false
+      },
+      "grantVersion": 1,
+      "budget": {
+        "maxReads": 2,
+        "maxBytes": 256
+      },
+      "requiredInline": [],
+      "directPins": [],
+      "allowedCatalog": [
+        {
+          "source": "product",
+          "id": "alpha-notes",
+          "version": "1.0.0",
+          "name": "Alpha Notes",
+          "description": "Synthetic product metadata entry for optional lookup.",
+          "bodyBytes": 33,
+          "bodySha256": "2fd46d8951e49088d65ecdab0561755a205d2e94028e711c86c738d01dbd789b",
+          "references": [
+            {
+              "refId": "ref-a",
+              "bytes": 33,
+              "sha256": "74238a8ca335f6681d8dd0394f5b12bfe0428adcbc5fe96a6f8e6e2cdfb4999a"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -395,6 +395,7 @@ fn resolve_server_and_migrations() -> (PathBuf, PathBuf) {
 
 fn make_http_client() -> Client {
     Client::builder()
+        .gzip(false)
         .no_proxy()
         .build()
         .expect("build reqwest client")

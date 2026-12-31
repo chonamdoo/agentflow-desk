@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 
-use af_adr_lint::diff::FileStatus;
-use af_arch_lint::glob::normalize_posix_path;
+use af_diff_text::diff::FileStatus;
+use af_diff_text::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{HunkRange, ItemDisposition, ManifestItem};

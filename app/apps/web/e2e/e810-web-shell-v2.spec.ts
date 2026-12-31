@@ -1,5 +1,9 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { CODEDEN_VERSION } from "@codeden/contracts";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -314,4 +318,311 @@ test("settings overlay centers on desktop, switches list/detail on narrow screen
   await expect(usageOverlay).toBeVisible();
   await expect(usageOverlay.getByRole("button", { name: "한도와 경고" })).toHaveCount(0);
   await expect(usageOverlay.getByRole("button", { name: "어디에 썼나요" })).toBeVisible();
+});
+
+test("settings overlay restores the saved language offline and persists a retry across restart", async ({
+  browser,
+  page,
+}) => {
+  const server = await startProxiedServer({ legacyFixture: true });
+  const headers = () => ({ authorization: `Bearer ${server.token}` });
+  const checkServer = async (language: string) => {
+    const res = await page.request.get(`${server.directUrl}/api/snapshot`, { headers: headers() });
+    expect(res.ok()).toBe(true);
+    expect((await res.json()).settings).toMatchObject({
+      locale: language,
+      appearance: { language },
+    });
+  };
+  const checkDisplay = async (target: Page, lang: "ko" | "en") => {
+    const label = lang === "ko" ? "한국어" : "English";
+    await expect(
+      target.getByTestId("language-selector").getByRole("button", { name: label }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(target.locator("html")).toHaveAttribute("lang", lang);
+    await expect(
+      target.getByText(lang === "ko" ? "표시 언어" : "Display language", { exact: true }),
+    ).toBeVisible();
+    expect(
+      await target.evaluate(
+        () => JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state?.language,
+      ),
+    ).toBe(lang);
+  };
+  try {
+    const request = page.request;
+    const setup = await request.post(`${server.directUrl}/api/setup/complete`, {
+      headers: headers(),
+      data: {},
+    });
+    expect(setup.ok()).toBe(true);
+    const saved = await request.patch(`${server.directUrl}/api/settings`, {
+      headers: headers(),
+      data: { appearance: { language: "ko" } },
+    });
+    expect(saved.ok()).toBe(true);
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/general`);
+    await checkDisplay(page, "ko");
+    const en = page.getByTestId("language-selector").getByRole("button", { name: "English" });
+    const connect = server.onPageRequest("/api/settings", (ctx) =>
+      ctx.method === "PATCH" ? LOST_CONNECTION : undefined,
+    );
+    await en.click();
+    await expect(page.getByText("설정을 저장하지 못했습니다")).toBeVisible();
+    await checkDisplay(page, "ko");
+    await checkServer("ko");
+    connect();
+    const committed = page.waitForResponse(
+      (r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/settings",
+    );
+    await en.click();
+    expect((await committed).ok()).toBe(true);
+    await checkDisplay(page, "en");
+    await checkServer("en");
+    for (const restart of [false, true]) {
+      if (restart) await server.restart();
+      const other = await browser.newPage();
+      try {
+        await other.goto(server.launchUrl);
+        await other.evaluate(() =>
+          localStorage.setItem(
+            "agentflow.locale",
+            JSON.stringify({ state: { language: "ko" }, version: 0 }),
+          ),
+        );
+        await other.goto(`${server.url}/settings/general`);
+        await checkDisplay(other, "en");
+        await checkServer("en");
+      } finally {
+        await other.close();
+      }
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
+test("settings overlay verifies about versions, runtime mismatch, lookup failure, deployed notices, and zero external requests (#4748, #4749)", async ({
+  browser,
+}) => {
+  const server = await startProxiedServer({ legacyFixture: true });
+  const headers = () => ({ authorization: `Bearer ${server.token}` });
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 840 },
+    proxy: { server: "http://127.0.0.1:1", bypass: "127.0.0.1,localhost,::1" },
+  });
+  const externalRequests: string[] = [];
+  const unexpectedMutations: string[] = [];
+  const page = await context.newPage();
+  page.on("request", (req) => {
+    try {
+      const url = new URL(req.url());
+      if (
+        (url.protocol === "http:" || url.protocol === "https:") &&
+        url.hostname !== "127.0.0.1" &&
+        url.hostname !== "localhost" &&
+        url.hostname !== "::1"
+      ) {
+        externalRequests.push(req.url());
+      }
+      if (
+        req.method() !== "GET" &&
+        req.method() !== "HEAD" &&
+        (url.pathname.startsWith("/api/updates") ||
+          url.pathname.startsWith("/api/network") ||
+          url.pathname.startsWith("/api/setup"))
+      ) {
+        unexpectedMutations.push(`${req.method()} ${url.pathname}`);
+      }
+    } catch {
+      return;
+    }
+  });
+  try {
+    const setupRes = await context.request.post(`${server.directUrl}/api/setup/complete`, {
+      headers: headers(),
+      data: {},
+    });
+    expect(setupRes.ok()).toBe(true);
+    const settingsRes = await context.request.patch(`${server.directUrl}/api/settings`, {
+      headers: headers(),
+      data: { appearance: { language: "ko" } },
+    });
+    expect(settingsRes.ok()).toBe(true);
+
+    const envRes = await context.request.get(`${server.directUrl}/.well-known/afdesk/environment`);
+    expect(envRes.ok()).toBe(true);
+    const envBody = (await envRes.json()) as {
+      serverVersion: string;
+      afVersion: string | null;
+      instanceId?: string | null;
+    };
+    expect(envBody.serverVersion).toBeTruthy();
+    expect(envBody.afVersion).toBe("0.1.0");
+
+    const repoNotices = readFileSync(
+      resolve(import.meta.dirname, "../../../THIRD_PARTY_NOTICES.txt"),
+      "utf8",
+    );
+    const distNotices = readFileSync(
+      resolve(import.meta.dirname, "../dist/THIRD_PARTY_NOTICES.txt"),
+      "utf8",
+    );
+    expect(distNotices).toBe(repoNotices);
+
+    const servedNoticesRes = await context.request.get(
+      `${server.directUrl}/THIRD_PARTY_NOTICES.txt`,
+      { headers: headers() },
+    );
+    expect(servedNoticesRes.ok()).toBe(true);
+    const servedNotices = await servedNoticesRes.text();
+    expect(servedNotices).toBe(repoNotices);
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/about`);
+
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("정보");
+    await expect(page.getByTestId("about-primary-version")).toContainText(
+      `서버 v${envBody.serverVersion}`,
+    );
+    await expect(page.getByTestId("about-secondary-version")).toContainText(
+      `웹 번들 v${CODEDEN_VERSION}`,
+    );
+    await expect(page.getByTestId("about-version-row-cli-af")).toContainText("v0.1.0");
+    const mismatchVersion = CODEDEN_VERSION === "99.0.0" ? "98.0.0" : "99.0.0";
+    const mismatchEnv = server.onPageRequest("/.well-known/afdesk/environment", () => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...envBody,
+        serverVersion: mismatchVersion,
+        version: mismatchVersion,
+      }),
+    }));
+    await page.goto(`${server.url}/settings/about`);
+    await expect(page.getByTestId("about-primary-version")).toContainText(
+      `서버 v${mismatchVersion}`,
+    );
+    await expect(page.getByTestId("about-status-banner")).toContainText(
+      "웹 번들과 연결된 서버 버전이 달라요",
+    );
+    mismatchEnv();
+    await page.goto(`${server.url}/settings/about`);
+    await expect(page.getByTestId("about-primary-version")).toContainText(
+      `서버 v${envBody.serverVersion}`,
+    );
+    await expect(page.getByTestId("about-privacy-policy-status")).toHaveText("미확인");
+    await expect(page.getByTestId("about-help-section")).toContainText("app/SECURITY.md");
+    await expect(
+      page.getByTestId("settings-about-panel").locator('a[href^="http://"], a[href^="https://"]'),
+    ).toHaveCount(0);
+
+    await page.getByTestId("about-open-notices").click();
+    await expect(page.getByTestId("about-notices-section")).toBeVisible();
+    await expect(page.getByTestId("about-notice-state-badge")).toHaveText(
+      `웹 빌드 v${CODEDEN_VERSION}`,
+    );
+    await page.getByTestId("about-notice-search").fill("react@19");
+    await expect(page.getByTestId("about-notice-list")).toContainText("react@19.3.1");
+    await page.getByTestId("about-notice-search").fill("serde");
+    await expect(page.getByTestId("about-notice-list")).toContainText("serde@1.0.229");
+    await page.getByTestId("about-notice-mode-raw").click();
+    await expect(page.getByTestId("about-notices-raw")).toContainText("serde@1.0.229");
+
+    await context.setOffline(true);
+    await page.getByTestId("about-notice-search").fill("vite@8");
+    await expect(page.getByTestId("about-notices-raw")).toContainText("vite@8.3.6");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("about-open-notices")).toBeFocused();
+    await expect(page.getByTestId("about-version-badge-server")).toHaveText("오프라인");
+    await expect(page.getByTestId("about-version-row-server")).not.toContainText(
+      envBody.serverVersion,
+    );
+    await expect(page.getByTestId("about-version-row-server")).not.toContainText("최신");
+    await context.setOffline(false);
+
+    const dropSetup = server.onPageRequest("/api/setup/status", () => LOST_CONNECTION);
+    const dropEnv = server.onPageRequest("/.well-known/afdesk/environment", () => LOST_CONNECTION);
+    await page.goto(`${server.url}/settings/about`);
+    await expect(page.getByTestId("about-version-row-cli-af")).toContainText("확인 실패");
+    await expect(
+      page.getByTestId("about-versions-list").getByText("확인 실패").first(),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("about-versions-list").locator('[data-slot="badge"]', { hasText: "최신" }),
+    ).toHaveCount(0);
+    dropEnv();
+    dropSetup();
+
+    const dropNotice = server.onPageRequest("/THIRD_PARTY_NOTICES.txt", () => ({
+      status: 404,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+      body: "Not found",
+    }));
+    await page.goto(`${server.url}/settings/about`);
+    await page.getByTestId("about-open-notices").click();
+    await expect(page.getByTestId("about-notice-missing-empty")).toBeVisible();
+    await expect(page.getByTestId("about-notice-state-badge")).toHaveText("파일 없음");
+    dropNotice();
+
+    const mismatchNotice = server.onPageRequest("/THIRD_PARTY_NOTICES.txt", () => ({
+      status: 200,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "x-nara-notice-version": "0.0.1-stale",
+      },
+      body: `${repoNotices}\n- stale-pkg@0.0.1 (MIT)\n`,
+    }));
+    await page.goto(`${server.url}/settings/about`);
+    await page.getByTestId("about-open-notices").click();
+    await expect(page.getByTestId("about-notice-state-badge")).toHaveText("버전 불일치");
+    mismatchNotice();
+
+    await page.goto(`${server.url}/settings/about`);
+    await page.getByTestId("about-go-updates").click();
+    await expect(page).toHaveURL(/\/settings\/updates$/);
+
+    await page.goto(`${server.url}/settings/about`);
+    await page.getByTestId("about-go-pairing").click();
+    await expect(page.getByTestId("about-pairing-section")).toBeVisible();
+    await expect(page.getByTestId("about-pairing-empty")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("about-go-pairing")).toBeFocused();
+    await page.getByTestId("about-go-pairing").click();
+    await page.getByTestId("about-pairing-open-settings").click();
+    await expect(page).toHaveURL(/\/settings\/updates$/);
+
+    await page.goto(`${server.url}/settings/about`);
+    await page.getByTestId("about-go-setup").click();
+    await expect(page.getByTestId("setup-close")).toBeVisible();
+    await page.getByTestId("setup-close").click();
+    await expect(page.getByTestId("about-go-setup")).toBeFocused();
+
+    await page.getByTestId("about-go-privacy").click();
+    await expect(page.getByTestId("privacy-policy-url-status")).toHaveText("미확인");
+    await expect(page.getByTestId("settings-privacy-telemetry")).toContainText("app/SECURITY.md");
+    await expect(
+      page
+        .getByTestId("settings-privacy-module")
+        .locator('a[href^="http://"], a[href^="https://"]'),
+    ).toHaveCount(0);
+    await page.getByTestId("privacy-diagnostics-preview-toggle").click();
+    await expect(page.getByTestId("privacy-diagnostics-json")).toBeVisible();
+    await page.getByTestId("privacy-diagnostics-copy-btn").click();
+    await expect(page.getByTestId("privacy-diagnostics-copy-confirm-bar")).toBeVisible();
+    await page.getByTestId("privacy-diagnostics-copy-cancel").click();
+    await expect(page.getByTestId("privacy-diagnostics-copy-status")).toContainText("취소");
+    await page.getByTestId("privacy-go-about").click();
+    await expect(page).toHaveURL(/\/settings\/about$/);
+
+    await page.getByTestId("about-go-safety").click();
+    await expect(page).toHaveURL(/\/incidents$/);
+
+    expect(unexpectedMutations).toEqual([]);
+    expect(externalRequests).toEqual([]);
+  } finally {
+    await context.close();
+    await server.stop();
+  }
 });

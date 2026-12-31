@@ -865,7 +865,10 @@ fn turn_notice(
     } else if started_by == "automation" || db.is_automation_run_session(&session.id)? {
         ("automation", "대화가 끝났어요")
     } else {
-        ("needs_you", "대화가 끝났어요")
+        (
+            af_desk_db::settings::NOTIFICATION_CATEGORY_TURN_COMPLETED,
+            "대화가 끝났어요",
+        )
     };
     Ok(text_field(&event.payload, "turnId").map(|turn_id| Notice {
         category: Some(category.to_string()),
@@ -896,14 +899,19 @@ fn inbox_notice_label(kind: &str, category: &str, over_budget: bool) -> (bool, &
 
 fn inbox_notice(seq: i64, item: &Value) -> Option<Notice> {
     let category = text_field(item, "notify")?;
+    let id = text_field(item, "id")?;
     let over_budget = item["resolution"]["factoryInboxKind"]["reason"] == "item_budget";
-    let (always, text) = inbox_notice_label(item["kind"].as_str()?, &category, over_budget);
+    let (always, text) = if id.starts_with(af_desk_db::limit_resume::LIMIT_RESET_INBOX_PREFIX) {
+        (false, "한도가 초기화되었어요")
+    } else {
+        inbox_notice_label(item["kind"].as_str()?, &category, over_budget)
+    };
     Some(Notice {
         category: (!always).then_some(category),
         text,
         project_id: text_field(item, "projectId"),
         session_id: text_field(item, "sessionId"),
-        delivery_id: event_delivery_id(seq, &text_field(item, "id")?),
+        delivery_id: event_delivery_id(seq, &id),
     })
 }
 
@@ -1057,10 +1065,26 @@ fn text_field(value: &Value, key: &str) -> Option<String> {
 }
 
 fn category_is_on(db: &DeskDb, category: &str) -> bool {
+    if category == af_desk_db::settings::NOTIFICATION_CATEGORY_TURN_COMPLETED {
+        return turn_completed_category_is_on(db);
+    }
     db.data_dir()
         .map(read_settings_json)
         .and_then(|settings| settings["notifications"]["categories"][category].as_bool())
         .unwrap_or(category != "factory")
+}
+
+fn turn_completed_category_is_on(db: &DeskDb) -> bool {
+    let Some(data_dir) = db.data_dir() else {
+        return true;
+    };
+    let origin = db.notification_install_origin();
+    let Ok(settings) =
+        af_desk_db::settings::try_read_persisted_settings_json_for_origin(data_dir, origin)
+    else {
+        return false;
+    };
+    af_desk_db::settings::resolve_notification_turn_completed_enabled(&settings)
 }
 
 fn message(db: &DeskDb, aliases: &Registry, notice: Notice) -> PushMessage {
@@ -3043,5 +3067,284 @@ mod tests {
         assert!(healed.is_empty());
         let healed_seen = SeenAfKeys::from_load_result(Ok(healed));
         assert!(healed_seen.loaded);
+    }
+
+    #[test]
+    fn turn_completed_classification_preserves_legacy_needs_you_and_isolation() {
+        let mig = af_desk_db::test_support::migrations_dir();
+        let dir =
+            std::env::temp_dir().join(format!("af-push-turn-completed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&mig)).expect("open fresh db");
+        db.create_project(&json!({
+            "id": "proj-allowed",
+            "name": "Allowed",
+            "path": "/tmp/proj-allowed",
+        }))
+        .expect("create allowed project");
+        db.upsert_mobile_push_token("dev-allowed", "apns", "tok-allowed")
+            .expect("allowed token");
+        db.upsert_mobile_push_token("dev-other", "apns", "tok-other")
+            .expect("other token");
+        let phones = HashMap::from([
+            (
+                "dev-allowed".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-allowed".to_string()])),
+            ),
+            (
+                "dev-other".to_string(),
+                RecallProjectScope::from_allowed(Some(vec!["proj-other".to_string()])),
+            ),
+        ]);
+
+        let provider_id = crate::providers::SupportedProvider::ALL[0].id();
+        let (general_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": provider_id,
+                    "cwd": "/tmp",
+                    "projectId": "proj-allowed",
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("general session");
+        let (automation_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": provider_id,
+                    "cwd": "/tmp",
+                    "projectId": "proj-allowed",
+                    "startedBy": { "kind": "automation" }
+                }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("automation session");
+        let (running_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": provider_id,
+                    "cwd": "/tmp",
+                    "projectId": "proj-allowed",
+                    "status": "running",
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("running session");
+        let (archived_session, _) = db
+            .create_session(
+                &json!({
+                    "provider": provider_id,
+                    "cwd": "/tmp",
+                    "projectId": "proj-allowed",
+                    "startedBy": { "kind": "user" }
+                }),
+                af_desk_db::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("archived session");
+        db.set_session_archived(&archived_session.id, true)
+            .expect("archive session");
+
+        let turn_done_event = RealtimeEvent {
+            seq: 1,
+            event_type: "agent.turn.completed".to_string(),
+            bot_id: None,
+            session_id: Some(general_session.id.clone()),
+            payload: json!({ "turnId": "turn-general-1" }),
+        };
+        let general_notice = notice_for(&db, &turn_done_event)
+            .expect("notice_for general")
+            .expect("general notice");
+        assert_eq!(
+            general_notice.category.as_deref(),
+            Some(af_desk_db::settings::NOTIFICATION_CATEGORY_TURN_COMPLETED)
+        );
+        assert!(
+            plan(&db, &turn_done_event, &phones)
+                .expect("plan fresh general")
+                .is_none()
+        );
+
+        let failure_event = RealtimeEvent {
+            seq: 2,
+            event_type: "agent.turn.failed".to_string(),
+            bot_id: None,
+            session_id: Some(general_session.id.clone()),
+            payload: json!({ "turnId": "turn-fail-1" }),
+        };
+        let (fail_targets, fail_msg) = plan(&db, &failure_event, &phones)
+            .expect("plan failure")
+            .expect("failure still delivered");
+        assert_eq!(fail_targets.len(), 1);
+        assert_eq!(fail_targets[0].device_id, "dev-allowed");
+        assert_eq!(fail_msg.body, "Allowed: 대화가 실패했어요");
+
+        let auto_event = RealtimeEvent {
+            seq: 3,
+            event_type: "agent.turn.completed".to_string(),
+            bot_id: None,
+            session_id: Some(automation_session.id.clone()),
+            payload: json!({ "turnId": "turn-auto-1" }),
+        };
+        let auto_notice = notice_for(&db, &auto_event)
+            .expect("notice_for auto")
+            .expect("auto notice");
+        assert_eq!(auto_notice.category.as_deref(), Some("automation"));
+        let (auto_targets, auto_msg) = plan(&db, &auto_event, &phones)
+            .expect("plan auto")
+            .expect("automation still delivered once");
+        assert_eq!(auto_targets.len(), 1);
+        assert_eq!(auto_targets[0].device_id, "dev-allowed");
+        assert_eq!(auto_msg.body, "Allowed: 대화가 끝났어요");
+
+        for (label, event) in [
+            (
+                "approval",
+                RealtimeEvent {
+                    seq: 4,
+                    event_type: "session.tool_approval.requested".to_string(),
+                    bot_id: None,
+                    session_id: Some(general_session.id.clone()),
+                    payload: json!({ "approvalId": "apr-1" }),
+                },
+            ),
+            (
+                "question",
+                RealtimeEvent {
+                    seq: 5,
+                    event_type: "inbox.created".to_string(),
+                    bot_id: None,
+                    session_id: None,
+                    payload: json!({
+                        "item": {
+                            "id": "q-1",
+                            "kind": "question",
+                            "notify": "needs_you",
+                            "projectId": "proj-allowed",
+                            "sessionId": general_session.id
+                        }
+                    }),
+                },
+            ),
+        ] {
+            let (targets, _) = plan(&db, &event, &phones)
+                .expect("plan always-on")
+                .unwrap_or_else(|| panic!("{label} must deliver when turn_completed is off"));
+            assert_eq!(targets.len(), 1, "{label}");
+            assert_eq!(targets[0].device_id, "dev-allowed", "{label}");
+        }
+
+        for (label, excluded) in [
+            (
+                "interrupted",
+                RealtimeEvent {
+                    seq: 6,
+                    event_type: "agent.turn.completed".to_string(),
+                    bot_id: None,
+                    session_id: Some(general_session.id.clone()),
+                    payload: json!({ "turnId": "turn-stop-1", "interrupted": true }),
+                },
+            ),
+            (
+                "running",
+                RealtimeEvent {
+                    seq: 7,
+                    event_type: "agent.turn.completed".to_string(),
+                    bot_id: None,
+                    session_id: Some(running_session.id.clone()),
+                    payload: json!({ "turnId": "turn-running-1" }),
+                },
+            ),
+            (
+                "archived",
+                RealtimeEvent {
+                    seq: 8,
+                    event_type: "agent.turn.completed".to_string(),
+                    bot_id: None,
+                    session_id: Some(archived_session.id.clone()),
+                    payload: json!({ "turnId": "turn-archived-1" }),
+                },
+            ),
+        ] {
+            assert!(
+                notice_for(&db, &excluded)
+                    .expect("notice_for excluded")
+                    .is_none(),
+                "{label}"
+            );
+        }
+
+        let needs_you_inbox = RealtimeEvent {
+            seq: 9,
+            event_type: "inbox.created".to_string(),
+            bot_id: None,
+            session_id: None,
+            payload: json!({
+                "item": {
+                    "id": "msg-1",
+                    "kind": "message",
+                    "notify": "needs_you",
+                    "projectId": "proj-allowed"
+                }
+            }),
+        };
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "notifications": { "categories": { "turn_completed": true, "needs_you": false } } }),
+        )
+        .expect("enable turn_completed and disable needs_you");
+        let (done_targets, done_msg) = plan(&db, &turn_done_event, &phones)
+            .expect("plan enabled general")
+            .expect("general delivers when turn_completed is on");
+        assert_eq!(done_targets.len(), 1);
+        assert_eq!(done_targets[0].device_id, "dev-allowed");
+        assert_eq!(done_msg.body, "Allowed: 대화가 끝났어요");
+        assert!(
+            plan(&db, &needs_you_inbox, &phones)
+                .expect("plan needs_you off")
+                .is_none()
+        );
+
+        db.patch_settings_json(
+            &dir,
+            &json!({ "notifications": { "categories": { "turn_completed": false, "needs_you": true } } }),
+        )
+        .expect("disable turn_completed and enable needs_you");
+        assert!(
+            plan(&db, &turn_done_event, &phones)
+                .expect("plan disabled general")
+                .is_none()
+        );
+        let (ny_targets, _) = plan(&db, &needs_you_inbox, &phones)
+            .expect("plan needs_you on")
+            .expect("needs_you inbox delivers");
+        assert_eq!(ny_targets.len(), 1);
+        assert_eq!(ny_targets[0].device_id, "dev-allowed");
+
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({ "version": 1, "notifications": { "categories": { "needs_you": false } } })
+                .to_string(),
+        )
+        .expect("write legacy needs_you false");
+        assert!(!turn_completed_category_is_on(&db));
+
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({ "version": 1, "notifications": { "categories": { "needs_you": true } } })
+                .to_string(),
+        )
+        .expect("write legacy needs_you true");
+        assert!(turn_completed_category_is_on(&db));
+
+        std::fs::write(dir.join("settings.json"), "{corrupt").expect("write corrupt settings");
+        assert!(!turn_completed_category_is_on(&db));
+
+        let mem_db = DeskDb::open_in_memory(Some(&mig)).expect("open in-memory db");
+        assert!(turn_completed_category_is_on(&mem_db));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

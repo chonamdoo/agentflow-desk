@@ -134,6 +134,7 @@ pub struct SheetMeta {
 
 pub struct DiffArgs {
     pub base_tree: PathBuf,
+    pub empty_base_list: bool,
     pub head_tree: PathBuf,
     pub base_sha: String,
     pub head_sha: String,
@@ -161,11 +162,19 @@ pub fn run_diff(args: DiffArgs) -> i32 {
             return 1;
         }
     };
-    let base_dump: TreeDump = match serde_json::from_str(&base_raw) {
-        Ok(dump) => dump,
-        Err(err) => {
-            eprintln!("FAIL diff-base-parse {}: {err}", args.base_tree.display());
+    let base_dump: TreeDump = if args.empty_base_list {
+        if args.filter.is_empty() || base_raw != "gallery list: items=0\n" {
+            eprintln!("FAIL diff-base-list expected a filtered selection with no matches");
             return 1;
+        }
+        TreeDump { items: Vec::new() }
+    } else {
+        match serde_json::from_str(&base_raw) {
+            Ok(dump) => dump,
+            Err(err) => {
+                eprintln!("FAIL diff-base-parse {}: {err}", args.base_tree.display());
+                return 1;
+            }
         }
     };
     let head_dump: TreeDump = match serde_json::from_str(&head_raw) {
@@ -175,7 +184,7 @@ pub fn run_diff(args: DiffArgs) -> i32 {
             return 1;
         }
     };
-    if base_dump.items.is_empty() {
+    if base_dump.items.is_empty() && !args.empty_base_list {
         eprintln!("FAIL diff-base-empty baseline tree JSON has 0 items");
         return 1;
     }

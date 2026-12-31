@@ -15,6 +15,7 @@ import {
 } from "@/lib/project-permissions";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { PermissionScopeSections } from "./permission-scope";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
@@ -120,6 +121,7 @@ export function AutonomySettings() {
           <span className="t-ui text-foreground">{t("settings.risky.value")}</span>
         </SettingRow>
       </SettingsSection>
+      <PermissionScopeSections />
     </>
   );
 }
@@ -161,7 +163,10 @@ function LevelCards({
           >
             <span className="flex w-full items-center gap-[var(--s2_5u)]">
               <Icon
-                className={cn("ic size-4.5 shrink-0", active ? "text-[var(--fg)]" : "text-[var(--fg3)]")}
+                className={cn(
+                  "ic size-4.5 shrink-0",
+                  active ? "text-[var(--fg)]" : "text-[var(--fg3)]",
+                )}
                 aria-hidden="true"
               />
               <span className="t-ui flex-1 font-semibold text-foreground">

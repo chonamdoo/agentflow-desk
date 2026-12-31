@@ -244,6 +244,7 @@ data class ProjectSessionUiState(
     val hasEarlierTurns: Boolean = false,
     val reportedTodo: ReportedTodoList? = null,
     val activeTodoPlan: com.agentflow.mobile.core.model.ActiveTodoPlan? = null,
+    val workTasks: com.agentflow.mobile.core.model.WorkTaskListSnapshot? = null,
     val activeTodoPlanOuterTurnState: com.agentflow.mobile.core.model.TodoOuterTurnState? = null,
     val queuedMessages: ImmutableList<com.agentflow.mobile.core.model.QueuedSessionMessage> = persistentListOf(),
     val heldQueuedMessageIds: kotlinx.collections.immutable.ImmutableSet<String> = persistentSetOf(),
@@ -1315,14 +1316,29 @@ class ProjectSessionViewModel internal constructor(
                                 } else {
                                     existing.pinnedAt
                                 }
+                                val existingProvider = existing.provider?.trim()?.lowercase().orEmpty()
+                                val eventProvider = event.provider?.trim()?.lowercase().orEmpty()
+                                val nextHostLoginInUse = when {
+                                    event.hasAccountIdField && event.accountId != null -> false
+                                    eventProvider.isNotEmpty() &&
+                                        existingProvider.isNotEmpty() &&
+                                        existingProvider != eventProvider -> false
+                                    event.hostLoginInUse &&
+                                        existing.accountId.isNullOrBlank() &&
+                                        existingProvider.isNotEmpty() &&
+                                        existingProvider == eventProvider -> true
+                                    else -> existing.hostLoginInUse
+                                }
                                 if (nextAutonomy != existing.autonomy ||
                                     nextEffective != existing.effectiveAutonomy ||
-                                    nextPinnedAt != existing.pinnedAt
+                                    nextPinnedAt != existing.pinnedAt ||
+                                    nextHostLoginInUse != existing.hostLoginInUse
                                 ) {
                                     existing.copy(
                                         autonomy = nextAutonomy,
                                         effectiveAutonomy = nextEffective,
                                         pinnedAt = nextPinnedAt,
+                                        hostLoginInUse = nextHostLoginInUse,
                                     )
                                 } else {
                                     existing
@@ -4363,6 +4379,7 @@ class ProjectSessionViewModel internal constructor(
             subagents = nextSubagents,
             reportedTodo = if (keepLiveTodo) current.reportedTodo else detail.reportedTodo,
             activeTodoPlan = detail.activeTodoPlan,
+            workTasks = detail.workTasks,
             activeTodoPlanOuterTurnState = detail.activeTodoPlanOuterTurnState,
             limitState = detail.limitState,
             limitCheckedAtEpochMs = detail.limitState?.let { clockMs() },

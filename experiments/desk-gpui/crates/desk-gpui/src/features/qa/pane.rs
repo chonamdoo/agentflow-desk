@@ -31,7 +31,8 @@ use super::state::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
-    INLINE_THUMB_STAGE_HEIGHT_PX, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION,
+    INLINE_THUMB_PIXEL_SCALE, INLINE_THUMB_STAGE_HEIGHT_PX, MAX_DECODE_ALLOC_BYTES,
+    MAX_IMAGE_DIMENSION, shrink_by,
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, dashed_unfilled_pill,
@@ -207,6 +208,7 @@ pub struct QaPane {
     pub selected_attempts: HashMap<(String, QaPlatform), u32>,
     pub selected_artifact: Option<QaArtifactTarget>,
     pub artifact_preview: Option<QaArtifactPreviewState>,
+    replaced_images: Vec<Arc<RenderImage>>,
     artifact_fetch_gen: u64,
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<Runtime>>,
@@ -238,6 +240,7 @@ impl QaPane {
             selected_attempts: HashMap::new(),
             selected_artifact: None,
             artifact_preview: None,
+            replaced_images: Vec::new(),
             artifact_fetch_gen: 0,
             client_slot: None,
             runtime: None,
@@ -317,10 +320,17 @@ impl QaPane {
         cx.notify();
     }
 
+    fn replace_artifact_preview(&mut self, next: Option<QaArtifactPreviewState>) {
+        let previous = std::mem::replace(&mut self.artifact_preview, next);
+        if let Some(QaArtifactPreviewState::Image { image, .. }) = previous {
+            self.replaced_images.push(image);
+        }
+    }
+
     fn clear_artifact_preview_state(&mut self) {
         self.artifact_fetch_gen = self.artifact_fetch_gen.wrapping_add(1);
         self.selected_artifact = None;
-        self.artifact_preview = None;
+        self.replace_artifact_preview(None);
     }
 
     pub fn close_artifact_preview(&mut self, cx: &mut Context<Self>) {
@@ -347,9 +357,9 @@ impl QaPane {
             artifact,
         });
         if !self.connected {
-            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+            self.replace_artifact_preview(Some(QaArtifactPreviewState::Error(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
-            ));
+            )));
             cx.notify();
             return;
         }
@@ -359,20 +369,20 @@ impl QaPane {
             .and_then(|slot| slot.lock().ok())
             .and_then(|guard| guard.clone())
         else {
-            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+            self.replace_artifact_preview(Some(QaArtifactPreviewState::Error(
                 "증거를 불러올 Nara 클라이언트가 연결되지 않았습니다.".to_string(),
-            ));
+            )));
             cx.notify();
             return;
         };
         let Some(runtime) = self.runtime.clone() else {
-            self.artifact_preview = Some(QaArtifactPreviewState::Error(
+            self.replace_artifact_preview(Some(QaArtifactPreviewState::Error(
                 "백엔드 런타임이 준비되지 않았습니다.".to_string(),
-            ));
+            )));
             cx.notify();
             return;
         };
-        self.artifact_preview = Some(QaArtifactPreviewState::Loading);
+        self.replace_artifact_preview(Some(QaArtifactPreviewState::Loading));
         cx.notify();
 
         let (tx, rx) = async_channel::bounded::<QaArtifactPreviewState>(1);
@@ -402,7 +412,7 @@ impl QaPane {
                     if view.artifact_fetch_gen != req_gen {
                         return;
                     }
-                    view.artifact_preview = Some(preview);
+                    view.replace_artifact_preview(Some(preview));
                     cx.notify();
                 });
             }
@@ -1266,6 +1276,9 @@ impl QaPane {
 
 impl Render for QaPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.replaced_images.drain(..) {
+            cx.defer(move |cx| cx.drop_image(image, None));
+        }
         self.rendered_clicks.clear();
         self.rendered_bounds.clear();
         let palette = ThemePalette::for_mode(self.theme_mode);
@@ -2060,9 +2073,10 @@ fn decode_artifact_preview(
         limited.limits(limits);
         match limited.decode() {
             Ok(decoded) => {
-                let mut pixels = decoded.into_rgba8();
-                let (width, height) = pixels.dimensions();
+                let (width, height) = (decoded.width(), decoded.height());
                 if width > 0 && height > 0 {
+                    let stage_height = INLINE_THUMB_STAGE_HEIGHT_PX * INLINE_THUMB_PIXEL_SCALE;
+                    let mut pixels = shrink_by(decoded, stage_height / height as f32);
                     for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
@@ -2446,10 +2460,48 @@ mod tests {
             bytes: png_bytes,
         };
         match decode_artifact_preview(&img_download, "") {
-            QaArtifactPreviewState::Image { width, height, .. } => {
+            QaArtifactPreviewState::Image {
+                image,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!((width, height), (2, 2));
+                let size = image.size(0);
+                assert_eq!((size.width.0, size.height.0), (2, 2));
             }
             other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        let mut wide_bytes = Vec::new();
+        image::RgbImage::from_fn(2000, 400, |x, _| {
+            image::Rgb(if x < 1000 {
+                [200, 120, 40]
+            } else {
+                [10, 20, 30]
+            })
+        })
+        .write_to(&mut Cursor::new(&mut wide_bytes), ImageFormat::Png)
+        .expect("encode wide png");
+        let wide_download = QaArtifactDownload {
+            bytes: wide_bytes,
+            ..img_download
+        };
+        match decode_artifact_preview(&wide_download, "") {
+            QaArtifactPreviewState::Image {
+                image,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!((width, height), (2000, 400));
+                let size = image.size(0);
+                assert_eq!((size.width.0, size.height.0), (1240, 248));
+                let pixels = image.as_bytes(0).expect("preview pixels");
+                assert_eq!(pixels[..4], [40, 120, 200, 255]);
+                assert_eq!(pixels[pixels.len() - 4..], [30, 20, 10, 255]);
+            }
+            other => panic!("expected wide Image preview, got {other:?}"),
         }
 
         let bin_download = QaArtifactDownload {
@@ -2510,6 +2562,21 @@ mod tests {
         let req2 = make_req("req-2");
         let art = req1.attempts[0].artifacts[0].clone();
 
+        let preview_image = || QaArtifactPreviewState::Image {
+            content_type: "image/png".to_string(),
+            image: Arc::new(RenderImage::new([Frame::new(image::RgbaImage::new(1, 1))])),
+            width: 1,
+            height: 1,
+            bytes: 1,
+        };
+        let replaced_ids = |pane: &QaPane| -> Vec<_> {
+            pane.replaced_images.iter().map(|image| image.id).collect()
+        };
+        let shown_id = |pane: &QaPane| match &pane.artifact_preview {
+            Some(QaArtifactPreviewState::Image { image, .. }) => image.id,
+            other => panic!("expected Image preview, got {other:?}"),
+        };
+
         pane.apply_requests_update(vec![req1.clone()]);
         assert!(pane.select_attempt("req-1", QaPlatform::Android, 1));
         pane.selected_artifact = Some(QaArtifactTarget {
@@ -2522,8 +2589,16 @@ mod tests {
         assert!(pane.artifact_preview_matches_active(&req1));
         assert!(!pane.artifact_preview_matches_active(&req2));
 
+        pane.replace_artifact_preview(Some(preview_image()));
+        assert!(pane.replaced_images.is_empty());
+        let first_id = shown_id(&pane);
+        pane.replace_artifact_preview(Some(preview_image()));
+        assert_eq!(replaced_ids(&pane), [first_id]);
+        let second_id = shown_id(&pane);
+
         let gen_before = pane.artifact_fetch_gen;
         assert!(pane.select_attempt("req-1", QaPlatform::Android, 2));
+        assert_eq!(replaced_ids(&pane), [first_id, second_id]);
         assert!(pane.selected_artifact.is_none());
         assert!(pane.artifact_preview.is_none());
         assert!(pane.artifact_fetch_gen > gen_before);

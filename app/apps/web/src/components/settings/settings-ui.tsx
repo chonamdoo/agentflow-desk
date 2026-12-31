@@ -4,6 +4,7 @@ import {
   type Settings,
   type SettingsPatch,
   type Snapshot,
+  type UiLanguage,
 } from "@codeden/contracts";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -12,11 +13,20 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import {
+  type ArchiveConnectionGuard,
+  captureArchiveConnectionGuard,
+  hasArchiveServerSwitched,
+  isWorktreeSaveAborted,
+} from "@/lib/api/http-orchestration";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
 const fallback = defaultSettings();
@@ -24,10 +34,56 @@ const fallback = defaultSettings();
 const featureStatusKey = ["settings", "feature-status"] as const;
 const settingsMutationSeqByClient = new WeakMap<QueryClient, number>();
 
+interface LanguageChange {
+  seq: number;
+  savedSeq: number;
+  confirmed: UiLanguage;
+  snapshotLanguage: UiLanguage | undefined;
+  failed: boolean;
+}
+
+const languageMutationByClient = new WeakMap<QueryClient, LanguageChange>();
+
+function snapshotLanguage(client: QueryClient) {
+  return client.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language;
+}
+
+function confirmedLanguage(client: QueryClient) {
+  const change = languageMutationByClient.get(client);
+  const language = snapshotLanguage(client);
+  if (change && change.snapshotLanguage === language) return change.confirmed;
+  return language ?? useLocaleStore.getState().language;
+}
+
+function restoreLanguage(client: QueryClient, change: LanguageChange) {
+  const language = confirmedLanguage(client);
+  useLocaleStore.getState().setLanguage(language);
+  const snapshot = client.getQueryData<Snapshot>(snapshotKey);
+  change.confirmed = language;
+  change.snapshotLanguage = snapshot && language;
+  if (!snapshot || snapshot.settings.appearance.language === language) return;
+  const { settings } = snapshot;
+  client.setQueryData<Snapshot>(snapshotKey, {
+    ...snapshot,
+    settings: { ...settings, appearance: { ...settings.appearance, language } },
+  });
+}
+
 function nextSettingsMutationSeq(queryClient: QueryClient): number {
   const next = (settingsMutationSeqByClient.get(queryClient) ?? 0) + 1;
   settingsMutationSeqByClient.set(queryClient, next);
   return next;
+}
+
+export function hasSettingsServerSwitched(guard: ArchiveConnectionGuard): boolean {
+  const conn = useConnectionStore.getState();
+  if (guard.hostInstanceId === null) {
+    if (conn.connectionPeriod !== guard.connectionPeriod) return true;
+    const comparableGuard =
+      conn.hostInstanceId !== null ? { ...guard, hostInstanceId: conn.hostInstanceId } : guard;
+    return hasArchiveServerSwitched(comparableGuard);
+  }
+  return hasArchiveServerSwitched(guard);
 }
 
 function isLatestSettingsMutationSeq(queryClient: QueryClient, seq: number): boolean {
@@ -44,7 +100,7 @@ export function useFeatureStatus(opts: { enabled?: boolean } = {}) {
   });
 }
 
-function formatSettingsSaveError(e: unknown): string {
+function formatSettingsSaveError(e: unknown, patch?: SettingsPatch): string {
   const compactionError = formatCompactionThresholdError(e);
   if (compactionError !== null) {
     return compactionError;
@@ -55,6 +111,16 @@ function formatSettingsSaveError(e: unknown): string {
     (e.capability === "text_only_one_shot" || e.message.includes("text_only_one_shot"))
   ) {
     return t("settings.utility.oneShotUnavailableError");
+  }
+  if (
+    e instanceof ApiRequestError &&
+    e.code === "owner_required" &&
+    patch?.sessions?.limitResumeMode !== undefined
+  ) {
+    return t("settings.sessions.ownerRequiredError");
+  }
+  if (e instanceof ApiRequestError && e.code === "settings_unreadable") {
+    return t("settings.sessions.unreadableError");
   }
   return e instanceof Error ? e.message : String(e);
 }
@@ -69,21 +135,57 @@ export function useSettings(): {
   const client = useClient();
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
-  const m = useMutation({
-    mutationFn: async ({
+  function prepare(patch: SettingsPatch) {
+    const seq = nextSettingsMutationSeq(queryClient);
+    const language = patch.appearance?.language;
+    if (language !== undefined) {
+      languageMutationByClient.set(queryClient, {
+        seq,
+        savedSeq: languageMutationByClient.get(queryClient)?.savedSeq ?? 0,
+        confirmed: confirmedLanguage(queryClient),
+        snapshotLanguage: snapshotLanguage(queryClient),
+        failed: false,
+      });
+      useLocaleStore.getState().setLanguage(language);
+    }
+    const worktreeScope = patch.worktrees ? captureArchiveConnectionGuard() : null;
+    const serverGuard = worktreeScope ?? captureArchiveConnectionGuard();
+    return {
       patch,
-      themeGeneration,
       seq,
-    }: {
-      patch: SettingsPatch;
-      themeGeneration: number;
-      seq: number;
-    }) => {
+      themeGeneration: getThemeRuntimeMeta().choiceGeneration,
+      worktreeScope,
+      serverGuard,
+    };
+  }
+  const m = useMutation({
+    mutationFn: async ({ patch, themeGeneration, seq }: ReturnType<typeof prepare>) => {
       const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
       return { next, hasThemePatch, themeGeneration, seq };
     },
-    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }) => {
+    onSuccess: async (
+      { next, hasThemePatch, themeGeneration, seq },
+      { patch, worktreeScope, serverGuard },
+    ) => {
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
+      if (hasSettingsServerSwitched(serverGuard)) return;
+      const change = languageMutationByClient.get(queryClient);
+      if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
+        change.savedSeq = seq;
+        change.confirmed = next.appearance.language;
+        if (change.failed) {
+          const pendingRead = queryClient.isFetching({ queryKey: snapshotKey }) > 0;
+          if (pendingRead) {
+            await queryClient.cancelQueries({ queryKey: snapshotKey });
+            if (languageMutationByClient.get(queryClient) !== change || change.savedSeq !== seq)
+              return;
+            clearSnapshotCoalesce(client);
+          }
+          restoreLanguage(queryClient, change);
+          if (pendingRead) await queryClient.refetchQueries({ queryKey: snapshotKey });
+        }
+      }
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
       if (hasThemePatch && !staleTheme) {
@@ -92,9 +194,21 @@ export function useSettings(): {
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
+      if (
+        change &&
+        change.savedSeq === change.seq &&
+        change.confirmed === next.appearance.language
+      ) {
+        change.snapshotLanguage = change.confirmed;
+      }
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
         if (staleTheme) {
@@ -116,14 +230,42 @@ export function useSettings(): {
         queryClient.refetchQueries({ queryKey: featureStatusKey }),
         queryClient.invalidateQueries({ queryKey: ["lsp-status"] }),
         queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
+        queryClient.invalidateQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy"] }),
+        queryClient.invalidateQueries({ queryKey: ["draft-policy-options"] }),
       ]);
+      if (
+        patch.sessions?.limitResumeMode !== undefined ||
+        patch.sessions?.autoRetry !== undefined
+      ) {
+        invalidateLimitResumeSessions(queryClient);
+      }
     },
-    onError: async (e) => {
-      toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
+    onError: async (e, { patch, seq, worktreeScope, serverGuard }) => {
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
+      if (hasSettingsServerSwitched(serverGuard)) return;
+      if (patch.appearance?.language !== undefined) {
+        const change = languageMutationByClient.get(queryClient);
+        if (!change || change.seq !== seq) return;
+        change.failed = true;
+        restoreLanguage(queryClient, change);
+      }
+      toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e, patch) });
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
+        queryClient.cancelQueries({ queryKey: ["policy-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["session-effective-autonomy-scope"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy"] }),
+        queryClient.cancelQueries({ queryKey: ["draft-policy-options"] }),
       ]);
+      if (worktreeScope && isWorktreeSaveAborted(worktreeScope)) return;
+      if (
+        patch.appearance?.language !== undefined &&
+        languageMutationByClient.get(queryClient)?.seq !== seq
+      )
+        return;
       clearSnapshotCoalesce(client);
       await Promise.allSettled([
         queryClient.refetchQueries({ queryKey: snapshotKey }),
@@ -133,22 +275,8 @@ export function useSettings(): {
   });
   return {
     settings,
-    update: (patch) => {
-      m.mutate({
-        patch,
-        themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-        seq: nextSettingsMutationSeq(queryClient),
-      });
-    },
-    updateAsync: async (patch) => {
-      return (
-        await m.mutateAsync({
-          patch,
-          themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-          seq: nextSettingsMutationSeq(queryClient),
-        })
-      ).next;
-    },
+    update: (patch) => m.mutate(prepare(patch)),
+    updateAsync: async (patch) => (await m.mutateAsync(prepare(patch))).next,
     isPending: m.isPending,
   };
 }
@@ -194,9 +322,10 @@ export function SettingRow({
 }: {
   label: string;
   help?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
   stacked?: boolean;
 }) {
+  const hasControl = children !== undefined && children !== null && children !== false;
   return (
     <div
       className={cn(
@@ -216,7 +345,7 @@ export function SettingRow({
           </div>
         )}
       </div>
-      <div className={cn(!stacked && "max-w-full shrink-0")}>{children}</div>
+      {hasControl && <div className={cn(!stacked && "max-w-full shrink-0")}>{children}</div>}
     </div>
   );
 }

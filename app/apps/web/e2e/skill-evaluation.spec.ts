@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { SkillEvaluationState } from "@codeden/contracts";
-import { expect, type Page, test } from "@playwright/test";
+import { SkillEvaluationState, Snapshot } from "@codeden/contracts";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 test.setTimeout(120_000);
@@ -10,7 +10,61 @@ function mismatchHash(hash: string): string {
   return `${hash.startsWith("0") ? "1" : "0"}${hash.slice(1)}`;
 }
 
-function buildCliRows(qaHash: string, runIds: readonly [string, string, string, string]) {
+function sorted(values: readonly string[]): string[] {
+  return [...values].sort();
+}
+
+function expectUnique(values: readonly string[], label: string): void {
+  expect(new Set(values).size, `${label} must not contain duplicates`).toBe(values.length);
+}
+
+function buildProviderLabels(
+  descriptors: ReadonlyArray<{ id: string; displayName?: string }>,
+  runnerProviders: ReadonlyArray<{ id: string; displayName: string }>,
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  for (const provider of runnerProviders) {
+    if (provider.displayName) labels.set(provider.id, provider.displayName);
+  }
+  for (const provider of descriptors) {
+    if (provider.displayName) labels.set(provider.id, provider.displayName);
+  }
+  return labels;
+}
+
+function labelForProvider(labels: ReadonlyMap<string, string>, id: string): string {
+  return labels.get(id) ?? id;
+}
+
+async function expectProviderChipSet(
+  chips: Locator,
+  expectedAll: readonly string[],
+  expectedPressed: readonly string[],
+): Promise<void> {
+  const states = await chips.evaluateAll((buttons) =>
+    buttons.map((button) => {
+      const clone = button.cloneNode(true) as Element;
+      for (const hidden of clone.querySelectorAll('[aria-hidden="true"], [aria-hidden=""]')) {
+        hidden.remove();
+      }
+      return {
+        label: (clone.textContent ?? "").trim(),
+        pressed: button.getAttribute("aria-pressed"),
+      };
+    }),
+  );
+  expect(sorted(states.map(({ label }) => label))).toEqual(sorted(expectedAll));
+  expect(states.every(({ pressed }) => pressed === "true" || pressed === "false")).toBe(true);
+  expect(
+    sorted(states.filter(({ pressed }) => pressed === "true").map(({ label }) => label)),
+  ).toEqual(sorted(expectedPressed));
+}
+
+function buildCliRows(
+  provider: string,
+  qaHash: string,
+  runIds: readonly [string, string, string, string],
+) {
   const tasks = [
     {
       task: "simple",
@@ -46,7 +100,7 @@ function buildCliRows(qaHash: string, runIds: readonly [string, string, string, 
     },
   ] as const;
   return tasks.map((entry, idx) => ({
-    provider: "claude" as const,
+    provider,
     model: "fixed-cli",
     task: entry.task,
     arm: entry.arm,
@@ -146,9 +200,48 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
 
     const projectSelect = section.getByLabel("평가 대상 프로젝트");
     const autoEvalSwitch = section.getByRole("switch", { name: "자동 평가" });
-    const claudeChip = section.getByRole("button", { name: "Claude", exact: true });
-    const codexChip = section.getByRole("button", { name: "Codex", exact: true });
-    const agyChip = section.getByRole("button", { name: "Antigravity", exact: true });
+    const serviceRow = section
+      .locator(".set-option")
+      .filter({ has: page.locator(".set-label", { hasText: /^서비스$/ }) });
+    const providerChips = serviceRow.locator('button[data-slot="filter-chip"]');
+    const snapshot = Snapshot.parse(await apiJson<unknown>(page, server, "GET", "/snapshot"));
+    expect(Array.isArray(snapshot.providers)).toBe(true);
+    const descriptors = snapshot.providers ?? [];
+    const runnerProviders = snapshot.runner.providers;
+    expect(descriptors.length).toBeGreaterThan(0);
+
+    const descriptorIds = descriptors.map(({ id }) => id);
+    const runnerIds = runnerProviders.map(({ id }) => id);
+    expectUnique(descriptorIds, "snapshot.providers");
+    expectUnique(runnerIds, "snapshot.runner.providers");
+    for (const runnerId of runnerIds) {
+      expect(descriptorIds).toContain(runnerId);
+    }
+
+    const initialState = await readEvaluationState(page, server, projectA.id);
+    expect(initialState.config.enabled).toBe(false);
+    expect(initialState.config.providers.length).toBeGreaterThan(0);
+    expectUnique(initialState.config.providers, "skill-evaluation.config.providers");
+    expect(sorted(initialState.config.providers)).toEqual(sorted(descriptorIds));
+    expect(descriptorIds.length).toBeGreaterThan(1);
+
+    const providerLabels = buildProviderLabels(descriptors, runnerProviders);
+    const expectedLabels = descriptorIds.map((id) => labelForProvider(providerLabels, id));
+    expect(expectedLabels.every((label) => label.trim().length > 0)).toBe(true);
+    expectUnique(expectedLabels, "provider labels");
+    const initialConfigLabels = initialState.config.providers.map((id) =>
+      labelForProvider(providerLabels, id),
+    );
+
+    const targetProvider = descriptorIds[0];
+    if (!targetProvider) {
+      throw new Error("Expected at least one registered provider");
+    }
+    const targetLabel = labelForProvider(providerLabels, targetProvider);
+    const otherLabels = descriptorIds
+      .filter((id) => id !== targetProvider)
+      .map((id) => labelForProvider(providerLabels, id));
+    const targetChip = serviceRow.getByRole("button", { name: targetLabel, exact: true });
     const saveButton = section.getByRole("button", { name: "설정 저장" });
     const cliApprove = section.getByRole("button", { name: "CLI 경량 비교 계획 승인" });
     const exportLink = section.getByRole("link", { name: "CLI 비교 계획 내보내기" });
@@ -160,22 +253,27 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
 
       await autoEvalSwitch.click();
       await expect(autoEvalSwitch).toHaveAttribute("aria-checked", "true");
-      await expect(claudeChip).toHaveAttribute("aria-pressed", "true");
+      await expect(targetChip).toBeVisible();
+      await expectProviderChipSet(providerChips, expectedLabels, initialConfigLabels);
 
-      if ((await codexChip.getAttribute("aria-pressed")) === "true") {
-        await codexChip.click();
+      for (const otherLabel of otherLabels) {
+        const chip = serviceRow.getByRole("button", { name: otherLabel, exact: true });
+        await expect(chip).toBeVisible();
+        await expect(chip).toHaveAttribute("aria-pressed", "true");
+        await chip.click();
+        await expect(chip).toHaveAttribute("aria-pressed", "false");
       }
-      if ((await agyChip.getAttribute("aria-pressed")) === "true") {
-        await agyChip.click();
-      }
-      await expect(codexChip).toHaveAttribute("aria-pressed", "false");
-      await expect(agyChip).toHaveAttribute("aria-pressed", "false");
-      await expect(claudeChip).toBeDisabled();
+      await expectProviderChipSet(providerChips, expectedLabels, [targetLabel]);
+      await expect(targetChip).toBeDisabled();
 
       await expect(saveButton).toBeEnabled();
       await saveButton.click();
       await expect(cliApprove).toBeEnabled();
       await expect(saveButton).toBeDisabled();
+
+      const savedState = await readEvaluationState(page, server, projectA.id);
+      expect(savedState.config.enabled).toBe(true);
+      expect(savedState.config.providers).toEqual([targetProvider]);
     });
 
     await test.step("open CLI profile approval, cancel first, then confirm", async () => {
@@ -183,8 +281,7 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       await cliApprove.click();
       await expect(dialog).toBeVisible();
       await expect(dialog).toContainText("CLI 기본 vs 경량 비교 계획을 승인할까요?");
-      await expect(dialog).toContainText(projectA.name);
-      await expect(dialog).toContainText("Claude");
+      await expect(dialog).toContainText(`${projectA.name}에서 ${targetLabel} 구독을 사용합니다.`);
       await expect(dialog).toContainText("최대 4회");
       await expect(dialog).toContainText("QA를 제거하는 실험이 아닙니다");
 
@@ -223,9 +320,10 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       const hash = plan.qaHash;
 
       expect(parsedExport).toEqual(plan);
+      expect(approvedState.config.providers).toEqual([targetProvider]);
       expect(approvedState.planId).toBe(plan.id);
       expect(plan.projectId).toBe(projectA.id);
-      expect(plan.providers).toEqual(["claude"]);
+      expect(plan.providers).toEqual([targetProvider]);
       expect(plan.axis).toBe("cli");
       expect(hash).toMatch(/^[a-f0-9]{64}$/);
       expect(Date.parse(plan.expiresAt)).toBeGreaterThan(Date.now());
@@ -240,11 +338,16 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
       await expect(section).toBeVisible();
       await projectSelect.selectOption(projectA.id);
       await expect(autoEvalSwitch).toHaveAttribute("aria-checked", "true");
-      await expect(claudeChip).toHaveAttribute("aria-pressed", "true");
-      await expect(codexChip).toHaveAttribute("aria-pressed", "false");
-      await expect(agyChip).toHaveAttribute("aria-pressed", "false");
+      await expect(targetChip).toBeVisible();
+      await expectProviderChipSet(providerChips, expectedLabels, [targetLabel]);
+      await expect(targetChip).toBeDisabled();
       await expect(exportLink).toBeVisible();
       await expect(section).toContainText(`QA 해시 · ${qaHash}`);
+
+      const reloadedState = await readEvaluationState(page, server, projectA.id);
+      expect(reloadedState.config.enabled).toBe(true);
+      expect(reloadedState.config.providers).toEqual([targetProvider]);
+      expect(reloadedState.plan?.providers).toEqual([targetProvider]);
 
       const href = await exportLink.getAttribute("href");
       const encoded = href?.split(",")[1];
@@ -261,6 +364,7 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
 
       const otherState = await readEvaluationState(page, server, projectB.id);
       expect(otherState.config.enabled).toBe(false);
+      expect(sorted(otherState.config.providers)).toEqual(sorted(descriptorIds));
       expect(otherState.plan).toBeNull();
       expect(otherState.planId).toBeNull();
 
@@ -285,7 +389,7 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
           buffer: Buffer.from(
             JSON.stringify({
               planId: exportedPlan.id,
-              rows: buildCliRows(mismatchHash(qaHash), ["r1", "r2", "r3", "r4"]),
+              rows: buildCliRows(targetProvider, mismatchHash(qaHash), ["r1", "r2", "r3", "r4"]),
             }),
             "utf8",
           ),
@@ -308,7 +412,7 @@ test("CLI profile evaluation approval, export, reload persistence, and isolation
         buffer: Buffer.from(
           JSON.stringify({
             planId: exportedPlan.id,
-            rows: buildCliRows(qaHash, [
+            rows: buildCliRows(targetProvider, qaHash, [
               "dup-cli-run",
               "dup-cli-run",
               "dup-cli-run",

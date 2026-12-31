@@ -129,7 +129,11 @@ struct AccountFailoverSectionView: View {
                     selectedAccountId: state.selectedNewChatAccounts[slice.provider],
                     canManageAccounts: canManageAccounts,
                     onAddAccount: {
-                        present(.add(provider: slice.provider, providerName: slice.providerName))
+                        present(.add(
+                            provider: slice.provider,
+                            providerName: slice.providerName,
+                            existingNames: slice.allAccounts.map(\.accountNameCandidate)
+                        ))
                     },
                     onSelectAccount: { account in
                         let id = "account-detail-\(account.id)"

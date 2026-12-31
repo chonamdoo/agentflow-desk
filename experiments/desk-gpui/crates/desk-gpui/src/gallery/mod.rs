@@ -119,6 +119,7 @@ fn parse_selection<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Sel
 
 fn parse_diff<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<DiffArgs, String> {
     let mut base_tree: Option<PathBuf> = None;
+    let mut empty_base_list = false;
     let mut head_tree: Option<PathBuf> = None;
     let mut base_sha: Option<String> = None;
     let mut head_sha: Option<String> = None;
@@ -139,7 +140,10 @@ fn parse_diff<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<DiffArgs
             .next()
             .ok_or_else(|| format!("`{flag}` needs a value"))?;
         match flag.as_str() {
-            "--base-tree" => base_tree = Some(PathBuf::from(value)),
+            "--base-tree" | "--empty-base-list" if base_tree.is_none() => {
+                empty_base_list = flag == "--empty-base-list";
+                base_tree = Some(PathBuf::from(value));
+            }
             "--head-tree" => head_tree = Some(PathBuf::from(value)),
             "--base-sha" => base_sha = Some(value.clone()),
             "--head-sha" => head_sha = Some(value.clone()),
@@ -179,6 +183,7 @@ fn parse_diff<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<DiffArgs
 
     Ok(DiffArgs {
         base_tree: base_tree.ok_or("diff requires --base-tree")?,
+        empty_base_list,
         head_tree: head_tree.ok_or("diff requires --head-tree")?,
         base_sha: base_sha.ok_or("diff requires --base-sha")?,
         head_sha: head_sha.ok_or("diff requires --head-sha")?,

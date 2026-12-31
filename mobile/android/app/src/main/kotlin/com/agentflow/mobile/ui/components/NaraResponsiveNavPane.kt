@@ -24,11 +24,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPinnedSectionHeader
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.NaraUpdateNoticeDot
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
@@ -61,6 +64,7 @@ internal fun NaraResponsiveNavPane(
     onNewChat: (() -> Unit)? = null,
     onToggleSessionPin: ((ProjectSessionSummary, Boolean) -> Unit)? = null,
     pinEnabled: Boolean = true,
+    updateNoticeLabel: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
@@ -288,15 +292,23 @@ internal fun NaraResponsiveNavPane(
                 .testTag("nav-pane-fixed-settings-footer"),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
+            val settingsNotice = updateNoticeLabel?.takeIf {
+                it.isNotBlank() && activeKey !is AppDestination.Settings && activeKey != AppDestination.AppUpdates
+            }
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
                 leading = { Icon(DsIcons.Settings, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
+                trailingContent = settingsNotice?.let {
+                    { NaraUpdateNoticeDot(testTag = "nav-pane-settings-update-dot") }
+                },
                 onClick = {
                     onOpenDestination(AppDestination.Settings())
                     onCloseDrawer()
                 },
-                modifier = Modifier.testTag("nav-pane-settings-row"),
+                modifier = Modifier
+                    .testTag("nav-pane-settings-row")
+                    .semantics { if (settingsNotice != null) stateDescription = settingsNotice },
             )
         }
     }

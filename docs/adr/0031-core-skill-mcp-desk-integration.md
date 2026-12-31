@@ -10,6 +10,12 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 ## 1. 결정 요약
 
+### 2026-12-31 개정 · #4794
+
+`CONTRACTS.md` §7.6의 작업자별 조회 규칙이 아래 초기 결정과 §4의 과거 접근표보다 우선한다. 단일 코어·필수 인라인·직접 지정·기존 도구 제한은 유지한다. 선택형 본문을 먼저 보내는 폴백과 턴마다 모든 파일을 복사하는 방식은 퇴역 대상이다. 조회가 불가능하면 사유만 표시한다. 등록된 모든 어댑터는 동일하게 격리·승인·예산·철회 시험을 거친다. 스킬 조회가 PM 결과 제출 권한을 열지 않는다.
+
+### 초기 결정과 구현 근거
+
 1. **단일 코어 `af` 동사 재사용 (별도 lazy 서버 금지)**: Desk는 별도 스킬 lazy 서버를 두지 않고 `features/af_cli/cli.rs::resolve_af_executable`로 잠긴 `af` 실행 파일만 사용한다. `<af> skill mcp --help`가 `--pin-manifest`를 지원하는 경우에만 연결한다.
 2. **필수 스킬 전체 인라인 + 비필수 온디맨드 인덱스**:
    - Desk 세션에서 사용자가 `coding-and-review-principles`를 선택하고 `is_mandatory_skill_for_task == true`이면 MCP를 연결할 때 본문 전체를 프롬프트에 넣는다. 선택 기준은 ADR-0032 §5를 따른다.

@@ -803,6 +803,8 @@ pub mod sidebar_scroll {
     pub const SCROLLBAR_WIDTH_PX: f32 = super::space::S1U;
     pub const SCROLLBAR_INSET_PX: f32 = super::space::S0_5U;
     pub const SCROLLBAR_THUMB_MIN_PX: f32 = super::space::S6U;
+    pub const OFFSCREEN_BUILD_PX: f32 = 400.0;
+    pub const SAVED_POSITION_TOLERANCE_PX: f32 = 1.0;
 }
 
 pub mod genui {

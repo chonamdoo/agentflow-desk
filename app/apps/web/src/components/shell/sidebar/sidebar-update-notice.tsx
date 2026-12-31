@@ -27,7 +27,7 @@ export function useConfirmedUpdateNotice(webBundleVersion = CODEDEN_VERSION) {
   const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
 
-  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const isSameHost = activeHostKey === hostKey;
   const scopedDeferredByItem = isSameHost ? deferredByItem : {};
   const scopedDeferredVersion = isSameHost
     ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)

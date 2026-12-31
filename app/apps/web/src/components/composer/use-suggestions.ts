@@ -95,7 +95,7 @@ export function useSuggestions(
     if (detected?.kind === "command" && !allowCommand) return null;
     return detected;
   }, [allowCommand, text, caret]);
-  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<{ start: number; scope: string } | null>(null);
   const resolvedProvider = normalizeSlashCommandProvider(
     source.kind === "role" && source.projectId
       ? (source.provider ?? providers[0]?.id ?? null)
@@ -293,7 +293,12 @@ export function useSuggestions(
   ]);
 
   const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : commandsSourceKey;
-  const open = Boolean(trigger) && dismissedAt !== trigger?.start;
+  const dismissScope = trigger
+    ? `${trigger.kind}\0${activeSourceKey.join("\0")}\0${authScope}`
+    : "";
+  const open =
+    Boolean(trigger) &&
+    !(dismissed !== null && dismissed.scope === dismissScope && dismissed.start === trigger?.start);
   const triggerKey = trigger && open ? `${trigger.kind}:${trigger.start}:${trigger.query}` : "";
   const resetKey = `${triggerKey}\0${activeSourceKey.join("\0")}\0${authScope}`;
   const [selection, setSelection] = useState<{
@@ -352,8 +357,8 @@ export function useSuggestions(
     active: safeActive,
     setActive,
     prefetch,
-    dismiss: () => setDismissedAt(trigger?.start ?? null),
-    reopen: () => setDismissedAt(null),
+    dismiss: () => setDismissed(trigger ? { start: trigger.start, scope: dismissScope } : null),
+    reopen: () => setDismissed(null),
     title:
       trigger?.kind === "mention"
         ? home

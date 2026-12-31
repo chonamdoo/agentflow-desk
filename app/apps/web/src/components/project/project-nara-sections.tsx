@@ -981,22 +981,24 @@ export function ProjectMoreDialog({
             </span>
             <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
           </Link>
-          <div className="flex flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              data-testid="ambient-estop-btn"
-              className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)] text-[var(--halt-ink)]"
-              onClick={() => {
-                onOpenChange(false);
-                openStopAll(true);
-              }}
-            >
-              <Square className="size-3 fill-current" aria-hidden="true" />
-              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
-            </Button>
-          </div>
+          {estopActive ? (
+            <div className="flex flex-wrap items-center gap-[var(--s2u)] pt-[var(--s1u)]">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="ambient-estop-btn"
+                className="max-md:min-h-[var(--sz-control-lg)] px-[var(--s3u)] text-[var(--halt-ink)]"
+                onClick={() => {
+                  onOpenChange(false);
+                  openStopAll(true);
+                }}
+              >
+                <Square className="size-3 fill-current" aria-hidden="true" />
+                {t("ambient.releaseEstop")}
+              </Button>
+            </div>
+          ) : null}
         </div>
       </ActionSheetDialog>
 

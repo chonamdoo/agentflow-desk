@@ -1952,6 +1952,28 @@ fn append_bot_handoff(composer: &mut ComposerBuffer, prefill: &str) {
     }
 }
 
+pub(crate) fn bot_pause_impact_copy(bot_name: &str) -> String {
+    let target = if bot_name.trim().is_empty() {
+        "이 봇"
+    } else {
+        bot_name.trim()
+    };
+    format!(
+        "{target}의 새 실행을 멈춥니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 진행 중인 답변은 대화에서 답변 멈추기를 눌러 멈추세요. 다른 봇과 예약 설정은 유지됩니다."
+    )
+}
+
+pub(crate) fn bot_archive_impact_copy(bot_name: &str) -> String {
+    let target = if bot_name.trim().is_empty() {
+        "이 봇"
+    } else {
+        bot_name.trim()
+    };
+    format!(
+        "{target}을(를) 보관 처리해 활성 목록과 멘션 후보에서 숨깁니다. 대화와 기억은 보존됩니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇이 현재 차례를 맡은 그룹방 실행만 멈춥니다."
+    )
+}
+
 fn pause_candidate<'a>(
     id: &str,
     active: Option<&'a BotListItemView>,
@@ -5327,7 +5349,7 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
-            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+            self.clear_turn_rail_state(cx);
             self.result_checklist_loaded_keys
                 .retain(|(bid, _)| bid != bot_id.as_str());
             self.sync_result_checklists_for_bot(&bot_id);
@@ -5403,7 +5425,7 @@ impl BotsPane {
         self.room_progress_by_room.remove(room_id);
         self.room_send_mode_by_room.remove(room_id);
         if self.selection.active_room_id() == Some(room_id) {
-            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+            self.clear_turn_rail_state(cx);
             self.delegate_af.on_target_switched(None);
             self.close_room_members_editor();
             self.room_reply_picker_open = false;
@@ -6132,7 +6154,7 @@ impl BotsPane {
         self.delegate_af.on_target_switched(next_delegate_target);
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
-            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+            self.clear_turn_rail_state(cx);
             self.close_room_members_editor();
             self.reset_room_list_state();
             if room_id.is_none() {
@@ -8765,6 +8787,9 @@ impl BotsPane {
                 read_only_unsupported_providers: None,
                 recipient_label: None,
                 on_switch_recipient: None,
+                active_account_indicator: None,
+                provider_accounts: &[],
+                account_picker: Default::default(),
             },
         )
     }
@@ -8892,6 +8917,9 @@ impl BotsPane {
     }
 
     fn pause_available(&self) -> Option<&BotListItemView> {
+        if !crate::surface_state::can_mutate_in_host(self.connected, self.host_mode) {
+            return None;
+        }
         pause_candidate(
             self.pause_target.as_deref()?,
             self.active_bot(),
@@ -8901,6 +8929,7 @@ impl BotsPane {
     }
 
     fn finish_pause(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
         let valid = self.pause_focus.is_focused(window) && self.pause_available().is_some();
         let request = take_pause_request(&mut self.pause_target, confirm, valid);
         if self.pause_focus.is_focused(window) {
@@ -8908,6 +8937,9 @@ impl BotsPane {
         }
         if let Some(id) = request {
             (self.callbacks.on_toggle_state)(id, "paused".to_owned());
+        } else if confirm && !can_mutate {
+            self.error_message =
+                Some("지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string());
         }
         cx.notify();
     }
@@ -13445,14 +13477,14 @@ impl Render for BotsPane {
                 .pause_available()
                 .filter(|_| self.pause_focus.is_focused(window))
             {
-                let content = div().py(px(space::legacy::PX3)).child(format!(
-                    "{}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
-                    display_bot_title(bot)
-                ));
+                let content = div()
+                    .py(px(space::legacy::PX3))
+                    .child(bot_pause_impact_copy(display_bot_title(bot)));
                 root = root.child(
                     crate::ui_components::decision::Decision {
-                        title: "이 봇 멈추기",
-                        submit: "멈추기",
+                        kind: crate::ui_components::decision::DecisionKind::Standard,
+                        title: "봇 일시 정지",
+                        submit: "봇 일시 정지",
                         enabled: true,
                     }
                     .render(
@@ -14270,15 +14302,142 @@ impl BotsPane {
         };
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
-        let toggle_target = bot.bot_id.clone();
-        let toggle_label = if paused {
-            "다시 켜기"
-        } else {
-            "이 봇 멈추기"
-        };
+        let archived = is_bot_archived(bot);
         let busy = self.busy;
+        let can_mutate_host =
+            crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
+        let can_mutate_bot = can_mutate_host && !busy && !archived;
+        let can_resume_bot = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !busy
+            && !archived;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
+        let approval_mode =
+            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+        let bot_id_for_menu = bot.bot_id.clone();
+        let pane_weak = cx.weak_entity();
+        let mut bot_menu_items = Vec::new();
+        let copy_id = bot_id_for_menu.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-copy-id",
+            label: "봇 ID 복사".to_string(),
+            checked: false,
+            disabled: false,
+            destructive: false,
+            action: std::rc::Rc::new(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_id.clone()));
+            }),
+        });
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Header(
+            "확인 기준",
+        ));
+        for mode in BotApprovalMode::ALL {
+            let mode_id = match mode {
+                BotApprovalMode::AskEveryTime => "bots-menu-approval-ask",
+                BotApprovalMode::DraftOnly => "bots-menu-approval-draft",
+                BotApprovalMode::AllowListed => "bots-menu-approval-allow",
+                BotApprovalMode::AskDangerousOnly => "bots-menu-approval-dangerous",
+            };
+            let bid = bot_id_for_menu.clone();
+            let on_set = self.callbacks.on_set_approval_mode.clone();
+            bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+                id: mode_id,
+                label: mode.label().to_string(),
+                checked: approval_mode == mode,
+                disabled: !can_mutate_bot,
+                destructive: false,
+                action: std::rc::Rc::new(move |_, _| {
+                    on_set(
+                        bid.clone(),
+                        mode.wire_value().to_string(),
+                        mode.autonomy_level(),
+                    );
+                }),
+            });
+        }
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        let settings_pane = pane_weak.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-settings",
+            label: "봇 설정".to_string(),
+            checked: false,
+            disabled: false,
+            destructive: false,
+            action: std::rc::Rc::new(move |_, cx| {
+                let _ = settings_pane.update(cx, |this, cx| {
+                    this.inspector_open = true;
+                    cx.notify();
+                });
+            }),
+        });
+        let toggle_bid = bot_id_for_menu.clone();
+        let toggle_pane = pane_weak.clone();
+        let on_toggle_state = self.callbacks.on_toggle_state.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-toggle-state",
+            label: if paused {
+                "봇 재개".to_string()
+            } else {
+                "봇 일시 정지".to_string()
+            },
+            checked: false,
+            disabled: if paused {
+                !can_resume_bot
+            } else {
+                !can_mutate_bot
+            },
+            destructive: false,
+            action: std::rc::Rc::new(move |window, cx| {
+                if paused {
+                    on_toggle_state(toggle_bid.clone(), "active".to_owned());
+                } else {
+                    let target = toggle_bid.clone();
+                    let _ = toggle_pane.update(cx, |this, cx| {
+                        if this.busy
+                            || target.trim().is_empty()
+                            || !this
+                                .active_bot()
+                                .is_some_and(|b| b.bot_id == target && !is_bot_paused(b))
+                            || this.selection.active_room_id().is_some()
+                        {
+                            return;
+                        }
+                        this.pause_target = Some(target);
+                        this.pause_focus.root.focus(window);
+                        cx.notify();
+                    });
+                }
+            }),
+        });
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        let delete_bid = bot_id_for_menu.clone();
+        let on_delete_bot = self.callbacks.on_delete_bot.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-delete",
+            label: "봇 삭제".to_string(),
+            checked: false,
+            disabled: !can_mutate_bot,
+            destructive: true,
+            action: std::rc::Rc::new(move |_, _| {
+                on_delete_bot(delete_bid.clone());
+            }),
+        });
+        let bot_header_menu = crate::ui_components::choice_menu::ActionMenu {
+            id: "bot-header-more-menu",
+            trigger: crate::ui_components::render_toolbar_icon_button(
+                "bots-header-more-btn",
+                IconName::Dots,
+                "봇 메뉴",
+                palette,
+            ),
+            items: bot_menu_items,
+            palette,
+            anchor_left: false,
+        };
 
         let avatar_target = bot.clone();
         let avatar_picker_trigger =
@@ -14387,10 +14546,9 @@ impl BotsPane {
                             .text_color(rgb(palette.fg3))
                             .child(subtitle),
                     ),
-            );
+            )
+            .child(bot_header_menu);
 
-        let approval_mode =
-            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
         let on_toggle_estop = self.callbacks.on_toggle_estop.clone();
         let estop_active = self.estop_active;
         let next_estop = !estop_active;
@@ -14529,53 +14687,9 @@ impl BotsPane {
                 approval_mode.label(),
                 approval_mode.tone(),
             ))
-            .child(
-                div()
-                    .id("bots-toggle-state-btn")
-                    .tab_index(0)
-                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .focus(|s| s.bg(rgba(palette.sel)))
-                    .flex()
-                    .items_center()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if busy {
-                        rgb(palette.fg4)
-                    } else {
-                        rgb(palette.fg)
-                    })
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.busy
-                            || toggle_target.trim().is_empty()
-                            || !this.active_bot().is_some_and(|b| {
-                                b.bot_id == toggle_target && is_bot_paused(b) == paused
-                            })
-                            || this.selection.active_room_id().is_some()
-                        {
-                            return;
-                        }
-                        if paused {
-                            (this.callbacks.on_toggle_state)(
-                                toggle_target.clone(),
-                                "active".to_owned(),
-                            );
-                        } else {
-                            this.pause_target = Some(toggle_target.clone());
-                            this.pause_focus.root.focus(window);
-                            cx.notify();
-                        }
-                    }))
-                    .child(toggle_label),
-            )
             .when(estop_active, |d| {
                 let toggle_estop = on_toggle_estop.clone();
+                let can_clear = can_mutate_host;
                 d.child(
                     div()
                         .id("bots-estop-btn")
@@ -14584,17 +14698,29 @@ impl BotsPane {
                         .px(px(space::S2_5U))
                         .py(px(space::S1U))
                         .rounded(px(radius::PILL))
-                        .bg(rgb(palette.failed))
+                        .bg(if can_clear {
+                            rgb(palette.failed)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                         .flex()
                         .items_center()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.bg))
+                        .text_color(if can_clear {
+                            rgb(palette.bg)
+                        } else {
+                            rgb(palette.fg4)
+                        })
                         .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            toggle_estop(next_estop);
+                        .when(!can_clear, |btn| btn.opacity(opacity::MUTED))
+                        .when(can_clear, |btn| {
+                            btn.cursor_pointer().on_click(move |_, _, _| {
+                                if !next_estop {
+                                    toggle_estop(false);
+                                }
+                            })
                         })
                         .child("⊘ 전체 정지 해제"),
                 )
@@ -14813,51 +14939,64 @@ impl BotsPane {
             ));
             let pane_for_list = pane_entity.clone();
             let pane_for_anchor = pane_entity.clone();
-            let bot_rail_overlay = if !self.is_turn_rail_suppressed(None)
-                && !is_filtering
-                && self.context_menu.is_none()
-            {
-                let active_conv = self
-                    .active_conversation_id_by_bot
-                    .get(&bot.bot_id)
-                    .map(String::as_str);
-                let scope_key = format!("bot:{}:{}", bot.bot_id, active_conv.unwrap_or(""));
-                let rail_entries = build_bot_rail_entries(
-                    &bot.bot_id,
-                    active_conv,
-                    messages,
-                    &self.turn_bookmarks,
-                );
-                let active_id =
-                    self.active_bot_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
-                self.turn_rail.update(cx, |rail, _| {
-                    rail.sync_data_quiet(
-                        Some(&scope_key),
-                        rail_entries,
-                        paging.has_more,
-                        active_id,
+            let (bot_rail_header_bar, bot_rail_overlay) =
+                if !self.is_turn_rail_suppressed(None) && !is_filtering {
+                    let active_conv = self
+                        .active_conversation_id_by_bot
+                        .get(&bot.bot_id)
+                        .map(String::as_str);
+                    let scope_key = format!("bot:{}:{}", bot.bot_id, active_conv.unwrap_or(""));
+                    let rail_entries = build_bot_rail_entries(
+                        &bot.bot_id,
+                        active_conv,
+                        messages,
+                        &self.turn_bookmarks,
                     );
-                });
-                let raw_viewport = self.bot_list_state.viewport_bounds();
-                let usable_viewport = Bounds::new(
-                    raw_viewport.origin,
-                    size(
-                        raw_viewport.size.width,
-                        (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX))
-                            .max(px(0.0)),
-                    ),
-                );
-                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
-                    &self.turn_rail,
-                    self.theme_mode,
-                    usable_viewport,
-                    self.measured_rail_column_left.get(),
-                    window,
-                    cx,
-                )
-            } else {
-                None
-            };
+                    let active_id =
+                        self.active_bot_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
+                    self.turn_rail.update(cx, |rail, _| {
+                        rail.sync_data_quiet(
+                            Some(&scope_key),
+                            rail_entries,
+                            paging.has_more,
+                            active_id,
+                        );
+                        if self.context_menu.is_some() {
+                            rail.close_quiet();
+                        }
+                    });
+                    let raw_viewport = self.bot_list_state.viewport_bounds();
+                    let usable_viewport = Bounds::new(
+                        raw_viewport.origin,
+                        size(
+                            raw_viewport.size.width,
+                            (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX))
+                                .max(px(0.0)),
+                        ),
+                    );
+                    let header_bar =
+                        crate::ui_components::turn_jump_rail::render_turn_jump_rail_header_bar(
+                            &self.turn_rail,
+                            self.theme_mode,
+                            raw_viewport,
+                            cx,
+                        );
+                    let overlay = if self.context_menu.is_none() {
+                        crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                            &self.turn_rail,
+                            self.theme_mode,
+                            usable_viewport,
+                            self.measured_rail_column_left.get(),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        None
+                    };
+                    (header_bar, overlay)
+                } else {
+                    (None, None)
+                };
             let measured_col_probe = self.measured_rail_column_left.clone();
             let list_for_measure = self.bot_list_state.clone();
             let reading_column_probe = div()
@@ -14925,159 +15064,178 @@ impl BotsPane {
                         this.request_load_older_bot_messages(&bot_id_for_wheel, cx);
                     }
                 }))
+                .when_some(bot_rail_header_bar, |el, bar| el.child(bar))
                 .child(
-                    list(self.bot_list_state.clone(), move |row_ix, _window, cx| {
-                        let pane = pane_for_list.read(cx);
-                        let row_palette = ThemePalette::for_mode(pane.theme_mode);
-                        if has_load_older && row_ix == 0 {
-                            let loading = pane
-                                .bot_paging_by_bot
-                                .get(&bot_id_for_list)
-                                .is_some_and(|p| p.loading_older);
-                            let pane_click = pane_for_list.clone();
-                            let bid_click = bot_id_for_list.clone();
-                            return centered_bots_feed_row(
-                                render_load_older_messages_row(
-                                    "bots-load-older-btn",
-                                    loading,
-                                    row_palette,
-                                    move |cx| {
-                                        let bid = bid_click.clone();
-                                        pane_click.update(cx, |this, cx| {
-                                            this.request_load_older_bot_messages(&bid, cx);
-                                        });
-                                    },
-                                )
-                                .into_any_element(),
-                            )
-                            .pt(px(space::S3U))
-                            .pb(px(space::S1_5U))
-                            .into_any_element();
-                        }
-                        if has_preamble_cards && row_ix == usize::from(has_load_older) {
-                            if let Some(active_bot) =
-                                pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
-                            {
-                                return centered_bots_feed_row(
-                                    pane.render_bot_preamble_section(
-                                        active_bot,
-                                        row_palette,
-                                        pane_for_list.clone(),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            list(self.bot_list_state.clone(), move |row_ix, _window, cx| {
+                                let pane = pane_for_list.read(cx);
+                                let row_palette = ThemePalette::for_mode(pane.theme_mode);
+                                if has_load_older && row_ix == 0 {
+                                    let loading = pane
+                                        .bot_paging_by_bot
+                                        .get(&bot_id_for_list)
+                                        .is_some_and(|p| p.loading_older);
+                                    let pane_click = pane_for_list.clone();
+                                    let bid_click = bot_id_for_list.clone();
+                                    return centered_bots_feed_row(
+                                        render_load_older_messages_row(
+                                            "bots-load-older-btn",
+                                            loading,
+                                            row_palette,
+                                            move |cx| {
+                                                let bid = bid_click.clone();
+                                                pane_click.update(cx, |this, cx| {
+                                                    this.request_load_older_bot_messages(&bid, cx);
+                                                });
+                                            },
+                                        )
+                                        .into_any_element(),
                                     )
-                                    .into_any_element(),
-                                )
-                                .py(px(space::S1_5U))
-                                .into_any_element();
-                            }
-                            return div().into_any_element();
-                        }
-                        if row_ix >= preamble_count && row_ix < tail_row_ix {
-                            let slot = row_ix - preamble_count;
-                            let msg_ix = match filtered_indices_arc.as_ref() {
-                                Some(indices) => match indices.get(slot).copied() {
-                                    Some(ix) => ix,
-                                    None => return div().into_any_element(),
-                                },
-                                None => slot,
-                            };
-                            if let Some(active_bot) =
-                                pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
-                                && let Some(all_msgs) = pane.messages_by_bot.get(&bot_id_for_list)
-                                && let Some(msg) = all_msgs.get(msg_ix)
-                            {
-                                if row_filter.should_hide_streaming_message(&msg.message_id) {
+                                    .pt(px(space::S3U))
+                                    .pb(px(space::S1_5U))
+                                    .into_any_element();
+                                }
+                                if has_preamble_cards && row_ix == usize::from(has_load_older) {
+                                    if let Some(active_bot) =
+                                        pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                                    {
+                                        return centered_bots_feed_row(
+                                            pane.render_bot_preamble_section(
+                                                active_bot,
+                                                row_palette,
+                                                pane_for_list.clone(),
+                                            )
+                                            .into_any_element(),
+                                        )
+                                        .py(px(space::S1_5U))
+                                        .into_any_element();
+                                    }
                                     return div().into_any_element();
                                 }
-                                let has_stored_card = row_filter.has_stored_card(&msg.message_id);
-                                let title = display_bot_title(active_bot);
-                                let is_last_body_slot = slot + 1 == body_count;
-                                let bubble = render_chat_message_bubble(
-                                    msg_ix,
-                                    active_bot,
-                                    title,
-                                    msg,
-                                    has_stored_card,
-                                    row_palette,
-                                    &pane.registry,
-                                    pane.text_selection.clone(),
-                                    pane.focus_handle.clone(),
-                                    &pane.mention_candidates,
-                                    &pane.expanded_bot_calls,
-                                    &pane.callbacks.on_open_image_preview,
-                                    &pane.callbacks.on_open_loopback_url,
-                                    pane.workspace_root.as_deref(),
-                                    &pane.streaming_md_cache,
-                                    pane.layout_probe.as_ref(),
-                                    &pane.tool_output_blobs,
-                                    pane_for_list.clone(),
-                                );
-                                let row_content = div()
-                                    .w_full()
-                                    .when_some(
-                                        is_last_body_slot
-                                            .then(|| pane.layout_probe.clone())
-                                            .flatten(),
-                                        |el, probe| {
-                                            el.on_children_prepainted(move |children, _, _| {
-                                                if let Ok(mut map) = probe.lock()
-                                                    && let Some(b) = children.first().copied()
-                                                {
-                                                    map.insert("bots-stream-msg-card", b);
-                                                }
-                                            })
+                                if row_ix >= preamble_count && row_ix < tail_row_ix {
+                                    let slot = row_ix - preamble_count;
+                                    let msg_ix = match filtered_indices_arc.as_ref() {
+                                        Some(indices) => match indices.get(slot).copied() {
+                                            Some(ix) => ix,
+                                            None => return div().into_any_element(),
                                         },
+                                        None => slot,
+                                    };
+                                    if let Some(active_bot) =
+                                        pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                                        && let Some(all_msgs) =
+                                            pane.messages_by_bot.get(&bot_id_for_list)
+                                        && let Some(msg) = all_msgs.get(msg_ix)
+                                    {
+                                        if row_filter.should_hide_streaming_message(&msg.message_id)
+                                        {
+                                            return div().into_any_element();
+                                        }
+                                        let has_stored_card =
+                                            row_filter.has_stored_card(&msg.message_id);
+                                        let title = display_bot_title(active_bot);
+                                        let is_last_body_slot = slot + 1 == body_count;
+                                        let bubble = render_chat_message_bubble(
+                                            msg_ix,
+                                            active_bot,
+                                            title,
+                                            msg,
+                                            has_stored_card,
+                                            row_palette,
+                                            &pane.registry,
+                                            pane.text_selection.clone(),
+                                            pane.focus_handle.clone(),
+                                            &pane.mention_candidates,
+                                            &pane.expanded_bot_calls,
+                                            &pane.callbacks.on_open_image_preview,
+                                            &pane.callbacks.on_open_loopback_url,
+                                            pane.workspace_root.as_deref(),
+                                            &pane.streaming_md_cache,
+                                            pane.layout_probe.as_ref(),
+                                            &pane.tool_output_blobs,
+                                            pane_for_list.clone(),
+                                        );
+                                        let row_content = div()
+                                            .w_full()
+                                            .when_some(
+                                                is_last_body_slot
+                                                    .then(|| pane.layout_probe.clone())
+                                                    .flatten(),
+                                                |el, probe| {
+                                                    el.on_children_prepainted(
+                                                        move |children, _, _| {
+                                                            if let Ok(mut map) = probe.lock()
+                                                                && let Some(b) =
+                                                                    children.first().copied()
+                                                            {
+                                                                map.insert(
+                                                                    "bots-stream-msg-card",
+                                                                    b,
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                            .child(bubble);
+                                        return centered_bots_feed_row(
+                                            row_content.into_any_element(),
+                                        )
+                                        .py(px(space::S1_5U))
+                                        .into_any_element();
+                                    }
+                                    return div().into_any_element();
+                                }
+                                if let Some(active_bot) =
+                                    pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
+                                {
+                                    let all_msgs = pane
+                                        .messages_by_bot
+                                        .get(&bot_id_for_list)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    let active_runs = pane
+                                        .runs_by_bot
+                                        .get(&bot_id_for_list)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    return centered_bots_feed_row(
+                                        pane.render_bot_tail_section(
+                                            active_bot,
+                                            active_runs,
+                                            all_msgs,
+                                            is_filtering && match_count == 0,
+                                            row_palette,
+                                            pane_for_list.clone(),
+                                        )
+                                        .into_any_element(),
                                     )
-                                    .child(bubble);
-                                return centered_bots_feed_row(row_content.into_any_element())
-                                    .py(px(space::S1_5U))
+                                    .pt(px(space::S1_5U))
+                                    .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
                                     .into_any_element();
-                            }
-                            return div().into_any_element();
-                        }
-                        if let Some(active_bot) =
-                            pane.bots.iter().find(|b| b.bot_id == bot_id_for_list)
-                        {
-                            let all_msgs = pane
-                                .messages_by_bot
-                                .get(&bot_id_for_list)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            let active_runs = pane
-                                .runs_by_bot
-                                .get(&bot_id_for_list)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            return centered_bots_feed_row(
-                                pane.render_bot_tail_section(
-                                    active_bot,
-                                    active_runs,
-                                    all_msgs,
-                                    is_filtering && match_count == 0,
-                                    row_palette,
-                                    pane_for_list.clone(),
-                                )
-                                .into_any_element(),
+                                }
+                                div().into_any_element()
+                            })
+                            .size_full(),
+                        )
+                        .child(reading_column_probe)
+                        .when_some(bot_rail_overlay, |el, rail| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
+                                    .left_0()
+                                    .right_0()
+                                    .child(rail),
                             )
-                            .pt(px(space::S1_5U))
-                            .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
-                            .into_any_element();
-                        }
-                        div().into_any_element()
-                    })
-                    .size_full(),
+                        }),
                 )
-                .child(reading_column_probe)
-                .when_some(bot_rail_overlay, |el, rail| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
-                            .left_0()
-                            .right_0()
-                            .child(rail),
-                    )
-                })
                 .into_any_element()
         } else {
             let mut feed_inner = div()
@@ -18403,9 +18561,8 @@ impl BotsPane {
         let room_id_for_wheel = room.room_id.clone();
         let pane_for_list = cx.entity().clone();
         let pane_for_anchor = cx.entity().clone();
-        let room_rail_overlay = if !self.is_turn_rail_suppressed(Some(&room.room_id))
-            && self.context_menu.is_none()
-            && !self.room_reply_picker_open
+        let (room_rail_header_bar, room_rail_overlay) = if !self
+            .is_turn_rail_suppressed(Some(&room.room_id))
         {
             let scope_key = format!("room:{}", room.room_id);
             let rail_entries = build_room_rail_entries(
@@ -18417,8 +18574,12 @@ impl BotsPane {
             );
             let active_id =
                 self.active_room_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
+            let hide_overlay = self.context_menu.is_some() || self.room_reply_picker_open;
             self.turn_rail.update(cx, |rail, _| {
                 rail.sync_data_quiet(Some(&scope_key), rail_entries, paging.has_more, active_id);
+                if hide_overlay {
+                    rail.close_quiet();
+                }
             });
             let raw_viewport = self.room_list_state.viewport_bounds();
             let usable_viewport = Bounds::new(
@@ -18428,16 +18589,27 @@ impl BotsPane {
                     (raw_viewport.size.height - px(spacing::CHAT_TAIL_BREATHING_PX)).max(px(0.0)),
                 ),
             );
-            crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+            let header_bar = crate::ui_components::turn_jump_rail::render_turn_jump_rail_header_bar(
                 &self.turn_rail,
                 self.theme_mode,
-                usable_viewport,
-                self.measured_rail_column_left.get(),
-                window,
+                raw_viewport,
                 cx,
-            )
+            );
+            let overlay = if !hide_overlay {
+                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                    &self.turn_rail,
+                    self.theme_mode,
+                    usable_viewport,
+                    self.measured_rail_column_left.get(),
+                    window,
+                    cx,
+                )
+            } else {
+                None
+            };
+            (header_bar, overlay)
         } else {
-            None
+            (None, None)
         };
         let measured_room_col_probe = self.measured_rail_column_left.clone();
         let room_list_for_measure = self.room_list_state.clone();
@@ -18504,143 +18676,159 @@ impl BotsPane {
                     this.request_load_older_room_messages(&room_id_for_wheel, cx);
                 }
             }))
+            .when_some(room_rail_header_bar, |el, bar| el.child(bar))
             .child(
-                list(self.room_list_state.clone(), move |row_ix, _window, cx| {
-                    let pane = pane_for_list.read(cx);
-                    let row_palette = ThemePalette::for_mode(pane.theme_mode);
-                    if has_load_older && row_ix == 0 {
-                        let loading = pane
-                            .room_paging_by_room
-                            .get(&room_id_for_list)
-                            .is_some_and(|p| p.loading_older);
-                        let pane_click = pane_for_list.clone();
-                        let rid_click = room_id_for_list.clone();
-                        return centered_bots_feed_row(
-                            render_load_older_messages_row(
-                                "room-load-older-btn",
-                                loading,
-                                row_palette,
-                                move |cx| {
-                                    let rid = rid_click.clone();
-                                    pane_click.update(cx, |this, cx| {
-                                        this.request_load_older_room_messages(&rid, cx);
-                                    });
-                                },
-                            )
-                            .into_any_element(),
-                        )
-                        .pt(px(space::S3U))
-                        .pb(px(space::S1_5U))
-                        .into_any_element();
-                    }
-                    if row_ix >= preamble_count && row_ix < tail_row_ix {
-                        let msg_ix = row_ix - preamble_count;
-                        if let Some((active_room, active_msgs)) =
-                            pane.active_room_and_messages_ref()
-                            && active_room.room_id == room_id_for_list
-                            && let Some(msg) = active_msgs.get(msg_ix)
-                        {
-                            let room_card = pane.render_room_message_card_item(
-                                active_room,
-                                msg_ix,
-                                msg,
-                                row_palette,
-                                pane_for_list.clone(),
-                            );
-                            let probe_key = if msg_ix == 0 {
-                                Some("bots-room-msg-first")
-                            } else if msg_ix == 1
-                                || (msg_ix + 1 == active_msgs.len() && !msg.is_user_sender())
-                            {
-                                Some("bots-room-msg-card")
-                            } else {
-                                None
-                            };
-                            let row_content = div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .when_some(
-                                    probe_key.and_then(|key| {
-                                        pane.layout_probe.clone().map(|probe| (key, probe))
-                                    }),
-                                    |el, (key, probe)| {
-                                        el.on_children_prepainted(move |children, _, _| {
-                                            if let Ok(mut map) = probe.lock()
-                                                && let Some(b) = children.first().copied()
-                                            {
-                                                map.insert(key, b);
-                                            }
-                                        })
-                                    },
-                                )
-                                .child(room_card)
-                                .children(
-                                    pane.replies_for(active_room)
-                                        .into_iter()
-                                        .flat_map(|progress| &progress.pairs)
-                                        .filter(|pair| pair.origin_message_id == msg.message_id)
-                                        .map(|pair| {
-                                            let name = pane
-                                                .bot_display_name(&pair.recipient_id)
-                                                .unwrap_or_else(|| pair.recipient_id.clone());
-                                            let mut parts = vec![name.as_str()];
-                                            if pair.executed {
-                                                parts.push("실행 확인");
-                                            }
-                                            if pair.handed_off {
-                                                parts.push("인계 확인");
-                                            }
-                                            parts.push(if pair.reply_message_id.is_some() {
-                                                "답장 확인"
-                                            } else {
-                                                "답장 미확인"
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        list(self.room_list_state.clone(), move |row_ix, _window, cx| {
+                            let pane = pane_for_list.read(cx);
+                            let row_palette = ThemePalette::for_mode(pane.theme_mode);
+                            if has_load_older && row_ix == 0 {
+                                let loading = pane
+                                    .room_paging_by_room
+                                    .get(&room_id_for_list)
+                                    .is_some_and(|p| p.loading_older);
+                                let pane_click = pane_for_list.clone();
+                                let rid_click = room_id_for_list.clone();
+                                return centered_bots_feed_row(
+                                    render_load_older_messages_row(
+                                        "room-load-older-btn",
+                                        loading,
+                                        row_palette,
+                                        move |cx| {
+                                            let rid = rid_click.clone();
+                                            pane_click.update(cx, |this, cx| {
+                                                this.request_load_older_room_messages(&rid, cx);
                                             });
-                                            div()
-                                                .w_full()
-                                                .text_size(px(type_scale::legacy::T12))
-                                                .text_color(rgb(row_palette.fg2))
-                                                .child(parts.join(" · "))
-                                        }),
-                                );
-                            return centered_bots_feed_row(row_content.into_any_element())
-                                .py(px(space::S1_5U))
+                                        },
+                                    )
+                                    .into_any_element(),
+                                )
+                                .pt(px(space::S3U))
+                                .pb(px(space::S1_5U))
                                 .into_any_element();
-                        }
-                        return div().into_any_element();
-                    }
-                    if let Some((active_room, active_msgs)) = pane.active_room_and_messages_ref()
-                        && active_room.room_id == room_id_for_list
-                    {
-                        return centered_bots_feed_row(
-                            pane.render_room_tail_section(
-                                active_room,
-                                active_msgs,
-                                row_palette,
-                                pane_for_list.clone(),
-                            )
-                            .into_any_element(),
+                            }
+                            if row_ix >= preamble_count && row_ix < tail_row_ix {
+                                let msg_ix = row_ix - preamble_count;
+                                if let Some((active_room, active_msgs)) =
+                                    pane.active_room_and_messages_ref()
+                                    && active_room.room_id == room_id_for_list
+                                    && let Some(msg) = active_msgs.get(msg_ix)
+                                {
+                                    let room_card = pane.render_room_message_card_item(
+                                        active_room,
+                                        msg_ix,
+                                        msg,
+                                        row_palette,
+                                        pane_for_list.clone(),
+                                    );
+                                    let probe_key = if msg_ix == 0 {
+                                        Some("bots-room-msg-first")
+                                    } else if msg_ix == 1
+                                        || (msg_ix + 1 == active_msgs.len()
+                                            && !msg.is_user_sender())
+                                    {
+                                        Some("bots-room-msg-card")
+                                    } else {
+                                        None
+                                    };
+                                    let row_content = div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .when_some(
+                                            probe_key.and_then(|key| {
+                                                pane.layout_probe.clone().map(|probe| (key, probe))
+                                            }),
+                                            |el, (key, probe)| {
+                                                el.on_children_prepainted(move |children, _, _| {
+                                                    if let Ok(mut map) = probe.lock()
+                                                        && let Some(b) = children.first().copied()
+                                                    {
+                                                        map.insert(key, b);
+                                                    }
+                                                })
+                                            },
+                                        )
+                                        .child(room_card)
+                                        .children(
+                                            pane.replies_for(active_room)
+                                                .into_iter()
+                                                .flat_map(|progress| &progress.pairs)
+                                                .filter(|pair| {
+                                                    pair.origin_message_id == msg.message_id
+                                                })
+                                                .map(|pair| {
+                                                    let name = pane
+                                                        .bot_display_name(&pair.recipient_id)
+                                                        .unwrap_or_else(|| {
+                                                            pair.recipient_id.clone()
+                                                        });
+                                                    let mut parts = vec![name.as_str()];
+                                                    if pair.executed {
+                                                        parts.push("실행 확인");
+                                                    }
+                                                    if pair.handed_off {
+                                                        parts.push("인계 확인");
+                                                    }
+                                                    parts.push(
+                                                        if pair.reply_message_id.is_some() {
+                                                            "답장 확인"
+                                                        } else {
+                                                            "답장 미확인"
+                                                        },
+                                                    );
+                                                    div()
+                                                        .w_full()
+                                                        .text_size(px(type_scale::legacy::T12))
+                                                        .text_color(rgb(row_palette.fg2))
+                                                        .child(parts.join(" · "))
+                                                }),
+                                        );
+                                    return centered_bots_feed_row(row_content.into_any_element())
+                                        .py(px(space::S1_5U))
+                                        .into_any_element();
+                                }
+                                return div().into_any_element();
+                            }
+                            if let Some((active_room, active_msgs)) =
+                                pane.active_room_and_messages_ref()
+                                && active_room.room_id == room_id_for_list
+                            {
+                                return centered_bots_feed_row(
+                                    pane.render_room_tail_section(
+                                        active_room,
+                                        active_msgs,
+                                        row_palette,
+                                        pane_for_list.clone(),
+                                    )
+                                    .into_any_element(),
+                                )
+                                .pt(px(space::S1_5U))
+                                .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
+                                .into_any_element();
+                            }
+                            div().into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .child(room_reading_column_probe)
+                    .when_some(room_rail_overlay, |el, rail| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
+                                .left_0()
+                                .right_0()
+                                .child(rail),
                         )
-                        .pt(px(space::S1_5U))
-                        .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
-                        .into_any_element();
-                    }
-                    div().into_any_element()
-                })
-                .size_full(),
-            )
-            .child(room_reading_column_probe)
-            .when_some(room_rail_overlay, |el, rail| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
-                        .left_0()
-                        .right_0()
-                        .child(rail),
-                )
-            });
+                    }),
+            );
 
         let current_text = self.composer.text().to_string();
         let can_submit = !disabled
@@ -18846,6 +19034,7 @@ impl BotsPane {
                             },
                             layout: Some(layout),
                             effort_cycle_hint: None,
+                            account_indicator: None,
                         },
                         palette,
                         trigger_bounds,
@@ -19546,6 +19735,7 @@ impl BotsPane {
                                             },
                                             layout: Some(layout),
                                             effort_cycle_hint: None,
+                                            account_indicator: None,
                                         },
                                         palette,
                                         trigger_bounds,
@@ -19593,6 +19783,7 @@ impl BotsPane {
                                     }),
                                 )
                                 .flex_shrink_0()
+                                .tooltip(build_room_hint_tooltip("답변 멈추기", palette))
                             } else {
                                 let pane_for_send = cx.entity().clone();
                                 let spec = ComposerSendButton::standard(
@@ -21035,7 +21226,7 @@ impl BotsPane {
                 .child(self.render_workflows_card(bot, palette))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
                 .child(self.render_diagnostics_card(bot, runs, palette, cx))
-                .child(self.render_delete_bot_card(bot, palette)),
+                .child(self.render_delete_bot_card(bot, palette, cx)),
             BotsInspectorTab::Permissions => body_col
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_write_mode_card(bot, palette))
@@ -21081,9 +21272,22 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let busy = self.busy;
+        let paused = is_bot_paused(bot);
+        let archived = is_bot_archived(bot);
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
+            && !self.busy
+            && !archived;
+        let can_resume = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !self.busy
+            && !archived;
+        let toggle_enabled = if paused { can_resume } else { can_mutate };
+        let toggle_target = bot.bot_id.clone();
         let bot_id = bot.bot_id.clone();
         let on_delete_bot = self.callbacks.on_delete_bot.clone();
 
@@ -21103,14 +21307,74 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(danger_fg)
-                    .child("위험 영역"),
+                    .child("상태 및 보관"),
             )
             .child(
                 div()
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::legacy::LH_17))
                     .text_color(rgb(palette.fg3))
-                    .child("이 봇을 삭제하면 활성 봇 목록과 멘션 후보에서 제거됩니다."),
+                    .child(bot_archive_impact_copy(display_bot_title(bot))),
+            )
+            .child(
+                div()
+                    .id("bots-toggle-state-btn")
+                    .tab_index(0)
+                    .w_full()
+                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                    .px(px(space::S3U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .hover(|s| {
+                        if !toggle_enabled {
+                            s
+                        } else {
+                            s.bg(rgb(palette.s3))
+                        }
+                    })
+                    .focus(|s| s.bg(rgba(palette.sel)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::legacy::T12))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if toggle_enabled {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .when(!toggle_enabled, |d| d.opacity(opacity::MUTED))
+                    .when(toggle_enabled, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.busy
+                                    || toggle_target.trim().is_empty()
+                                    || !this.active_bot().is_some_and(|b| {
+                                        b.bot_id == toggle_target && is_bot_paused(b) == paused
+                                    })
+                                    || this.selection.active_room_id().is_some()
+                                {
+                                    return;
+                                }
+                                if paused {
+                                    (this.callbacks.on_toggle_state)(
+                                        toggle_target.clone(),
+                                        "active".to_owned(),
+                                    );
+                                } else {
+                                    this.pause_target = Some(toggle_target.clone());
+                                    this.pause_focus.root.focus(window);
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .child(if paused {
+                        "봇 재개"
+                    } else {
+                        "봇 일시 정지"
+                    }),
             )
             .child(
                 div()
@@ -21122,8 +21386,20 @@ impl BotsPane {
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .hover(|s| if busy { s } else { s.shadow(palette.lift_2()) })
-                    .active(|s| if busy { s } else { s.shadow(palette.lift_1()) })
+                    .hover(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_2())
+                        }
+                    })
+                    .active(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_1())
+                        }
+                    })
                     .shadow(palette.lift_1())
                     .flex()
                     .items_center()
@@ -21132,13 +21408,17 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(danger_fg)
-                    .when(busy, |d| d.opacity(opacity::MUTED))
-                    .when(!busy, |d| {
+                    .when(!can_mutate, |d| d.opacity(opacity::MUTED))
+                    .when(can_mutate, |d| {
                         d.cursor_pointer().on_click(move |_, _, _| {
                             on_delete_bot(bot_id.clone());
                         })
                     })
-                    .child(icon_svg(IconName::Trash, 12.0, danger_fg.into()))
+                    .child(icon_svg(
+                        IconName::Trash,
+                        component_size::ICON_SM,
+                        danger_fg.into(),
+                    ))
                     .child("봇 삭제"),
             )
     }
@@ -27430,6 +27710,16 @@ mod tests {
             );
             assert!(pending.is_none());
         }
+        let pause_copy = bot_pause_impact_copy("알파 봇");
+        assert!(pause_copy.contains("알파 봇"));
+        assert!(pause_copy.contains("승인"));
+        assert!(pause_copy.contains("답변 멈추기"));
+        let archive_copy = bot_archive_impact_copy("베타 봇");
+        assert!(archive_copy.contains("베타 봇"));
+        assert!(archive_copy.contains("보관"));
+        assert!(archive_copy.contains("보존"));
+        assert!(archive_copy.contains("현재 차례를 맡은 그룹방"));
+
         bot.state = "paused".into();
         assert_eq!(pause_candidate("p", Some(&bot), false, false), None);
         for confirmed in [false, true] {
