@@ -38,6 +38,7 @@ import { CompactionSettings } from "./compaction-settings";
 import { CustomModelSettings } from "./custom-models";
 import { GeneralFeatureControls, ProviderFeatureControls } from "./feature-controls";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
+import { LimitResumeSettings } from "./limit-resume-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
 import { ProviderDiagnosticsSection } from "./provider-diagnostics";
@@ -304,15 +305,7 @@ export function GeneralSettings() {
             </SettingRow>
           </div>
         )}
-        <SettingRow
-          label={t("settings.general.autoRetry")}
-          help={t("settings.general.autoRetryHelp")}
-        >
-          <Switch
-            checked={settings.sessions.autoRetry}
-            onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
-          />
-        </SettingRow>
+        <LimitResumeSettings />
         <CompactionSettings />
       </SettingsSection>
       <SkillAutoLoadSetting />

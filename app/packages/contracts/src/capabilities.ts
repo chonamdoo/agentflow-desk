@@ -101,6 +101,8 @@ export const CapabilityId = z.enum([
   "sessions.inline_reports",
   "sessions.results",
   "sessions.human_checks",
+  "sessions.limit_resume_policy",
+  "sessions.limit_reset_notify",
   "host.managed_coding_worker",
   "host.mobile_qa",
   "live.surface",
@@ -109,6 +111,7 @@ export const CapabilityId = z.enum([
   "live.chrome",
   "live.remote_control",
   "remote.encrypted",
+  "notifications.turn_completed_category",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

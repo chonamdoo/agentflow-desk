@@ -1,4 +1,9 @@
-import type { LimitResumeReason, RateLimitWindow, UiLanguage } from "@codeden/contracts";
+import type {
+  LimitNotificationReason,
+  LimitResumeReason,
+  RateLimitWindow,
+  UiLanguage,
+} from "@codeden/contracts";
 import type { MessageKey } from "@/lib/i18n";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 
@@ -21,12 +26,31 @@ const LIMIT_RESUME_REASON_KEYS: Record<LimitResumeReason, MessageKey> = {
   expired: "limit.resume.reason.expired",
   account_changed: "limit.resume.reason.account_changed",
   policy_denied: "limit.resume.reason.policy_denied",
+  notify_only: "limit.resume.reason.notify_only",
+  cancelled: "limit.resume.reason.cancelled",
+};
+
+const LIMIT_NOTIFICATION_REASON_KEYS: Record<LimitNotificationReason, MessageKey> = {
+  setting_off: "limit.notification.reason.setting_off",
+  reset_unknown: "limit.notification.reason.reset_unknown",
+  cancelled: "limit.notification.reason.cancelled",
+  stopped: "limit.notification.reason.stopped",
+  expired: "limit.notification.reason.expired",
+  account_changed: "limit.notification.reason.account_changed",
+  policy_denied: "limit.notification.reason.policy_denied",
+  auto_resume_active: "limit.notification.reason.auto_resume_active",
 };
 
 export function limitResumeReasonKey(reason: string): MessageKey {
   return Object.hasOwn(LIMIT_RESUME_REASON_KEYS, reason)
     ? LIMIT_RESUME_REASON_KEYS[reason as LimitResumeReason]
     : "limit.resume.reason.unknown";
+}
+
+export function limitNotificationReasonKey(reason: string): MessageKey {
+  return Object.hasOwn(LIMIT_NOTIFICATION_REASON_KEYS, reason)
+    ? LIMIT_NOTIFICATION_REASON_KEYS[reason as LimitNotificationReason]
+    : "limit.notification.reason.unknown";
 }
 
 export type LimitOutlook = "unknown" | "passed" | "resumes" | "manual" | "unsure";

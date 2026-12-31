@@ -339,9 +339,17 @@ fn schema_extractor_handles_rust_expressions_comments_chars_and_empty_objects() 
         "        \"emptyObj\": {}\n",
         "    })\n",
         "}\n",
+        r#"fn new_install_settings_json() -> Value { json!({"new":{"sound":false}}) }"#,
     );
     let keys = extract_persisted_settings_keys(sample).expect("extract");
-    let expected: Vec<&str> = vec!["a", "b.c", "b.d", "commentedNested.x", "emptyObj"];
+    let expected: Vec<&str> = vec![
+        "a",
+        "b.c",
+        "b.d",
+        "commentedNested.x",
+        "emptyObj",
+        "new.sound",
+    ];
     let actual: Vec<&str> = keys.iter().map(String::as_str).collect();
     assert_eq!(actual, expected);
 }

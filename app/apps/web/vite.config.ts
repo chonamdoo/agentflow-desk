@@ -9,6 +9,7 @@ import {
   verifyWebDist,
   writeWebBuildStamp,
 } from "./e2e/support/build-stamp";
+import { webThirdPartyNoticesPlugin } from "./vite-notices-plugin";
 
 const serverUrl = process.env.CODEDEN_SERVER_URL ?? "http://127.0.0.1:4318";
 const devHome = process.env.CODEDEN_HOME ?? resolve(import.meta.dirname, "../../.codeden-dev");
@@ -76,7 +77,12 @@ function e2eBuildStampPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), e2eBuildStampPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    webThirdPartyNoticesPlugin(import.meta.dirname),
+    e2eBuildStampPlugin(),
+  ],
   resolve: {
     alias: { "@": resolve(import.meta.dirname, "src") },
   },

@@ -6,6 +6,8 @@ import {
   ApproveRecallMemoryRequest,
   ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   CloneProjectResponse,
   CompactSessionResponse,
   type CreateEmptyProjectRequest,
@@ -28,6 +30,7 @@ import {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  LimitResumeMutationResponse,
   OwnerItemSource,
   OwnerTranscriptSearchResponse,
   Project,
@@ -442,6 +445,18 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
     },
+    cancelLimitResume: (id, body) =>
+      post(
+        `/sessions/${enc(id)}/limit-resume/cancel`,
+        CancelLimitResumeRequest.parse(body),
+        (v) => LimitResumeMutationResponse.parse(v),
+      ),
+    changeLimitResume: (id, body) =>
+      post(
+        `/sessions/${enc(id)}/limit-resume/change`,
+        ChangeLimitResumeRequest.parse(body),
+        (v) => LimitResumeMutationResponse.parse(v),
+      ),
     stopSubagent(id, body) {
       const parsed = StopSubagentRequest.safeParse(body);
       if (

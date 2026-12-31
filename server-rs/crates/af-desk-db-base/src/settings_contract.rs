@@ -25,7 +25,13 @@ const UTILITY_MODEL_JOB_KEYS: &[&str] = &[
 ];
 const FAILOVER_SCOPE_KEYS: &[&str] = &["bots", "sessions"];
 const OBSOLETE_FAILOVER_SCOPE_KEYS: &[&str] = &["roles", "afPreStart"];
-const NOTIFICATION_CATEGORY_KEYS: &[&str] = &["needs_you", "failure", "factory", "automation"];
+const NOTIFICATION_CATEGORY_KEYS: &[&str] = &[
+    "needs_you",
+    "failure",
+    "factory",
+    "automation",
+    "turn_completed",
+];
 const AF_PROGRESS_KEYS: &[&str] = &[
     "providerBackoffDeadlineMs",
     "ciDeadlineMs",

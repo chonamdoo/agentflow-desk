@@ -65,8 +65,8 @@ export const enSettings = {
   "settings.desc.notifications": "Notification sounds, quiet hours and voice input",
   "settings.desc.updates": "Connected devices, network, and updates",
   "settings.desc.shortcuts": "Keyboard shortcuts used across workspaces and chats",
-  "settings.desc.about": "Connected device info, version, and updates",
-  "settings.heading.about": "Device & updates",
+  "settings.desc.about": "App, server, and CLI versions, open-source notices, and privacy",
+  "settings.heading.about": "About",
   "settings.saveError": "Setting not saved",
   "settings.nav.general": "General",
   "settings.nav.providers": "Providers",
@@ -235,7 +235,38 @@ export const enSettings = {
     'When checks fail, a trusted reviewer requests changes or a merge conflict appears on a pull request from a session you started, adds an inbox item and triggers automations set to "A session\'s pull request needs a fix". Once per commit, up to three times per pull request. The session itself gets no message.',
   "settings.general.autoRetry": "Retry after passing failures",
   "settings.general.autoRetryHelp":
-    "When a turn fails because the API was overloaded or the connection dropped, continue after 20 s, 90 s and 5 min; after a usage limit, continue once it resets, on the account the conversation uses at that time, as long as Nara keeps running. Conversations that already stopped, or whose reset time is unknown, are not resumed. Applies to every agent session.",
+    "On: retries short API overloads or dropped connections after 20 s, 90 s, and 5 min, and also auto-resumes after a usage limit resets while Nara is running (which can make additional model requests). Off: turns off both short transient retries and post-limit auto-resume.",
+  "settings.sessions.legacyNotice":
+    "This server controls short transient retries and post-limit auto-resume with a single combined switch. Separate choices (Continue manually · Notify only · Continue automatically) open only on servers that support the split contract.",
+  "settings.sessions.legacyBadge": "Legacy server · Combined switch",
+  "settings.sessions.limitModeLabel": "After a usage limit is reached",
+  "settings.sessions.limitModeHelp":
+    "Choose what happens after a usage limit resets. Short transient error retries are configured separately under Advanced below.",
+  "settings.sessions.serverScope": "Shared on connected server",
+  "settings.sessions.mode.manual": "Continue manually",
+  "settings.sessions.mode.manualDesc":
+    "Creates no reservation and sends no notification. Send your message again yourself after the limit resets.",
+  "settings.sessions.mode.notify": "Notify only",
+  "settings.sessions.mode.notifyDesc":
+    "Notifies you when the limit resets. Work stays paused until you continue yourself (0 automatic model calls).",
+  "settings.sessions.mode.auto_resume": "Continue automatically",
+  "settings.sessions.mode.auto_resumeDesc":
+    "Resumes automatically after the reset time while Nara is running. Additional requests, usage, and cost may apply.",
+  "settings.sessions.autoResumeWarning":
+    "'Continue automatically' calls the model again after the limit resets, which can incur additional requests, usage, and cost. To stop only one conversation, use 'Cancel this reservation only' on its limit card.",
+  "settings.sessions.notifyFallbackNote":
+    "Even when device notifications are off, you can check reset times and reservation status in the conversation limit card and Inbox.",
+  "settings.sessions.advancedSummary": "Advanced · Transient error retry",
+  "settings.sessions.advancedBadge": "Separate from limit policy",
+  "settings.sessions.transientRetry": "Retry after transient errors",
+  "settings.sessions.transientRetryHelp":
+    "Retries after 20 s, 90 s, and 5 min only for server overload or brief disconnects. Does not affect post-limit notifications or resume reservations.",
+  "settings.sessions.ownerRequiredError":
+    "Only the owner can save automatic continuation after a usage limit.",
+  "settings.sessions.unreadableError":
+    "Could not verify server settings, so the change was not saved. Check server settings and try again.",
+  "settings.sessions.saveFailedInline":
+    "Could not save settings. Keeping the previous server value.",
   "settings.compaction.threshold": "Auto-compact threshold",
   "settings.compaction.thresholdHelp":
     "Compacts automatically when the context reaches {percent}%.",

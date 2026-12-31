@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as attachmentsMod from "@/components/composer/attachments";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
+import { RightPanel } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
@@ -1035,5 +1036,90 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     await screen.findByTestId("file-viewer-executable-gate");
     expect(screen.queryByText("LEAKED_CACHED_CONTENT")).toBeNull();
     expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("starts a newly opened file at scrollTop 0 after scrolling another file and switching tabs", async () => {
+    const id = WORKTREE_SESSION.id;
+    let resolveY: ((value: Awaited<ReturnType<CodeDenClient["readFile"]>>) => void) | undefined;
+    const base = makeClient([WORKTREE_SESSION], {
+      entries: [
+        { path: "file-x.ts", kind: "file", sizeBytes: 120, isExecutable: false },
+        { path: "file-y.ts", kind: "file", sizeBytes: 120, isExecutable: false },
+      ],
+      files: {
+        "file-x.ts": "export const x = 1;\n".repeat(40),
+      },
+    });
+    const client: CodeDenClient = {
+      ...base,
+      readFile: async (sessionId, path) => {
+        if (path === "file-y.ts") {
+          return new Promise((resolve) => {
+            resolveY = resolve;
+          });
+        }
+        return base.readFile(sessionId, path);
+      },
+    };
+
+    useLayoutStore.setState({
+      rightOpen: true,
+      rightTab: "files",
+      activeRightSessionId: id,
+      rightTabSelectedForSessionId: id,
+    });
+    const view = renderWithClient(<RightPanel sessionId={id} width={480} fill />, client, {
+      withRouter: true,
+    });
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("file-x.ts"));
+    const viewX = await screen.findByTestId("pierre-file-view");
+    expect(viewX.getAttribute("data-file-name")).toBe("file-x.ts");
+    const previewX = viewX.closest<HTMLElement>("[data-panel-scroll]");
+    expect(previewX?.getAttribute("data-panel-scroll")).toBe("files-preview:file-x.ts");
+    if (previewX) {
+      previewX.scrollTop = 800;
+      fireEvent.scroll(previewX);
+    }
+
+    act(() => {
+      useLayoutStore.getState().openRightTab("details", id);
+    });
+    await waitFor(() =>
+      expect(view.container.querySelector('[data-panel-scroll="details"]')).toBeTruthy(),
+    );
+
+    act(() => {
+      useLayoutStore.getState().openFileInPanel(id, "file-y.ts");
+    });
+    const loadingPreviewY = await waitFor(() => {
+      const el = view.container.querySelector<HTMLElement>(
+        '[data-panel-scroll="files-preview:file-y.ts"]',
+      );
+      expect(el).toBeTruthy();
+      return el;
+    });
+    expect(loadingPreviewY?.scrollTop).toBe(0);
+
+    await waitFor(() => expect(resolveY).toBeTypeOf("function"));
+    const finishY = resolveY;
+    if (!finishY) throw new Error("expected deferred readFile for file-y.ts");
+    await act(async () => {
+      finishY({
+        path: "file-y.ts",
+        content: "export const y = 2;\n".repeat(40),
+        sizeBytes: 800,
+        binary: false,
+        truncated: false,
+      });
+    });
+    const viewY = await screen.findByTestId("pierre-file-view");
+    expect(viewY.getAttribute("data-file-name")).toBe("file-y.ts");
+    const previewY = viewY.closest<HTMLElement>("[data-panel-scroll]");
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(previewY?.getAttribute("data-panel-scroll")).toBe("files-preview:file-y.ts");
+    expect(previewY?.scrollTop).toBe(0);
+    view.unmount();
   });
 });

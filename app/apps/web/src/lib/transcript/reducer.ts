@@ -4,6 +4,7 @@ import {
   type ErrorInfo,
   type Item,
   type ItemDelta,
+  type LimitNotification,
   type LimitResume,
   OUTPUT_PREVIEW_CHARS,
   type SessionSnapshot,
@@ -69,6 +70,7 @@ export interface TranscriptState {
   earlierTurns: number;
   hasMoreTurns?: boolean;
   limitResume?: LimitResume | null;
+  limitNotification?: LimitNotification | null;
 }
 
 export function emptyTranscript(sessionId: string): TranscriptState {
@@ -102,7 +104,12 @@ export function transcriptFromSnapshot(
   state.model = snap.session.model;
   state.earlierTurns = snap.earlierTurns;
   state.hasMoreTurns = snap.hasMoreTurns;
-  if (snap.session.limitResume !== undefined) state.limitResume = snap.session.limitResume;
+  if (snap.session.limitResume !== undefined) {
+    state.limitResume = snap.session.limitResume;
+    state.limitNotification = snap.session.limitNotification ?? null;
+  } else if (snap.session.limitNotification !== undefined) {
+    state.limitNotification = snap.session.limitNotification;
+  }
   for (const t of snap.threads) {
     state.threads[t.id] = {
       id: t.id,

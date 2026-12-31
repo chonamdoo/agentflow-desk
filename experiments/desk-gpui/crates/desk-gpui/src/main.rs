@@ -379,7 +379,7 @@ pub(crate) struct ProjectOverview {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsPage {
+pub(crate) enum SettingsPage {
     Native(SettingsTab),
     ReviewOutcomes,
     Flow,
@@ -447,6 +447,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutTitle.text(lang)
+            }
         }
     }
 
@@ -480,6 +483,9 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
             }
+            SettingsPage::Native(SettingsTab::About) => {
+                UiCopyKey::SettingsLinkAboutDetail.text(lang)
+            }
         }
     }
 
@@ -511,6 +517,7 @@ impl SettingsLink {
             SettingsPage::Native(SettingsTab::Media) => IconName::Alert,
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => IconName::Download,
             SettingsPage::Native(SettingsTab::Shortcuts) => IconName::Terminal,
+            SettingsPage::Native(SettingsTab::About) => IconName::File,
             SettingsPage::ReviewOutcomes => IconName::Check,
             SettingsPage::Flow => IconName::Play,
             SettingsPage::Usage => IconName::Calendar,
@@ -597,6 +604,11 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
         group: "기타",
         title: "서버와 업데이트",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
+    },
+    SettingsLink {
+        group: "기타",
+        title: "정보",
+        page: SettingsPage::Native(SettingsTab::About),
     },
 ];
 
@@ -5417,6 +5429,47 @@ impl DeskApp {
             pane.on_sign_in_again = Some(Arc::new(move |session_id| {
                 let _ = thread_login_tx.try_send(BackendMsg::OpenSessionLogin {
                     connection: thread_login_gen.load(Ordering::Acquire),
+                    session_id,
+                });
+            }));
+            let backend_for_limit_cancel = backend.clone();
+            pane.on_cancel_limit_reservation = Some(Arc::new(
+                move |connection, session_id, failed_turn_id, request_seq| {
+                    backend_for_limit_cancel.cancel_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                    );
+                },
+            ));
+            let backend_for_limit_change = backend.clone();
+            pane.on_change_limit_reservation = Some(Arc::new(
+                move |connection,
+                      session_id,
+                      failed_turn_id,
+                      request_seq,
+                      mode,
+                      expected_revision| {
+                    backend_for_limit_change.change_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                        mode,
+                        expected_revision,
+                    );
+                },
+            ));
+            let thread_open_limit_settings_tx = backend.ui_tx.clone();
+            pane.on_open_limit_settings = Some(Arc::new(move || {
+                let _ = thread_open_limit_settings_tx.try_send(BackendMsg::OpenLimitSettings);
+            }));
+            let thread_recheck_limit_tx = backend.ui_tx.clone();
+            let thread_recheck_limit_gen = quota_connection_generation.clone();
+            pane.on_recheck_limit_status = Some(Arc::new(move |session_id| {
+                let _ = thread_recheck_limit_tx.try_send(BackendMsg::RecheckSessionLimitStatus {
+                    connection: thread_recheck_limit_gen.load(Ordering::Acquire),
                     session_id,
                 });
             }));
@@ -11728,6 +11781,13 @@ impl DeskApp {
         {
             self.backend.refresh_network_status();
         }
+        if page == SettingsPage::Native(SettingsTab::About)
+            && self.surface_state.connection.connected
+            && self.setup_state.status.is_none()
+        {
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
+            self.backend.fetch_setup_status(gen_id, false);
+        }
         cx.notify();
     }
 
@@ -11969,6 +12029,7 @@ impl DeskApp {
         let b_cr_load = backend.clone();
         let b_cr_save = backend.clone();
         let b_cr_floor = backend.clone();
+        let b_about_tx = backend.ui_tx.clone();
         let b_cr_accounts = backend.ui_tx.clone();
         let b_eval_policy = backend.clone();
         let b_eval_session = backend.clone();
@@ -12125,6 +12186,37 @@ impl DeskApp {
             pane.set_on_request_app_update_check(Arc::new(move |refresh, seq| {
                 b_updates_seq.refresh_updates_with_seq(refresh, seq);
             }));
+            pane.set_about_callbacks(
+                crate::settings_pane::settings_about::AboutNavigationCallbacks {
+                    on_open_updates: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsUpdates);
+                        })
+                    },
+                    on_open_mobile_pairing: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenMobilePairing);
+                        })
+                    },
+                    on_open_setup: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::OpenSetupView);
+                        })
+                    },
+                    on_open_privacy: {
+                        let tx = b_about_tx.clone();
+                        Arc::new(move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsGeneral);
+                        })
+                    },
+                    on_open_safety: Arc::new(move || {
+                        let _ = b_about_tx.try_send(BackendMsg::NavigateSettingsIncidents);
+                    }),
+                },
+            );
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane.set_realtime_slot(backend.shared_realtime_slot());
             pane
@@ -12545,6 +12637,7 @@ impl DeskApp {
             self.failover_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
+                pane.reset_limit_resume_for_connection(generation);
             });
             self.limit_switch_modal = limit_switch_modal::LimitSwitchModal::new(cx);
             self.pending_session_model_patches
@@ -14932,6 +15025,42 @@ impl DeskApp {
                     cx,
                 );
             }
+            BackendMsg::NavigateSettingsIncidents => {
+                self.dismiss_settings_for_navigation(cx);
+                self.center_mode = CenterMode::FactoryIncidents;
+                self.sync_swarm_submit_guard();
+                self.sync_sidebar_selection(cx);
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|id| self.workflow_records.has_project(id));
+                let mode = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_mode(id))
+                    .map(str::to_owned);
+                let limits = pid
+                    .as_deref()
+                    .and_then(|id| self.workflow_records.project_factory_limits(id))
+                    .cloned();
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, mode.as_deref(), cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
+                    }
+                    pane.set_tab(
+                        crate::factory_incidents_pane::FactoryIncidentsTab::Incidents,
+                        cx,
+                    );
+                });
+                self.settings_return_focus =
+                    Some(self.factory_incidents_pane.read(cx).focus_handle.clone());
+                self.pending_settings_return_focus = true;
+                cx.notify();
+            }
             BackendMsg::SyncSidebarUpdateNotice(version) => {
                 self.task_pane.update(cx, |pane, cx| {
                     pane.set_update_notice_version(version, cx);
@@ -15939,14 +16068,15 @@ impl DeskApp {
                                     requested_autonomy,
                                     effective_autonomy,
                                 );
-                                pane.set_limit_resume_state(
+                                pane.session_title = clean_title;
+                                pane.session_status = payload.status;
+                                pane.set_limit_resume_state_with_notification(
                                     payload.limit_resume,
+                                    payload.limit_notification,
                                     payload.latest_turn_id,
                                     payload.latest_limit_resets_at,
                                     payload.item_error_resets_at,
                                 );
-                                pane.session_title = clean_title;
-                                pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
                                 pane.af_bound_session =
@@ -21555,7 +21685,11 @@ impl DeskApp {
                             })
                             .map(|check| check.id.clone())
                             .collect();
+                        let status_for_settings = status.clone();
                         self.setup_state.status = Some(status);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status(Some(status_for_settings), cx);
+                        });
                         self.sync_setup_model_preview();
                         self.backend.refresh_usage_limits();
                         if self.center_mode == CenterMode::Reports {
@@ -21570,8 +21704,12 @@ impl DeskApp {
                         }
                     }
                     Err(err) => {
+                        let err_for_settings = err.clone();
                         self.setup_state.auto_entry_evaluated = true;
                         self.setup_state.status_error = Some(err);
+                        self.settings_pane.update(cx, |pane, cx| {
+                            pane.apply_setup_status_error(err_for_settings, cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -22308,6 +22446,88 @@ impl DeskApp {
                 self.failover_toast = None;
                 self.navigate_to_settings(Some(SettingsTab::Models), cx);
             }
+            BackendMsg::OpenLimitSettings => {
+                self.navigate_to_settings(Some(SettingsTab::General), cx);
+            }
+            BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_cancel_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                target_mode,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_change_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        target_mode,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::RecheckSessionLimitStatus {
+                connection,
+                session_id,
+            } => {
+                if connection == self.quota_connection_generation.load(Ordering::Acquire)
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.mark_limit_resume_recheck_requested();
+                    });
+                    self.request_active_thread_refresh();
+                }
+            }
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
                 cx.notify();
@@ -23032,6 +23252,12 @@ impl DeskApp {
             });
             self.task_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
+            });
+            let limit_split_avail =
+                desk_protocol::is_limit_resume_split_available(snap_caps.as_ref())
+                    && settings_doc.sessions.limit_resume_mode.is_some();
+            self.thread_pane.update(cx, |p, cx| {
+                p.set_limit_resume_split_available(limit_split_avail, gen_id, cx);
             });
             self.workflow_modal.update(cx, |m, cx| {
                 m.set_capabilities(snap_caps.clone(), cx);
@@ -23863,8 +24089,18 @@ impl DeskApp {
             caps_for_panes.as_ref(),
             desk_protocol::CapabilityId::SessionsCompletionChecks,
         );
+        let limit_split_avail =
+            desk_protocol::is_limit_resume_split_available(caps_for_panes.as_ref())
+                && state.snapshot.as_ref().is_some_and(|snap| {
+                    desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings)
+                        .sessions
+                        .limit_resume_mode
+                        .is_some()
+                });
+        let limit_conn_gen = self.quota_connection_generation.load(Ordering::Acquire);
         self.thread_pane.update(cx, |p, cx| {
             p.set_completion_checks_available(cc_available, cx);
+            p.set_limit_resume_split_available(limit_split_avail, limit_conn_gen, cx);
         });
         self.workflow_modal.update(cx, |m, cx| {
             m.set_capabilities(caps_for_panes.clone(), cx);
@@ -30620,6 +30856,11 @@ impl DeskApp {
                     } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if !show_index
+                        && this
+                            .settings_pane
+                            .update(cx, |pane, cx| pane.step_back_about_subview(cx))
+                    {
                     } else if this
                         .settings_search_input
                         .read(cx)
@@ -32063,12 +32304,18 @@ impl DeskApp {
             })
             .children(shortcuts_card);
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
-            let server = self.settings_pane.read(cx).server_version.trim();
+            let pane_snap = self.settings_pane.read(cx);
+            let app_ver = pane_snap.app_update.installed.display_label();
+            let server = if pane_snap.server_connected && !pane_snap.server_switched_unverified {
+                pane_snap.server_version.trim()
+            } else {
+                ""
+            };
             let info = lang_format!(
                 lang,
                 "Nara {} · 서버 {} · 프로젝트 {}개",
                 "Nara {} · Server {} · {} projects",
-                env!("CARGO_PKG_VERSION"),
+                app_ver,
                 if server.is_empty() {
                     lang.text("버전 확인 불가", "version unknown")
                 } else {
@@ -38291,6 +38538,7 @@ mod tests {
                 autonomy: None,
                 effective_autonomy: None,
                 limit_resume: None,
+                limit_notification: None,
                 status: desk_protocol::SessionStatus::Idle,
                 cwd: "/tmp".to_string(),
                 worktree_path: None,

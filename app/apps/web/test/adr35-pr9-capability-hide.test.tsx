@@ -27,6 +27,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useOptionalSnapshotData, useSnapshot } from "@/lib/queries";
 import { SettingsPage } from "@/routes/settings";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -363,8 +364,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");
@@ -395,8 +396,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       enabled.client,
     );
-    await enabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-create-btn"));
+    await enabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       const values = Array.from(select.options).map((o) => o.value);
@@ -426,8 +427,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
       />,
       disabled.client,
     );
-    await disabled.waitLoaded();
     fireEvent.click(screen.getByTestId("routine-edit-btn-rt-missing-policy"));
+    await disabled.waitLoaded();
     await waitFor(() => {
       const select = screen.getByTestId<HTMLSelectElement>("routine-missed-policy-select");
       expect(select.value).toBe("skip");
@@ -891,6 +892,7 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
         <UtilitySettings />
       </>,
       disabled.client,
+      { withRouter: true },
     );
     await disabled.waitLoaded();
     expect(screen.queryByTestId("settings-pr-feedback-row")).toBeNull();
@@ -1305,6 +1307,185 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
           expect(generalHelp.textContent).not.toContain("한 번 더 불러요");
         }
       });
+    }
+  });
+
+  it("shows legacy combined retry explanation when split capabilities or limitResumeMode are absent and opens split policy only when both exist (#4730/#4740)", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const legacy = makeClientWithPr9Capabilities(false, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "unavailable", reason: "disabled" },
+        "sessions.limit_reset_notify": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const legacyUpdate = vi.spyOn(legacy.client, "updateSettings");
+    const legacyView = renderWithClient(<GeneralSettings />, legacy.client, { withRouter: true });
+    await legacy.waitLoaded();
+    const legacyBlock = await screen.findByTestId("limit-policy-legacy");
+    expect(legacyBlock.textContent).toContain("켬:");
+    expect(legacyBlock.textContent).toContain("끔:");
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    expect(legacyUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("limit-policy-legacy-switch"));
+    await waitFor(() =>
+      expect(legacyUpdate).toHaveBeenCalledExactlyOnceWith({ sessions: { autoRetry: false } }),
+    );
+    legacyView.unmount();
+
+    const partial = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "unavailable", reason: "disabled" },
+      },
+    });
+    const partialView = renderWithClient(<GeneralSettings />, partial.client, { withRouter: true });
+    await partial.waitLoaded();
+    expect(await screen.findByTestId("limit-policy-legacy")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    partialView.unmount();
+
+    const missingField = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "available" },
+      },
+    });
+    const prevMissingSnapshot = missingField.getSnapshotSpy.getMockImplementation();
+    missingField.getSnapshotSpy.mockImplementation(async () => {
+      if (!prevMissingSnapshot) throw new Error("missing base snapshot mock");
+      const snap = await prevMissingSnapshot();
+      const { limitResumeMode: _omitted, ...restSessions } = snap.settings.sessions;
+      return {
+        ...snap,
+        settings: { ...snap.settings, sessions: restSessions },
+      };
+    });
+    const missingFieldView = renderWithClient(<GeneralSettings />, missingField.client, {
+      withRouter: true,
+    });
+    await missingField.waitLoaded();
+    expect(await screen.findByTestId("limit-policy-legacy")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-supported")).toBeNull();
+    missingFieldView.unmount();
+
+    const supported = makeClientWithPr9Capabilities(true, {
+      overrides: {
+        "sessions.limit_resume_policy": { state: "available" },
+        "sessions.limit_reset_notify": { state: "available" },
+      },
+    });
+    const splitUpdate = vi.spyOn(supported.client, "updateSettings");
+    const supportedView = renderWithClient(<GeneralSettings />, supported.client, {
+      withRouter: true,
+    });
+    await supported.waitLoaded();
+    expect(await screen.findByTestId("limit-policy-supported")).toBeTruthy();
+    expect(screen.queryByTestId("limit-policy-legacy")).toBeNull();
+    expect(screen.getByTestId("limit-policy-choice-notify").getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(screen.getByTestId("limit-policy-notif-note")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("limit-policy-choice-auto_resume"));
+    await waitFor(() =>
+      expect(splitUpdate).toHaveBeenCalledWith({
+        sessions: { limitResumeMode: "auto_resume" },
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("limit-policy-auto-warning")).toBeTruthy());
+
+    const transientSwitch = screen.getByTestId<HTMLButtonElement>("limit-policy-transient-switch");
+    await waitFor(() => expect(transientSwitch.disabled).toBe(false));
+    fireEvent.click(transientSwitch);
+    await waitFor(() =>
+      expect(splitUpdate).toHaveBeenCalledWith({
+        sessions: { autoRetry: false, limitResumeMode: "auto_resume" },
+      }),
+    );
+
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    splitUpdate.mockRejectedValueOnce(new ApiRequestError(403, "owner_required", "owner required"));
+    const manualChoice = screen.getByTestId<HTMLButtonElement>("limit-policy-choice-manual");
+    await waitFor(() => expect(manualChoice.disabled).toBe(false));
+    fireEvent.click(manualChoice);
+    await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
+    expect(screen.getByTestId("limit-policy-choice-auto_resume").getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    toastErrorSpy.mockRestore();
+    supportedView.unmount();
+  });
+
+  it("keeps settings save error when hostInstanceId fills during initial connection period and drops it after period change", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    try {
+      useConnectionStore.setState({
+        hostInstanceId: null,
+        accountScope: null,
+        connectionPeriod: 0,
+      });
+      const samePeriod = makeClientWithPr9Capabilities(true, {
+        overrides: {
+          "sessions.limit_resume_policy": { state: "available" },
+          "sessions.limit_reset_notify": { state: "available" },
+        },
+      });
+      const deferredSame = Promise.withResolvers<never>();
+      const sameUpdate = vi
+        .spyOn(samePeriod.client, "updateSettings")
+        .mockReturnValueOnce(deferredSame.promise);
+      const sameView = renderWithClient(<GeneralSettings />, samePeriod.client, {
+        withRouter: true,
+      });
+      await samePeriod.waitLoaded();
+      fireEvent.click(await screen.findByTestId("limit-policy-choice-auto_resume"));
+      await waitFor(() => expect(sameUpdate).toHaveBeenCalledTimes(1));
+      act(() => {
+        useConnectionStore.setState({ hostInstanceId: "host-a" });
+      });
+      await act(async () => {
+        deferredSame.reject(new ApiRequestError(403, "owner_required", "owner required"));
+      });
+      await waitFor(() => expect(screen.getByTestId("limit-policy-save-error")).toBeTruthy());
+      expect(toastErrorSpy).toHaveBeenCalledTimes(1);
+      sameView.unmount();
+
+      toastErrorSpy.mockClear();
+      useConnectionStore.setState({
+        hostInstanceId: null,
+        accountScope: null,
+        connectionPeriod: 0,
+      });
+      const nextPeriod = makeClientWithPr9Capabilities(true, {
+        overrides: {
+          "sessions.limit_resume_policy": { state: "available" },
+          "sessions.limit_reset_notify": { state: "available" },
+        },
+      });
+      const deferredNext = Promise.withResolvers<never>();
+      const nextUpdate = vi
+        .spyOn(nextPeriod.client, "updateSettings")
+        .mockReturnValueOnce(deferredNext.promise);
+      const nextView = renderWithClient(<GeneralSettings />, nextPeriod.client, {
+        withRouter: true,
+      });
+      await nextPeriod.waitLoaded();
+      fireEvent.click(await screen.findByTestId("limit-policy-choice-auto_resume"));
+      await waitFor(() => expect(nextUpdate).toHaveBeenCalledTimes(1));
+      act(() => {
+        useConnectionStore.setState({ hostInstanceId: "host-b", connectionPeriod: 1 });
+      });
+      await act(async () => {
+        deferredNext.reject(new ApiRequestError(403, "owner_required", "owner required"));
+      });
+      await Promise.resolve();
+      expect(screen.queryByTestId("limit-policy-save-error")).toBeNull();
+      expect(toastErrorSpy).not.toHaveBeenCalled();
+      nextView.unmount();
+    } finally {
+      toastErrorSpy.mockRestore();
+      useConnectionStore.getState().resetHostConnection();
     }
   });
 });

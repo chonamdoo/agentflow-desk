@@ -102,7 +102,7 @@ import {
 } from "./swarm-batch-events";
 import { invalidatePendingToolApprovals, invalidateSessionToolApprovals } from "./tool-approvals";
 import { recordTurnProgress, resetTurnProgress } from "./turn-progress";
-import { updatesKey } from "./updates";
+import { updatesHostKey, updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
@@ -167,8 +167,8 @@ function hasSessionLimitResume(data: unknown): boolean {
   return Boolean(
     session &&
       typeof session === "object" &&
-      "limitResume" in session &&
-      session.limitResume != null,
+      (("limitResume" in session && session.limitResume != null) ||
+        ("limitNotification" in session && session.limitNotification != null)),
   );
 }
 
@@ -180,7 +180,9 @@ export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
       const sessionId = query.queryKey[1];
       if (typeof sessionId !== "string") return false;
       return (
-        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        (Object.hasOwn(transcripts, sessionId) &&
+          (transcripts[sessionId]?.limitResume != null ||
+            transcripts[sessionId]?.limitNotification != null)) ||
         hasSessionLimitResume(query.state.data)
       );
     },
@@ -539,7 +541,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         ) {
           return;
         }
-        setSnapshotHost(queryClient, guard.hostInstanceId);
+        setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -585,9 +587,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     setSnapshotHost(queryClient, null);
     clearPmWorkTasksClientState();
     clearPolicyScopeQueries();
+    void queryClient.cancelQueries({ queryKey: ["auth", "status", "owner-settings"] });
+    void queryClient.cancelQueries({ queryKey: updatesKey });
+    void queryClient.cancelQueries({ queryKey: ["about"] });
+    queryClient.removeQueries({ queryKey: ["auth", "status", "owner-settings"] });
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
     queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
+    queryClient.removeQueries({ queryKey: updatesKey });
+    queryClient.removeQueries({ queryKey: ["about"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
   };
   let lastVerifiedDraftScope: DraftScope | null = conn().draftScope;
@@ -681,6 +689,25 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     } else if (hostInstanceChanged) {
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
+    }
+    if (prev.connectionPeriod !== next.connectionPeriod) {
+      void queryClient.cancelQueries({ queryKey: updatesKey });
+      void queryClient.cancelQueries({ queryKey: ["about"] });
+      const refetchType =
+        next.socket === "open" && !next.disconnected && !next.hostOriginExpired ? "active" : "none";
+      void queryClient.invalidateQueries({ queryKey: updatesKey, refetchType });
+      void queryClient.invalidateQueries({ queryKey: ["about"], refetchType });
+    } else if (
+      ((prev.socket !== "open" && next.socket === "open") ||
+        (prev.disconnected && !next.disconnected)) &&
+      !next.hostOriginExpired
+    ) {
+      const updatesState = queryClient.getQueryState(
+        updatesHostKey(next.hostInstanceId ?? "local"),
+      );
+      if (updatesState?.isInvalidated || updatesState?.status === "error") {
+        void queryClient.invalidateQueries({ queryKey: updatesKey });
+      }
     }
     if (next.hostOriginExpired && !prev.hostOriginExpired) {
       identityRequest?.abort();
@@ -1024,8 +1051,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
         const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        const splitSupported =
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_resume_policy") &&
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_reset_notify") &&
+          known?.settings.sessions.limitResumeMode !== undefined;
+        const resumesByPolicy = splitSupported
+          ? known.settings.sessions.limitResumeMode === "auto_resume"
+          : (known?.settings.sessions.autoRetry ?? false);
         useSessionLimitsStore.getState().record(env.payload, {
-          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          autoRetry: resumesByPolicy,
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });
@@ -1079,7 +1113,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ? snap
       : withoutPersonalReplyStyleCapability(snap);
     let stale = false;
-    setSnapshotHost(queryClient, guard.hostInstanceId);
+    setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
     const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
       stale =
         !!current &&
@@ -1149,7 +1183,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         true,
       );
       advanceSnapshotEpoch(queryClient);
-      setSnapshotHost(queryClient, guard.hostInstanceId);
+      setSnapshotHost(queryClient, guard.hostInstanceId, new Date().toISOString());
       queryClient.setQueryData(snapshotKey, next);
       if (isPersonalAssistEpochCurrent(refetchEpoch)) {
         settlePersonalAssistCapabilityRefetch(
@@ -1352,7 +1386,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           );
           break;
         case "update":
-          queryClient.setQueryData(updatesKey, msg.update);
+          queryClient.setQueryData(updatesHostKey(conn().hostInstanceId ?? "local"), msg.update);
           break;
         case "inbox":
           applyLiveInbox(queryClient, msg);

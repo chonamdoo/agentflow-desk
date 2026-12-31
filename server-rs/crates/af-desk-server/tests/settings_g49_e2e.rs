@@ -2387,7 +2387,13 @@ fn app_settings() -> Vec<Value> {
         } }),
         json!({ "notifications": {
             "toasts": true, "browser": false, "sound": true,
-            "categories": { "needs_you": true, "failure": true, "factory": false, "automation": true }
+            "categories": {
+                "needs_you": true,
+                "failure": true,
+                "factory": false,
+                "automation": true,
+                "turn_completed": false
+            }
         } }),
         json!({ "voice": {
             "dictation": {
@@ -2507,6 +2513,10 @@ async fn unknown_names_and_out_of_range_values_are_refused_without_saving_anythi
         (
             "notifications.categories.other",
             json!({ "notifications": { "categories": { "other": true } } }),
+        ),
+        (
+            "notifications.categories.turn_completed",
+            json!({ "notifications": { "categories": { "turn_completed": null } } }),
         ),
         (
             "imageGeneration.defaultSize",
