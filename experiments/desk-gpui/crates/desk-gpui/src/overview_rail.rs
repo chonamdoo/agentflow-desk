@@ -1179,7 +1179,14 @@ fn classify_artifact_viewer_meta(
         Some("md" | "markdown" | "mdx") => {
             return (ViewerKind::Markdown, "text/markdown".to_string(), true);
         }
-        Some("ipynb" | "json" | "jsonl") => {
+        Some("ipynb") => {
+            return (
+                ViewerKind::Json,
+                "application/x-ipynb+json".to_string(),
+                true,
+            );
+        }
+        Some("json" | "jsonl") => {
             return (ViewerKind::Json, "application/json".to_string(), true);
         }
         Some("csv") => return (ViewerKind::Csv, "text/csv".to_string(), true),
