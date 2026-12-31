@@ -54,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 109);
+    assert_eq!(releases.len(), 114);
     let retired_ids = [
         "tdd",
         "solid-architecture-review",
@@ -1052,7 +1052,7 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
-    assert_eq!(embedded.release.version, "2.0.0");
+    assert_eq!(embedded.release.version, "2.1.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
