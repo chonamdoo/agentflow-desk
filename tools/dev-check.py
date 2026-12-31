@@ -163,17 +163,97 @@ def client_scope_lock_path(folder, scope):
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
+CONFIG_TARGET_DIR_RE = re.compile(r'''(?:\btarget-dir|"target-dir"|'target-dir')\s*=''')
+
+
+def rust_task_base(task):
+    directory = TASKS[task][1]
+    return ROOT / directory if directory else ROOT
+
+
 def rust_target_scope(task, env=None):
     if TASKS[task][0] != "rust":
         return None
-    directory = TASKS[task][1]
-    base = ROOT / directory if directory else ROOT
+    base = rust_task_base(task)
     source = os.environ if env is None else env
     explicit = source.get("CARGO_TARGET_DIR", "").strip()
     target = Path(explicit) if explicit else base / "target"
     if not target.is_absolute():
         target = base / target
     return os.path.realpath(target), "rust-target"
+
+
+def cargo_target_dir_overridden(args):
+    flags = args[:args.index("--")] if "--" in args else args
+    it = iter(flags)
+    for flag in it:
+        if flag == "--target-dir" or flag.startswith("--target-dir="):
+            return True
+        if flag == "--config":
+            value = next(it, "")
+            if "=" not in value or CONFIG_TARGET_DIR_RE.search(value):
+                return True
+        elif flag.startswith("--config="):
+            value = flag.split("=", 1)[1]
+            if "=" not in value or CONFIG_TARGET_DIR_RE.search(value):
+                return True
+    return False
+
+
+def has_warm_cargo_cache(path):
+    build_dir = path / "debug" / "build"
+    try:
+        info = os.lstat(build_dir)
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        with os.scandir(build_dir) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
+def resolve_target_fallback(raw):
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("invalid --target-fallback: empty path")
+    path = Path(text)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"invalid --target-fallback '{raw}': {exc.strerror or exc}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"invalid --target-fallback '{raw}': must be a real directory")
+    if info.st_uid != os.getuid():
+        raise ValueError(f"invalid --target-fallback '{raw}': owned by another user")
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise ValueError(f"invalid --target-fallback '{raw}': not writable")
+    if not has_warm_cargo_cache(path):
+        raise ValueError(f"invalid --target-fallback '{raw}': missing warm debug/build cache")
+    return os.path.realpath(path)
+
+
+def rust_target_candidates(task, args, env=None, parallel=False, extra_targets=()):
+    primary = rust_target_scope(task, env)
+    if primary is None:
+        return []
+    if not extra_targets:
+        return [primary]
+    if not parallel or task != "server-check":
+        raise ValueError("--target-fallback is only supported with --parallel server-check")
+    source = os.environ if env is None else env
+    if source.get("CARGO_BUILD_TARGET_DIR", "").strip() or cargo_target_dir_overridden(args):
+        return [primary]
+    seen = {primary[0]}
+    candidates = [primary]
+    for raw in extra_targets:
+        resolved = resolve_target_fallback(raw)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        candidates.append((resolved, "rust-target"))
+    return candidates
 
 
 def scope_lock_path(folder, lane, scope):
@@ -242,13 +322,94 @@ def acquire_any(handles, reason, deadline):
         time.sleep(min(delay, 0.25))
 
 
-def admit(stack, folder, lane, parallel, deadline, scope=None):
+def try_admit_fallback(stack, folder, lane, fallback_scopes):
+    prefix = folder / f"af-desk-{os.getuid()}"
+    slots = LANE_SLOTS.get(lane, 1)
+    names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
+    slot_handle = None
+    legacy = None
+    fb_handle = None
+    try:
+        for name in reversed(names):
+            candidate = lock_file(Path(name))
+            try:
+                fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                candidate.close()
+                continue
+            slot_handle = candidate
+            break
+        if slot_handle is None:
+            return None
+        with lock_file(Path(f"{prefix}-admission.lock")) as gate:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            level = pressure()
+            if level != 1:
+                return None
+            legacy_cand = lock_file(folder / "af-heavy.lock")
+            try:
+                fcntl.flock(legacy_cand, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                legacy_cand.close()
+                return None
+            legacy = legacy_cand
+            for fallback in fallback_scopes:
+                cand = lock_file(scope_lock_path(folder, lane, fallback))
+                try:
+                    fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    cand.close()
+                    continue
+                fb_handle = cand
+                stack.enter_context(fb_handle)
+                stack.enter_context(slot_handle)
+                stack.enter_context(legacy)
+                fb_handle = slot_handle = legacy = None
+                return level, True, fallback
+        return None
+    finally:
+        for handle in (fb_handle, slot_handle, legacy):
+            if handle is not None:
+                handle.close()
+
+
+def admit(stack, folder, lane, parallel, deadline, scope=None, fallback_scopes=(), chosen_scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
     if scope is not None:
         _, label = scope
         reason = f"client-{label}" if lane == "client" else label
-        scope_handle = stack.enter_context(lock_file(scope_lock_path(folder, lane, scope)))
-        acquire_blocking(scope_handle, fcntl.LOCK_EX, reason, deadline)
+        primary_path = scope_lock_path(folder, lane, scope)
+        unique_fallbacks = []
+        seen = {primary_path}
+        for fallback in fallback_scopes:
+            path = scope_lock_path(folder, lane, fallback)
+            if path not in seen:
+                seen.add(path)
+                unique_fallbacks.append(fallback)
+        primary_handle = lock_file(primary_path)
+        if unique_fallbacks and parallel and lane == "rust":
+            try:
+                fcntl.flock(primary_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                primary_handle.close()
+                fast = try_admit_fallback(stack, folder, lane, unique_fallbacks)
+                if fast is not None:
+                    level, shared, selected = fast
+                    if chosen_scope is not None:
+                        chosen_scope.append(selected)
+                    return level, shared
+                primary_handle = stack.enter_context(lock_file(primary_path))
+                acquire_blocking(primary_handle, fcntl.LOCK_EX, reason, deadline)
+            else:
+                stack.enter_context(primary_handle)
+        else:
+            stack.enter_context(primary_handle)
+            acquire_blocking(primary_handle, fcntl.LOCK_EX, reason, deadline)
+        if chosen_scope is not None:
+            chosen_scope.append(scope)
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
@@ -662,6 +823,17 @@ def sweep(automatic=False):
             except OSError as exc:
                 note(skipped=str(profile), error=str(exc))
         note(cleaned=cleaned, kept_bytes=total)
+
+
+def touch_target_profiles(target):
+    base = Path(os.path.realpath(target))
+    for profile in ("debug", "release", "dist"):
+        folder = base / profile
+        if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file():
+            try:
+                os.utime(folder)
+            except OSError:
+                pass
 
 
 def start_sweep():
@@ -2414,7 +2586,8 @@ def report(**fields):
                 pass
 
 
-def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):
+def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False,
+        target_fallbacks=()):
     global _CURRENT_SCOPE
     if os.environ.get("AF_DESK_CHECK_ACTIVE"):
         raise ValueError("nested dev-check is not supported")
@@ -2433,6 +2606,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     start = time.monotonic()
     admitted = None
     reported = False
+    target_fallback_used = False
+    selected_target_dir = None
     try:
         tools = toolchain(task, env, args) if cacheable(task, args) else None
         with ExitStack() as stack:
@@ -2452,8 +2627,21 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     observe_dest = gpui_observe_dest()
                     lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                     acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
-                level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
+                if lane == "client":
+                    scope, fallback_scopes = client_scope(task), ()
+                else:
+                    scope, *fallback_scopes = rust_target_candidates(
+                        task, args, env, parallel=parallel, extra_targets=target_fallbacks
+                    )
+                selected_scopes = []
+                level, shared = admit(
+                    stack, folder, lane, parallel, start + wait,
+                    scope=scope, fallback_scopes=fallback_scopes, chosen_scope=selected_scopes,
+                )
+                if lane == "rust" and selected_scopes and selected_scopes[0] != scope:
+                    selected_target_dir = selected_scopes[0][0]
+                    env["CARGO_TARGET_DIR"] = selected_target_dir
+                    target_fallback_used = True
             except TimeoutError as exc:
                 reported = True
                 report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
@@ -2480,11 +2668,16 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
                 mark(record)
         extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
+        if target_fallback_used:
+            extra_report["target_fallback"] = True
+            extra_report["target_dir"] = selected_target_dir
         reported = True
         report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
                wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
                cpu_s=cpu, max_rss_bytes=rss, **extra_report)
         if lane == "rust":
+            if target_fallback_used and selected_target_dir is not None:
+                touch_target_profiles(selected_target_dir)
             start_sweep()
         return code
     except BaseException as exc:
@@ -2501,6 +2694,9 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             else:
                 abort_fields["wait_s"] = round(max(0.0, admitted - start), 3)
                 abort_fields["run_s"] = round(max(0.0, now - admitted), 3)
+            if target_fallback_used:
+                abort_fields["target_fallback"] = True
+                abort_fields["target_dir"] = selected_target_dir
             try:
                 report(**abort_fields)
             except BaseException:
@@ -2623,6 +2819,7 @@ def main():
     parser.add_argument("--wait", type=int, default=1800)
     parser.add_argument("--parallel", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--target-fallback", action="append", default=[])
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join(commands))
     opts = parser.parse_args()
     if opts.command in (["sweep"], ["sweep", "--automatic"]):
@@ -2638,8 +2835,8 @@ def main():
     if opts.wait < 0:
         parser.error("--wait must not be negative")
     if task in ("changed", "changed-full"):
-        if opts.parallel or len(args) > 1:
-            parser.error(f"{task} takes at most one base ref and runs without --parallel")
+        if opts.parallel or opts.target_fallback or len(args) > 1:
+            parser.error(f"{task} takes at most one base ref and runs without --parallel or --target-fallback")
         if args and args[0].startswith("-"):
             parser.error(f"put options before {task}; the base ref must not start with -")
         try:
@@ -2648,6 +2845,8 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
+    if opts.target_fallback and (task != "server-check" or not opts.parallel):
+        parser.error("--target-fallback is only supported with --parallel server-check")
     if opts.parallel and not parallel_eligible(task, args):
         if task in ("server", "gpui"):
             parser.error(
@@ -2658,6 +2857,9 @@ def main():
             parser.error("parallel server-check requires explicit -p/--package without globs, --workspace, --all, or --all-targets")
         parser.error(f"{task} cannot run with --parallel for these arguments")
     try:
+        if opts.target_fallback:
+            return run(task, args, opts.wait, opts.parallel, force=opts.force,
+                       target_fallbacks=opts.target_fallback)
         return run(task, args, opts.wait, opts.parallel, force=opts.force)
     except (OSError, ValueError) as exc:
         print(f"dev-check: {exc}", file=sys.stderr)
