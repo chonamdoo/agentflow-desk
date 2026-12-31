@@ -299,6 +299,9 @@ public final class LiveSurfaceMirrorViewModel {
                 return
             }
             errorMessage = "미러링을 종료하지 못했어요."
+            if contextGeneration == generation, stoppingSurfaceId == surfaceId {
+                stoppingSurfaceId = nil
+            }
             await refreshSurfaces(client: client)
             return
         }
@@ -406,6 +409,7 @@ public final class LiveSurfaceMirrorViewModel {
                 client: client
             )
         } else {
+            loadGeneration &+= 1
             rotatedSurfaceIds.remove(surfaceId)
             surfaces.removeAll { $0.surfaceId == surfaceId }
             if activeSurfaceId == surfaceId {
@@ -509,6 +513,8 @@ public final class LiveSurfaceMirrorViewModel {
         holdsLocalControlLease = false
         clearPendingControlClaim()
         localControlEpoch = nil
+        pendingTextInputId = nil
+        isShowingTextInput = false
     }
 
     private func clearFrameAndPendingState() {
@@ -1468,8 +1474,7 @@ public final class LiveSurfaceMirrorViewModel {
                     localControlEpoch = epoch
                     grantedAction = pendingControlAction
                 } else {
-                    holdsLocalControlLease = false
-                    localControlEpoch = nil
+                    clearLocalControlLease()
                 }
                 pendingControlClaimId = nil
                 pendingControlClaimPrevEpoch = nil

@@ -696,6 +696,7 @@ impl LiveSurfacePanel {
                     match result {
                         Ok(list) => {
                             let prev_can_control = panel.state.can_control;
+                            let prev_holds_lease = panel.state.holds_local_control_lease;
                             let prev_blocked = panel.state.is_blocked_display();
                             let active_changed = panel.state.apply_surface_list_preserving(
                                 &session_id,
@@ -704,11 +705,13 @@ impl LiveSurfacePanel {
                                 panel.deleting_surface_id.as_deref(),
                             );
                             if panel.state.active_surface_id.is_none() {
+                                panel.clear_device_input_and_confirm(cx);
                                 panel.teardown_stream(cx);
                                 if let Some(callback) = panel.on_collapse.clone() {
                                     callback();
                                 }
                             } else if active_changed {
+                                panel.clear_device_input_and_confirm(cx);
                                 panel.teardown_stream(cx);
                                 if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                     panel.ensure_stream_connected(cx);
@@ -717,7 +720,9 @@ impl LiveSurfacePanel {
                                 if !prev_blocked && panel.state.is_blocked_display() {
                                     panel.clear_frame(cx);
                                     panel.clear_device_input_and_confirm(cx);
-                                } else if prev_can_control && !panel.state.can_control {
+                                } else if (prev_can_control && !panel.state.can_control)
+                                    || (prev_holds_lease && !panel.state.holds_local_control_lease)
+                                {
                                     panel.clear_device_input_and_confirm(cx);
                                 }
                                 if panel.state.mode != LiveSurfacePanelMode::Hidden
@@ -894,6 +899,8 @@ impl LiveSurfacePanel {
                 ) {
                     self.reconnect_attempts = 0;
                 }
+                let prev_can_control = self.state.can_control;
+                let prev_holds_lease = self.state.holds_local_control_lease;
                 let is_control_changed = matches!(
                     msg,
                     desk_protocol::live_surface::LiveSurfaceServerMessage::ControlChanged(_)
@@ -901,6 +908,10 @@ impl LiveSurfacePanel {
                 let effect = self.state.apply_server_event(msg);
                 if effect.discard_frame {
                     self.clear_frame(cx);
+                    self.clear_device_input_and_confirm(cx);
+                } else if (prev_can_control && !self.state.can_control)
+                    || (prev_holds_lease && !self.state.holds_local_control_lease)
+                {
                     self.clear_device_input_and_confirm(cx);
                 }
                 if let Some(pending) = reconcile_pending_control_action(

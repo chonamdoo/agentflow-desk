@@ -1148,7 +1148,13 @@ class LiveSurfaceViewModel internal constructor(
                             val redacted = reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
                             val locked = reasonCode == LiveSurfaceConstants.ERROR_DEVICE_LOCKED
                             val isTerminalState = state == LiveSurfaceState.ERROR || state == LiveSurfaceState.ENDED
-                            val clearTransientInput = redacted || locked || isTerminalState
+                            val clearTransientInput = redacted || locked || isTerminalState ||
+                                state == LiveSurfaceState.RECONNECTING
+                            if (state == LiveSurfaceState.RECONNECTING) {
+                                _state.value.latestFrameHeader?.let { header ->
+                                    acknowledgeFrame(header.generation, header.frameSeq)
+                                }
+                            }
                             if (redacted || locked || state == LiveSurfaceState.PAUSED ||
                                 isTerminalState || state == LiveSurfaceState.RECONNECTING
                             ) {
@@ -1227,6 +1233,9 @@ class LiveSurfaceViewModel internal constructor(
                             if (gainedLease) {
                                 pendingControlAction = null
                             }
+                            if (!acquiredLocal) {
+                                pendingTextInput = null
+                            }
                             _state.update {
                                 it.copy(
                                     holdsLocalControlLease = acquiredLocal,
@@ -1294,6 +1303,7 @@ class LiveSurfaceViewModel internal constructor(
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
                             val current = _state.value
                             if (current.isPaused || current.sensitiveRedacted || current.deviceLocked || isAppBackgrounded ||
+                                current.isReconnecting || current.isDisconnected ||
                                 frame.header.generation < (current.activeSurface?.generation ?: 0L)
                             ) {
                                 acknowledgeFrame(frame.header.generation, frame.header.frameSeq)
@@ -1350,6 +1360,7 @@ class LiveSurfaceViewModel internal constructor(
                             if (lostLease) {
                                 pendingControlClaim = false
                                 pendingControlAction = null
+                                pendingTextInput = null
                             }
                             val clearTransientInput = redacted || locked || lostLease
                             _state.update {
