@@ -21,11 +21,12 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import { useClient } from "@/lib/api";
+import { providerUsageLimitsKey } from "@/lib/usage-limits-key";
 import { ApiRequestError, type createFetcher } from "./http";
 
 export const providerAccountsKey = ["provider-accounts"] as const;
 export const failoverSettingsKey = ["provider-accounts", "failover-settings"] as const;
-export const providerUsageLimitsKey = ["usage", "limits"] as const;
+export { providerUsageLimitsKey };
 
 export const ACCOUNT_FAILOVER_MAX_BACKUPS = 16;
 
