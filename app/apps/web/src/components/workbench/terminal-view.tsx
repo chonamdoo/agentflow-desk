@@ -1,4 +1,5 @@
 import { FitAddon } from "@xterm/addon-fit";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef } from "react";
@@ -57,6 +58,14 @@ export function TerminalView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const unicode11 = new Unicode11Addon();
+    term.options.allowProposedApi = true;
+    try {
+      term.loadAddon(unicode11);
+      term.unicode.activeVersion = "11";
+    } finally {
+      term.options.allowProposedApi = false;
+    }
     const loadableFonts =
       typeof document !== "undefined" && typeof document.fonts?.load === "function"
         ? document.fonts
