@@ -1603,6 +1603,10 @@ def gpui_observe_required(task, args):
             return False
         if flag in ("-p", "--package", "--exclude", "--manifest-path"):
             next(flags, None)
+        elif flag in ("-F", "--features") or flag.startswith(("--features=", "-F")):
+            features = next(flags, "") if flag in ("-F", "--features") else flag.split("=", 1)[-1].removeprefix("-F")
+            if {"gallery-observe", "desk-gpui/gallery-observe"}.intersection(re.split(r"[,\s]+", features)):
+                all_tests = True
         elif flag in ("--all-targets", "--tests"):
             all_tests = True
         elif flag == "--test":

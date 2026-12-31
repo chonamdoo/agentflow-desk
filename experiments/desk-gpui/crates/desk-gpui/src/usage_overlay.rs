@@ -18,14 +18,17 @@ use crate::ui_components::nara::{
     UsageAccountReportSeriesInput, UsageFilterOption, UsageGroupMode, UsageLimitAccountInput,
     UsageLimitWindowInput, UsageOverlayRange, UsageOverlayTab, UsageReportInput,
     UsageReportSeriesInput, aggregate_usage_account_report, aggregate_usage_report,
-    flatten_limit_accounts, format_remaining_percent_label, group_limit_accounts,
-    mask_account_id_hint, mask_usage_account_label, previous_calendar_week_dates,
-    primary_usable_account_index, quota_origin_label, quota_scope_label, render_usage_cost_bar,
-    render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar,
-    render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_quota_origin_badge,
-    render_usage_reset_badge, render_usage_stale_banner, usage_range_dates,
+    flatten_limit_accounts, format_remaining_percent_label, format_used_percent_pair,
+    group_limit_accounts, mask_account_id_hint, mask_usage_account_label,
+    previous_calendar_week_dates, primary_usable_account_index, quota_origin_label,
+    quota_scope_label, render_usage_cost_bar, render_usage_daily_bars, render_usage_lift_card,
+    render_usage_limit_bar_with_state, render_usage_loading_skeleton, render_usage_overlay_shell,
+    render_usage_quota_origin_badge, render_usage_reset_badge, render_usage_stale_banner,
+    usage_range_dates,
 };
-use crate::ui_components::{format_provider_display_name, quota_measured_at_label};
+use crate::ui_components::{
+    format_provider_display_name, quota_measured_at_label_at, quota_reset_label_at,
+};
 use crate::{DeskApp, now_epoch_ms};
 
 pub const OVERLAY_REPORT_GEN_BASE: u64 = 1 << 62;
@@ -507,8 +510,8 @@ impl UsageOverlayState {
         let mut provider_order: Vec<String> = Vec::new();
         let mut seen_providers: BTreeSet<String> = BTreeSet::new();
         let mut accounts: Vec<UsageLimitAccountInput> = Vec::new();
-        let offset = chrono::FixedOffset::east_opt(local_tz_offset_minutes() * 60);
         let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let now_secs = now_ms / 1_000;
         let connected_ids = self.connected_host_ids();
 
         for (host_id, (host_label, limits)) in &self.limits_by_host {
@@ -604,9 +607,15 @@ impl UsageOverlayState {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        let measured_at_label =
-                            measured_raw.and_then(|s| quota_measured_at_label(s, offset, lang));
+                        let measured_at_label = measured_raw
+                            .and_then(|s| quota_measured_at_label_at(s, now_secs, None, lang));
                         let resets_at_ms = w.resets_at.as_deref().and_then(parse_rfc3339_ms);
+                        let resets_at_label = w
+                            .resets_at
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .and_then(|s| quota_reset_label_at(s, now_secs, None, lang));
                         let expired = w.status.eq_ignore_ascii_case("expired")
                             || resets_at_ms.is_some_and(|ms| ms <= now_ms);
                         let is_limited = w.status.eq_ignore_ascii_case("limited")
@@ -626,6 +635,7 @@ impl UsageOverlayState {
                             },
                             used_percent: w.used_percent,
                             resets_at_ms,
+                            resets_at_label,
                             window_minutes: w.window_minutes,
                             measured_at_label,
                             stale: w.stale,
@@ -2889,8 +2899,8 @@ impl DeskApp {
                     .line_height(px(type_scale::LH_XS2))
                     .text_color(rgb(palette.fg3))
                     .child(lang.text(
-                        "세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요.",
-                        "The vertical tick marks remaining time until reset. Bars longer than the tick have headroom.",
+                        "세로 눈금은 초기화까지 남은 시간이에요. 막대가 눈금보다 길면 여유가 있어요. 남은 시간 비율은 호출량이 아니며, 서로 다른 구간과 계정의 %는 더하지 않아요.",
+                        "The vertical tick marks remaining time until reset. Bars longer than the tick have headroom. Remaining time is not call quota, and percentages from different windows or accounts are never added.",
                     )),
             );
         }
@@ -3309,12 +3319,16 @@ impl DeskApp {
 fn render_desktop_limit_card(
     id: impl Into<gpui::ElementId>,
     win: &desk_ui_kit::nara::UsageLimitWindowView,
-    palette: &ThemePalette,
+    palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     show_origin: bool,
 ) -> gpui::Stateful<Div> {
-    let display_origin =
-        show_origin || matches!(win.quota_origin.as_str(), "shared" | "stale" | "unknown");
+    let display_origin = show_origin
+        || matches!(
+            win.quota_origin.as_str(),
+            "shared" | "stale" | "unknown" | "zero"
+        )
+        || win.used_percent_display == Some(0);
     let mut header = div()
         .w_full()
         .flex()
@@ -3356,17 +3370,42 @@ fn render_desktop_limit_card(
         );
     }
 
-    let value_label = if win.is_exhausted && win.remaining_percent.is_none() {
+    let value_label = if win.expired {
+        lang.text("초기화 후 미확인", "Unknown after reset")
+            .to_string()
+    } else if win.stale {
+        lang.text("오래된 값", "Stale").to_string()
+    } else if win.is_exhausted && win.remaining_percent.is_none() {
         lang.text("한도 도달", "Limit reached").to_string()
+    } else if win.remaining_percent.is_none() {
+        lang.text("확인 안 됨", "Unknown").to_string()
     } else {
         format_remaining_percent_label(win.remaining_percent, win.is_sub_one_percent, lang)
     };
+    let pair_label = if win.stale || win.expired {
+        match (win.last_remaining_percent, win.last_used_percent) {
+            (Some(rem), Some(used)) => Some(match lang {
+                NaraDisplayLang::Ko => format!("이전 측정 {rem}% 남음 · {used}% 사용"),
+                NaraDisplayLang::En => format!("Previous {rem}% left · {used}% used"),
+            }),
+            _ => None,
+        }
+    } else if win.remaining_percent.is_none() && !win.is_exhausted {
+        Some(
+            lang.text("측정 기록 없음 (0% 아님)", "No reading (not 0%)")
+                .to_string(),
+        )
+    } else {
+        format_used_percent_pair(win.remaining_percent, win.is_sub_one_percent, lang)
+    };
+    let muted_hero =
+        win.stale || win.expired || (win.remaining_percent.is_none() && !win.is_exhausted);
 
     let mut value_row = div()
         .w_full()
         .flex()
         .flex_wrap()
-        .items_center()
+        .items_baseline()
         .gap(px(space::S2U))
         .child(
             div()
@@ -3375,11 +3414,22 @@ fn render_desktop_limit_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(if win.is_exhausted {
                     palette.failed
+                } else if muted_hero {
+                    palette.fg3
                 } else {
                     palette.fg
                 }))
                 .child(value_label),
         );
+
+    if let Some(pair) = pair_label {
+        value_row = value_row.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(pair),
+        );
+    }
 
     if win.is_near_limit {
         value_row = value_row.child(
@@ -3407,16 +3457,77 @@ fn render_desktop_limit_card(
         );
     }
 
+    let mut meta = div().w_full().flex().flex_col().gap(px(space::S0_5U));
+    let mut has_meta = false;
+    if let Some(reset_instant) = win.resets_at_label.as_deref() {
+        has_meta = true;
+        meta = meta.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(lang.text("한도 초기화", "Limit resets"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(reset_instant.to_string()),
+                ),
+        );
+    }
+    if let Some(ratio) = win.pace_tick_ratio.filter(|r| r.is_finite()) {
+        has_meta = true;
+        let time_pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as u8;
+        meta = meta.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(lang.text(
+                    "구간 남은 시간 (호출량 아님)",
+                    "Window time left (not call quota)",
+                ))
+                .child(format!("{time_pct}%")),
+        );
+    }
+    if win.stale {
+        has_meta = true;
+        meta = meta.child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(lang.text(
+                    "이전 기록이라 최신 막대를 그리지 않아요.",
+                    "Previous reading; live bar is hidden.",
+                )),
+        );
+    }
+
     render_usage_lift_card(id, palette)
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            desk_ui_kit::nara::format_quota_window_accessibility_label(win, lang),
+            palette,
+        ))
         .w(px(crate::theme::dim::legacy::D360))
         .max_w_full()
         .child(header)
         .child(value_row)
-        .children(render_usage_limit_bar(
+        .children(render_usage_limit_bar_with_state(
             win.remaining_percent,
+            win.is_exhausted,
+            win.is_sub_one_percent,
             win.pace_tick_ratio,
             palette,
         ))
+        .when(has_meta, |card| card.child(meta))
 }
 
 struct FilterDropdownSpec<'a> {
