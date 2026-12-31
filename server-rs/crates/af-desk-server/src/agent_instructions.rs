@@ -13,7 +13,8 @@ use af_desk_db::settings::{
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill, SkillCandidate,
-    detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills_from_candidates,
+    SkillCatalogEntry, detect_workspace_stacks, is_mandatory_skill_for_task,
+    registered_embedded_skill_catalog, resolve_auto_skills_from_candidates,
 };
 use af_skill_bundle::fs_no_follow::{
     append_line_no_follow, ensure_dir_chain_no_follow, open_regular_no_follow,
@@ -33,7 +34,7 @@ use crate::providers::feature_flags::{
     SHARED_PROJECT_SKILLS_DIR, capabilities_of, project_skill_dirs, reads_project_skill_dir,
     reads_user_skill_dir, user_skill_dirs,
 };
-use crate::providers::{SkillOverrideStore, SupportedProvider};
+use crate::providers::{SkillOverrideStore, SkillTransport, SupportedProvider};
 
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
@@ -229,6 +230,68 @@ pub struct SkillPinDiagnostic {
     pub shadowed_sources: Vec<String>,
     pub delivery_channel: Option<SkillDeliveryChannel>,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSkillCatalogSnapshot {
+    pub scope_key: String,
+    pub snapshot_sha256: String,
+    pub total_count: usize,
+    pub entries: Vec<SkillCatalogEntry>,
+}
+
+fn encode_catalog_scope_segment(raw: &str, fallback: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn worker_skill_catalog_scope_key(
+    project_id: Option<&str>,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> String {
+    let project = encode_catalog_scope_segment(project_id.unwrap_or_default(), "unscoped");
+    let session = encode_catalog_scope_segment(session_id, "session");
+    let turn = encode_catalog_scope_segment(turn_id.unwrap_or_default(), "turn");
+    format!("project:{project}|session:{session}|turn:{turn}")
+}
+
+pub fn resolve_worker_product_skill_catalog(
+    scope_key: &str,
+    provider: Option<SupportedProvider>,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+) -> Option<WorkerSkillCatalogSnapshot> {
+    if class_b_off
+        || !policy.enabled
+        || provider.is_some_and(|p| p.skill_transport() == SkillTransport::Host)
+    {
+        return None;
+    }
+    let page = registered_embedded_skill_catalog()
+        .ok()?
+        .list_all(scope_key)
+        .ok()?;
+    Some(WorkerSkillCatalogSnapshot {
+        scope_key: page.scope_key,
+        snapshot_sha256: page.snapshot_sha256,
+        total_count: page.total_count,
+        entries: page.entries,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

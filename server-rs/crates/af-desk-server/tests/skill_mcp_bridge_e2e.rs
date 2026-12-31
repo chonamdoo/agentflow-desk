@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, MAX_AUTO_SKILLS_PROMPT_BYTES,
-    format_auto_skills_mcp_compact_section, session_skill_receipts_path,
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, format_auto_skills_mcp_compact_section,
+    resolve_worker_product_skill_catalog, session_skill_receipts_path,
+    worker_skill_catalog_scope_key,
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
@@ -21,13 +23,16 @@ use af_desk_server::session_runner::{
     prepare_session_turn_context_with_skill_mcp_options,
 };
 use af_desk_server::skill_mcp::{
-    SKILL_MCP_DESCRIPTION_MAX_BYTES, SKILL_MCP_INDEX_RULE, SKILL_MCP_PIN_MANIFEST_SCHEMA,
+    ProductSkillCatalogError, SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE, SKILL_MCP_DESCRIPTION_MAX_BYTES,
+    SKILL_MCP_INDEX_RULE, SKILL_MCP_PIN_MANIFEST_SCHEMA, SKILL_MCP_PIN_MANIFEST_SCHEMA_V2,
     SKILL_MCP_SERVER_NAME, SKILL_MCP_TOOLS, is_skill_mcp_class_b_off_values,
-    maybe_prepare_bot_skill_mcp_with_af_bin, maybe_prepare_session_skill_mcp_with_af_bin,
-    probe_af_supports_skill_mcp, sanitize_mcp_description,
+    maybe_prepare_bot_skill_mcp_with_af_bin, maybe_prepare_product_catalog_skill_mcp_with_af_bin,
+    maybe_prepare_session_skill_mcp_with_af_bin, probe_af_supports_skill_mcp,
+    probe_af_supports_skill_mcp_v2, sanitize_mcp_description,
 };
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
+    AutoSkillTaskKind, EMBEDDED_REVIEWED_CATALOG_SOURCE, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+    resolve_auto_skills,
 };
 use af_skill_bundle::registry::find_reviewed_release;
 use af_skill_bundle::tree::sha256_lower_hex;
@@ -2198,4 +2203,667 @@ fn skills_get_contract_diff_between_distribution_and_af_servers_verified_against
         drop(stdin);
         assert!(child.wait().expect("wait").success());
     }
+}
+
+fn create_v2_fake_af_bin(dir: &Path) -> PathBuf {
+    let bin = dir.join("af-v2");
+    let script = r#"#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import sys
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(2)
+
+args = sys.argv[1:]
+if args == ["skill", "mcp", "--help"]:
+    print("Usage: af skill mcp --pin-manifest <path>")
+    sys.exit(0)
+if len(args) != 4 or args[:3] != ["skill", "mcp", "--pin-manifest"]:
+    fail("unsupported args")
+
+manifest_path = os.path.abspath(args[3])
+try:
+    with open(manifest_path, "rb") as f:
+        manifest_raw = f.read()
+except OSError as e:
+    fail(str(e))
+
+manifest_digest = hashlib.sha256(manifest_raw).hexdigest()
+manifest = json.loads(manifest_raw.decode("utf-8"))
+if set(manifest.keys()) - {"schema", "read_budget_bytes", "skills"}:
+    fail("unknown manifest field")
+if manifest.get("schema") != 2:
+    fail("expected schema 2")
+budget = manifest.get("read_budget_bytes")
+if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
+    fail("invalid read_budget_bytes")
+
+skills = {}
+for item in manifest.get("skills", []):
+    if set(item.keys()) - {"name", "description", "sha256", "path", "mandatory", "bytes", "files"}:
+        fail("unknown skill field")
+    if "frontmatter" in item:
+        fail("frontmatter forbidden in schema 2")
+    desc = " ".join(str(item.get("description", "")).split())
+    if not desc:
+        fail("description required")
+    if not isinstance(item.get("bytes"), int) or isinstance(item.get("bytes"), bool):
+        fail("bytes required")
+    files = {"SKILL.md": (item["path"], item["sha256"], item["bytes"])}
+    for comp in item.get("files", []):
+        if set(comp.keys()) - {"rel", "path", "sha256", "bytes"}:
+            fail("unknown file field")
+        if not isinstance(comp.get("bytes"), int) or isinstance(comp.get("bytes"), bool):
+            fail("file bytes required")
+        files[comp["rel"]] = (comp["path"], comp["sha256"], comp["bytes"])
+    skills[item["name"]] = {
+        "name": item["name"],
+        "description": desc,
+        "sha256": item["sha256"],
+        "bytes": item["bytes"],
+        "mandatory": bool(item.get("mandatory", False)),
+        "files": files,
+    }
+
+revoked = False
+delivered = set()
+delivered_bytes = 0
+
+def check_grant():
+    global revoked
+    if revoked:
+        return False
+    try:
+        with open(manifest_path, "rb") as f:
+            cur = f.read()
+        if hashlib.sha256(cur).hexdigest() != manifest_digest:
+            revoked = True
+            return False
+        return True
+    except OSError:
+        revoked = True
+        return False
+
+def err(req_id, code, msg):
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": msg}}
+
+def ok(req_id, result):
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+def read_verified(name, rel):
+    global delivered_bytes
+    if name not in skills:
+        return None, err_pair(-32602, "unknown skill")
+    entry = skills[name]["files"].get(rel)
+    if entry is None:
+        return None, err_pair(-32602, "unknown file")
+    if rel != "SKILL.md" and name not in delivered:
+        return None, err_pair(-32002, "read the skill body before its references")
+    path, expected_sha, expected_bytes = entry
+    if expected_bytes > max(0, budget - delivered_bytes):
+        return None, err_pair(-32002, "skill read budget exhausted")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(expected_bytes + 1)
+    except OSError:
+        return None, err_pair(-32002, "resource unavailable")
+    if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha:
+        return None, err_pair(-32002, "pinned resource digest mismatch")
+    delivered_bytes += expected_bytes
+    delivered.add(name)
+    return raw.decode("utf-8"), None
+
+def err_pair(code, msg):
+    return (code, msg)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    if req_id is None:
+        continue
+    method = req.get("method", "")
+    params = req.get("params") or {}
+    if not check_grant():
+        print(json.dumps(err(req_id, -32002, "host skill grant expired")), flush=True)
+        continue
+    out = None
+    if method == "initialize":
+        out = ok(req_id, {"protocolVersion": params.get("protocolVersion", "2026-07-28"), "capabilities": {"tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/skills": {}}}, "serverInfo": {"name": "af-skill-mcp"}})
+    elif method == "skills/list":
+        offset = int(params.get("cursor") or 0)
+        ordered = [skills[k] for k in sorted(skills.keys())][offset:]
+        items = [{"uri": f"skill://run/{s['name']}/SKILL.md", "frontmatter": {"name": s["name"], "description": s["description"]}, "mandatory": s["mandatory"]} for s in ordered]
+        res = {"skills": items, "resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+        out = ok(req_id, res)
+    elif method == "tools/list":
+        out = ok(req_id, {"tools": [{"name": "skills_list"}, {"name": "skills_get"}]})
+    elif method == "tools/call":
+        tool = params.get("name")
+        targs = params.get("arguments") or {}
+        if tool == "skills_list":
+            offset = int(targs.get("cursor") or 0)
+            ordered = [skills[k] for k in sorted(skills.keys())][offset:]
+            items = [{"name": s["name"], "description": s["description"], "sha256": s["sha256"], "bytes": s["bytes"], "mandatory": s["mandatory"]} for s in ordered]
+            payload = {"skills": items}
+            out = ok(req_id, {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload, "isError": False})
+        elif tool == "skills_get":
+            name = targs.get("id") or targs.get("name")
+            rel = targs.get("file") or "SKILL.md"
+            text, e = read_verified(name, rel)
+            if e is not None:
+                out = err(req_id, e[0], e[1])
+            else:
+                out = ok(req_id, {"content": [{"type": "text", "text": text}], "isError": False})
+        else:
+            out = err(req_id, -32602, "unknown tool")
+    elif method == "resources/read":
+        uri = params.get("uri", "")
+        prefix = "skill://run/"
+        if not uri.startswith(prefix) or "/" not in uri[len(prefix):]:
+            out = err(req_id, -32602, "bad uri")
+        else:
+            name, rel = uri[len(prefix):].split("/", 1)
+            text, e = read_verified(name, rel)
+            if e is not None:
+                out = err(req_id, e[0], e[1])
+            else:
+                out = ok(req_id, {"contents": [{"uri": uri, "text": text}]})
+    else:
+        out = err(req_id, -32601, "method not found")
+    if not check_grant():
+        out = err(req_id, -32002, "host skill grant expired")
+    print(json.dumps(out), flush=True)
+"#;
+    write_executable(&bin, script);
+    bin
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total += count_files_recursive(&path);
+        } else if path.is_file() {
+            total += 1;
+        }
+    }
+    total
+}
+
+#[tokio::test]
+async fn product_catalog_v2_lists_all_allowed_in_fixed_order_with_paging_and_zero_eager_copy_or_injection()
+ {
+    let tmp = TempDirGuard::new("af-skill-mcp-v2-catalog");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let fake_v1_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
+    let old_af = create_old_af_bin(&tmp.root);
+    let v2_af = create_v2_fake_af_bin(&tmp.root);
+
+    assert!(probe_af_supports_skill_mcp_v2(&v2_af));
+    assert!(!probe_af_supports_skill_mcp_v2(&fake_v1_af));
+    assert!(!probe_af_supports_skill_mcp_v2(&old_af));
+
+    let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    let perm = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let opts = SkillMcpSessionOptions {
+        permission: perm,
+        af_bin_override: Some(v2_af.clone()),
+        afdesk_b_off: false,
+        af_b_off: false,
+    };
+
+    let prep_code = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        "Implement a Rust parser module with codebase-design and security-audit checks",
+        opts.clone(),
+    )
+    .await;
+    let prep_mail = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        "고객에게 보낼 일정 안내 메일 초안을 작성해줘",
+        opts,
+    )
+    .await;
+
+    let active_code = prep_code
+        .skill_mcp
+        .as_ref()
+        .expect("v2 catalog MCP must attach for coding prompt");
+    let active_mail = prep_mail
+        .skill_mcp
+        .as_ref()
+        .expect("v2 catalog MCP must attach for writing prompt");
+    assert!(active_code.has_product_catalog());
+    assert!(active_mail.has_product_catalog());
+    assert!(prep_code.staged_skills_dir.is_none());
+    assert!(prep_mail.staged_skills_dir.is_none());
+    assert!(prep_code.loaded_receipt.is_empty());
+    assert!(prep_mail.loaded_receipt.is_empty());
+    assert!(!prep_code.effective_prompt.contains("<<<skill-mcp "));
+    assert!(!prep_code.effective_prompt.contains("### Skill: "));
+    assert!(!prep_mail.effective_prompt.contains("<<<skill-mcp "));
+    assert!(!prep_mail.effective_prompt.contains("### Skill: "));
+
+    let catalog_code = prep_code
+        .worker_skill_catalog
+        .as_ref()
+        .expect("worker_skill_catalog for coding prompt");
+    let catalog_mail = prep_mail
+        .worker_skill_catalog
+        .as_ref()
+        .expect("worker_skill_catalog for writing prompt");
+    assert_eq!(catalog_code.entries, catalog_mail.entries);
+    assert!(catalog_code.total_count > 6);
+    assert_eq!(catalog_code.entries.len(), active_code.skill_count);
+
+    let manifest_dir = active_code
+        .manifest_path
+        .parent()
+        .expect("manifest parent")
+        .to_path_buf();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(&active_code.manifest_path).expect("read manifest v2"))
+            .expect("parse manifest v2");
+    assert_eq!(manifest["schema"], json!(SKILL_MCP_PIN_MANIFEST_SCHEMA_V2));
+    assert_eq!(
+        manifest["read_budget_bytes"],
+        json!(MAX_AUTO_SKILLS_PROMPT_BYTES as u64)
+    );
+    let manifest_skills = manifest["skills"].as_array().expect("manifest skills");
+    assert_eq!(manifest_skills.len(), catalog_code.total_count);
+    for skill in manifest_skills {
+        assert!(skill.get("frontmatter").is_none());
+        assert!(skill["bytes"].as_u64().is_some());
+        assert!(!skill["description"].as_str().expect("desc").is_empty());
+    }
+
+    let skills_root = manifest_dir.join("skills");
+    assert_eq!(
+        count_files_recursive(&skills_root),
+        0,
+        "prepare must materialize 0 skill bodies or reference files"
+    );
+
+    let scope = active_code
+        .product_catalog_scope_key()
+        .expect("scope key")
+        .to_string();
+    let mut cursor: Option<String> = None;
+    let mut paged_ids = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let page = active_code
+            .list_product_catalog_page(
+                &scope,
+                SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE,
+                cursor.as_deref(),
+            )
+            .expect("list page");
+        assert_eq!(page.scope_key, scope);
+        assert_eq!(page.total_count, catalog_code.total_count);
+        for entry in &page.entries {
+            paged_ids.push(entry.id.clone());
+        }
+        pages += 1;
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert!(pages >= 2);
+    let expected_ids: Vec<String> = catalog_code.entries.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(paged_ids, expected_ids);
+    assert_eq!(
+        count_files_recursive(&skills_root),
+        0,
+        "listing and paging must materialize 0 skill bodies or references"
+    );
+
+    assert_eq!(
+        active_code.list_product_catalog_page(&scope, 0, None),
+        Err(ProductSkillCatalogError::InvalidPageSize)
+    );
+    assert_eq!(
+        active_code.list_product_catalog_page("project:other|session:other|turn:turn", 5, None),
+        Err(ProductSkillCatalogError::ScopeMismatch)
+    );
+    assert_eq!(
+        active_code.list_product_catalog_page(
+            &scope,
+            5,
+            Some("0:0000000000000000000000000000000000000000000000000000000000000000")
+        ),
+        Err(ProductSkillCatalogError::ScopeMismatch)
+    );
+    assert_eq!(
+        active_code.list_product_catalog_page(&scope, 5, Some("bad")),
+        Err(ProductSkillCatalogError::InvalidCursor)
+    );
+
+    let chosen_entry = catalog_code
+        .entries
+        .iter()
+        .find(|e| e.reference_count.unwrap_or(0) > 0)
+        .expect("embedded skill with companion reference");
+    let chosen_release = find_reviewed_release(&chosen_entry.id, &chosen_entry.version)
+        .expect("registry")
+        .expect("chosen release");
+    let chosen_ref_rel = chosen_release
+        .release
+        .files
+        .iter()
+        .find(|f| f.rel_path != "SKILL.md")
+        .expect("companion file")
+        .rel_path
+        .clone();
+
+    assert_eq!(
+        active_code.read_product_catalog_file(
+            &scope,
+            "local_project",
+            &chosen_entry.id,
+            "SKILL.md"
+        ),
+        Err(ProductSkillCatalogError::DisallowedSource)
+    );
+    assert_eq!(
+        active_code.read_product_catalog_file(
+            &scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            "../SKILL.md"
+        ),
+        Err(ProductSkillCatalogError::UnknownFile)
+    );
+    assert_eq!(
+        active_code.read_product_catalog_file(
+            &scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            &chosen_ref_rel
+        ),
+        Err(ProductSkillCatalogError::BodyNotYetRead)
+    );
+    assert_eq!(count_files_recursive(&skills_root), 0);
+
+    let body_res = active_code
+        .read_product_catalog_file(
+            &scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            "SKILL.md",
+        )
+        .expect("read chosen SKILL.md");
+    assert_eq!(body_res.bytes, body_res.text.len() as u64);
+    assert_eq!(sha256_lower_hex(body_res.text.as_bytes()), body_res.sha256);
+    assert_eq!(
+        count_files_recursive(&skills_root),
+        1,
+        "reading one SKILL.md must materialize only that single file"
+    );
+
+    let ref_res = active_code
+        .read_product_catalog_file(
+            &scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            &chosen_ref_rel,
+        )
+        .expect("read chosen companion reference");
+    assert_eq!(ref_res.bytes, ref_res.text.len() as u64);
+    assert_eq!(sha256_lower_hex(ref_res.text.as_bytes()), ref_res.sha256);
+    assert!(ref_res.remaining_budget_bytes < body_res.remaining_budget_bytes);
+    assert_eq!(count_files_recursive(&skills_root), 2);
+
+    let mut child = Command::new(&active_code.attachment.command)
+        .args(&active_code.attachment.args)
+        .current_dir(&manifest_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn v2 af skill mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "skills/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+        })
+    )
+    .expect("write skills/list");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read skills/list");
+    let list_resp: Value = serde_json::from_str(&line).expect("parse skills/list");
+    assert_eq!(list_resp["result"]["ttlMs"], json!(0));
+    assert_eq!(
+        list_resp["result"]["skills"]
+            .as_array()
+            .expect("skills")
+            .len(),
+        catalog_code.total_count
+    );
+    assert!(!line.contains(&manifest_dir.display().to_string()));
+    drop(stdin);
+    assert!(child.wait().expect("wait v2 child").success());
+
+    let manifest_backup = fs::read(&active_code.manifest_path).expect("backup manifest");
+    active_code.revoke_product_catalog();
+    fs::write(&active_code.manifest_path, &manifest_backup).expect("restore manifest bytes");
+    assert_eq!(
+        active_code.list_product_catalog_page(&scope, 5, None),
+        Err(ProductSkillCatalogError::Revoked)
+    );
+    assert_eq!(
+        active_code.read_product_catalog_file(
+            &scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            "SKILL.md"
+        ),
+        Err(ProductSkillCatalogError::Revoked)
+    );
+
+    let zero_budget_active = maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+        &data_dir,
+        &v2_af,
+        SupportedProvider::Claude,
+        catalog_mail,
+        0,
+        &[],
+        false,
+    )
+    .expect("zero budget session attaches metadata-only catalog");
+    let zero_scope = zero_budget_active
+        .product_catalog_scope_key()
+        .expect("zero scope");
+    assert!(
+        zero_budget_active
+            .list_product_catalog_page(zero_scope, 5, None)
+            .is_ok()
+    );
+    assert!(matches!(
+        zero_budget_active.read_product_catalog_file(
+            zero_scope,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            &chosen_entry.id,
+            "SKILL.md"
+        ),
+        Err(ProductSkillCatalogError::BudgetExhausted { .. })
+    ));
+    drop(zero_budget_active);
+
+    drop(prep_code);
+    drop(prep_mail);
+    assert!(!manifest_dir.exists());
+}
+
+#[tokio::test]
+async fn product_catalog_v2_respects_b_off_no_tools_unattended_policy_and_host_transport() {
+    let tmp = TempDirGuard::new("af-skill-mcp-v2-guards");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let ws = create_rust_workspace(&tmp.root);
+    let v2_af = create_v2_fake_af_bin(&tmp.root);
+
+    let (db, mut session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    let unattended = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::UnattendedReject,
+        true,
+    );
+    let prompt = "Implement a Rust state machine with codebase-design";
+
+    for (label, perm, afdesk_b_off, af_b_off) in [
+        ("AFDESK_B_OFF=1", supervised, true, false),
+        ("AF_B_OFF=1", supervised, false, true),
+        ("NoTools", no_tools, false, false),
+        ("UnattendedReject", unattended, false, false),
+    ] {
+        let prepared = prepare_session_turn_context_with_skill_mcp_options(
+            &db,
+            &data_dir,
+            &session,
+            &ws.display().to_string(),
+            prompt,
+            SkillMcpSessionOptions {
+                permission: perm,
+                af_bin_override: Some(v2_af.clone()),
+                afdesk_b_off,
+                af_b_off,
+            },
+        )
+        .await;
+        assert!(
+            prepared.skill_mcp.is_none(),
+            "{label} must block v2 catalog"
+        );
+        assert!(
+            prepared.worker_skill_catalog.is_none(),
+            "{label} must omit worker_skill_catalog"
+        );
+    }
+
+    session.start_meta = Some(json!({"autoSkills": false}));
+    let disabled = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(v2_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(disabled.skill_mcp.is_none());
+    assert!(disabled.worker_skill_catalog.is_none());
+
+    session.start_meta = Some(json!({"pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]}));
+    let pinned = prepare_session_turn_context_with_skill_mcp_options(
+        &db,
+        &data_dir,
+        &session,
+        &ws.display().to_string(),
+        prompt,
+        SkillMcpSessionOptions {
+            permission: supervised,
+            af_bin_override: Some(v2_af.clone()),
+            afdesk_b_off: false,
+            af_b_off: false,
+        },
+    )
+    .await;
+    assert!(
+        pinned
+            .skill_mcp
+            .as_ref()
+            .is_some_and(|s| s.has_product_catalog())
+    );
+    assert!(pinned.effective_prompt.contains(&format!(
+        "### Skill: {MANDATORY_CODING_PRINCIPLES_SKILL_ID}@"
+    )));
+    assert_eq!(pinned.loaded_receipt.len(), 1);
+    assert_eq!(
+        pinned.loaded_receipt[0].slug,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert!(!pinned.effective_prompt.contains("<<<skill-mcp "));
+
+    let scope = worker_skill_catalog_scope_key(None, &session.id, None);
+    let policy = AutoSkillsPolicy::default();
+    let valid_snapshot = resolve_worker_product_skill_catalog(
+        &scope,
+        Some(SupportedProvider::Claude),
+        &policy,
+        false,
+    )
+    .expect("valid snapshot");
+    for provider in SupportedProvider::ALL {
+        let attached = maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+            &data_dir,
+            &v2_af,
+            provider,
+            &valid_snapshot,
+            MAX_AUTO_SKILLS_PROMPT_BYTES as u64,
+            &[],
+            false,
+        );
+        assert_eq!(
+            attached.is_some(),
+            provider.skill_transport() != SkillTransport::Host,
+            "provider {provider:?} transport mismatch"
+        );
+    }
+
+    let mut tampered = valid_snapshot.clone();
+    tampered.snapshot_sha256 = "0".repeat(64);
+    assert!(
+        maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+            &data_dir,
+            &v2_af,
+            SupportedProvider::Claude,
+            &tampered,
+            MAX_AUTO_SKILLS_PROMPT_BYTES as u64,
+            &[],
+            false,
+        )
+        .is_none()
+    );
 }
