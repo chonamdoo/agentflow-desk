@@ -15,6 +15,24 @@ public enum VoiceAuthorizationStatus: Equatable, Sendable {
     case restricted
 }
 
+public enum VoiceProcessingLocationNotice {
+    public static func text(for locale: Locale = .autoupdatingCurrent) -> String {
+        if isEnglish(locale: locale) {
+            return "Processing location: iOS speech recognition (on-device-only mode is not set; audio may leave this device)."
+        }
+        return "처리 위치: iOS 음성 인식 (기기 내 전용 미설정 · 기기 밖 전송 가능)"
+    }
+
+    private static func isEnglish(locale: Locale) -> Bool {
+        if locale != .current && locale != .autoupdatingCurrent {
+            return locale.language.languageCode == "en"
+        }
+        return Locale.preferredLanguages.first.map {
+            Locale.Language(identifier: $0).languageCode == "en"
+        } ?? false
+    }
+}
+
 public enum VoicePermissionOutcome: Equatable, Sendable {
     case authorized
     case requestSpeechThenMicrophone
@@ -1117,6 +1135,7 @@ extension View {
 
 struct VoiceMicButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
     @Environment(\.naraLayoutTier) private var layoutTier
     let isListening: Bool
     let isDisabled: Bool
@@ -1154,6 +1173,7 @@ struct VoiceMicButton: View {
         )
         .accessibilityLabel(activeLabel)
         .accessibilityValue(isListening ? "듣는 중" : "대기 중")
+        .accessibilityHint(VoiceProcessingLocationNotice.text(for: locale))
         .accessibilityAddTraits(isListening ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }

@@ -269,6 +269,7 @@ struct UnifiedChatComposer: View {
     @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
     private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.naraLayoutTier) private var layoutTier
     @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
@@ -709,6 +710,16 @@ struct UnifiedChatComposer: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer-container")
 
+            if !isInputDisabled || isSending {
+                Text(VoiceProcessingLocationNotice.text(for: locale))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: ComposerLayoutMetrics.maxWidth, alignment: .leading)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .accessibilityIdentifier("composer-inline-voice-processing-location")
+            }
+
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
                 HStack(spacing: AgentFlowSpace.u1) {
                     Image(systemName: footerStyle.systemImage)
@@ -1072,6 +1083,13 @@ struct UnifiedChatComposer: View {
                     icon: voiceController.state.isActive ? "mic.slash" : "mic"
                 ) { selectTool(.voice) }
                 .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : "composer-voice-menu-item")
+                Text(VoiceProcessingLocationNotice.text(for: locale))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.bottom, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("composer-voice-processing-location")
             }
             if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !extraActions.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
                 toolDivider(palette)

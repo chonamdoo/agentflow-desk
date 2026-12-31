@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -84,6 +85,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -685,7 +687,12 @@ internal fun VoiceMicButton(
         label = "voice-mic-scale",
     )
     val buttonLabel = if (isListening) "음성 입력 중지" else "음성 입력 시작"
-    val stateLabel = if (isListening) "듣는 중" else "대기 중"
+    val processingLocation = stringResource(R.string.voice_processing_location_android)
+    val stateLabel = if (isListening) {
+        stringResource(R.string.voice_state_listening)
+    } else {
+        "${stringResource(R.string.voice_state_idle)} · $processingLocation"
+    }
     val fillColor = when {
         isListening -> tokens.ember
         else -> androidx.compose.ui.graphics.Color.Transparent

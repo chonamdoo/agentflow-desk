@@ -79,6 +79,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
@@ -91,6 +92,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.designsystem.components.nara.NaraComposerContainer
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -904,6 +906,18 @@ internal fun UnifiedChatComposer(
                 }
             }
             }
+        }
+        if (showVoiceButton && enabled) {
+            Text(
+                text = stringResource(R.string.voice_processing_location_android),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier
+                    .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
+                    .fillMaxWidth()
+                    .padding(horizontal = AgentFlowSpacing.s2u)
+                    .testTag("composer-inline-voice-processing-location"),
+            )
         }
         footerSlot?.invoke()
     }
