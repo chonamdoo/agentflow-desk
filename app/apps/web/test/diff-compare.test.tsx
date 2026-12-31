@@ -91,6 +91,7 @@ function makeLongPatch(lineCount: number) {
 function attachWrapGeometry(scroller: HTMLElement, clientHeight = 600) {
   let scrollTop = 0;
   let scrollTopWrites = 0;
+  let extraHeight = 0;
   let zoom = 1;
   const lineHeight = () =>
     scroller.querySelector("[data-overflow]")?.getAttribute("data-overflow") === "scroll"
@@ -98,7 +99,7 @@ function attachWrapGeometry(scroller: HTMLElement, clientHeight = 600) {
       : 100;
   const totalHeight = () => {
     const scope = scroller.querySelector("[data-additions]") ?? scroller;
-    return scope.querySelectorAll("[data-line]").length * lineHeight();
+    return scope.querySelectorAll("[data-line]").length * lineHeight() + extraHeight;
   };
 
   Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => clientHeight });
@@ -132,6 +133,9 @@ function attachWrapGeometry(scroller: HTMLElement, clientHeight = 600) {
     getScrollTopWrites: () => scrollTopWrites,
     setScrollTop: (v: number) => {
       scrollTop = Math.min(Math.max(0, totalHeight() - clientHeight), Math.max(0, v));
+    },
+    setExtraHeight: (height: number) => {
+      extraHeight = height;
     },
     setZoom: (z: number) => {
       zoom = z;
@@ -176,7 +180,7 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
 
       geo.setScrollTop(5350);
       fireEvent.click(wrapBtn);
-      expect(geo.getScrollTop()).toBe(1070);
+      expect(geo.getScrollTop()).toBe(1060);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(5350);
 
@@ -184,13 +188,13 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
       geo.sync();
       geo.setScrollTop(5350);
       fireEvent.click(wrapBtn);
-      expect(geo.getScrollTop()).toBe(1070);
+      expect(geo.getScrollTop()).toBe(1060);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(5350);
 
       geo.setZoom(1.25);
       fireEvent.click(wrapBtn);
-      expect(geo.getScrollTop()).toBe(1070);
+      expect(geo.getScrollTop()).toBe(1060);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(5350);
       geo.setZoom(1);
@@ -208,6 +212,8 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
       fireEvent.scroll(scroller);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(1200);
+      fireEvent.wheel(scroller, { deltaX: 35, deltaY: 0 });
+      fireEvent.touchStart(scroller);
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(8100);
 
@@ -219,6 +225,16 @@ describe("DiffPanel wrap toggle reading-line preservation", () => {
       fireEvent.click(wrapBtn);
       expect(geo.getScrollTop()).toBe(2000);
 
+      geo.setScrollTop(8400);
+      fireEvent.scroll(scroller);
+      fireEvent.click(wrapBtn);
+      expect(geo.getScrollTop()).toBe(1200);
+      geo.setExtraHeight(1000);
+      fireEvent.click(wrapBtn);
+      expect(geo.getScrollTop()).toBe(6000);
+      geo.setExtraHeight(0);
+      geo.setScrollTop(2000);
+      fireEvent.scroll(scroller);
       const writesBeforeRefresh = geo.getScrollTopWrites();
       fireEvent.click(refreshBtn);
       expect(geo.getScrollTop()).toBe(2000);

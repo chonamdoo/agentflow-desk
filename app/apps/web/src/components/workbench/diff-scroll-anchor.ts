@@ -9,6 +9,7 @@ export type DiffScrollAnchor =
       readonly lineNum: number;
       readonly lineType: string;
       readonly lineIndex: string;
+      readonly lineHeightPx: number;
       readonly intraLineRatio: number;
       readonly gapAbovePx: number;
     }
@@ -17,6 +18,7 @@ export type DiffScrollAnchor =
       readonly cardIndex: number;
       readonly filePath: string;
       readonly plainLineIndex: number;
+      readonly lineHeightPx: number;
       readonly intraLineRatio: number;
       readonly gapAbovePx: number;
     }
@@ -57,13 +59,15 @@ function verticalScale(scroller: HTMLElement, rectHeight: number): number {
 
 function measureOffset(rect: DOMRect, viewportTop: number, scale: number) {
   const offsetTop = rect.top - viewportTop;
+  const lineHeightPx = rect.height / scale;
   if (offsetTop < 0) {
     return {
+      lineHeightPx,
       intraLineRatio: Math.min(1, Math.max(0, -offsetTop / rect.height)),
       gapAbovePx: 0,
     };
   }
-  return { intraLineRatio: 0, gapAbovePx: offsetTop / scale };
+  return { lineHeightPx, intraLineRatio: 0, gapAbovePx: offsetTop / scale };
 }
 
 export function isDiffWrapReady(scroller: HTMLElement, wrap: boolean): boolean {
@@ -248,7 +252,8 @@ export function restoreDiffScrollAnchor(
 
   const scale = verticalScale(scroller, sRect.height);
   const desiredTop =
-    anchor.intraLineRatio > 0
+    anchor.intraLineRatio > 0 &&
+    rect.height / scale >= anchor.lineHeightPx - VISIBLE_EDGE_TOLERANCE_PX
       ? sRect.top - anchor.intraLineRatio * rect.height
       : sRect.top + anchor.gapAbovePx * scale;
   const nextScrollTop = scroller.scrollTop + (rect.top - desiredTop) / scale;

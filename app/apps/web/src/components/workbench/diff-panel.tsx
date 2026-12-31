@@ -270,13 +270,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     files: DiffFile[];
     pending: DiffScrollAnchor | null;
     retained: DiffScrollAnchor | null;
-    restoredTop: number | null;
-  }>({ contextKey: "", files: noFiles, pending: null, retained: null, restoredTop: null });
+    restored: { top: number; height: number } | null;
+  }>({ contextKey: "", files: noFiles, pending: null, retained: null, restored: null });
   const clearWrapAnchor = useCallback(() => {
     const state = wrapScrollRef.current;
     state.pending = null;
     state.retained = null;
-    state.restoredTop = null;
+    state.restored = null;
   }, []);
   const toggleWrap = useCallback(() => {
     const state = wrapScrollRef.current;
@@ -287,6 +287,13 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     }
     const scroller = body.current;
     if (scroller) {
+      if (
+        state.restored &&
+        (state.restored.height !== scroller.scrollHeight ||
+          Math.abs(scroller.scrollTop - state.restored.top) > 1.5)
+      ) {
+        clearWrapAnchor();
+      }
       const anchor = state.retained ?? captureDiffScrollAnchor(scroller);
       state.pending = anchor;
       state.retained = anchor;
@@ -309,18 +316,16 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
 
     const apply = () => {
       if (cancelled || wrapScrollRef.current.pending !== anchor) return;
-      if (!isDiffWrapReady(scroller, wrap) && ++tries < 12) {
-        frame = requestAnimationFrame(apply);
-        return;
-      }
-      const restoredTop = restoreDiffScrollAnchor(scroller, anchor);
-      if (restoredTop !== null) {
-        wrapScrollRef.current.restoredTop = restoredTop;
-        wrapScrollRef.current.pending = null;
+      const top = isDiffWrapReady(scroller, wrap)
+        ? restoreDiffScrollAnchor(scroller, anchor)
+        : null;
+      if (top !== null) {
+        state.restored = { top, height: scroller.scrollHeight };
+        state.pending = null;
       } else if (++tries < 12) {
         frame = requestAnimationFrame(apply);
       } else {
-        wrapScrollRef.current.pending = null;
+        clearWrapAnchor();
       }
     };
 
@@ -494,16 +499,14 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
       <div
         ref={body}
         className="min-h-0 flex-1 overflow-y-auto pb-[calc(var(--s5u)*2)] scroll-pb-[calc(var(--s5u)*2)] scroll-thin"
-        onWheel={clearWrapAnchor}
-        onTouchStart={clearWrapAnchor}
+        onWheel={(e) => {
+          if (e.deltaY !== 0) clearWrapAnchor();
+        }}
         onScroll={(e) => {
           const state = wrapScrollRef.current;
           if (!state.pending && !state.retained) return;
           if (state.pending !== null) return;
-          if (
-            state.restoredTop !== null &&
-            Math.abs(e.currentTarget.scrollTop - state.restoredTop) <= 1.5
-          ) {
+          if (state.restored && Math.abs(e.currentTarget.scrollTop - state.restored.top) <= 1.5) {
             return;
           }
           clearWrapAnchor();
