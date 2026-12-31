@@ -1800,9 +1800,15 @@ impl MobilePairingView {
         ) {
             self.dismissed_pending_request_ids
                 .insert(removed.id.clone());
-            let name = format_remote_device_name(&removed.device_label, self.display_lang);
+            let name = if removed.device_label.trim().is_empty() {
+                self.display_lang
+                    .text("발급된 페어링 코드", "Issued pairing code")
+                    .to_string()
+            } else {
+                format_remote_device_name(&removed.device_label, self.display_lang)
+            };
             self.status_banner = Some(format!(
-                "{name} 연결 요청을 화면에서 닫았습니다. 로컬 표시만 닫히며 기기 승인이나 서버 취소는 아닙니다. 남은 요청은 {}건입니다.",
+                "{name} 표시를 화면에서 닫았습니다. 서버 취소는 지원되지 않으며 로컬 표시만 닫히고 기기 승인은 아닙니다. 남은 요청은 {}건입니다.",
                 self.pending_requests.len()
             ));
             self.error_message = None;
@@ -3651,7 +3657,16 @@ impl MobilePairingView {
         for (ix, req) in self.pending_requests.iter().enumerate() {
             let expired = req.is_expired(now_secs);
             let ttl_label = format_remaining_ttl_ko(req.expires_at_secs, now_secs);
-            let display_name = format_remote_device_name(&req.device_label, lang);
+            let is_code_only = req.device_label.trim().is_empty();
+            let display_name = if is_code_only {
+                lang.text(
+                    "발급된 페어링 코드 (기기 미확인)",
+                    "Issued pairing code (device unknown)",
+                )
+                .to_string()
+            } else {
+                format_remote_device_name(&req.device_label, lang)
+            };
             let req_id = req.id.clone();
             let row = div()
                 .id(SharedString::from(format!("mobile-pending-request-{ix}")))
@@ -3705,9 +3720,18 @@ impl MobilePairingView {
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .child(if expired {
-                                    "만료된 요청입니다. 자동 승인되지 않습니다."
+                                    if is_code_only {
+                                        "만료된 발급 코드입니다. 자동 승인되지 않습니다.".to_string()
+                                    } else {
+                                        "만료된 요청입니다. 자동 승인되지 않습니다.".to_string()
+                                    }
+                                } else if is_code_only {
+                                    format!(
+                                        "{} · 기기별 승인 요청이 아닌 발급 코드입니다. 서버 취소 불가(화면 닫기만 가능).",
+                                        req.scope.description_ko()
+                                    )
                                 } else {
-                                    req.scope.description_ko()
+                                    req.scope.description_ko().to_string()
                                 }),
                         ),
                 )

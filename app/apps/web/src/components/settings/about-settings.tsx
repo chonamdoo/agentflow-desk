@@ -637,8 +637,8 @@ export function AboutSettings({
     });
     setActionStatus(
       isKo
-        ? `${deviceLabel} 요청을 닫았어요. 닫기·거절·만료는 승인 처리가 아니에요(실제 승인 0건).`
-        : `Dismissed ${deviceLabel}. Dismissing, rejecting, or expiring never approves a device.`,
+        ? `${deviceLabel} 표시를 화면에서 닫았어요. 서버 취소는 지원되지 않으며 닫기·거절·만료는 승인 처리가 아니에요(실제 승인 0건).`
+        : `Dismissed ${deviceLabel} locally. Server-side cancel is unavailable; dismissing, rejecting, or expiring never approves a device.`,
     );
   };
 
@@ -1067,8 +1067,8 @@ export function AboutSettings({
                           ? `${req.scopeLabel} · 만료됨 (만료는 승인이 아니에요)`
                           : `${req.scopeLabel} · Expired (expiration is not approval)`
                         : isKo
-                          ? `${req.scopeLabel} · 만료: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}`
-                          : `${req.scopeLabel} · Expires: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}`
+                          ? `${req.scopeLabel} · 만료: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}${req.isCodeOnly ? " · 서버 취소 불가(화면 닫기만 가능)" : ""}`
+                          : `${req.scopeLabel} · Expires: ${messageTimestamp(req.expiresAt, lang) || req.expiresAt}${req.isCodeOnly ? " · Server cancel unavailable (local dismiss only)" : ""}`
                     }
                     tone={req.isExpired ? "warning" : undefined}
                     action={

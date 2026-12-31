@@ -3777,13 +3777,22 @@ async fn handle_tailscale_status(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
     };
     let paired_count = ctx.state.mobile_session_count();
     let has_active_pairing = ctx.state.active_pair_code_count() > 0;
-    let status = manager.status(paired_count, has_active_pairing).await;
+    let mut status = manager.status(paired_count, has_active_pairing).await;
     if status
         .last_error
         .as_ref()
         .is_some_and(|e| e.code == "tailscale_funnel_enabled")
     {
         ctx.state.revoke_non_loopback_pair_codes();
+    }
+    if !is_remote_network_caller(ctx) && status.state == "pairing_open" {
+        status.active_pairing = ctx.state.latest_active_pair_code().map(|active| {
+            crate::tailscale_serve::TailscaleActivePairing {
+                pair_id: active.pair_id,
+                scope: active.scope,
+                expires_at: active.expires_at,
+            }
+        });
     }
     json_response_opts(StatusCode::OK, &status, ctx.csp_host, ctx.skip_csp)
 }
@@ -3964,7 +3973,7 @@ async fn handle_tailscale_pair(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>>
             platforms: grant_platforms,
         },
     );
-    let pair_id = af_desk_db::write::new_uuid();
+    let pair_id = issued.pair_id.clone();
 
     let Ok(qr_uri) = build_afdesk_qr_uri(&snap.base_url, &issued.code, &env_id, &scope) else {
         return json_error_opts(
