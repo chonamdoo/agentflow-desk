@@ -60,6 +60,10 @@ import { ComposerContextToolsButton } from "@/components/composer/context-window
 import { DictationToolbar } from "@/components/composer/dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "@/components/composer/inline-chip-editor";
 import { useDictation } from "@/components/composer/use-dictation";
+import {
+  DictationTargetNotice,
+  useDictationTargetNotice,
+} from "@/components/composer/voice-button";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -855,7 +859,12 @@ function ActiveComposerVoiceSlot({
   stopWork?: () => void;
   stopping?: boolean;
   onVoiceSend?: () => void;
-  children: (voice: { active: boolean; toolbar: ReactNode; button: ReactNode }) => ReactNode;
+  children: (voice: {
+    active: boolean;
+    toolbar: ReactNode;
+    button: ReactNode;
+    notice: ReactNode;
+  }) => ReactNode;
 }) {
   const dictationLanguage = useOptionalSnapshotData(
     (s) => s.settings.voice.dictation.language,
@@ -915,6 +924,9 @@ function ActiveComposerVoiceSlot({
   ]);
 
   const inputBlocked = !enabled || hiddenByInspector;
+  const targetNotice = useDictationTargetNotice(
+    !inputBlocked && !active && dictation.engine.supported,
+  );
 
   const toolbar = (
     <DictationToolbar
@@ -934,15 +946,16 @@ function ActiveComposerVoiceSlot({
   );
 
   const button = <ComposerVoiceButton dictation={dictation} disabled={inputBlocked} />;
+  const notice = targetNotice ? <DictationTargetNotice notice={targetNotice} /> : null;
 
-  return <>{children({ active, toolbar, button })}</>;
+  return <>{children({ active, toolbar, button, notice })}</>;
 }
 
 function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0]) {
   const hasQueryClient = Boolean(useContext(QueryClientContext));
   const hasClient = Boolean(useOptionalClient());
   if (!hasQueryClient || !hasClient) {
-    return <>{props.children({ active: false, toolbar: null, button: null })}</>;
+    return <>{props.children({ active: false, toolbar: null, button: null, notice: null })}</>;
   }
   return <ActiveComposerVoiceSlot {...props} />;
 }
@@ -6720,6 +6733,7 @@ export function BotWorkspace({
             <ComposerBox
               label={directBotRecipientLabel}
               legend={directBotRecipientLabel}
+              notice={voice.notice}
               pinnedBanner={
                 botMaterialRef || botMaterialBlocked ? (
                   <MaterialDraftBanner
@@ -7958,15 +7972,20 @@ export function BotWorkspace({
                           ) : undefined
                         }
                         notice={
-                          viewOnly ? (
-                            <p
-                              role="status"
-                              data-testid="room-view-only-notice"
-                              style={toneSurfaceStyle()}
-                              className="mx-3.5 mt-3 mb-2 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
-                            >
-                              {VIEW_ONLY_SEND_REASON}
-                            </p>
+                          viewOnly || voice.notice ? (
+                            <>
+                              {viewOnly ? (
+                                <p
+                                  role="status"
+                                  data-testid="room-view-only-notice"
+                                  style={toneSurfaceStyle()}
+                                  className="mx-3.5 mt-3 mb-2 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                                >
+                                  {VIEW_ONLY_SEND_REASON}
+                                </p>
+                              ) : null}
+                              {voice.notice}
+                            </>
                           ) : null
                         }
                         recording={voice.active}

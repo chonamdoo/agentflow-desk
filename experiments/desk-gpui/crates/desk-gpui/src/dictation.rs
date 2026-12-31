@@ -537,7 +537,7 @@ fn voice_button<H: DictationHost>(
     cx: &mut Context<H>,
 ) -> gpui::Stateful<Div> {
     let (id, hint) = match action {
-        Action::Start => ("voice-start", "이 Mac에서 받아쓰기 시작"),
+        Action::Start => ("voice-start", "이 Mac 기기 내 받아쓰기 시작 (시스템 언어 · 기기 밖 전송 안 함)"),
         Action::Cancel => ("voice-cancel", "받아쓰기 취소"),
         Action::Draft => ("voice-draft", "녹음을 멈추고 초안에 추가"),
         Action::Send => ("voice-send", "녹음을 멈추고 변환 후 전송"),

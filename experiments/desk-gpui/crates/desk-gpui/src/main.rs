@@ -23592,18 +23592,14 @@ impl DeskApp {
             }
             BackendMsg::VoiceLocalLoaded(res) => {
                 self.settings_pane.update(cx, |p, cx| {
-                    if let Ok(local) = res {
-                        p.local_voice = Some(local);
-                        cx.notify();
-                    }
+                    p.local_voice = res.ok();
+                    cx.notify();
                 });
             }
             BackendMsg::VoicesLoaded(res) => {
                 self.settings_pane.update(cx, |p, cx| {
-                    if let Ok(voices) = res {
-                        p.voices = Some(voices);
-                        cx.notify();
-                    }
+                    p.voices = res.ok();
+                    cx.notify();
                 });
             }
             BackendMsg::GitHubConnectionLoaded(res) => {

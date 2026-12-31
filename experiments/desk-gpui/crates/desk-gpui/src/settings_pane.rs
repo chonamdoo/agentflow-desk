@@ -1540,6 +1540,21 @@ fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
     )
 }
 
+fn local_voice_needs_setup(local: &VoiceInventoryResponse) -> bool {
+    if local.supported == Some(false) {
+        return true;
+    }
+    let Some(runtime) = local.runtime.as_ref() else {
+        return false;
+    };
+    let state = runtime.get("state").and_then(Value::as_str);
+    let total_bytes = runtime
+        .get("totalBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    state == Some("failed") || (state == Some("missing") && total_bytes == 0)
+}
+
 fn sanitize_computer_feedback(
     result: Result<String, String>,
     lang: NaraDisplayLang,
@@ -3407,6 +3422,8 @@ impl SettingsPane {
             || !self.server_version.is_empty()
             || self.setup_status.is_some()
             || self.setup_status_error.is_some()
+            || self.local_voice.is_some()
+            || self.voices.is_some()
             || !self.connected_devices.is_empty()
             || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
@@ -3459,6 +3476,8 @@ impl SettingsPane {
             .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
+        self.local_voice = None;
+        self.voices = None;
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
         if had_any || had_block || had_limit_mode || had_pending {
@@ -3468,8 +3487,12 @@ impl SettingsPane {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if capabilities.is_none() {
-            let had_any = self.capabilities.is_some();
+            let had_any = self.capabilities.is_some()
+                || self.local_voice.is_some()
+                || self.voices.is_some();
             self.capabilities = None;
+            self.local_voice = None;
+            self.voices = None;
             self.reset_personal_style();
             self.image_test_busy = false;
             if had_any {
@@ -3480,6 +3503,7 @@ impl SettingsPane {
         let next = capabilities.map(|caps| self.personal.mask_blocked_capability(caps));
         if self.capabilities != next {
             let had_personal = self.is_capability_available(CapabilityId::PersonalAssistReplyStyle);
+            let had_voice_avail = should_refresh_voice_inventory(self.capabilities.as_ref());
             self.capabilities = next;
             if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
                 || !self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
@@ -3489,8 +3513,20 @@ impl SettingsPane {
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
+            if !self.is_capability_available(CapabilityId::VoiceLocalStt) {
+                self.local_voice = None;
+            }
+            if !self.is_capability_available(CapabilityId::VoiceSpeech) {
+                self.voices = None;
+            }
             if self.active_tab == SettingsTab::CodeReview {
                 self.load_code_review_status_if_needed();
+            }
+            if self.active_tab == SettingsTab::Media
+                && should_refresh_voice_inventory(self.capabilities.as_ref())
+                && !had_voice_avail
+            {
+                (self.callbacks.on_refresh_voice)();
             }
             cx.notify();
         }
@@ -8729,27 +8765,180 @@ this.spawn_computer_action(cx, async move {
             lang.text("음성 받아쓰기 · 읽어주기", "Dictation and read aloud"),
             Some(if voice_any_avail {
                 lang.text(
-                    "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다.",
-                    "Set the dictation engine, local models, and read-aloud options.",
+                    "이 Mac 받아쓰기는 기기 내 도우미(Dictation.swift · 시스템 언어)로만 처리합니다. 아래 선택은 연결한 서버에 저장되는 웹 콘솔용 설정입니다.",
+                    "Mac dictation runs only via the on-device helper (Dictation.swift, system language). The options below are saved on the connected server for the web console.",
                 )
             } else {
-                lang.text("서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다.", "The server voice engine is still off. The settings below are only saved, and server voice lookups are limited.")
+                lang.text(
+                    "이 Mac 받아쓰기는 기기 내 도우미로만 처리합니다. 서버 음성 엔진은 비활성 상태이며 아래 설정만 저장되고 서버 음성 조회는 제한됩니다.",
+                    "Mac dictation runs only via the on-device helper. The server voice engine is off; the settings below are only saved and server voice lookups are limited.",
+                )
             }),
         );
         let local_models_count = self
             .local_voice
             .as_ref()
-            .map(|v| v.models.len())
+            .map(|v| {
+                v.models
+                    .iter()
+                    .filter(|m| m.state.as_deref() == Some("installed"))
+                    .count()
+            })
             .unwrap_or(0);
         let cloud_voices_count = self.voices.as_ref().map(|v| v.voices.len()).unwrap_or(0);
+        let local_status_loaded = self.local_voice.is_some();
+        let local_needs_setup = self.local_voice.as_ref().is_some_and(local_voice_needs_setup);
+        let selected_local_state = self.local_voice.as_ref().and_then(|v| {
+            v.models
+                .iter()
+                .find(|m| m.id == voice.dictation.local.model)
+                .and_then(|m| m.state.as_deref())
+        });
+        let selected_local_label = match (local_status_loaded, local_needs_setup, selected_local_state) {
+            (false, _, _) => lang.text("상태 미확인", "status unconfirmed"),
+            (true, true, _) => lang.text(
+                "실행 프로그램 준비 필요 · 사용 불가",
+                "runtime setup required · unavailable",
+            ),
+            (true, false, Some("installed")) => lang.text("설치됨", "installed"),
+            (true, false, Some("downloading")) => lang.text("다운로드 중", "downloading"),
+            (true, false, Some("failed")) => lang.text(
+                "다운로드 실패 · 기존 설치 보존",
+                "download failed · existing installs kept",
+            ),
+            (true, false, _) => lang.text(
+                "모델 미설치 · 사용 불가",
+                "model not installed · unavailable",
+            ),
+        };
+        let is_ko_en_only = voice.dictation.engine == "local"
+            && voice
+                .dictation
+                .language
+                .as_deref()
+                .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("ko"))
+            && voice.dictation.local.model.ends_with(".en");
+        let installed_multilingual: Vec<&str> = if local_needs_setup {
+            Vec::new()
+        } else {
+            self.local_voice
+                .as_ref()
+                .map(|v| {
+                    v.models
+                        .iter()
+                        .filter(|m| !m.id.ends_with(".en") && m.state.as_deref() == Some("installed"))
+                        .map(|m| m.id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let engine_target_hint = match voice.dictation.engine.as_str() {
+            "browser" => lang
+                .text(
+                    "브라우저 음성 기능 · 기기 내 전용 미보장",
+                    "Browser speech · on-device-only not guaranteed",
+                )
+                .to_string(),
+            "local" if !local_status_loaded => lang
+                .text(
+                    "연결한 서버 (로컬 Whisper) · 상태 미확인",
+                    "Connected server (local Whisper) · status unconfirmed",
+                )
+                .to_string(),
+            "local" if local_needs_setup => lang
+                .text(
+                    "연결한 서버 (로컬 Whisper) · 실행 프로그램 준비 필요 · 사용 불가",
+                    "Connected server (local Whisper) · runtime setup required · unavailable",
+                )
+                .to_string(),
+            "local" => lang_format!(
+                lang,
+                "연결한 서버 (로컬 Whisper) · 설치됨 {local_models_count}개",
+                "Connected server (local Whisper) · {local_models_count} installed"
+            ),
+            "openai" => lang
+                .text(
+                    "외부 제공자 (OpenAI) · 서버 경유 외부 전송",
+                    "External provider (OpenAI) · sent externally via server",
+                )
+                .to_string(),
+            "elevenlabs" => lang
+                .text(
+                    "외부 제공자 (ElevenLabs) · 서버 경유 외부 전송",
+                    "External provider (ElevenLabs) · sent externally via server",
+                )
+                .to_string(),
+            _ => String::new(),
+        };
+        let ko_en_warning = if is_ko_en_only {
+            if !local_status_loaded {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 설치 상태는 미확인입니다(자동 교체·다운로드 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and install status is unconfirmed (no auto-switch or download).",
+                    )
+                    .to_string(),
+                )
+            } else if local_needs_setup {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 로컬 음성 실행 프로그램 준비가 필요해 현재 사용할 수 없습니다(자동 교체·다운로드·외부 전환 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and the local speech runtime needs setup, so it's unavailable (no auto-switch, download, or external fallback).",
+                    )
+                    .to_string(),
+                )
+            } else if !installed_multilingual.is_empty() {
+                Some(lang_format!(
+                    lang,
+                    "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않습니다. 설치된 다국어 모델({})을 직접 선택하세요.",
+                    "Warning: Korean is paired with an English-only model. Korean hints are ignored. Manually select an installed multilingual model ({}).",
+                    installed_multilingual.join(", ")
+                ))
+            } else {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 설치된 다국어 모델이 없습니다(자동 교체·다운로드·외부 전환 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and no multilingual model is installed (no auto-switch, download, or external fallback).",
+                    )
+                    .to_string(),
+                )
+            }
+        } else {
+            None
+        };
+        let lang_model_desc = if let Some(warning) = &ko_en_warning {
+            lang_format!(
+                lang,
+                "웹 콘솔·서버 설정 전용 · 언어: {} · 모델: {} ({selected_local_label}) · {warning}",
+                "Web console/server only · Language: {} · Model: {} ({selected_local_label}) · {warning}",
+                voice.dictation.language.as_deref().unwrap_or("auto"),
+                voice.dictation.local.model
+            )
+        } else {
+            lang_format!(
+                lang,
+                "Mac 받아쓰기는 기기 내 도우미(시스템 언어)를 씁니다. 아래 값은 웹 콘솔·서버 설정 전용입니다. 언어: {} · 모델: {} ({selected_local_label})",
+                "Mac dictation uses the on-device helper (system language). The values below apply only to the web console and server. Language: {} · Model: {} ({selected_local_label})",
+                voice.dictation.language.as_deref().unwrap_or("auto"),
+                voice.dictation.local.model
+            )
+        };
         voice_card = voice_card
             .child(Self::render_setting_row(
                 palette,
                 lang.text("받아쓰기 엔진", "Dictation engine"),
                 Some(if voice_any_avail {
-                    lang_format!(lang, "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지", "Found {local_models_count} local models and {cloud_voices_count} voices")
+                    lang_format!(
+                        lang,
+                        "{engine_target_hint} · 음성 {cloud_voices_count}개 감지",
+                        "{engine_target_hint} · Found {cloud_voices_count} voices"
+                    )
                 } else {
-                    lang_format!(lang, "로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}", "Local recognition: {voice_local_reason} · Speech: {voice_speech_reason}")
+                    lang_format!(
+                        lang,
+                        "{engine_target_hint} · 로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}",
+                        "{engine_target_hint} · Local recognition: {voice_local_reason} · Speech: {voice_speech_reason}"
+                    )
                 }),
                 {
                     let mut vpills = div().flex().flex_wrap().gap(px(space::S1U));
@@ -8803,15 +8992,19 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 lang.text("받아쓰기 언어 · 로컬 모델 (웹 전용)", "Dictation language and local model (web only)"),
-                Some(lang_format!(lang,
-                    "Mac 받아쓰기는 로컬 도우미를 사용하며, 아래 언어·모델 값은 웹 콘솔·서버 설정에만 저장됩니다. 언어: {} · 모델: {}", "Mac dictation uses a local helper. The language and model below are only saved for the web console and server settings. Language: {} · Model: {}",
-                    voice.dictation.language.as_deref().unwrap_or("auto"),
-                    voice.dictation.local.model
-                )),
+                Some(lang_model_desc),
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(space::S1_5U))
+                    .when(is_ko_en_only, |d| {
+                        d.child(status_pill(
+                            palette,
+                            "!",
+                            lang.text("한국어 힌트 미반영", "Korean hint ignored"),
+                            StatusTone::Needs,
+                        ))
+                    })
                     .child(Self::render_action_button(
                         "settings-voice-lang-cycle",
                         lang_format!(lang,

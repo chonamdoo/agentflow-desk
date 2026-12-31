@@ -1975,6 +1975,8 @@ impl BackendMsg {
                 | Self::SessionOverviewChanged { .. }
                 | Self::LoadSessionHtmlPreview(_)
                 | Self::BotsActionResult(_)
+                | Self::VoiceLocalLoaded(_)
+                | Self::VoicesLoaded(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
                 | Self::BotsError(_)
@@ -9350,10 +9352,9 @@ impl BackendController {
     }
 
     pub fn refresh_voice_inventory(&self) {
-        let Some(client) = self.current_desk_client() else {
+        let (Some(client), tx) = self.scoped_client() else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let local_res = client
                 .get_local_voice_status()

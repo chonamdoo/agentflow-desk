@@ -92,7 +92,7 @@ describe("dictation toolbar", () => {
     expect(send).not.toHaveBeenCalled();
   });
   it.each(["unchanged", "edited", "send"])(
-    "finishes only a stopped, unchanged original draft after switching (%s)",
+    "discards late dictation after switching while preserving the original draft (%s)",
     (mode) => {
       const { run, send } = begin();
       fireEvent.click(mode === "send" ? sendButton() : mic());
@@ -105,7 +105,7 @@ describe("dictation toolbar", () => {
       });
       expect(readComposerText(textbox())).toBe("");
       expect(getDraft(useComposerStore.getState(), KEY).text).toBe(
-        mode === "edited" ? "other edit" : mode === "send" ? "Fix" : "Fix last",
+        mode === "edited" ? "other edit" : "Fix",
       );
       expect(send).not.toHaveBeenCalled();
     },
@@ -116,9 +116,9 @@ describe("dictation toolbar", () => {
       useComposerStore.getState().setText(KEY, "");
       const { run, runs, view, cancel, send } = begin();
       fireEvent.click(mic());
-      fireEvent.click(screen.getByText("Change conversation"));
-      expect(cancel).not.toHaveBeenCalled();
       cancel.mockImplementationOnce(() => run.onEnd("during release"));
+      fireEvent.click(screen.getByText("Change conversation"));
+      expect(cancel).toHaveBeenCalledTimes(1);
       if (mode === "unmount") view.unmount();
       if (mode === "epoch") act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
       if (mode === "restart") fireEvent.click(mic());

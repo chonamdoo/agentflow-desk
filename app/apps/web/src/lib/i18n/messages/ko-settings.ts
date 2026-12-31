@@ -674,18 +674,39 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.dictationDesc":
     "입력창에서 음성을 텍스트로 변환합니다. {shortcut} 단축키로 토글하거나 푸시-투-톡 키를 길게 누르세요.",
   "settings.voice.engine": "엔진",
-  "settings.voice.browserHelp": "브라우저 엔진은 Chrome과 Edge에서 동작합니다.",
+  "settings.voice.browserHelp":
+    "브라우저 음성 기능(Chrome·Edge)을 씁니다. 기기 내 전용 처리를 보장하지 않으며 음성이 브라우저 업체 서버로 전송될 수 있습니다.",
   "settings.voice.browserUnavailableBefore": "이 환경에서는 음성 인식을 사용할 수 없습니다.",
   "settings.voice.browserUnavailableAction": "로컬 (Whisper) 사용",
   "settings.voice.browserUnavailableAfter": "하거나 클라우드 엔진을 선택하세요.",
   "settings.voice.browserUnavailableSetup":
     "클라우드 엔진을 선택하세요. 로컬 (Whisper)은 준비가 필요하고, 고르면 준비 방법이 보여요.",
   "settings.voice.localHelp":
-    "Nara 서버를 통해 이 컴퓨터에서 Whisper를 실행하며 오디오가 외부로 전송되지 않습니다.",
+    "연결한 서버에서 로컬 Whisper를 실행합니다. 음성이 외부 제공자로 전송되지 않습니다.",
   "settings.voice.localSetup":
     "아직 쓸 수 없어요. whisper-cli를 설치하고, 그 실행 파일의 위치와 SHA-256을 환경 변수 두 개로 알려 준 뒤 Nara를 다시 켜 주세요. 변수 이름과 순서는 README의 ‘이 컴퓨터에서 음성을 글로 바꾸기’에 있어요.",
   "settings.voice.cloudHelp":
-    "말을 잠시 멈출 때마다 Nara 서버를 통해 구절을 변환하여 말하는 동안 텍스트가 표시됩니다.",
+    "연결한 서버를 거쳐 외부 제공자로 음성을 전송합니다. 잠시 멈출 때마다 구절 단위로 변환됩니다.",
+  "settings.voice.targetNoteTitle": "녹음 전 처리 위치",
+  "settings.voice.targetBrowser":
+    "브라우저 음성 기능 · 기기 내 전용 미보장(브라우저 업체 서버로 전송될 수 있음)",
+  "settings.voice.targetLocal": "연결한 서버 (로컬 Whisper · {model}) · {status}",
+  "settings.voice.targetExternal": "외부 제공자 ({provider}) · 연결한 서버를 거쳐 외부 전송",
+  "settings.voice.localStatusInstalled": "설치됨",
+  "settings.voice.localStatusSetupRequired": "실행 프로그램 준비 필요 · 사용 불가",
+  "settings.voice.localStatusMissing": "모델 미설치 · 사용 불가",
+  "settings.voice.localStatusDownloading": "다운로드 중",
+  "settings.voice.localStatusFailed": "다운로드 실패 · 기존 설치 보존",
+  "settings.voice.localStatusUnknown": "상태 미확인",
+  "settings.voice.koreanEnglishOnlyTitle": "한국어와 영어 전용 모델({model})이 함께 선택돼 있어요",
+  "settings.voice.koreanEnglishOnlyInstalled":
+    "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 자동 교체·다운로드·외부 전환은 하지 않습니다. 설치된 다국어 모델({models})을 아래에서 직접 선택하세요. 실제 한국어 정확도는 별도 확인이 필요합니다.",
+  "settings.voice.koreanEnglishOnlyNone":
+    "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 현재 설치된 다국어 모델이 없습니다. 자동 교체·다운로드·외부 전환은 하지 않으며 기존 설치는 유지됩니다.",
+  "settings.voice.koreanEnglishOnlySetupRequired":
+    "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 로컬 음성 실행 프로그램 준비가 필요해 현재 사용할 수 없습니다. 자동 교체·다운로드·외부 전환은 하지 않으며 기존 설치는 유지됩니다.",
+  "settings.voice.koreanEnglishOnlyUnknown":
+    "연결 서버는 영어 전용 모델에서 한국어 힌트를 반영하지 않습니다. 설치된 다국어 모델 상태는 미확인입니다. 자동 교체·다운로드·외부 전환은 하지 않습니다.",
   "settings.voice.addKeyHelp": "이 엔진을 사용하려면 아래에 {provider} 키를 추가하세요.",
   "settings.voice.browser": "브라우저",
   "settings.voice.browserUnavailable": "브라우저 (사용 불가)",
@@ -693,7 +714,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.voice.language": "언어",
   "settings.voice.languageBrowserHelp": "자동으로 두면 브라우저 언어를 따릅니다.",
   "settings.voice.languageAutoHelp":
-    "자동은 말한 언어를 감지합니다. 영어 전용 Whisper 모델은 항상 영어를 사용합니다.",
+    "자동(기본)은 말한 언어를 감지하려 하지만, 영어 전용 Whisper 모델은 언어 힌트를 반영하지 않고 영어를 사용합니다.",
   "settings.voice.dictationLanguageAria": "음성 입력 언어",
   "settings.voice.auto": "자동",
   "settings.voice.pushToTalk": "푸시-투-톡",
