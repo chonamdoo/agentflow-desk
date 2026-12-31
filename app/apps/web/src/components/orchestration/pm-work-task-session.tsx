@@ -2,7 +2,7 @@ import type { ItemOf, RuntimeResponse, Session } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeft, MoreHorizontal, Pause, Play } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type MouseEvent, useMemo, useRef, useState } from "react";
 import { QueryErrorAlert } from "@/components/common/query-error-alert";
 import { NaraMark, NaraNote } from "@/components/nara";
 import {
@@ -515,6 +515,7 @@ function WorkTaskRequestPanel({
   const [answerText, setAnswerText] = useState("");
   const [revisionNote, setRevisionNote] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
+  const responding = useRef(false);
   const activeScopeRef = useRef(scopeKey);
   activeScopeRef.current = scopeKey;
 
@@ -566,6 +567,7 @@ function WorkTaskRequestPanel({
       ]);
     },
     onError: (error, { guard, expectedScope }) => {
+      responding.current = false;
       if (!isConnectionResponseGuardCurrent(guard) || activeScopeRef.current !== expectedScope) {
         return;
       }
@@ -579,9 +581,10 @@ function WorkTaskRequestPanel({
   const model = useMemo(() => extractWorkTaskDecisionModel(task, request), [task, request]);
   if (!model) return null;
 
-  const disabled = !canMutate || respondMutation.isPending;
+  const disabled = !canMutate || respondMutation.isPending || respondMutation.isSuccess;
   const submit = (response: RuntimeResponse) => {
-    if (disabled) return;
+    if (disabled || responding.current) return;
+    responding.current = true;
     respondMutation.mutate({
       targetSessionId: session.id,
       targetRequestId: request.id,
@@ -589,6 +592,15 @@ function WorkTaskRequestPanel({
       guard: captureConnectionResponseGuard(),
       expectedScope: scopeKey,
     });
+  };
+  const blockRepeatedKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+    }
+  };
+  const handleSingleClick = (action: () => void) => (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 1) return;
+    action();
   };
 
   const badgeLabel =
@@ -667,7 +679,10 @@ function WorkTaskRequestPanel({
                       size="sm"
                       disabled={disabled}
                       data-testid={`pm-send-approve-${task.id}`}
-                      onClick={() => submit({ kind: "approval", decision: "allow_once" })}
+                      onKeyDown={blockRepeatedKey}
+                      onClick={handleSingleClick(() =>
+                        submit({ kind: "approval", decision: "allow_once" }),
+                      )}
                       className="min-h-9 pointer-coarse:min-h-11"
                     >
                       발송 승인
@@ -678,14 +693,15 @@ function WorkTaskRequestPanel({
                       variant="outline"
                       disabled={disabled}
                       data-testid={`pm-send-deny-${task.id}`}
-                      onClick={() => {
+                      onKeyDown={blockRepeatedKey}
+                      onClick={handleSingleClick(() => {
                         const note = revisionNote.trim();
                         submit({
                           kind: "approval",
                           decision: "deny",
                           ...(note ? { message: note } : {}),
                         });
-                      }}
+                      })}
                       className="min-h-9 pointer-coarse:min-h-11"
                     >
                       거절
@@ -702,7 +718,10 @@ function WorkTaskRequestPanel({
                       variant={opt.id === "sent" ? "default" : "outline"}
                       disabled={disabled}
                       data-testid={`pm-send-check-${opt.id}-${task.id}`}
-                      onClick={() => submit({ kind: "answer", answers: { choice: [opt.id] } })}
+                      onKeyDown={blockRepeatedKey}
+                      onClick={handleSingleClick(() =>
+                        submit({ kind: "answer", answers: { choice: [opt.id] } }),
+                      )}
                       className="min-h-9 pointer-coarse:min-h-11"
                     >
                       {opt.title}
@@ -957,6 +976,7 @@ export function WorkTaskSessionDock({
       {task && parentSessionId && task.request ? (
         verifiedRequest ? (
           <WorkTaskRequestPanel
+            key={verifiedRequest.id}
             session={session}
             parentSessionId={parentSessionId}
             task={task}
