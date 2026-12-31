@@ -536,7 +536,10 @@ enum ComposerModelFormatters {
         let grouped = Dictionary(grouping: models) {
             AccountKey(provider: $0.provider, accountId: $0.accountId)
         }
-        return grouped.keys
+        let keys = grouped.keys.filter { key in
+            !directory.hasLoaded || directory.account(provider: key.provider, accountId: key.accountId) != nil
+        }
+        return keys
             .sorted { lhs, rhs in
                 let leftRank = providers.order(of: lhs.provider)
                 let rightRank = providers.order(of: rhs.provider)
@@ -568,7 +571,7 @@ enum ComposerModelFormatters {
                     providers: providers
                 )
                 let acct = directory.account(provider: key.provider, accountId: key.accountId)
-                let providerCount = grouped.keys.filter { $0.provider == key.provider }.count
+                let providerCount = keys.filter { $0.provider == key.provider }.count
                 let isMulti = directory.isMultiAccount(provider: key.provider) || providerCount >= 2
                 return ComposerAccountModelGroup(
                     provider: key.provider,
@@ -785,9 +788,7 @@ struct ComposerModelChipLabel: View {
         let trimmedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanProvider = trimmedProvider.flatMap { $0.isEmpty ? nil : $0 }
         let safeTitle = ComposerModelFormatters.strippingUnsafePrefix(title)
-        let shortTitle = cleanProvider.map {
-            ComposerModelFormatters.strippingSegmentPrefix(safeTitle, matching: $0)
-        } ?? safeTitle
+        let shortTitle = ComposerModelFormatters.shortChipTitle(safeTitle, provider: cleanProvider)
         let chipState = ComposerAccountChipState.resolve(
             provider: cleanProvider,
             accountId: accountId,
@@ -1311,7 +1312,8 @@ struct ComposerModelSheet: View {
 
     private func isValidDraft(_ directory: ComposerAccountDirectory) -> Bool {
         guard let draftSelection, !draftSelection.isDefaultReset else {
-            return !resolvedDraftState(directory).isUnknown
+            let cleanAccountId = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return cleanAccountId.isEmpty || !resolvedDraftState(directory).isUnknown
         }
         if let models, !models.contains(where: { ComposerModelFormatters.matchesModel(draftSelection, $0) }) {
             return false

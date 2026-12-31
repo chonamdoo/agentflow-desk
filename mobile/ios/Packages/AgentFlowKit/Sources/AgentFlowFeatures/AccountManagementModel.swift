@@ -42,7 +42,7 @@ final class AccountManagementModel {
     var hasCreatedAccount: Bool { createdAccountId != nil }
 
     func clearLoginError() {
-        if createdAccountId == nil && attempt == nil && !isStarting {
+        if !isAccessRevoked && createdAccountId == nil && attempt == nil && !isStarting {
             loginError = nil
         }
     }

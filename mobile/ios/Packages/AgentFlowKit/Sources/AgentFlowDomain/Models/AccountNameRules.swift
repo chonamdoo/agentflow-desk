@@ -49,7 +49,7 @@ public enum AccountNameRules {
         options: [.caseInsensitive]
     )
     private static let tokenPattern = try? NSRegularExpression(
-        pattern: "(?:\\b(?:bearer|basic)\\s+\\S+|\\b(?:sk|pk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_.-]{6,}|\\bAIza[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_.-]{10,}|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})",
+        pattern: "^(?:sk-|gh[pousr]_|xox[baprs]-|aiza|ya29\\.|(?:basic|bearer)\\s)|(?:\\b(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]{12,}|\\b(?:sk|pk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_.-]{6,}|\\bAIza[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_.-]{10,}|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})",
         options: [.caseInsensitive]
     )
 
@@ -110,7 +110,7 @@ public enum AccountNameRules {
         let fullRange = NSRange(name.startIndex..., in: name)
         let hasValidChars = (hasLetterOrNumber?.firstMatch(in: name, range: fullRange) != nil)
             && (allowedPattern?.firstMatch(in: name, range: fullRange) != nil)
-        if name.unicodeScalars.count > maxLength || !hasValidChars {
+        if name.unicodeScalars.count > maxLength || !hasValidChars || !isSafeDisplayName(name) {
             return .invalid(reason: .invalid, message: invalidMessage)
         }
         if reservedPattern?.firstMatch(in: name, range: fullRange) != nil {

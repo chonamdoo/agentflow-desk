@@ -96,6 +96,7 @@ struct AccountManagementSheet: View {
                     alias: $alias,
                     errorMessage: model.loginError,
                     isSubmitting: model.isStarting,
+                    isAccessRevoked: model.isAccessRevoked,
                     onEditAlias: { model.clearLoginError() },
                     onClose: onClose
                 ) { submittedAlias in
@@ -224,6 +225,7 @@ struct AccountAddSheet: View {
     @Binding var alias: String
     var errorMessage: String? = nil
     var isSubmitting: Bool = false
+    var isAccessRevoked: Bool = false
     var onEditAlias: (() -> Void)? = nil
     let onClose: () -> Void
     let onSubmit: (String) -> Void
@@ -235,7 +237,7 @@ struct AccountAddSheet: View {
     }
 
     private var canSubmit: Bool {
-        !isSubmitting && validation.isValid
+        !isSubmitting && !isAccessRevoked && validation.isValid
     }
 
     private var hintText: String {
@@ -330,7 +332,7 @@ struct AccountAddSheet: View {
     }
 
     private func submitIfValid() {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, !isAccessRevoked else { return }
         #if os(iOS)
         if isComposing {
             commitRequest += 1
@@ -341,7 +343,7 @@ struct AccountAddSheet: View {
     }
 
     private func submitCommitted(_ candidate: String) {
-        guard !isSubmitting,
+        guard !isSubmitting, !isAccessRevoked,
               AccountNameRules.validate(candidate, existingNames: existingNames).isValid else {
             return
         }
@@ -369,7 +371,8 @@ struct AccountLoginSheet: View {
             title: "계정 로그인",
             onClose: onClose,
             footerTitle: footer.title,
-            isFooterDisabled: footer == .sendPasted && (model.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending),
+            isFooterDisabled: (footer == .retry && model.isAccessRevoked)
+                || (footer == .sendPasted && (model.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isSending)),
             onFooterAction: { perform(footer) }
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
