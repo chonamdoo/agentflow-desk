@@ -2643,7 +2643,10 @@ impl RegisteredSkillCatalog {
     pub fn from_reviewed_releases(releases: &[ReviewedRelease]) -> Result<Self, SkillBundleError> {
         let mut latest_by_id: BTreeMap<&str, &ReviewedRelease> = BTreeMap::new();
         for release in releases {
-            if !release.release.revoked && !release.release.purged {
+            if !release.release.revoked
+                && !release.release.purged
+                && release.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            {
                 latest_by_id.insert(release.id.as_str(), release);
             }
         }

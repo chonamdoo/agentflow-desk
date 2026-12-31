@@ -240,13 +240,13 @@ pub struct WorkerSkillCatalogSnapshot {
     pub entries: Vec<SkillCatalogEntry>,
 }
 
-fn encode_catalog_scope_segment(raw: &str, fallback: &str) -> String {
+fn encode_catalog_scope_segment(raw: Option<&str>) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return fallback.to_string();
-    }
-    let mut out = String::with_capacity(trimmed.len());
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "none".to_string();
+    };
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    out.push_str("set:");
     for &b in trimmed.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
             out.push(b as char);
@@ -264,9 +264,9 @@ pub fn worker_skill_catalog_scope_key(
     session_id: &str,
     turn_id: Option<&str>,
 ) -> String {
-    let project = encode_catalog_scope_segment(project_id.unwrap_or_default(), "unscoped");
-    let session = encode_catalog_scope_segment(session_id, "session");
-    let turn = encode_catalog_scope_segment(turn_id.unwrap_or_default(), "turn");
+    let project = encode_catalog_scope_segment(project_id);
+    let session = encode_catalog_scope_segment(Some(session_id));
+    let turn = encode_catalog_scope_segment(turn_id);
     format!("project:{project}|session:{session}|turn:{turn}")
 }
 
@@ -1955,6 +1955,16 @@ pub fn resolve_workspace_auto_skills_injection_with_mode(
     )
 }
 
+struct SkillsInjectionRequest<'a> {
+    data_dir: &'a Path,
+    workspace_dir: &'a Path,
+    home_dir: Option<&'a Path>,
+    provider: Option<SupportedProvider>,
+    policy: &'a AutoSkillsPolicy,
+    class_b_off: bool,
+    delivery_mode: &'a SkillDeliveryMode,
+}
+
 pub fn resolve_workspace_auto_skills_injection_for_provider(
     data_dir: &Path,
     workspace_dir: &Path,
@@ -1964,17 +1974,67 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
     class_b_off: bool,
     delivery_mode: &SkillDeliveryMode,
 ) -> Option<AutoSkillsInjection> {
+    resolve_skills_injection_for_provider_inner(
+        SkillsInjectionRequest {
+            data_dir,
+            workspace_dir,
+            home_dir,
+            provider,
+            policy,
+            class_b_off,
+            delivery_mode,
+        },
+        true,
+    )
+}
+
+pub fn resolve_required_skills_injection_for_provider(
+    data_dir: &Path,
+    workspace_dir: &Path,
+    home_dir: Option<&Path>,
+    provider: Option<SupportedProvider>,
+    policy: &AutoSkillsPolicy,
+    class_b_off: bool,
+    delivery_mode: &SkillDeliveryMode,
+) -> Option<AutoSkillsInjection> {
+    resolve_skills_injection_for_provider_inner(
+        SkillsInjectionRequest {
+            data_dir,
+            workspace_dir,
+            home_dir,
+            provider,
+            policy,
+            class_b_off,
+            delivery_mode,
+        },
+        false,
+    )
+}
+
+fn resolve_skills_injection_for_provider_inner(
+    req: SkillsInjectionRequest<'_>,
+    include_auto_recommendations: bool,
+) -> Option<AutoSkillsInjection> {
+    let SkillsInjectionRequest {
+        data_dir,
+        workspace_dir,
+        home_dir,
+        provider,
+        policy,
+        class_b_off,
+        delivery_mode,
+    } = req;
     if class_b_off {
         return None;
     }
-    if (!policy.enabled && policy.pinned_skill_ids.is_empty()) || policy.byte_budget == 0 {
+    let has_requested_auto = include_auto_recommendations && policy.enabled;
+    if (!has_requested_auto && policy.pinned_skill_ids.is_empty()) || policy.byte_budget == 0 {
         return None;
     }
     if is_symlink_path(workspace_dir).unwrap_or(true) || !workspace_dir.is_dir() {
         return None;
     }
     let releases = reviewed_releases().ok()?;
-    let clamped_max = policy.max_skills.clamp(1, MAX_AUTO_SKILLS_LIMIT);
 
     let mut seen_ids = HashSet::new();
     let mut candidate_skills: Vec<ResolvedAutoSkill> = Vec::new();
@@ -1992,8 +2052,11 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
             .rev()
             .find(|r| !r.release.revoked && !r.release.purged && r.id == pin)
         {
-            let shadowed_sources =
-                inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin);
+            let shadowed_sources = if include_auto_recommendations {
+                inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin)
+            } else {
+                Vec::new()
+            };
             let mut reasons = vec![
                 "owner_pin".to_string(),
                 "source:embedded_reviewed".to_string(),
@@ -2032,8 +2095,11 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
                 instructions_md: found.parsed.instructions_md.clone(),
             }
         } else if let Some(inactive) = releases.iter().rev().find(|r| r.id == pin) {
-            let shadowed_sources =
-                inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin);
+            let shadowed_sources = if include_auto_recommendations {
+                inspect_local_skill_candidates(data_dir, workspace_dir, home_dir, provider, pin)
+            } else {
+                Vec::new()
+            };
             let reason = if inactive.release.purged {
                 "embedded_release_purged"
             } else {
@@ -2113,65 +2179,72 @@ pub fn resolve_workspace_auto_skills_injection_for_provider(
         SkillDeliveryMode::StagedIndex { .. } if !has_local_pin => 0,
         _ => policy.byte_budget,
     };
-    let detected_stacks = detect_workspace_stacks(workspace_dir);
+    let detected_stacks = if include_auto_recommendations {
+        detect_workspace_stacks(workspace_dir)
+    } else {
+        Vec::new()
+    };
     let mut truncated_by_budget = false;
-    if policy.enabled && candidate_skills.len() < clamped_max {
-        let candidates = releases
-            .iter()
-            .rev()
-            .filter(|r| {
-                !r.release.revoked
-                    && !r.release.purged
-                    && r.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
-                    && seen_ids.insert(r.id.as_str())
-            })
-            .map(|r| SkillCandidate {
-                id: &r.id,
-                version: &r.release.version,
-                name: &r.parsed.name,
-                description: &r.parsed.description,
-                sha256: &r.release.tree.sha256,
-                instructions_md: &r.parsed.instructions_md,
-                body_bytes: r.parsed.body_bytes,
-            })
-            .collect::<Vec<_>>();
-        let auto = resolve_auto_skills_from_candidates(
-            &candidates,
-            &detected_stacks,
-            policy.task_kind,
-            policy.query_hint.as_deref(),
-            clamped_max - candidate_skills.len(),
-            candidate_byte_budget,
-        );
-        truncated_by_budget = auto.truncated_by_budget;
-        for mut skill in auto.skills {
-            let shadowed_sources = inspect_local_skill_candidates(
-                data_dir,
-                workspace_dir,
-                home_dir,
-                provider,
-                &skill.id,
+    if has_requested_auto {
+        let clamped_max = policy.max_skills.clamp(1, MAX_AUTO_SKILLS_LIMIT);
+        if candidate_skills.len() < clamped_max {
+            let candidates = releases
+                .iter()
+                .rev()
+                .filter(|r| {
+                    !r.release.revoked
+                        && !r.release.purged
+                        && r.id != MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                        && seen_ids.insert(r.id.as_str())
+                })
+                .map(|r| SkillCandidate {
+                    id: &r.id,
+                    version: &r.release.version,
+                    name: &r.parsed.name,
+                    description: &r.parsed.description,
+                    sha256: &r.release.tree.sha256,
+                    instructions_md: &r.parsed.instructions_md,
+                    body_bytes: r.parsed.body_bytes,
+                })
+                .collect::<Vec<_>>();
+            let auto = resolve_auto_skills_from_candidates(
+                &candidates,
+                &detected_stacks,
+                policy.task_kind,
+                policy.query_hint.as_deref(),
+                clamped_max - candidate_skills.len(),
+                candidate_byte_budget,
             );
-            if !shadowed_sources.is_empty() {
-                skill.reasons.push("collision:shadowed_local".to_string());
-                pin_diagnostics.push(SkillPinDiagnostic {
-                    slug: skill.id.clone(),
-                    status: "collision_resolved".to_string(),
-                    selected_source: Some(format!(
-                        "embedded_reviewed:{}@{}",
-                        skill.id, skill.version
-                    )),
-                    selected_path: None,
-                    shadowed_sources,
-                    delivery_channel: None,
-                    reason: "embedded_reviewed_precedence_over_local".to_string(),
-                });
+            truncated_by_budget = auto.truncated_by_budget;
+            for mut skill in auto.skills {
+                let shadowed_sources = inspect_local_skill_candidates(
+                    data_dir,
+                    workspace_dir,
+                    home_dir,
+                    provider,
+                    &skill.id,
+                );
+                if !shadowed_sources.is_empty() {
+                    skill.reasons.push("collision:shadowed_local".to_string());
+                    pin_diagnostics.push(SkillPinDiagnostic {
+                        slug: skill.id.clone(),
+                        status: "collision_resolved".to_string(),
+                        selected_source: Some(format!(
+                            "embedded_reviewed:{}@{}",
+                            skill.id, skill.version
+                        )),
+                        selected_path: None,
+                        shadowed_sources,
+                        delivery_channel: None,
+                        reason: "embedded_reviewed_precedence_over_local".to_string(),
+                    });
+                }
+                candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(
+                    &skill,
+                    "host_pre_turn_injection",
+                ));
+                candidate_skills.push(skill);
             }
-            candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(
-                &skill,
-                "host_pre_turn_injection",
-            ));
-            candidate_skills.push(skill);
         }
     }
 

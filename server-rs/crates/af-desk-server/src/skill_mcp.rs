@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use af_skill_bundle::fs_no_follow::{open_regular_no_follow, read_bounded};
 use af_skill_bundle::lock::is_lower_hex;
 use af_skill_bundle::registry::{ReviewedRelease, find_reviewed_release};
 use af_skill_bundle::tree::sha256_lower_hex;
+use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,9 +31,14 @@ use crate::providers::{
     registered_descriptors,
 };
 mod bot_skill_host;
+mod catalog_host;
 pub mod wire_contract;
 use crate::http_primitives::run_db;
 pub use bot_skill_host::BotSkillContext;
+use catalog_host::{HostSocketPaths, PendingReadReceipt, ProductSkillCatalogHost};
+pub use catalog_host::{
+    ProductSkillCatalogEvent, ProductSkillCatalogOpKind, ProductSkillCatalogOutcome,
+};
 
 pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
@@ -44,6 +51,8 @@ pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
 pub const SKILL_MCP_PIN_MANIFEST_SCHEMA: u64 = 1;
 
 pub const SKILL_MCP_PIN_MANIFEST_SCHEMA_V2: u64 = 2;
+
+pub const SKILL_MCP_PIN_MANIFEST_SCHEMA_V3: u64 = 3;
 
 pub const SKILL_MCP_CATALOG_DEFAULT_PAGE_SIZE: usize = 20;
 
@@ -74,10 +83,26 @@ struct PinManifest {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct PinManifestV2 {
+struct PinManifestV3 {
     schema: u64,
     read_budget_bytes: u64,
-    skills: Vec<PinManifestSkill>,
+    host_key: String,
+    snapshot_sha256: String,
+    skills: Vec<PinManifestSkillV3>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PinManifestSkillV3 {
+    name: String,
+    source: String,
+    version: String,
+    description: String,
+    sha256: String,
+    path: String,
+    mandatory: bool,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<PinManifestFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +157,8 @@ struct ProductSkillReadState {
     revoked: bool,
     delivered_bodies: BTreeSet<String>,
     delivered_bytes: u64,
+    pending_reads: BTreeMap<(String, String), PendingReadReceipt>,
+    events: VecDeque<ProductSkillCatalogEvent>,
 }
 
 #[derive(Debug)]
@@ -144,6 +171,8 @@ struct ProductSkillCatalogState {
     temp_dir: PathBuf,
     entries: Vec<SkillCatalogEntry>,
     items_by_id: BTreeMap<String, CatalogItemPlan>,
+    shutdown: Arc<AtomicBool>,
+    socket_paths: Option<HostSocketPaths>,
     read_state: Mutex<ProductSkillReadState>,
 }
 
@@ -190,11 +219,18 @@ pub struct ActiveSkillMcpSession {
     transport: SkillTransport,
     pins: Vec<bot_skill_host::Pin>,
     reviewed: Vec<String>,
-    product_catalog: Option<ProductSkillCatalogState>,
+    product_catalog: Option<Arc<ProductSkillCatalogState>>,
+    product_catalog_host: Option<ProductSkillCatalogHost>,
 }
 
 impl Drop for ActiveSkillMcpSession {
     fn drop(&mut self) {
+        if let Some(catalog) = &self.product_catalog {
+            catalog.revoke();
+        }
+        if let Some(host) = self.product_catalog_host.take() {
+            host.shutdown();
+        }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
@@ -305,7 +341,7 @@ pub fn probe_af_supports_skill_mcp(af_bin: &Path) -> bool {
 }
 
 pub fn probe_af_supports_skill_mcp_v2(af_bin: &Path) -> bool {
-    probe_af_cached(af_bin, &PROBE_V2_CACHE, run_af_skill_mcp_v2_probe)
+    probe_af_cached(af_bin, &PROBE_V2_CACHE, run_af_skill_mcp_v3_probe)
 }
 
 pub fn probe_resolved_af_supports_skill_mcp_v2(data_dir: &Path) -> bool {
@@ -413,8 +449,8 @@ impl Drop for ProbeDirGuard {
     }
 }
 
-fn run_af_skill_mcp_v2_probe(af_bin: &Path) -> bool {
-    let raw_dir = std::env::temp_dir().join(format!("af-skill-probe-v2-{}", Uuid::new_v4()));
+fn run_af_skill_mcp_v3_probe(af_bin: &Path) -> bool {
+    let raw_dir = std::env::temp_dir().join(format!("af-skill-probe-v3-{}", Uuid::new_v4()));
     if create_private_dir(&raw_dir).is_err() {
         return false;
     }
@@ -422,9 +458,14 @@ fn run_af_skill_mcp_v2_probe(af_bin: &Path) -> bool {
     let Ok(probe_dir) = fs::canonicalize(&raw_dir) else {
         return false;
     };
-    let manifest_path = probe_dir.join("probe-manifest-v2.json");
-    let manifest_bytes = br#"{"schema":2,"read_budget_bytes":0,"skills":[]}"#;
-    if write_private_file(&manifest_path, manifest_bytes).is_err() {
+    let manifest_path = probe_dir.join("probe-manifest-v3.json");
+    let manifest_bytes = format!(
+        r#"{{"schema":{},"read_budget_bytes":0,"host_key":"{}","snapshot_sha256":"{}","skills":[]}}"#,
+        SKILL_MCP_PIN_MANIFEST_SCHEMA_V3,
+        catalog_host::ZERO_HOST_KEY,
+        catalog_host::ZERO_SNAPSHOT_SHA256,
+    );
+    if write_private_file(&manifest_path, manifest_bytes.as_bytes()).is_err() {
         return false;
     }
     let mut cmd = Command::new(af_bin);
@@ -466,6 +507,7 @@ fn run_af_skill_mcp_v2_probe(af_bin: &Path) -> bool {
                     && resp["id"] == 1
                     && resp.get("error").is_none()
                     && resp["result"]["ttlMs"] == 0
+                    && resp["result"]["snapshot_sha256"] == catalog_host::ZERO_SNAPSHOT_SHA256
                     && resp["result"]["skills"]
                         .as_array()
                         .is_some_and(Vec::is_empty);
@@ -701,6 +743,7 @@ fn materialize_manifest_session(
                 })
                 .collect(),
             product_catalog: None,
+            product_catalog_host: None,
         })
     })();
 
@@ -980,51 +1023,84 @@ pub fn format_product_catalog_index_rule(total_count: usize, snapshot_sha256: &s
     )
 }
 
+fn pre_rendered_inline_skill_body<'a>(section: &'a str, pinned_ref: &str) -> Option<&'a str> {
+    let header = format!("### Skill: {pinned_ref}\n");
+    let start = section.find(&header)? + header.len();
+    let tail = &section[start..];
+    let end = tail
+        .find("\n\n### Skill: ")
+        .into_iter()
+        .chain(tail.find("\n\n<<<skill-mcp "))
+        .chain(tail.find("\n\nSkill source notes:"))
+        .min()
+        .unwrap_or(tail.len());
+    Some(&tail[..end])
+}
+
+fn is_complete_inline_skill_body(rendered_body: &str, expected_body: &str) -> bool {
+    let expected = expected_body.trim_end_matches('\n');
+    if expected.trim().is_empty() {
+        return false;
+    }
+    let rendered = rendered_body.trim_end_matches('\n');
+    if rendered.is_empty() || !rendered.starts_with(expected) {
+        return false;
+    }
+    let suffix = &rendered[expected.len()..];
+    !suffix.contains("[truncated to prompt budget]")
+}
+
+fn matching_receipt_for_skill<'a>(
+    injection: &'a AutoSkillsInjection,
+    idx: usize,
+    skill: &ResolvedAutoSkill,
+) -> Option<&'a LoadedSkillReceiptEntry> {
+    let expected_ref = skill.pinned_ref();
+    injection
+        .loaded_receipt
+        .get(idx)
+        .filter(|entry| entry.slug == skill.id && entry.pinned_ref == expected_ref)
+        .or_else(|| {
+            injection
+                .loaded_receipt
+                .iter()
+                .find(|entry| entry.slug == skill.id && entry.pinned_ref == expected_ref)
+        })
+}
+
 pub fn apply_product_catalog_to_injection(
     injection: &mut AutoSkillsInjection,
     catalog_index_rule: &str,
     byte_budget: usize,
 ) {
     if byte_budget == 0 {
+        let mut mandatory_or_pin_ids = BTreeSet::new();
+        for (idx, skill) in injection.resolution.skills.iter().enumerate() {
+            let is_mandatory =
+                is_mandatory_skill_for_task(&skill.id, injection.resolution.task_kind);
+            let is_owner_pin = matching_receipt_for_skill(injection, idx, skill)
+                .is_some_and(|entry| entry.source == "owner_pin");
+            if is_mandatory || is_owner_pin {
+                mandatory_or_pin_ids.insert(skill.id.clone());
+            }
+        }
         injection.resolution.truncated_by_budget = true;
         injection.resolution.total_body_bytes = 0;
         injection.resolution.skills.clear();
         injection.loaded_receipt.clear();
         injection.delivery_channels.clear();
         for diag in &mut injection.pin_diagnostics {
+            if mandatory_or_pin_ids.contains(diag.slug.as_str()) && diag.status != "failed" {
+                diag.status = "failed".to_string();
+                diag.selected_source = None;
+                diag.reason = "prompt_budget_exceeded".to_string();
+            }
             diag.delivery_channel = None;
         }
         injection.prompt_section.clear();
         return;
     }
-    let mut kept_skills = Vec::new();
-    let mut kept_receipts = Vec::new();
-    let mut delivery_channels = Vec::new();
-    for (idx, skill) in injection.resolution.skills.iter().enumerate() {
-        let is_mandatory = is_mandatory_skill_for_task(&skill.id, injection.resolution.task_kind);
-        let is_owner_pin = injection
-            .loaded_receipt
-            .get(idx)
-            .is_some_and(|entry| entry.source == "owner_pin");
-        if is_mandatory || is_owner_pin {
-            kept_skills.push(skill.clone());
-            if let Some(receipt) = injection.loaded_receipt.get(idx) {
-                kept_receipts.push(receipt.clone());
-            }
-            delivery_channels.push((skill.id.clone(), SkillDeliveryChannel::InlineBody));
-        }
-    }
-    let kept_set: BTreeSet<&str> = kept_skills.iter().map(|s| s.id.as_str()).collect();
-    let mut diags = injection.pin_diagnostics.clone();
-    for diag in &mut diags {
-        if kept_set.contains(diag.slug.as_str()) {
-            if diag.status != "failed" {
-                diag.delivery_channel = Some(SkillDeliveryChannel::InlineBody);
-            }
-        } else {
-            diag.delivery_channel = None;
-        }
-    }
+    let original_section = injection.prompt_section.clone();
     let mut section = if catalog_index_rule.len() <= byte_budget {
         catalog_index_rule.to_string()
     } else {
@@ -1034,33 +1110,98 @@ pub fn apply_product_catalog_to_injection(
         }
         catalog_index_rule[..end].to_string()
     };
-    if !kept_skills.is_empty() {
-        let mut receipt_block =
-            String::from("\nLoaded receipt (mandatory/pinned, host-pinned slug@sha256):");
-        for receipt in &kept_receipts {
-            receipt_block.push_str(&format!("\n- {} ({})", receipt.pinned_ref, receipt.source));
+    let mut truncated = catalog_index_rule.len() > byte_budget;
+    let receipt_header = "\nLoaded receipt (mandatory/pinned, host-pinned slug@sha256):";
+    let mut kept_skills = Vec::new();
+    let mut kept_receipts = Vec::new();
+    let mut delivery_channels = Vec::new();
+    let mut receipt_lines = Vec::new();
+    let mut rendered_blocks = Vec::new();
+    let mut omitted_reasons: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut receipt_len = 0usize;
+    let mut blocks_len = 0usize;
+
+    for (idx, skill) in injection.resolution.skills.iter().enumerate() {
+        let is_mandatory = is_mandatory_skill_for_task(&skill.id, injection.resolution.task_kind);
+        let receipt_opt = matching_receipt_for_skill(injection, idx, skill);
+        let is_owner_pin = receipt_opt.is_some_and(|entry| entry.source == "owner_pin");
+        if !(is_mandatory || is_owner_pin) {
+            continue;
         }
-        if section.len().saturating_add(receipt_block.len()) <= byte_budget {
-            section.push_str(&receipt_block);
+        let Some(receipt) = receipt_opt else {
+            truncated = true;
+            omitted_reasons.insert(skill.id.clone(), "inline_body_missing_or_truncated");
+            continue;
+        };
+        let pinned_ref = skill.pinned_ref();
+        let Some(rendered_body) = pre_rendered_inline_skill_body(&original_section, &pinned_ref)
+            .filter(|body| is_complete_inline_skill_body(body, &skill.instructions_md))
+        else {
+            truncated = true;
+            omitted_reasons.insert(skill.id.clone(), "inline_body_missing_or_truncated");
+            continue;
+        };
+        let body_trimmed = rendered_body.trim_end_matches('\n');
+        let block = format!("\n\n### Skill: {pinned_ref}\n{body_trimmed}");
+        let receipt_line = format!("\n- {} ({})", receipt.pinned_ref, receipt.source);
+        let next_receipt_len = if receipt_lines.is_empty() {
+            receipt_header.len().saturating_add(receipt_line.len())
+        } else {
+            receipt_len.saturating_add(receipt_line.len())
+        };
+        let next_blocks_len = blocks_len.saturating_add(block.len());
+        if section
+            .len()
+            .saturating_add(next_receipt_len)
+            .saturating_add(next_blocks_len)
+            <= byte_budget
+        {
+            receipt_len = next_receipt_len;
+            blocks_len = next_blocks_len;
+            receipt_lines.push(receipt_line);
+            rendered_blocks.push(block);
+            kept_skills.push(skill.clone());
+            kept_receipts.push(receipt.clone());
+            delivery_channels.push((skill.id.clone(), SkillDeliveryChannel::InlineBody));
+        } else {
+            truncated = true;
+            omitted_reasons.insert(skill.id.clone(), "prompt_budget_exceeded");
         }
-        for skill in &kept_skills {
-            let header = format!("\n\n### Skill: {}\n", skill.pinned_ref());
-            if section
-                .len()
-                .saturating_add(header.len())
-                .saturating_add(skill.instructions_md.len())
-                <= byte_budget
-            {
-                section.push_str(&header);
-                section.push_str(&skill.instructions_md);
+    }
+
+    if !receipt_lines.is_empty() {
+        section.push_str(receipt_header);
+        for line in receipt_lines {
+            section.push_str(&line);
+        }
+        for block in rendered_blocks {
+            section.push_str(&block);
+        }
+    }
+
+    let kept_set: BTreeSet<&str> = kept_skills.iter().map(|s| s.id.as_str()).collect();
+    let mut diags = injection.pin_diagnostics.clone();
+    for diag in &mut diags {
+        if kept_set.contains(diag.slug.as_str()) {
+            if diag.status != "failed" {
+                diag.delivery_channel = Some(SkillDeliveryChannel::InlineBody);
             }
+        } else if let Some(&reason) = omitted_reasons.get(diag.slug.as_str()) {
+            if diag.status != "failed" {
+                diag.status = "failed".to_string();
+                diag.selected_source = None;
+                diag.reason = reason.to_string();
+            }
+            diag.delivery_channel = None;
+        } else {
+            diag.delivery_channel = None;
         }
     }
     let notes = format_skill_pin_diagnostic_notes(&diags);
     if !notes.is_empty() {
         append_bounded_skill_notes(&mut section, &notes, byte_budget);
     }
-    injection.resolution.truncated_by_budget = false;
+    injection.resolution.truncated_by_budget = truncated;
     injection.resolution.total_body_bytes = kept_skills.iter().map(|s| s.body_bytes).sum();
     injection.resolution.skills = kept_skills;
     injection.loaded_receipt = kept_receipts;
@@ -1168,21 +1309,65 @@ fn parse_product_catalog_cursor(
 }
 
 impl ProductSkillCatalogState {
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn record_denied(&self, op: ProductSkillCatalogOpKind, reason: &'static str) {
+        if let Ok(mut state) = self.read_state.lock() {
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    reason: Some(reason),
+                },
+            );
+        }
+    }
+
+    fn events_snapshot(&self) -> Vec<ProductSkillCatalogEvent> {
+        self.read_state
+            .lock()
+            .map(|state| state.events.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn check_grant(
         &self,
         state: &mut ProductSkillReadState,
         scope_key: &str,
     ) -> Result<(), ProductSkillCatalogError> {
-        if state.revoked {
+        if self.is_shutdown() || state.revoked {
+            state.revoked = true;
+            state.pending_reads.clear();
             return Err(ProductSkillCatalogError::Revoked);
         }
         if scope_key != self.scope_key {
             return Err(ProductSkillCatalogError::ScopeMismatch);
         }
+        if let Some(paths) = self.socket_paths.as_ref()
+            && !catalog_host::verify_socket_paths(paths)
+        {
+            state.revoked = true;
+            state.pending_reads.clear();
+            return Err(ProductSkillCatalogError::Revoked);
+        }
         match read_regular_bytes_no_follow(&self.manifest_path, SKILL_MCP_MANIFEST_MAX_BYTES) {
-            Some(content) if sha256_lower_hex(&content) == self.manifest_sha256 => Ok(()),
+            Some(content)
+                if catalog_host::grant_matches(
+                    &sha256_lower_hex(&content),
+                    &self.manifest_sha256,
+                ) =>
+            {
+                Ok(())
+            }
             _ => {
                 state.revoked = true;
+                state.pending_reads.clear();
                 Err(ProductSkillCatalogError::Revoked)
             }
         }
@@ -1222,12 +1407,90 @@ impl ProductSkillCatalogState {
         })
     }
 
+    #[cfg(unix)]
+    pub(super) fn list_page_via_host(
+        &self,
+        grant: &str,
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<(), ProductSkillCatalogError> {
+        if !catalog_host::grant_matches(grant, &self.manifest_sha256) {
+            self.record_denied(ProductSkillCatalogOpKind::List, "grant_mismatch");
+            return Err(ProductSkillCatalogError::Revoked);
+        }
+        match self.list_page(&self.scope_key, page_size, cursor) {
+            Ok(_) => {
+                if let Ok(mut state) = self.read_state.lock() {
+                    catalog_host::push_event(
+                        &mut state.events,
+                        ProductSkillCatalogEvent {
+                            op: ProductSkillCatalogOpKind::List,
+                            outcome: ProductSkillCatalogOutcome::Allowed,
+                            source: None,
+                            version: None,
+                            bytes: None,
+                            reason: None,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.record_denied(
+                    ProductSkillCatalogOpKind::List,
+                    catalog_host::error_reason(&err),
+                );
+                Err(err)
+            }
+        }
+    }
+
     fn read_file(
         &self,
         scope_key: &str,
         source: &str,
         id: &str,
         rel_path: &str,
+    ) -> Result<ProductSkillReadResult, ProductSkillCatalogError> {
+        self.read_file_inner(scope_key, source, id, rel_path, None)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn read_file_via_host(
+        &self,
+        grant: &str,
+        id: &str,
+        rel_path: &str,
+    ) -> Result<(), ProductSkillCatalogError> {
+        if !catalog_host::grant_matches(grant, &self.manifest_sha256) {
+            self.record_denied(ProductSkillCatalogOpKind::Read, "grant_mismatch");
+            return Err(ProductSkillCatalogError::Revoked);
+        }
+        match self.read_file_inner(
+            &self.scope_key,
+            EMBEDDED_REVIEWED_CATALOG_SOURCE,
+            id,
+            rel_path,
+            Some(grant),
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.record_denied(
+                    ProductSkillCatalogOpKind::Read,
+                    catalog_host::error_reason(&err),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn read_file_inner(
+        &self,
+        scope_key: &str,
+        source: &str,
+        id: &str,
+        rel_path: &str,
+        host_grant: Option<&str>,
     ) -> Result<ProductSkillReadResult, ProductSkillCatalogError> {
         if source != EMBEDDED_REVIEWED_CATALOG_SOURCE {
             return Err(ProductSkillCatalogError::DisallowedSource);
@@ -1339,6 +1602,37 @@ impl ProductSkillCatalogState {
         if rel_path == "SKILL.md" {
             state.delivered_bodies.insert(id.to_owned());
         }
+        if let Some(grant) = host_grant {
+            let key = (item.id.clone(), rel_path.to_owned());
+            match state.pending_reads.get_mut(&key) {
+                Some(existing) if catalog_host::grant_matches(&existing.grant, grant) => {
+                    existing.count = existing.count.saturating_add(1);
+                }
+                _ => {
+                    state.pending_reads.insert(
+                        key,
+                        PendingReadReceipt {
+                            grant: grant.to_owned(),
+                            source: item.source.clone(),
+                            version: item.version.clone(),
+                            bytes: target_bytes,
+                            count: 1,
+                        },
+                    );
+                }
+            }
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Read,
+                    outcome: ProductSkillCatalogOutcome::Allowed,
+                    source: Some(item.source.clone()),
+                    version: Some(item.version.clone()),
+                    bytes: Some(target_bytes),
+                    reason: None,
+                },
+            );
+        }
         let remaining_budget_bytes = self.read_budget_bytes.saturating_sub(state.delivered_bytes);
         Ok(ProductSkillReadResult {
             source: item.source.clone(),
@@ -1352,9 +1646,131 @@ impl ProductSkillCatalogState {
         })
     }
 
+    #[cfg(unix)]
+    pub(super) fn confirm_delivered(
+        &self,
+        grant: &str,
+        name: &str,
+        rel_path: &str,
+    ) -> Result<(), ProductSkillCatalogError> {
+        if !catalog_host::grant_matches(grant, &self.manifest_sha256) {
+            self.record_denied(ProductSkillCatalogOpKind::Delivered, "grant_mismatch");
+            return Err(ProductSkillCatalogError::Revoked);
+        }
+        if !is_valid_skill_mcp_name(name) {
+            self.record_denied(ProductSkillCatalogOpKind::Delivered, "unknown_skill");
+            return Err(ProductSkillCatalogError::UnknownSkill);
+        }
+        if !is_safe_skill_rel_path(rel_path) {
+            self.record_denied(ProductSkillCatalogOpKind::Delivered, "unknown_file");
+            return Err(ProductSkillCatalogError::UnknownFile);
+        }
+        let mut state = self
+            .read_state
+            .lock()
+            .map_err(|_| ProductSkillCatalogError::Revoked)?;
+        if let Err(err) = self.check_grant(&mut state, &self.scope_key) {
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    reason: Some(catalog_host::error_reason(&err)),
+                },
+            );
+            return Err(err);
+        }
+        let key = (name.to_owned(), rel_path.to_owned());
+        let Some(pending) = state.pending_reads.get_mut(&key) else {
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    reason: Some("read_not_recorded"),
+                },
+            );
+            return Err(ProductSkillCatalogError::BodyNotYetRead);
+        };
+        if !catalog_host::grant_matches(&pending.grant, grant) {
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    reason: Some("grant_mismatch"),
+                },
+            );
+            return Err(ProductSkillCatalogError::Revoked);
+        }
+        let source = pending.source.clone();
+        let version = pending.version.clone();
+        let bytes = pending.bytes;
+        let remove = if pending.count <= 1 {
+            true
+        } else {
+            pending.count -= 1;
+            false
+        };
+        if remove {
+            state.pending_reads.remove(&key);
+        }
+        if let Err(err) = self.check_grant(&mut state, &self.scope_key) {
+            catalog_host::push_event(
+                &mut state.events,
+                ProductSkillCatalogEvent {
+                    op: ProductSkillCatalogOpKind::Delivered,
+                    outcome: ProductSkillCatalogOutcome::Denied,
+                    source: None,
+                    version: None,
+                    bytes: None,
+                    reason: Some(catalog_host::error_reason(&err)),
+                },
+            );
+            return Err(err);
+        }
+        catalog_host::push_event(
+            &mut state.events,
+            ProductSkillCatalogEvent {
+                op: ProductSkillCatalogOpKind::Delivered,
+                outcome: ProductSkillCatalogOutcome::Allowed,
+                source: Some(source),
+                version: Some(version),
+                bytes: Some(bytes),
+                reason: None,
+            },
+        );
+        Ok(())
+    }
+
     fn revoke(&self) {
+        self.shutdown.store(true, Ordering::Release);
         if let Ok(mut state) = self.read_state.lock() {
+            let was_revoked = state.revoked;
             state.revoked = true;
+            state.pending_reads.clear();
+            if !was_revoked {
+                catalog_host::push_event(
+                    &mut state.events,
+                    ProductSkillCatalogEvent {
+                        op: ProductSkillCatalogOpKind::Revoked,
+                        outcome: ProductSkillCatalogOutcome::Allowed,
+                        source: None,
+                        version: None,
+                        bytes: None,
+                        reason: Some("revoked"),
+                    },
+                );
+            }
         }
         let _ = fs::remove_file(&self.manifest_path);
     }
@@ -1375,6 +1791,12 @@ impl ActiveSkillMcpSession {
         self.product_catalog
             .as_ref()
             .map(|catalog| catalog.snapshot_sha256.as_str())
+    }
+
+    pub fn product_catalog_events(&self) -> Vec<ProductSkillCatalogEvent> {
+        self.product_catalog
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| catalog.events_snapshot())
     }
 
     pub fn list_product_catalog_page(
@@ -1406,6 +1828,9 @@ impl ActiveSkillMcpSession {
         if let Some(catalog) = &self.product_catalog {
             catalog.revoke();
         }
+        if let Some(host) = &self.product_catalog_host {
+            host.shutdown();
+        }
     }
 }
 
@@ -1423,6 +1848,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
         || snapshot.scope_key.is_empty()
         || snapshot.entries.is_empty()
         || snapshot.total_count != snapshot.entries.len()
+        || !catalog_host::is_valid_real_snapshot_sha256(&snapshot.snapshot_sha256)
     {
         return None;
     }
@@ -1437,6 +1863,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
     if !probe_af_supports_skill_mcp_v2(af_bin) {
         return None;
     }
+    let host_key = catalog_host::generate_host_key().ok()?;
     let canonical_af = fs::canonicalize(af_bin).ok()?;
     let transport = provider.skill_transport();
     let raw_dir = catalog_dir(data_dir, transport).ok()?;
@@ -1459,6 +1886,11 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
         for entry in &snapshot.entries {
             if entry.source != EMBEDDED_REVIEWED_CATALOG_SOURCE {
                 return Err(format!("disallowed catalog source {:?}", entry.source));
+            }
+            if !catalog_host::validate_catalog_source(&entry.source)
+                || !catalog_host::validate_catalog_version(&entry.version)
+            {
+                return Err(format!("invalid catalog metadata for {:?}", entry.id));
             }
             if !is_valid_skill_mcp_name(&entry.id) || !seen_ids.insert(entry.id.as_str()) {
                 return Err(format!("invalid or duplicate skill id {:?}", entry.id));
@@ -1523,22 +1955,32 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             }
             manifest_files.sort_by(|a, b| a.rel.cmp(&b.rel));
 
-            let manifest_skill = PinManifestSkill {
+            let manifest_skill_v1 = PinManifestSkill {
                 name: entry.id.clone(),
+                description: description.clone(),
+                sha256: skill_md_meta.sha256.clone(),
+                path: skill_md_path.display().to_string(),
+                mandatory,
+                bytes: skill_md_meta.bytes,
+                files: manifest_files.clone(),
+            };
+            pins.push(bot_skill_host::Pin::from_manifest(
+                manifest_skill_v1,
+                "reviewed",
+                Some(entry.version.clone()),
+            ));
+            reviewed.push(entry.id.clone());
+            manifest_skills.push(PinManifestSkillV3 {
+                name: entry.id.clone(),
+                source: entry.source.clone(),
+                version: entry.version.clone(),
                 description,
                 sha256: skill_md_meta.sha256.clone(),
                 path: skill_md_path.display().to_string(),
                 mandatory,
                 bytes: skill_md_meta.bytes,
                 files: manifest_files,
-            };
-            pins.push(bot_skill_host::Pin::from_manifest(
-                manifest_skill.clone(),
-                "reviewed",
-                Some(entry.version.clone()),
-            ));
-            reviewed.push(entry.id.clone());
-            manifest_skills.push(manifest_skill);
+            });
             items_by_id.insert(
                 entry.id.clone(),
                 CatalogItemPlan {
@@ -1554,15 +1996,21 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             );
         }
 
-        let manifest = PinManifestV2 {
-            schema: SKILL_MCP_PIN_MANIFEST_SCHEMA_V2,
+        manifest_skills.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut sorted_entries = snapshot.entries.clone();
+        sorted_entries.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let manifest = PinManifestV3 {
+            schema: SKILL_MCP_PIN_MANIFEST_SCHEMA_V3,
             read_budget_bytes,
+            host_key: host_key.clone(),
+            snapshot_sha256: snapshot.snapshot_sha256.clone(),
             skills: manifest_skills,
         };
         let manifest_bytes =
-            serde_json::to_vec(&manifest).map_err(|e| format!("serialize manifest v2: {e}"))?;
+            serde_json::to_vec(&manifest).map_err(|e| format!("serialize manifest v3: {e}"))?;
         if manifest_bytes.len() as u64 > SKILL_MCP_MANIFEST_MAX_BYTES {
-            return Err("manifest v2 exceeds max bytes".to_string());
+            return Err("manifest v3 exceeds max bytes".to_string());
         }
         let manifest_sha256 = sha256_lower_hex(&manifest_bytes);
         let manifest_path_raw = session_dir.join("pin-manifest.json");
@@ -1571,12 +2019,49 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
         let manifest_path = fs::canonicalize(&manifest_path_raw)
             .map_err(|e| format!("canonicalize pin-manifest.json: {e}"))?;
 
+        #[cfg(unix)]
+        let (listener, socket_paths) = {
+            use std::os::unix::fs::MetadataExt;
+            let expected_uid = fs::symlink_metadata(&session_dir)
+                .map_err(|e| format!("stat session dir: {e}"))?
+                .uid();
+            catalog_host::create_unix_host_listener(&host_key, expected_uid)?
+        };
+        #[cfg(not(unix))]
+        return Err("unix domain socket host is unavailable on this platform".to_string());
+
+        #[cfg(unix)]
+        let shutdown = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let catalog_state = Arc::new(ProductSkillCatalogState {
+            scope_key: snapshot.scope_key.clone(),
+            snapshot_sha256: snapshot.snapshot_sha256.clone(),
+            manifest_path: manifest_path.clone(),
+            manifest_sha256,
+            read_budget_bytes,
+            temp_dir: session_dir.clone(),
+            entries: sorted_entries,
+            items_by_id,
+            shutdown: Arc::clone(&shutdown),
+            socket_paths: Some(socket_paths.clone()),
+            read_state: Mutex::new(ProductSkillReadState::default()),
+        });
+        #[cfg(unix)]
+        let catalog_host = ProductSkillCatalogHost::start(
+            listener,
+            socket_paths,
+            shutdown,
+            Arc::clone(&catalog_state),
+        )?;
+
+        #[cfg(unix)]
         let args = vec![
             "skill".to_string(),
             "mcp".to_string(),
             "--pin-manifest".to_string(),
             manifest_path.display().to_string(),
         ];
+        #[cfg(unix)]
         let mcp_config_path = match transport {
             SkillTransport::StdioConfig => Some(
                 write_claude_stdio_mcp_config(
@@ -1590,6 +2075,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             _ => None,
         };
 
+        #[cfg(unix)]
         let attachment = SkillMcpAttachment {
             server_name: SKILL_MCP_SERVER_NAME.to_string(),
             command: canonical_af,
@@ -1597,20 +2083,11 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             allowed_tool_names: SKILL_MCP_TOOLS.iter().map(|s| (*s).to_string()).collect(),
             mcp_config_path,
         };
+        #[cfg(unix)]
         let compact_index_section =
             format_product_catalog_index_rule(snapshot.total_count, &snapshot.snapshot_sha256);
-        let catalog_state = ProductSkillCatalogState {
-            scope_key: snapshot.scope_key.clone(),
-            snapshot_sha256: snapshot.snapshot_sha256.clone(),
-            manifest_path: manifest_path.clone(),
-            manifest_sha256,
-            read_budget_bytes,
-            temp_dir: session_dir.clone(),
-            entries: snapshot.entries.clone(),
-            items_by_id,
-            read_state: Mutex::new(ProductSkillReadState::default()),
-        };
 
+        #[cfg(unix)]
         Ok(ActiveSkillMcpSession {
             attachment,
             manifest_path,
@@ -1622,6 +2099,7 @@ pub fn maybe_prepare_product_catalog_skill_mcp_with_af_bin(
             pins,
             reviewed,
             product_catalog: Some(catalog_state),
+            product_catalog_host: Some(catalog_host),
         })
     })();
 
