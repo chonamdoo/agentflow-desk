@@ -4491,7 +4491,7 @@ async fn project_skill_consent_binds_registered_source_and_content() {
         "revoked",
     );
     env.write_workspace(".agent-flow/skills/write-for-work/SKILL.md", "reserved");
-    let cfg = Config {
+    let make_cfg = || Config {
         port: 0,
         host: "127.0.0.1".to_string(),
         token: TEST_TOKEN.to_string(),
@@ -4510,7 +4510,7 @@ async fn project_skill_consent_binds_registered_source_and_content() {
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
-    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let srv = spawn_server(make_cfg(), None).await.expect("spawn server");
 
     let port = srv.port();
     let (status, proj) = http_req(
@@ -4523,18 +4523,34 @@ async fn project_skill_consent_binds_registered_source_and_content() {
     assert_eq!(status, StatusCode::CREATED);
     let pid = proj["project"]["id"].as_str().unwrap();
     let url = format!("/api/agent-config/skills?projectId={pid}");
-    let get = || http_req(port, Method::GET, &url, None);
-    let patch = |list: Value| {
+    let get_on = |p: u16| http_req(p, Method::GET, &url, None);
+    let get = || get_on(port);
+    let patch_version_on = |p: u16, list: Value, version: u64| {
         http_req(
-            port,
+            p,
             Method::PATCH,
             "/api/settings",
-            Some(json!({"projects":{(pid):{"approvedSkills":list}}})),
+            Some(
+                json!({"projects":{(pid):{"approvedSkills":list,"approvedSkillsVersion":version}}}),
+            ),
         )
     };
+    let patch_version = |list: Value, version: u64| patch_version_on(port, list, version);
     let (status, body) = get().await;
     assert_eq!(status, StatusCode::OK);
     let trust = &body["projectTrust"];
+    assert_eq!(trust["version"], json!(0), "{trust}");
+    assert_eq!(
+        trust["issues"],
+        json!([{"code":"reserved","source":".agent-flow/skills"}]),
+        "{trust}"
+    );
+    assert!(!trust["issues"].to_string().contains("write-for-work"));
+    assert!(
+        !trust["issues"]
+            .to_string()
+            .contains("code-generation-discipline")
+    );
     assert_eq!(
         trust["candidates"].as_array().map(Vec::len),
         Some(1),
@@ -4555,15 +4571,87 @@ async fn project_skill_consent_binds_registered_source_and_content() {
             ..
         })
     ));
+    let unprivileged_version = env.open_empty_db().patch_settings_json(
+        &env.data_dir,
+        &json!({"projects":{(pid):{"approvedSkillsVersion":99}}}),
+    );
+    assert!(matches!(
+        unprivileged_version,
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let (status, err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[approval]}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(
+        err["error"]["code"],
+        json!(af_desk_db::settings::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE)
+    );
     let mut bad = approval.clone();
     bad["source"] = json!("../.agent-flow/skills");
-    assert_eq!(patch(json!([bad])).await.0, StatusCode::BAD_REQUEST);
-    let (status, result) = patch(json!([approval])).await;
+    assert_eq!(
+        patch_version(json!([bad]), 0).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, result) = patch_version(json!([approval]), 0).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(
-        get().await.1["projectTrust"]["candidates"][0]["approved"],
+        result["projects"][pid]["approvedSkillsVersion"],
+        json!(1),
+        "{result}"
+    );
+    let (_, after_approve) = get().await;
+    assert_eq!(
+        after_approve["projectTrust"]["candidates"][0]["approved"],
         true
     );
+    assert_eq!(after_approve["projectTrust"]["version"], json!(1));
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkillsVersion":99}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"theme":"dark","projects":{(pid):{"model":"claude-sonnet-4"}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(1));
+    let (status, _) = patch_version(json!([]), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(2));
+    let (status, _) = patch_version(json!([approval]), 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(3));
+    for stale_version in [0, 1] {
+        let (status, err) = patch_version(json!([approval]), stale_version).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+        assert_eq!(
+            err["error"]["code"],
+            json!(af_desk_db::settings::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE)
+        );
+    }
     let settings = af_desk_db::read_settings_json(&env.data_dir);
     let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
     assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
@@ -4585,7 +4673,14 @@ async fn project_skill_consent_binds_registered_source_and_content() {
     fs::remove_dir_all(env.workspace.join(".claude")).unwrap();
     env.write_workspace(rel, "changed");
     assert!(allowed(&settings, pid, &env.workspace).is_empty());
-    assert_eq!(patch(json!([approval])).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        patch_version(json!([approval]), 2).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        patch_version(json!([approval]), 3).await.0,
+        StatusCode::BAD_REQUEST
+    );
     #[cfg(unix)]
     {
         let file = env.workspace.join(rel);
@@ -4602,7 +4697,404 @@ async fn project_skill_consent_binds_registered_source_and_content() {
                 .is_empty()
         );
     }
-    assert_eq!(patch(json!([])).await.0, StatusCode::OK);
-    assert_eq!(get().await.1["projectTrust"]["saved"], json!([]));
+    srv.shutdown().await;
+    let srv = spawn_server(make_cfg(), None)
+        .await
+        .expect("restart server");
+    let port = srv.port();
+    assert_eq!(get_on(port).await.1["projectTrust"]["version"], json!(3));
+    assert_eq!(
+        patch_version_on(port, json!([]), 2).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(patch_version_on(port, json!([]), 3).await.0, StatusCode::OK);
+    let (_, after_revoke) = get_on(port).await;
+    assert_eq!(after_revoke["projectTrust"]["saved"], json!([]));
+    assert_eq!(after_revoke["projectTrust"]["version"], json!(4));
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
+    use af_desk_server::agent_instructions::discover_loaded_session_config_with_context;
+    use af_desk_server::agent_instructions::project_skill_trust::{
+        PatchValidationError, ScanError, catalog, scan_report, validate_patch,
+    };
+
+    let env = TempEnv::new("fm-safe");
+    let long_description = "y".repeat(513);
+    env.write_workspace(
+        ".claude/skills/long-description/SKILL.md",
+        &format!(
+            "---\nname: long-description\ndescription: >-\n  {long_description}\n---\nBODY_MARKER_LONG\n"
+        ),
+    );
+    env.write_workspace(
+        ".claude/skills/folded-ok/SKILL.md",
+        "---\nmetadata:\n  name: spoof-name\n  description: spoof-desc\nnotes: |\n  name: nested-block\n  description: nested-block-desc\nquoted_note: \"x\nname: spoof-quoted\ndescription: spoof-quoted-desc\n\"\nflow_note: [\nname: spoof-flow,\ndescription: spoof-flow-desc\n]\nname: \"folded-ok\"  # inline\ndescription: >-  \n  First folded line\n  second folded line.\n\n  Second paragraph.\n---\nBODY_MARKER_FOLDED\n",
+    );
+    env.write_workspace(
+        ".claude/skills/tab-dup/SKILL.md",
+        "---\nname:\tbad\nname: tab-dup\ndescription: tab-dup-desc\n---\nBODY_MARKER_TAB_DUP\n",
+    );
+    env.write_workspace(
+        ".claude/skills/My_Skill/SKILL.md",
+        "---\nname: My_Skill\ndescription: invalid-worker-name\n---\nBODY_MARKER_BAD_NAME\n",
+    );
+    env.write_workspace(
+        ".claude/skills/-bad/SKILL.md",
+        "---\nname: -bad\ndescription: leading-hyphen\n---\nBODY_MARKER_LEADING_HYPHEN\n",
+    );
+    env.write_workspace(
+        ".claude/skills/literal-ok/SKILL.md",
+        "---\nname: 'literal-ok'\ndescription: |-\n  Line one\n  Line two\n---\nBODY_MARKER_LITERAL\n",
+    );
+    env.write_workspace(
+        ".claude/skills/empty-block/SKILL.md",
+        "---\nname: empty-block\ndescription: >-\n---\nBODY_MARKER_EMPTY_BLOCK\n",
+    );
+    env.write_workspace(
+        ".claude/skills/unclosed-fm/SKILL.md",
+        "---\nname: unclosed-fm\ndescription: SECRET_UNCLOSED_BODY\n",
+    );
+    env.write_workspace(
+        ".claude/skills/ctrl-desc/SKILL.md",
+        "---\nname: ctrl-desc\ndescription: \"safe\\u001b[31m\\u202e\"\n---\nBODY_MARKER_CTRL\n",
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: env.root.join("locks"),
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "project-skills-fm".to_owned(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+    let (status, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"FmSafe","path":env.workspace})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().unwrap();
+    let url = format!("/api/agent-config/skills?projectId={pid}");
+    let (status, body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body_text = body.to_string();
+    for secret in [
+        "BODY_MARKER_",
+        "SECRET_UNCLOSED_BODY",
+        "spoof-name",
+        "spoof-desc",
+        "spoof-quoted",
+        "spoof-flow",
+        "tab-dup-desc",
+        "nested-block",
+        "\\u001b",
+        "\\u202e",
+        "\u{001b}",
+        "\u{202e}",
+    ] {
+        assert!(!body_text.contains(secret), "leaked {secret}: {body_text}");
+    }
+
+    let expected_folded = "First folded line second folded line.\nSecond paragraph.";
+    let expected_literal = "Line one\nLine two";
+
+    let trust = &body["projectTrust"];
+    assert!(trust.as_object().is_some_and(|m| m.len() == 4));
+    assert!(trust.get("issues").is_none(), "{trust}");
+    assert_eq!(trust["version"], json!(0));
+    let trust_version = trust["version"].as_u64().expect("trust version");
+    let candidates = trust["candidates"].as_array().expect("candidates");
+    let find_cand = |slug: &str| {
+        candidates
+            .iter()
+            .find(|c| c["approval"]["slug"] == slug)
+            .unwrap_or_else(|| panic!("missing candidate {slug}: {candidates:?}"))
+    };
+    assert_eq!(
+        find_cand("folded-ok")["approval"]["source"],
+        ".claude/skills"
+    );
+    assert_eq!(find_cand("folded-ok")["description"], expected_folded);
+    assert_eq!(find_cand("literal-ok")["description"], expected_literal);
+    assert_eq!(find_cand("empty-block")["description"], "");
+    assert!(!candidates.iter().any(|c| matches!(
+        c["approval"]["slug"].as_str(),
+        Some("unclosed-fm" | "ctrl-desc" | "tab-dup" | "My_Skill" | "-bad")
+    )));
+
+    let skills = body["skills"].as_array().expect("skills");
+    let find_skill = |name: &str| {
+        skills
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing skill {name}: {skills:?}"))
+    };
+    assert_eq!(find_skill("folded-ok")["description"], expected_folded);
+    assert_eq!(find_skill("literal-ok")["description"], expected_literal);
+    assert!(find_skill("empty-block").get("description").is_none());
+    assert!(find_skill("unclosed-fm").get("description").is_none());
+    assert!(find_skill("ctrl-desc").get("description").is_none());
+    assert!(find_skill("tab-dup").get("description").is_none());
+
+    let home = env.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let loaded = discover_loaded_session_config_with_context(
+        &env.data_dir,
+        &home,
+        Some(&env.workspace),
+        Some(pid),
+        "s-fm",
+        Some(&env.workspace.display().to_string()),
+        "claude",
+    );
+    let worker_skills = loaded["skills"].as_array().expect("worker skills");
+    assert_eq!(find_cand("long-description")["description"], long_description);
+    for list in [skills, worker_skills] {
+        assert!(!list.iter().any(|item| matches!(
+            item["name"].as_str(),
+            Some("My_Skill" | "-bad")
+        )));
+        assert!(list.iter().any(|item| {
+            item["name"] == "long-description" && item["description"] == long_description
+        }));
+    }
+    let worker_folded = worker_skills
+        .iter()
+        .find(|s| s["name"] == "folded-ok")
+        .expect("worker folded-ok");
+    assert_eq!(worker_folded["description"], expected_folded);
+    assert_eq!(
+        worker_folded["file"]["path"],
+        ".claude/skills/folded-ok/SKILL.md"
+    );
+
+    let empty_ws = env.root.join("empty-ws");
+    fs::create_dir_all(&empty_ws).unwrap();
+    let empty_report = scan_report("empty", &empty_ws).expect("empty scan");
+    assert!(empty_report.candidates.is_empty());
+    assert!(empty_report.collisions.is_empty());
+    assert!(empty_report.reserved_matches.is_empty());
+    let empty_catalog = catalog(&json!({}), "empty", &empty_ws);
+    assert_eq!(empty_catalog["candidates"], json!([]));
+    assert!(empty_catalog.get("issues").is_none(), "{empty_catalog}");
+
+    let corrupt_saved = json!({
+        "projects": {
+            "empty": {
+                "approvedSkills": [{
+                    "slug": "../bad",
+                    "source": ".claude/skills",
+                    "sha256": format!("sha256:{}", "a".repeat(64)),
+                    "scope": "b".repeat(64)
+                }]
+            }
+        }
+    });
+    let corrupt_catalog = catalog(&corrupt_saved, "empty", &empty_ws);
+    assert_eq!(corrupt_catalog["saved"], json!([]));
+    assert_eq!(
+        validate_patch(
+            "empty",
+            &empty_ws,
+            &corrupt_saved["projects"]["empty"]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_entry_ws = env.root.join("sym-entry-ws");
+        let outside_dir = env.root.join("outside-skill");
+        fs::create_dir_all(sym_entry_ws.join(".claude/skills")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_entry_ws.join(".claude/skills/sym-only"))
+            .unwrap();
+        let sym_entry_report = scan_report("sym-entry", &sym_entry_ws).expect("sym entry scan");
+        assert!(sym_entry_report.candidates.is_empty());
+        assert!(
+            sym_entry_report
+                .collisions
+                .iter()
+                .any(|c| c.slug_key == "sym-only" && c.source == ".claude/skills")
+        );
+        let sym_entry_catalog = catalog(&json!({}), "sym-entry", &sym_entry_ws);
+        assert_eq!(
+            sym_entry_catalog["issues"],
+            json!([{"code":"collision","source":".claude/skills"}])
+        );
+
+        let sym_root_ws = env.root.join("sym-root-ws");
+        fs::create_dir_all(sym_root_ws.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_root_ws.join(".claude/skills")).unwrap();
+        let valid = sym_root_ws.join(".agents/skills/guide");
+        fs::create_dir_all(&valid).unwrap();
+        fs::write(
+            valid.join("SKILL.md"),
+            "---\nname: guide\ndescription: local guide\n---\nGUIDE\n",
+        )
+        .unwrap();
+        let sym_root_catalog = catalog(&json!({}), "sym-root", &sym_root_ws);
+        assert_eq!(sym_root_catalog["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sym_root_catalog["candidates"][0]["approval"]["source"],
+            ".agents/skills"
+        );
+        assert_eq!(
+            sym_root_catalog["issues"],
+            json!([{"code":"unavailable", "source":".claude/skills"}])
+        );
+        fs::create_dir_all(sym_root_ws.join(".agent-flow/skills/Guide")).unwrap();
+        let shadowed = scan_report("sym-root", &sym_root_ws).unwrap();
+        assert!(shadowed.candidates.is_empty());
+        assert!(shadowed.collisions.iter().any(|c| c.slug_key == "guide"));
+    }
+
+    let folded_approval = find_cand("folded-ok")["approval"].clone();
+    let mut legacy = folded_approval.clone();
+    legacy["slug"] = json!("My_Skill");
+    let mut mixed = json!({"projects":{(pid):{"approvedSkills":[legacy, folded_approval]}}});
+    let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
+    assert_eq!(allowed(&mixed, pid, &env.workspace).len(), 1);
+    assert_eq!(
+        catalog(&mixed, pid, &env.workspace)["saved"],
+        json!([folded_approval])
+    );
+    assert_eq!(
+        validate_patch(
+            pid,
+            &env.workspace,
+            &mixed["projects"][pid]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+    mixed["projects"][pid]["approvedSkillsVersion"] = json!("bad");
+    let damaged = catalog(&mixed, pid, &env.workspace);
+    assert!(allowed(&mixed, pid, &env.workspace).is_empty());
+    assert!(damaged.get("version").is_none());
+    assert_eq!(damaged["saved"], json!([]));
+    assert_eq!(damaged["issues"], json!([{"code":"unavailable"}]));
+    env.write_workspace(
+        ".agent-flow/skills/folded-ok/SKILL.md",
+        "---\nname: folded-ok\ndescription: colliding\n---\nCOLLISION_BODY\n",
+    );
+    let collided = scan_report(pid, &env.workspace).expect("collision scan");
+    assert!(
+        collided
+            .collisions
+            .iter()
+            .any(|c| c.slug_key == "folded-ok")
+    );
+    assert!(
+        !collided
+            .candidates
+            .iter()
+            .any(|c| c.approval.slug == "folded-ok")
+    );
+    assert_eq!(
+        validate_patch(pid, &env.workspace, &json!([folded_approval])),
+        Err(PatchValidationError::Collision)
+    );
+    let (st, collision_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        collision_body["projectTrust"]["issues"],
+        json!([{"code":"collision","source":".agent-flow/skills"}]),
+        "{collision_body}"
+    );
+    let collision_issues = collision_body["projectTrust"]["issues"].to_string();
+    assert!(
+        !collision_issues.contains("folded-ok"),
+        "{collision_issues}"
+    );
+    assert!(
+        !collision_issues.contains("COLLISION_BODY"),
+        "{collision_issues}"
+    );
+    assert!(
+        !collision_body["projectTrust"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["approval"]["slug"] == "folded-ok")
+    );
+    let (st, err_body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[folded_approval],"approvedSkillsVersion":trust_version}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let err_msg = err_body.to_string();
+    assert!(err_msg.contains("collide"), "{err_msg}");
+    assert!(!err_msg.contains("COLLISION_BODY"), "{err_msg}");
+
+    fs::remove_dir_all(env.workspace.join(".agent-flow/skills/folded-ok")).unwrap();
+    for idx in 0..129 {
+        env.write_workspace(
+            &format!(".agent-flow/skills/limit-{idx:03}/SKILL.md"),
+            "---\ndescription: bulk\n---\nbody\n",
+        );
+    }
+    assert_eq!(
+        scan_report(pid, &env.workspace).err(),
+        Some(ScanError::DirectoryLimitExceeded {
+            source: ".agent-flow/skills",
+            limit: 128,
+        })
+    );
+    assert_eq!(
+        validate_patch(pid, &env.workspace, &json!([folded_approval])),
+        Err(PatchValidationError::DirectoryLimitExceeded {
+            source: ".agent-flow/skills",
+            limit: 128,
+        })
+    );
+    let (st, overflow_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overflow_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        overflow_body["projectTrust"]["issues"],
+        json!([{"code":"directory_limit","source":".agent-flow/skills","limit":128}]),
+        "{overflow_body}"
+    );
+    let (st, overflow_err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[folded_approval],"approvedSkillsVersion":trust_version}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(overflow_err.to_string().contains("128"), "{overflow_err}");
+
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let (st, unavailable_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unavailable_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        unavailable_body["projectTrust"]["issues"],
+        json!([{"code":"unavailable"}]),
+        "{unavailable_body}"
+    );
+
     srv.shutdown().await;
 }

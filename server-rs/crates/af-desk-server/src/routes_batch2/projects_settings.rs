@@ -651,7 +651,12 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body);
+        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
+        let changes_skill_trust = af_desk_db::settings::touches_project_skill_approvals(&body)
+            || af_desk_db::settings::touches_project_skill_approval_removal(
+                &body,
+                Some(&persisted_settings_for_gate),
+            );
         let changes_reply_style = body.get("personalAssist").is_some();
         let is_local_desktop_owner = matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
             && ctx.actor.starts_with("desktop_owner:");
@@ -700,7 +705,6 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        let persisted_settings_for_gate = af_desk_db::read_settings_json(ctx.data_dir);
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {
@@ -812,23 +816,53 @@ pub async fn handle(
             let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(projects) = body.get("projects").and_then(Value::as_object) {
+                if af_desk_db::settings::touches_project_skill_approvals(&body) {
+                    let base = af_desk_db::settings::try_read_persisted_settings_json(
+                        &data_dir_for_write,
+                    )?;
+                    af_desk_db::settings::validate_project_skill_approval_patch_against_base(
+                        &base, &body,
+                    )?;
+                }
                 for (pid, entry) in projects {
-                    let Some(list) = entry.get("approvedSkills") else {
+                    let Some(list) = entry.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
+                    else {
                         continue;
                     };
                     let project = db.get_project(pid)?;
-                    if (project.archived_at.is_some()
-                        && list.as_array().is_none_or(|items| !items.is_empty()))
-                        || !crate::agent_instructions::project_skill_trust::valid_patch(
-                            &project.id,
-                            Path::new(&project.path),
-                            list,
-                        )
+                    if project.archived_at.is_some()
+                        && list.as_array().is_none_or(|items| !items.is_empty())
                     {
                         return Err(af_desk_db::DbError::InvalidInput {
                             code: "invalid_settings_patch",
                             message: "Refresh the project skills and approve the current files."
                                 .to_owned(),
+                        });
+                    }
+                    if let Err(err) =
+                        crate::agent_instructions::project_skill_trust::validate_patch(
+                            &project.id,
+                            Path::new(&project.path),
+                            list,
+                        )
+                    {
+                        use crate::agent_instructions::project_skill_trust::PatchValidationError;
+                        let message = match err {
+                            PatchValidationError::DirectoryLimitExceeded { source, limit } => {
+                                format!(
+                                    "Project skill directory '{source}' exceeds the {limit}-item limit; reduce entries and refresh."
+                                )
+                            }
+                            PatchValidationError::Collision => {
+                                "Project skill names collide or are reserved; resolve conflicts and refresh."
+                                    .to_owned()
+                            }
+                            _ => "Refresh the project skills and approve the current files."
+                                .to_owned(),
+                        };
+                        return Err(af_desk_db::DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            message,
                         });
                     }
                 }

@@ -1090,6 +1090,10 @@ impl DeskDb {
         let persisted_for_gate = try_read_persisted_settings_json(data_dir).ok();
         if !is_owner
             && (opt_in_touch.touches_owner_approval()
+                || crate::settings::touches_project_skill_approval_removal(
+                    patch,
+                    persisted_for_gate.as_ref(),
+                )
                 || crate::settings::patch_touches_owner_account_failover_opt_in(
                     patch,
                     persisted_for_gate.as_ref(),
@@ -1179,6 +1183,10 @@ impl DeskDb {
         let persisted_for_gate = try_read_persisted_settings_json(data_dir).ok();
         if !is_owner
             && (opt_in_touch.touches_owner_approval()
+                || crate::settings::touches_project_skill_approval_removal(
+                    patch,
+                    persisted_for_gate.as_ref(),
+                )
                 || crate::settings::patch_touches_owner_account_failover_opt_in(
                     patch,
                     persisted_for_gate.as_ref(),
@@ -6949,6 +6957,64 @@ fn provider_allowlist_group(
     (provider.to_string(), entries)
 }
 
+fn validate_project_skill_approval_targets_on_conn(
+    tx: &rusqlite::Connection,
+    patch: &Value,
+    skill_approval_versions: &[(String, u64)],
+) -> Result<(), DbError> {
+    let Some(patch_projects) = patch.get("projects").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (pid, _) in skill_approval_versions {
+        let has_approvals = patch_projects
+            .get(pid)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get(crate::settings::PROJECT_APPROVED_SKILLS_KEY))
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        if !has_approvals {
+            continue;
+        }
+        let archived_at: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match archived_at {
+            None => {
+                return Err(DbError::NotFound {
+                    code: "project_not_found",
+                    message: format!("No project {pid}"),
+                });
+            }
+            Some(Some(_)) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Refresh the project skills and approve the current files.".to_owned(),
+                });
+            }
+            Some(None) => {}
+        }
+    }
+    Ok(())
+}
+
+fn merge_settings_patch_with_project_approvals(
+    tx: &rusqlite::Connection,
+    base: &mut Value,
+    patch: &Value,
+) -> Result<(), DbError> {
+    let skill_approval_versions =
+        crate::settings::validate_project_skill_approval_patch_against_base(base, patch)?;
+    validate_project_skill_approval_targets_on_conn(tx, patch, &skill_approval_versions)?;
+    crate::idle_compaction::settle_idle_compaction_fields(base, patch);
+    merge_settings_value(base, patch);
+    crate::settings::apply_project_skill_approval_versions(base, &skill_approval_versions);
+    Ok(())
+}
+
 fn apply_settings_patch_on_conn_with_limit_resume(
     tx: &rusqlite::Connection,
     data_dir: &Path,
@@ -6986,8 +7052,7 @@ fn apply_settings_patch_on_conn_with_limit_resume(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
-    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
-    merge_settings_value(&mut base, patch);
+    merge_settings_patch_with_project_approvals(tx, &mut base, patch)?;
     let (effect, _) = af_desk_db_base::write::settle_sessions_limit_resume_patch_on_tx(
         tx,
         &prev_persisted,
@@ -7104,8 +7169,7 @@ fn apply_settings_patch_on_conn_with_reply_style(
         }
     }
     let prev_disabled = disabled_providers_from_settings(&base);
-    crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
-    merge_settings_value(&mut base, patch);
+    merge_settings_patch_with_project_approvals(tx, &mut base, patch)?;
     crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;
@@ -7182,10 +7246,9 @@ pub use af_desk_db_base::write::{
     MAX_MCP_CATALOG_DEFAULT_ACTION_CLASSES, MAX_MCP_CATALOG_EXPECTED_TOOLS_PREVIEW,
     POLICY_ACTOR_TRACKING_SINCE_KEY, append_personal_reply_style_event_on_conn,
     effective_mcp_install_risk_tier, ensure_limit_resume_settings_write_allowed_on_conn,
-    ensure_notification_install_origin_on_conn,
-    ensure_policy_actor_tracking_since_on_conn, is_mutating_filesystem_mcp_catalog_entry,
-    is_mutating_filesystem_mcp_install, is_mutating_filesystem_mcp_package_name,
-    is_mutating_filesystem_mcp_spec, merge_settings_value,
+    ensure_notification_install_origin_on_conn, ensure_policy_actor_tracking_since_on_conn,
+    is_mutating_filesystem_mcp_catalog_entry, is_mutating_filesystem_mcp_install,
+    is_mutating_filesystem_mcp_package_name, is_mutating_filesystem_mcp_spec, merge_settings_value,
     migrate_legacy_filesystem_mcp_risk_tier_on_conn, normalize_mcp_catalog_entry_effective_surface,
     notification_install_origin_on_conn, persist_guarded_settings_on_conn,
     persist_settings_on_conn, persist_settings_on_conn_with_reply_style,
