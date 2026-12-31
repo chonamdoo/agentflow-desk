@@ -27,7 +27,11 @@ import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isDeletingSessionLocally } from "@/lib/session-actions";
 import { getSnapshotHost } from "@/lib/snapshot-inbox";
 import { startReadAloud } from "@/lib/voice/read-aloud";
-import { draftsLocked, useConnectionStore } from "@/stores/connection";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
@@ -44,16 +48,129 @@ const ROOM_TURN_EVENTS = new Set<string>([
   "room.halted_loop",
 ]);
 
-function createUpdateHistory(host: string | null, unauthorized: boolean) {
-  let active: {
-    key: string;
-    seen: Map<string, number>;
-    seeded: boolean;
-    grouper: ReturnType<typeof createUpdateGrouper>;
-  } | undefined;
-  return () => {
+interface UpdateHistoryEntry {
+  key: string;
+  seen: Map<string, number>;
+  seeded: boolean;
+  grouper: ReturnType<typeof createUpdateGrouper>;
+  pending: Map<string, number>;
+}
+
+const MAX_SEEN_UPDATES = 2048;
+const MAX_PENDING_UPDATES = 256;
+
+function recordAttempt(
+  map: Map<string, number>,
+  id: string,
+  attempts: number,
+  max: number,
+): boolean {
+  if ((map.get(id) ?? 0) >= attempts) return false;
+  map.delete(id);
+  map.set(id, attempts);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  return true;
+}
+
+function rememberUpdate(seen: Map<string, number>, item: InboxItem): boolean {
+  return recordAttempt(seen, item.id, inboxAttempts(item), MAX_SEEN_UPDATES);
+}
+
+function seedUpdates(
+  updates: UpdateHistoryEntry,
+  inbox: readonly InboxItem[],
+  except?: InboxItem,
+): void {
+  const exceptAttempts = except ? inboxAttempts(except) : undefined;
+  for (const entry of inbox) {
+    if (isBlockingKind(entry)) continue;
+    if (
+      except &&
+      entry.status === "open" &&
+      entry.id === except.id &&
+      inboxAttempts(entry) === exceptAttempts
+    ) {
+      continue;
+    }
+    if (!updates.seeded || entry.status !== "open") {
+      rememberUpdate(updates.seen, entry);
+    }
+  }
+  updates.seeded = true;
+}
+
+function deliverInboxUpdate(
+  item: InboxItem,
+  snap: Snapshot,
+  grouper: ReturnType<typeof createUpdateGrouper>,
+  navigate: ReturnType<typeof useNavigate>,
+): void {
+  const settings = snap.settings.notifications;
+  if (!settings.toasts && !settings.browser) return;
+  if (!notifiesFor(item, settings)) return;
+  const batch = grouper.add(item);
+  const view = describeUpdates(batch.items);
+  const open = () => void navigate(view.target);
+  deliverNotificationChannel({
+    focused: platform.isFocused(),
+    toasts: settings.toasts,
+    browser: settings.browser,
+    sendSystem: () =>
+      platform.notify(view.title, { body: view.description, tag: batch.id, onClick: open }),
+    sendInApp: () => {
+      const show = view.tone === "error" ? toast.error : toast;
+      show(view.title, {
+        id: batch.id,
+        description: view.description,
+        duration: UPDATE_TOAST_MS,
+        action: { label: view.action, onClick: open },
+      });
+    },
+  });
+}
+
+function flushPendingUpdates(
+  updates: UpdateHistoryEntry,
+  snap: Snapshot,
+  navigate: ReturnType<typeof useNavigate>,
+): void {
+  if (updates.pending.size === 0) return;
+  const queued = [...updates.pending.entries()];
+  updates.pending.clear();
+  for (const [id, attempts] of queued) {
+    const entry = snap.inbox.find((i) => i.id === id);
+    if (!entry || isBlockingKind(entry) || entry.status !== "open") continue;
+    if (inboxAttempts(entry) !== attempts) continue;
+    if (!rememberUpdate(updates.seen, entry)) continue;
+    deliverInboxUpdate(entry, snap, updates.grouper, navigate);
+  }
+}
+
+function createUpdateHistory(host: string | null, epoch: number) {
+  let active: UpdateHistoryEntry | undefined;
+  return (item?: InboxItem) => {
     const state = useConnectionStore.getState();
-    if (unauthorized || draftsLocked(state) || state.hostOriginExpired || state.hostInstanceId !== host) {
+    if (
+      state.auth === "unauthorized" ||
+      state.hostOriginExpired ||
+      state.hostInstanceId !== host ||
+      getComposerDraftAuthEpoch() !== epoch
+    ) {
+      active = undefined;
+      return;
+    }
+    if (state.checkingDrafts) {
+      if (active && item && state.auth === "ok") {
+        const attempts = inboxAttempts(item);
+        if (item.status !== "open") {
+          if ((active.pending.get(item.id) ?? 0) <= attempts) active.pending.delete(item.id);
+        } else if ((active.seen.get(item.id) ?? 0) < attempts) {
+          recordAttempt(active.pending, item.id, attempts, MAX_PENDING_UPDATES);
+        }
+      }
       return;
     }
     const scope = state.draftScope;
@@ -64,22 +181,16 @@ function createUpdateHistory(host: string | null, unauthorized: boolean) {
       scope?.deviceId,
     ]);
     if (active?.key !== key) {
-      active = { key, seen: new Map(), seeded: false, grouper: createUpdateGrouper() };
+      active = {
+        key,
+        seen: new Map(),
+        seeded: false,
+        grouper: createUpdateGrouper(),
+        pending: new Map(),
+      };
     }
     return active;
   };
-}
-
-function rememberUpdate(seen: Map<string, number>, item: InboxItem): boolean {
-  const attempts = inboxAttempts(item);
-  if ((seen.get(item.id) ?? 0) >= attempts) return false;
-  seen.delete(item.id);
-  seen.set(item.id, attempts);
-  if (seen.size > 2048) {
-    const oldest = seen.keys().next().value;
-    if (oldest !== undefined) seen.delete(oldest);
-  }
-  return true;
 }
 
 /**
@@ -97,10 +208,12 @@ export function LiveEffects() {
   const { data } = useSnapshot();
   const activeSessionId = useLayoutStore((s) => s.activeRightSessionId);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const draftScope = useConnectionStore((s) => s.draftScope);
   const accountScope = useConnectionStore((s) => s.accountScope);
   const auth = useConnectionStore((s) => s.auth);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const authEpoch = useComposerDraftAuthEpoch();
   const syncSessionRead = useSessionReadStore((s) => s.syncSnapshot);
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
@@ -109,20 +222,20 @@ export function LiveEffects() {
   const lastSyncedThemeRef = useRef<ThemePreference | null>(null);
   const unauthorized = auth === "unauthorized";
   const updateHistory = useMemo(
-    () => createUpdateHistory(hostInstanceId, unauthorized),
-    [hostInstanceId, unauthorized],
+    () =>
+      unauthorized || hostOriginExpired
+        ? () => undefined
+        : createUpdateHistory(hostInstanceId, authEpoch),
+    [hostInstanceId, unauthorized, hostOriginExpired, authEpoch],
   );
 
   useEffect(() => {
     const snapshotHost = getSnapshotHost(queryClient);
     const updates = updateHistory();
-    if (updates && data?.inbox && (snapshotHost == null || snapshotHost === hostInstanceId)) {
-      for (const entry of data.inbox) {
-        if (!isBlockingKind(entry) && (!updates.seeded || entry.status !== "open")) {
-          rememberUpdate(updates.seen, entry);
-        }
-      }
-      updates.seeded = true;
+    const liveSnap = data?.inbox ? queryClient.getQueryData<Snapshot>(snapshotKey) : undefined;
+    if (updates && liveSnap && (snapshotHost == null || snapshotHost === hostInstanceId)) {
+      flushPendingUpdates(updates, liveSnap, navigate);
+      seedUpdates(updates, liveSnap.inbox);
     }
     if (data?.sessions) {
       const readScope = resolveSessionReadScope({
@@ -158,6 +271,7 @@ export function LiveEffects() {
     data?.sessions,
     data?.inbox,
     updateHistory,
+    navigate,
     activeSessionId,
     hostInstanceId,
     draftScope,
@@ -178,7 +292,7 @@ export function LiveEffects() {
       void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
     };
     const offBot = onBotEvent(refreshBots);
-    const offLive = onLiveEvent((env) => {
+    const offLive = onLiveEvent((env, prevSnapshotSeq) => {
       if (env.type === "session.deleted") {
         const pathname = router?.state.location.pathname;
         const { sessionId, projectId } = env.payload;
@@ -212,11 +326,14 @@ export function LiveEffects() {
       if (env.type !== "inbox.created" && env.type !== "inbox.updated") return;
       const item = env.payload.item;
       if (isBlockingKind(item) || (env.type === "inbox.updated" && item.status === "open")) return;
-      const updates = updateHistory();
-      if (!updates) return;
+      if (prevSnapshotSeq !== undefined && env.seq <= prevSnapshotSeq) return;
       const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
       const host = getSnapshotHost(queryClient);
       if (!snap || (host != null && host !== hostInstanceId)) return;
+      const updates = updateHistory(item);
+      if (!updates) return;
+      flushPendingUpdates(updates, snap, navigate);
+      if (!updates.seeded) seedUpdates(updates, snap.inbox, item);
       if (!rememberUpdate(updates.seen, item)) return;
       const itemAttempts = inboxAttempts(item);
       if (
@@ -227,28 +344,7 @@ export function LiveEffects() {
       ) {
         return;
       }
-      const settings = snap.settings.notifications;
-      if (!settings.toasts && !settings.browser) return;
-      if (!notifiesFor(item, settings)) return;
-      const batch = updates.grouper.add(item);
-      const view = describeUpdates(batch.items);
-      const open = () => void navigate(view.target);
-      deliverNotificationChannel({
-        focused: platform.isFocused(),
-        toasts: settings.toasts,
-        browser: settings.browser,
-        sendSystem: () =>
-          platform.notify(view.title, { body: view.description, tag: batch.id, onClick: open }),
-        sendInApp: () => {
-          const show = view.tone === "error" ? toast.error : toast;
-          show(view.title, {
-            id: batch.id,
-            description: view.description,
-            duration: UPDATE_TOAST_MS,
-            action: { label: view.action, onClick: open },
-          });
-        },
-      });
+      deliverInboxUpdate(item, snap, updates.grouper, navigate);
     });
     return () => {
       offBot();
