@@ -361,7 +361,7 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
         .expect("verify clean");
         assert_eq!(
             verified.verdict,
-            VerifyVerdict::Verified,
+            VerifyVerdict::AdvisoryOnly,
             "provider={provider}"
         );
         assert_eq!(verified.exit_code, 0, "provider={provider}");
@@ -1090,7 +1090,7 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
         .expect("verify post-compact diff");
         assert_eq!(
             verified.verdict,
-            VerifyVerdict::Verified,
+            VerifyVerdict::AdvisoryOnly,
             "provider={provider}"
         );
         assert_eq!(verified.exit_code, 0, "provider={provider}");

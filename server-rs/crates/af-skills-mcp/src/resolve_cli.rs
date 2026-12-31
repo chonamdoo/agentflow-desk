@@ -20,6 +20,9 @@ const RESOLVE_USAGE: &str = "Usage:
   desk-skills resolve --workspace <path> [--task <coding|code_review|general>] [--query <q>] [--limit <1..20>] [--json]
   desk-skills verify --workspace <path> [--task <coding|code_review|general>] [--base <ref>] [--query <q>] [--limit <1..20>] [--loaded-receipt <slug@sha256>]... [--receipt-log <path>] [--test-evidence <path>] [--require-receipt] [--require-tests] [--json]
 
+  --base accepts a single Git revision, not a revision range.
+  The digest covers HEAD, base, the tracked diff and scanned untracked source files.
+  Untracked non-source files are outside its scope. Default verification checks static rules.
   --require-tests checks changed files. A changed test file alone remains advisory_only.
   --test-evidence reads JSON with executed, exitCode, passedCount, failedCount, skippedCount,
   filterMatched and inputDigest from testEvidence.inputDigest for the same verification input.

@@ -41,7 +41,6 @@ pub const CHECK_UNTRACKED_SCAN_COMPLETE: &str = "untracked_scan_complete";
 
 const MAX_UNTRACKED_FILES: usize = 256;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
-const MAX_INPUT_DIGEST_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Outcome status of one deterministic compliance check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,28 +900,15 @@ fn collect_touched_source_files(lines: &[AddedDiffLine]) -> (BTreeSet<String>, B
     (touched_prod, touched_test)
 }
 
-fn collect_workspace_input_digest_hex(
-    workspace_root: &Path,
-    head_oid: &str,
-    base_oid: &str,
-    diff_text: &str,
-    touched_prod: &BTreeSet<String>,
-    touched_test: &BTreeSet<String>,
-) -> Result<String, String> {
-    let diff_hex = sha256_lower_hex(diff_text.as_bytes());
-    let mut material = format!("head:{head_oid}\nbase:{base_oid}\ndiff:{diff_hex}\n");
-    for rel in touched_prod.union(touched_test) {
-        let bytes = read_regular_file_no_follow(workspace_root, rel, MAX_INPUT_DIGEST_FILE_BYTES)
-            .map_err(|err| {
-                format!("Failed to hash touched source file '{rel}' for input digest: {err}")
-            })?;
-        let file_digest = sha256_lower_hex(&bytes);
-        material.push_str("file:");
-        material.push_str(rel);
-        material.push(':');
-        material.push_str(&file_digest);
-        material.push('\n');
+fn collect_workspace_input_digest_hex(diff: &WorkspaceDiffCollection) -> Result<String, String> {
+    if !diff.untracked_skipped.is_empty() {
+        return Err("untracked source scan incomplete".to_string());
     }
+    let digest = sha256_lower_hex(diff.diff_text.as_bytes());
+    let material = format!(
+        "head:{}\nbase:{}\ndiff:{digest}\n",
+        diff.head_oid, diff.base_oid
+    );
     Ok(sha256_lower_hex(material.as_bytes()))
 }
 
@@ -1808,6 +1794,7 @@ fn collect_workspace_git_diff(
         "diff",
         "--no-ext-diff",
         "--no-textconv",
+        "--full-index",
         "--unified=0",
         "--no-color",
         "--end-of-options",
@@ -1850,6 +1837,7 @@ fn collect_workspace_git_diff(
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
+                "--full-index",
                 "--unified=0",
                 "--no-color",
                 "--",
@@ -1926,14 +1914,7 @@ pub fn verify_workspace_diff(
     let diff = collect_workspace_git_diff(workspace_root, base_ref)?;
     let added_lines = parse_unified_diff_added_lines(&diff.diff_text);
     let (touched_prod, touched_test) = collect_touched_source_files(&added_lines);
-    let (input_digest_hex, input_digest_error) = match collect_workspace_input_digest_hex(
-        workspace_root,
-        &diff.head_oid,
-        &diff.base_oid,
-        &diff.diff_text,
-        &touched_prod,
-        &touched_test,
-    ) {
+    let (input_digest_hex, input_digest_error) = match collect_workspace_input_digest_hex(&diff) {
         Ok(hex) => (Some(hex), None),
         Err(reason) => (None, Some(reason)),
     };
