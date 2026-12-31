@@ -3990,8 +3990,6 @@ impl Render for NewSessionModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()

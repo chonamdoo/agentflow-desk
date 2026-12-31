@@ -3580,8 +3580,6 @@ impl Render for MobilePairingView {
             .flex_shrink_0()
             .px(px(space::S5U))
             .py(px(space::S4U))
-            .border_b_1()
-            .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
@@ -3664,25 +3662,12 @@ impl Render for MobilePairingView {
                         cx,
                     ))
                     .child(
-                        div()
-                            .id("mobile-pairing-close")
-                            .size(px(component_size::CONTROL_SM))
-                            .flex_shrink_0()
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_close())
-                            .child(icon_svg(
-                                IconName::Close,
-                                13.0,
-                                Hsla::from(rgb(palette.fg2)),
-                            )),
+                        crate::ui_components::render_modal_close_button(
+                            "mobile-pairing-close",
+                            "닫기",
+                            palette,
+                        )
+                        .on_click(move |_, _, _| on_close()),
                     ),
             );
 
@@ -3804,8 +3789,6 @@ impl Render for MobilePairingView {
             .min_h_0()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.bg))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .flex()
             .flex_col()

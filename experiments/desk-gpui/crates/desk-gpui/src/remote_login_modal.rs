@@ -1413,8 +1413,6 @@ pub(crate) fn dialog_shell(id: &'static str, palette: &'static ThemePalette) -> 
         .p(px(space::S5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
 }
 
