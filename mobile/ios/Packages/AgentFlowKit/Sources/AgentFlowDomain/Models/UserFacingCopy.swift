@@ -598,10 +598,8 @@ public enum UserFacingCopy {
 
     public static func deleteBotConfirmMessage(botName: String) -> String {
         let name = botName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.isEmpty {
-            return "이 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
-        }
-        return "\(botSubjectKo(name))을 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+        let subject = name.isEmpty ? "이 봇" : botSubjectKo(name)
+        return "\(subject)을 보관해 목록에서 숨깁니다. 대화 기록과 기억은 남습니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 됩니다. 열린 문서 초안은 취소됩니다. 이 봇의 예약은 실행되지 않습니다. 그룹방은 지금 이 봇 차례인 곳만 멈춥니다."
     }
 
     public static func botSubjectKo(_ botName: String) -> String {

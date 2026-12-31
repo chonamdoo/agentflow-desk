@@ -45,9 +45,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.agentflow.mobile.R
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
@@ -1810,11 +1812,17 @@ private fun BotThreadHeader(
     }
 
     if (showDeleteConfirm) {
+        val botTarget = bot.displayName.trim()
+        val botSubject = when {
+            botTarget.isEmpty() -> stringResource(R.string.bot_subject_fallback)
+            botTarget.endsWith("봇") -> botTarget
+            else -> stringResource(R.string.bot_subject_named, botTarget)
+        }
         val spec = NaraAlertSpec(
-            title = "봇을 삭제할까요?",
-            body = "${bot.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.",
-            confirmLabel = "삭제",
-            cancelLabel = "취소",
+            title = stringResource(R.string.bot_delete_confirm_title),
+            body = stringResource(R.string.bot_delete_confirm_body, botSubject),
+            confirmLabel = stringResource(R.string.bot_delete_confirm_action),
+            cancelLabel = stringResource(R.string.bot_delete_cancel_action),
             onConfirm = {
                 showDeleteConfirm = false
                 onDeleteBot()
