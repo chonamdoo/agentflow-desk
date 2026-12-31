@@ -55,8 +55,8 @@ Read-only baseline for `Coding`/`CodeReview` turns in any language.
 ## No Over-Testing and Test Lifecycle
 
 - **Zero-by-default & defect-first gate**: Default to 0 new unit tests for normal features. Run existing user flows and the target project's approved checks first. For each new test case, state in one line the concrete defect missed by existing flows, E2E/journey tests, linters, or types; else skip it. Never treat extending 1–2 existing flows as a quota.
-- **Match level to risk**: Keep tests for observed defects (bug repros), pure algorithms, parsers, policy contracts, state machines, and domain invariants (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security) when existing checks miss them. Verify UI, wiring, CRUD, and config through existing user flows or approved real-server E2E/journey checks plus static checks.
-- **Project-appropriate checks**: Follow the target project's approved check commands (whether developing this repo locally, developing another project with it, or self-hosting). Never require installing Rust checkers for Python/JS-only projects.
+- **Match level to risk**: Keep existing tests for observed defects, pure algorithms, parsers, policy contracts, state machines, and domain invariants (auth, idempotency, state transitions, reservation/recovery, concurrency, data preservation, security). Verify UI, wiring, CRUD, and config through existing user flows or approved real-server E2E/journey checks plus static checks.
+- **Project-appropriate checks**: Follow the target project's approved check commands when developing Nara locally, using Nara for another project, or using Nara to develop Nara. Never require installing Rust checkers for Python/JS-only projects.
 - **Reject low-value tests**: No mock-echo, constant/token mirrors, call-order checks, or source-grep tests for linters.
 - **Retirement (Unship)**: Drop guard/mutation/regression tests once types, linters, or model tests enforce them. Fold regressions into owning suites.
 
