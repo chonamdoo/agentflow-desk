@@ -102,7 +102,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "models.refreshFailed": "{name} 모델 목록을 다시 불러오지 못했어요",
   "models.customTitle": "직접 추가한 모델",
   "models.customDesc":
-    "목록에 아직 없는 모델을 ID로 추가해요. ID를 그대로 보내요. 없는 모델이면 답변이 오류로 끝나요. 생각하는 정도는 기본 모델을 따라요.",
+    "모델 ID를 그대로 보내요. 잘못된 ID는 응답 오류를 일으켜요. 대화와 봇에서 쓰려면 소유자가 해당 계정에 모델을 허용해야 해요. 제공자를 다시 켜면 저장된 모델도 허용 목록에 추가될 수 있어요.",
   "models.customCount": "{count}개 추가함",
   "models.customNone": "추가한 모델이 없어요.",
   "models.customId": "모델 ID",

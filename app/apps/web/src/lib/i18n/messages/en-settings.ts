@@ -104,7 +104,7 @@ export const enSettings = {
   "models.refreshFailed": "Couldn't refresh {name}'s models",
   "models.customTitle": "Custom models",
   "models.customDesc":
-    "Add the id of a model the list doesn't show yet. It is sent as is; if the provider doesn't know it, the turn fails with its error. Effort levels follow the default model.",
+    "We send the model ID as entered. An invalid ID causes an error. The owner must allow the model for the account before chats or bots can use it. Enabling a provider again may add saved models to its allowlist.",
   "models.customCount": "{count} custom",
   "models.customNone": "None yet",
   "models.customId": "Model id",
