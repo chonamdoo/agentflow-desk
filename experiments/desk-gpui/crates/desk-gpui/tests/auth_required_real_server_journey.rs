@@ -2082,7 +2082,7 @@ async fn run_connected_journey(
         .block_on(client.patch_project_settings(
             &project_id,
             &desk_protocol::ProjectSettingsPatch {
-                autonomy: Some("read_only".to_string()),
+                autonomy: Some(Some("read_only".to_string())),
                 ..Default::default()
             },
         ))

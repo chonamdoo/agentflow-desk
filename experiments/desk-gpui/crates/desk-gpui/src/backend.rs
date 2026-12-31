@@ -1670,6 +1670,12 @@ pub enum BackendMsg {
         result: Result<Box<SettingsDocument>, String>,
     },
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
+    PolicyEvaluated {
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        result: Result<desk_protocol::PolicyEvaluateResponse, String>,
+    },
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
     KillSwitchUpdated {
@@ -2064,6 +2070,10 @@ impl BackendMsg {
                 ..
             }
             | Self::AfReviewFloorSaved {
+                connection: generation,
+                ..
+            }
+            | Self::PolicyEvaluated {
                 connection: generation,
                 ..
             }
@@ -6307,10 +6317,7 @@ impl BackendController {
                         crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
                     }),
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6349,10 +6356,7 @@ impl BackendController {
                         crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
                     }),
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6389,7 +6393,9 @@ impl BackendController {
                 Some(client) => {
                     let call = match action {
                         crate::pm_work_tasks::PmWorkTaskMutationAction::Pause => {
-                            client.pause_pm_work_task(&parent_session_id, &task_id).await
+                            client
+                                .pause_pm_work_task(&parent_session_id, &task_id)
+                                .await
                         }
                         crate::pm_work_tasks::PmWorkTaskMutationAction::Resume => {
                             client
@@ -6402,10 +6408,7 @@ impl BackendController {
                     })
                 }
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -6463,10 +6466,7 @@ impl BackendController {
                     }
                 }
                 None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
-                    lang.text(
-                        "서버에 연결되지 않았어요.",
-                        "Not connected to the server.",
-                    ),
+                    lang.text("서버에 연결되지 않았어요.", "Not connected to the server."),
                 )),
             };
             let _ = backend
@@ -8726,6 +8726,39 @@ impl BackendController {
             if failed {
                 refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
             }
+        });
+    }
+
+    pub fn evaluate_policy(
+        &self,
+        connection: u64,
+        seq: u64,
+        target: crate::settings_pane::PermissionScopeTarget,
+        req: desk_protocol::PolicyEvaluateRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::PolicyEvaluated {
+                connection,
+                seq,
+                target,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .evaluate_policy(&req)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::PolicyEvaluated {
+                    connection,
+                    seq,
+                    target,
+                    result: res,
+                })
+                .await;
         });
     }
 

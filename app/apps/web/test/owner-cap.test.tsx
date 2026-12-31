@@ -1,5 +1,6 @@
 import {
   type AutonomyLevel,
+  type ExecutionDecision,
   type ForkKind,
   type Project,
   ProviderCapabilities,
@@ -9,15 +10,18 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectGithub } from "@/components/github/project-github";
+import { ProjectSettings } from "@/components/project/project-settings";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
+import type { CodeDenClient, PolicyEvaluateInput } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { projects as fixtureProjects, providers as known } from "@/lib/api/mock/fixtures/world";
 import { applyLevels } from "@/lib/apply-level";
 import { planLevelChanges } from "@/lib/project-permissions";
 import { snapshotKey } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 async function setup(
@@ -227,5 +231,290 @@ describe("the unattended permission limit", () => {
     renderWithClient(<AutonomySettings />, remoteClient);
     await screen.findByTestId("unattended-cap-lock-notice");
     expect(screen.getByTestId("unattended-cap-cards").hasAttribute("disabled")).toBe(true);
+  });
+});
+
+describe("permission scope server policy evaluation", () => {
+  afterEach(() => {
+    useConnectionStore.getState().resetHostConnection();
+  });
+
+  async function setupWithPolicy(
+    evaluate: (input: PolicyEvaluateInput) => Promise<ExecutionDecision>,
+    opts?: { ownerCap?: AutonomyLevel; levels?: AutonomyLevel[] },
+  ) {
+    const base = await setup(opts?.ownerCap ?? "full", opts?.levels ?? ["full"]);
+    const startSession = vi.fn(base.startSession);
+    const updateProject = vi.fn(base.updateProject);
+    const evaluateMock = vi.fn(evaluate);
+    const client: CodeDenClient = {
+      ...base,
+      kind: "http",
+      startSession,
+      updateProject,
+      sessionPolicy: {
+        evaluate: evaluateMock,
+        candidates: vi.fn(async () => []),
+      },
+    };
+    return {
+      client,
+      evaluateMock,
+      updateSettings: base.updateSettings,
+      updateSession: base.updateSession,
+      startSession,
+      updateProject,
+    };
+  }
+
+  it("renders server explanation across scopes without client rule math or mutations", async () => {
+    const { client, evaluateMock, updateSettings, updateSession, startSession, updateProject } =
+      await setupWithPolicy(async (input) => {
+        if (input.surface === "automation") {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "supervised",
+            requestedAutonomy: "auto",
+            requestedAutonomySource: "surface_default",
+            autonomyRestrictions: [{ reason: "unattended_cap", cap: "supervised" }],
+          };
+        }
+        if (input.role === "pm") {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "read_only",
+            requestedAutonomy: "read_only",
+            requestedAutonomySource: "role_default",
+            autonomyRestrictions: [],
+          };
+        }
+        if (input.autonomy !== undefined) {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "auto",
+            requestedAutonomy: "full",
+            requestedAutonomySource: "request",
+            autonomyRestrictions: [{ reason: "owner_cap", cap: "auto" }],
+          };
+        }
+        if (input.projectId) {
+          return {
+            allowed: true,
+            code: null,
+            reason: null,
+            effectiveAutonomy: "supervised",
+            requestedAutonomy: "supervised",
+            requestedAutonomySource: "project_override",
+            autonomyRestrictions: [],
+          };
+        }
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "supervised",
+          requestedAutonomy: "full",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [{ reason: "non_owner_grant", cap: "supervised" }],
+        };
+      });
+
+    renderWithClient(<AutonomySettings />, client);
+
+    const policySection = await screen.findByTestId("permission-scope-policy");
+    await waitFor(() =>
+      expect(
+        within(policySection)
+          .getByTestId("permission-scope-result")
+          .getAttribute("data-scope-status"),
+      ).toBe("confirmed"),
+    );
+    expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+      "Full · Global default",
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Supervised",
+    );
+    expect(within(policySection).getByTestId("permission-scope-chain").textContent).toContain(
+      "Non-owner grant limit: Supervised",
+    );
+
+    const selector = within(policySection).getByTestId("permission-scope-selector");
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Project" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+        "Supervised · Project override",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-badge").textContent).toBe(
+      "Project override",
+    );
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Session" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+        "Full · Explicit request",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Auto",
+    );
+    expect(within(policySection).getByTestId("permission-scope-chain").textContent).toContain(
+      "Owner cap: Auto",
+    );
+
+    fireEvent.click(within(selector).getByRole("button", { name: "PM role" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-requested").textContent).toBe(
+        "Read-only · Role default",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Read-only",
+    );
+
+    fireEvent.click(within(selector).getByRole("button", { name: "Unattended" }));
+    await waitFor(() =>
+      expect(within(policySection).getByTestId("permission-scope-chain").textContent).toContain(
+        "Unattended cap: Supervised",
+      ),
+    );
+    expect(within(policySection).getByTestId("permission-scope-effective").textContent).toBe(
+      "Supervised",
+    );
+
+    const table = screen.getByTestId("permission-scope-table");
+    expect(within(table).getByTestId("permission-scope-row-caps").textContent).toBe(
+      "Connected server",
+    );
+    expect(within(table).getByTestId("permission-scope-row-default").textContent).toBe(
+      "Connected server",
+    );
+    expect(within(table).getByTestId("permission-scope-row-project").textContent).toBe("Project");
+    expect(within(table).getByTestId("permission-scope-row-session").textContent).toBe("Session");
+    expect(within(table).getByTestId("permission-scope-row-notifications").textContent).toBe(
+      "This browser",
+    );
+    expect(within(table).getByTestId("permission-scope-row-microphone").textContent).toBe(
+      "This browser",
+    );
+
+    expect(evaluateMock).toHaveBeenCalledTimes(5);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateSession).not.toHaveBeenCalled();
+    expect(startSession).not.toHaveBeenCalled();
+    expect(updateProject).not.toHaveBeenCalled();
+  });
+
+  it("shows legacy server 4-field responses as unconfirmed without guessing source or caps", async () => {
+    const { client, updateSettings, startSession } = await setupWithPolicy(async () => ({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "auto",
+    }));
+
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("legacy_server");
+    });
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain("Unconfirmed");
+    expect(screen.getByTestId("permission-scope-requested").textContent).toBe("Unconfirmed");
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps scope unconfirmed while offline or switching servers without leaking stale decisions", async () => {
+    let resolveSecond: ((value: ExecutionDecision) => void) | null = null;
+    let callCount = 0;
+    const { client, evaluateMock } = await setupWithPolicy(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          allowed: true,
+          code: null,
+          reason: null,
+          effectiveAutonomy: "auto",
+          requestedAutonomy: "auto",
+          requestedAutonomySource: "global_default",
+          autonomyRestrictions: [],
+        };
+      }
+      return new Promise<ExecutionDecision>((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+
+    useConnectionStore.getState().setHostMode("normal", "server-a");
+    renderWithClient(<AutonomySettings />, client);
+
+    const result = await screen.findByTestId("permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toBe("Auto");
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    await waitFor(() => {
+      expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+      expect(result.getAttribute("data-unconfirmed-reason")).toBe("offline");
+    });
+
+    act(() => {
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "server-b" });
+    });
+    await waitFor(() => expect(evaluateMock).toHaveBeenCalledTimes(2));
+    expect(result.getAttribute("data-scope-status")).toBe("unconfirmed");
+    expect(result.getAttribute("data-unconfirmed-reason")).toBe("loading");
+
+    act(() => {
+      resolveSecond?.({
+        allowed: false,
+        code: "estop_active",
+        reason: "Emergency stop active",
+        effectiveAutonomy: null,
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "global_default",
+        autonomyRestrictions: [],
+      });
+    });
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("denied"));
+    expect(screen.getByTestId("permission-scope-effective").textContent).toContain("estop_active");
+  });
+
+  it("displays server policy decision inside ProjectSettings without writing settings", async () => {
+    const project = fixtureProjects[0] as Project;
+    const { client, updateSettings, updateProject } = await setupWithPolicy(async (input) => ({
+      allowed: true,
+      code: null,
+      reason: null,
+      effectiveAutonomy: "supervised",
+      requestedAutonomy: "full",
+      requestedAutonomySource: input.projectId ? "project_override" : "global_default",
+      autonomyRestrictions: [{ reason: "owner_cap", cap: "supervised" }],
+    }));
+
+    renderWithClient(<ProjectSettings project={{ ...project, autonomy: "full" }} />, client, {
+      withRouter: true,
+    });
+
+    const result = await screen.findByTestId("project-permission-scope-result");
+    await waitFor(() => expect(result.getAttribute("data-scope-status")).toBe("confirmed"));
+    expect(screen.getByTestId("project-permission-scope-requested").textContent).toBe(
+      "Full · Project override",
+    );
+    expect(screen.getByTestId("project-permission-scope-effective").textContent).toBe("Supervised");
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateProject).not.toHaveBeenCalled();
   });
 });

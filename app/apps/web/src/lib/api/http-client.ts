@@ -467,9 +467,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     // A 409 conflict is persisted by the server (`conflictId`) and listed by `listConflicts`.
     startSession: (input) => fetchStart(http, input),
     sessionPolicy: {
-      evaluate: (input) =>
-        post("/policy/evaluate", { ...input, surface: "session" }, (v) =>
-          ExecutionDecision.parse(v),
+      evaluate: (input, callOpts) =>
+        post(
+          "/policy/evaluate",
+          { ...input, surface: input.surface ?? "session" },
+          (v) => ExecutionDecision.parse(v),
+          callOpts,
         ),
       candidates: () =>
         get(

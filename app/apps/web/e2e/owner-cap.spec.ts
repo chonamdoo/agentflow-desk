@@ -90,6 +90,66 @@ test("the permission limit set on screen reaches the provider the session starts
     await page.goto(`${server.url}/settings/autonomy`);
     const cap = page.getByTestId("owner-cap-cards");
     await expect(page.getByTestId("owner-cap-warning")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("permission-scope-policy")).toBeVisible();
+    await expect(page.getByTestId("permission-scope-table")).toBeVisible();
+    const policyEvalResponse = await page.request.fetch(`${server.url}/api/policy/evaluate`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${server.token}` },
+      data: { provider: "claude", surface: "session", role: "agent" },
+    });
+    expect(policyEvalResponse.ok()).toBe(true);
+    const policyEvalBody = (await policyEvalResponse.json()) as Record<string, unknown>;
+    const hasAdditiveFields =
+      typeof policyEvalBody.requestedAutonomy === "string" &&
+      typeof policyEvalBody.requestedAutonomySource === "string" &&
+      Array.isArray(policyEvalBody.autonomyRestrictions);
+    const scopeResult = page.getByTestId("permission-scope-result");
+    if (hasAdditiveFields) {
+      expect(policyEvalBody.requestedAutonomySource).toBe("global_default");
+      expect(policyEvalBody.allowed).toBe(false);
+      expect(policyEvalBody.code).toBe("model_not_allowed");
+      await expect(scopeResult).toHaveAttribute("data-scope-status", "denied");
+      await expect(page.getByTestId("permission-scope-effective")).toContainText(
+        "model_not_allowed",
+      );
+    } else {
+      await expect(scopeResult).toHaveAttribute("data-scope-status", "unconfirmed");
+      await expect(scopeResult).toHaveAttribute("data-unconfirmed-reason", "legacy_server");
+    }
+    const readOnlyWrites: string[] = [];
+    const onScopeRequest = (req: { method(): string; url(): string }) => {
+      if (
+        (req.method() === "PATCH" && req.url().includes("/api/settings")) ||
+        (req.method() === "PATCH" && req.url().includes("/api/projects/")) ||
+        (req.method() === "POST" && req.url().includes("/api/sessions"))
+      ) {
+        readOnlyWrites.push(`${req.method()} ${req.url()}`);
+      }
+    };
+    page.on("request", onScopeRequest);
+    const scopeSelector = page.getByTestId("permission-scope-selector");
+    for (const label of ["프로젝트", "대화", "관리 역할", "무인 실행", "전체 기본"]) {
+      const evaluation = page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/api/policy/evaluate") && response.request().method() === "POST",
+      );
+      await scopeSelector.getByRole("button", { name: label }).click();
+      const response = await evaluation;
+      expect(response.ok()).toBe(true);
+      const decision = await response.json();
+      expect(typeof decision.allowed).toBe("boolean");
+      if (label === "대화") {
+        expect(response.request().postDataJSON().model).toBe(discoveredModel);
+        expect(decision.allowed).toBe(true);
+      }
+      const expected = decision.allowed ? "confirmed" : "denied";
+      await expect(scopeResult).toHaveAttribute(
+        "data-scope-status",
+        hasAdditiveFields ? expected : "unconfirmed",
+      );
+    }
+    page.off("request", onScopeRequest);
+    expect(readOnlyWrites).toEqual([]);
     await expect(page.getByText("읽기 전용은 코딩 작업에서 ‘먼저 묻기’와 같아요.")).toBeVisible();
     await cap.getByRole("button", { name: /^먼저 묻기/ }).click();
     await expect(page.getByTestId("autonomy-cards").getByRole("button")).toHaveCount(4);

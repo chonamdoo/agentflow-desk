@@ -11,6 +11,7 @@ export type {
   BotRouteStepSlot,
   CodeDenClient,
   InboxResolution,
+  PolicyEvaluateInput,
   SaveAfCompositionBody,
   SendMode,
   SetBotRouteStepInput,

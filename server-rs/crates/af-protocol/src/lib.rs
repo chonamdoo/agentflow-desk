@@ -174,10 +174,12 @@ pub use pm_delegation::{
 };
 pub use policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
-    ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyDenyReason, PolicyInput,
-    PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, StopSweepDecision,
-    effective_autonomy, effective_policy, has_protected_write_target, is_protected_write_target,
-    normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
+    ElevationGrant, ModelResolutionInput, PolicyAutonomyLevel, PolicyAutonomyRestriction,
+    PolicyAutonomyRestrictionReason, PolicyAutonomySource, PolicyDecision, PolicyDenyReason,
+    PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput,
+    StopSweepDecision, effective_autonomy, effective_policy, has_protected_write_target,
+    is_protected_write_target, normalize_provider_key, provider_decision, resolve_model,
+    stop_decision, stop_sweep,
 };
 pub use project_improvement::{
     CiSample, ComputeSample, CoverageRetention, CreateImprovementReportRequest,

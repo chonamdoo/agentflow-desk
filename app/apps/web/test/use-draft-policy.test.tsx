@@ -1,10 +1,11 @@
 import type { AutonomyLevel, ExecutionDecision, ProviderInfo } from "@codeden/contracts";
-import { screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import type { ResolvedDraft } from "@/lib/new-session";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const AGY_PROVIDER: ProviderInfo = {
@@ -84,6 +85,14 @@ function DraftPolicyProbe({
     <div>
       <output data-testid="policy-pending">{policy.pending ? "pending" : "idle"}</output>
       <output data-testid="policy-message">{policy.message ?? "ALLOWED"}</output>
+      <output data-testid="policy-scope-status">{policy.permissionScope.status}</output>
+      <output data-testid="policy-scope-reason">
+        {policy.permissionScope.status === "unconfirmed"
+          ? policy.permissionScope.unconfirmedReason
+          : policy.permissionScope.status === "confirmed"
+            ? `${policy.permissionScope.requestedAutonomySource}:${policy.permissionScope.effectiveAutonomy}`
+            : (policy.permissionScope.code ?? "denied")}
+      </output>
     </div>
   );
 }
@@ -103,6 +112,10 @@ function makeHttpTestClient(
 }
 
 describe("useDraftPolicy role and read-only enforcement", () => {
+  afterEach(() => {
+    useConnectionStore.getState().resetHostConnection();
+  });
+
   it("keeps read-only autonomy blocked for agy without weakening server policy", async () => {
     const evaluate = vi.fn(async (input) => evaluateLikeServer(input));
     const draft = makeDraft({ autonomy: "read_only", planMode: false });
@@ -125,5 +138,58 @@ describe("useDraftPolicy role and read-only enforcement", () => {
         planMode: false,
       }),
     );
+  });
+
+  it("exposes server autonomy explanation and marks legacy or offline states unconfirmed", async () => {
+    const evaluate = vi.fn(
+      async (): Promise<ExecutionDecision> => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "supervised",
+        requestedAutonomy: "auto",
+        requestedAutonomySource: "request",
+        autonomyRestrictions: [{ reason: "owner_cap", cap: "supervised" }],
+      }),
+    );
+    const draft = makeDraft({ autonomy: "auto", planMode: false });
+    renderWithClient(
+      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
+      makeHttpTestClient(evaluate),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("confirmed"),
+    );
+    expect(screen.getByTestId("policy-scope-reason").textContent).toBe("request:supervised");
+
+    act(() => {
+      useConnectionStore.getState().markDisconnected(Date.now());
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("offline");
+    });
+  });
+
+  it("treats legacy 4-field evaluate responses as unconfirmed explanation", async () => {
+    const evaluate = vi.fn(
+      async (): Promise<ExecutionDecision> => ({
+        allowed: true,
+        code: null,
+        reason: null,
+        effectiveAutonomy: "auto",
+      }),
+    );
+    const draft = makeDraft({ autonomy: "auto", planMode: false });
+    renderWithClient(
+      <DraftPolicyProbe projectId="p-storefront" resolved={draft} requestedProvider="agy" />,
+      makeHttpTestClient(evaluate),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("policy-scope-reason").textContent).toBe("legacy_server"),
+    );
+    expect(screen.getByTestId("policy-scope-status").textContent).toBe("unconfirmed");
   });
 });

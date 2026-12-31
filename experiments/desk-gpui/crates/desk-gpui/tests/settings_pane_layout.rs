@@ -16,7 +16,8 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::settings_pane::{
-    NotificationCategoryKey, SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
+    NotificationCategoryKey, PermissionScopeEvalState, PermissionScopeSessionContext,
+    PermissionScopeTarget, SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
     measure_settings_pane_layout_in_window,
 };
 use crate::theme::{ThemeMode, ThemePalette};
@@ -25,8 +26,10 @@ use crate::ui_components::factory_stop::{
 };
 use desk_protocol::{
     CapabilityId, CreateProviderAccountRequest, DeskClient, DeskConfig, KillSwitchResponse,
-    ProviderAccountAuthMode, RawEventEnvelope, Snapshot, is_capability_available,
-    parse_provider_failover_event,
+    PolicyAutonomyLevel, PolicyAutonomyRestriction, PolicyAutonomyRestrictionReason,
+    PolicyAutonomySource, PolicyEvaluateRequest, PolicyEvaluateResponse, PolicySurface, Project,
+    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountAuthMode, ProviderInfo,
+    RawEventEnvelope, Snapshot, is_capability_available, parse_provider_failover_event,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -401,6 +404,16 @@ impl<'a> BackendPump<'a> {
                     Err(_) => self.counters.provider_actions_err += 1,
                 }
                 self.accounts_state.error_message = res.err();
+            }
+            BackendMsg::PolicyEvaluated {
+                connection,
+                seq,
+                target,
+                result,
+            } => {
+                self.pane.update(cx, |p, cx| {
+                    p.apply_policy_evaluation(connection, seq, target, result, cx);
+                });
             }
             _ => {}
         }
@@ -3559,6 +3572,583 @@ fn expect_every_pane_language(
     }
 }
 
+fn verify_permission_scope_layout_and_flows(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let settings_patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let project_patches: Arc<Mutex<Vec<(String, ProjectSettingsPatch)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let eval_requests: Arc<Mutex<Vec<(u64, PermissionScopeTarget, PolicyEvaluateRequest)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let settings_cb = Arc::clone(&settings_patches);
+    let project_cb = Arc::clone(&project_patches);
+    let eval_cb = Arc::clone(&eval_requests);
+
+    let sample_providers = vec![ProviderInfo {
+        id: "codex".to_string(),
+        display_name: "Codex".to_string(),
+        capabilities: json!({}),
+        models: vec![json!({
+            "id": "gpt-6.2",
+            "label": "GPT-6.2",
+            "isDefault": true
+        })],
+    }];
+    let sample_projects = vec![Project {
+        id: "proj-perm".to_string(),
+        name: "결제 API 개선".to_string(),
+        slug: "billing-api".to_string(),
+        path: "/tmp/billing-api".to_string(),
+        is_git_repo: true,
+        project_mode: None,
+        code_scope_globs: Vec::new(),
+        default_branch: Some("main".to_string()),
+        default_provider: Some("codex".to_string()),
+        default_model: None,
+        default_effort: None,
+        default_accounts: Default::default(),
+        autonomy: Some("supervised".to_string()),
+        autonomy_mode: "assisted".to_string(),
+        factory_limits: None,
+        pinned: true,
+        sort_order: 0,
+        kind: "local".to_string(),
+        github: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        archived_at: None,
+        kill_switch: false,
+    }];
+
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(
+            cx,
+            factory_stop.clone(),
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    settings_cb.lock().expect("settings patches").push(patch);
+                    true
+                }),
+                on_patch_project: Arc::new(move |pid, patch| {
+                    project_cb
+                        .lock()
+                        .expect("project patches")
+                        .push((pid, patch));
+                }),
+                on_evaluate_policy: Arc::new(move |seq, target, req| {
+                    eval_cb
+                        .lock()
+                        .expect("eval requests")
+                        .push((seq, target, req));
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        );
+        p.set_permission_scope_connection(1, true, cx);
+        p.set_permission_scope_session_context(
+            Some(PermissionScopeSessionContext {
+                session_id: "sess-perm".to_string(),
+                title: Some("결제 API 리팩터링".to_string()),
+                provider: "codex".to_string(),
+                model: None,
+                account_id: None,
+                project_id: Some("proj-perm".to_string()),
+                role: Some("worker".to_string()),
+                autonomy: Some("full".to_string()),
+                parent_session_id: None,
+                plan_mode: None,
+            }),
+            cx,
+        );
+        p.sync_from_snapshot(
+            &json!({
+                "appearance": { "language": "ko" },
+                "autonomy": { "default": "auto", "ownerCap": "auto", "unattendedCap": "supervised" }
+            }),
+            &sample_providers,
+            &sample_projects,
+            None,
+            "0.9.1",
+            cx,
+        );
+        p.active_tab = SettingsTab::Environment;
+        p.refresh_active_tab_data(cx);
+        p
+    });
+
+    let measure_and_assert_text = |phase: &str,
+                                   pane: &gpui::Entity<SettingsPane>,
+                                   lang: crate::ui_components::nara::NaraDisplayLang,
+                                   mode: ThemeMode,
+                                   width: f32,
+                                   required_texts: &[&str],
+                                   window: &mut Window,
+                                   cx: &mut App|
+     -> Result<(), String> {
+        let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        let content = pane.update(cx, |p, cx| {
+            p.preserve_display_lang(lang);
+            p.theme_mode = mode;
+            p.active_tab = SettingsTab::Environment;
+            p.layout_probe = Some(Rc::clone(&probe));
+            p.render_pane_content(ThemePalette::for_mode(mode), true, true, cx)
+        });
+        let mut root = div().w(px(width)).child(content).into_any_element();
+        #[cfg(feature = "gallery-observe")]
+        window.observe_begin();
+        root.prepaint_as_root(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(width)),
+                AvailableSpace::MinContent,
+            ),
+            window,
+            cx,
+        );
+        #[cfg(feature = "gallery-observe")]
+        let observed = window.observe_take();
+        pane.update(cx, |p, _| p.layout_probe = None);
+
+        let probed = probe.borrow();
+        for req_tag in ["perm-scope-policy", "perm-scope-table"] {
+            if !probed.iter().any(|(tag, _)| tag.starts_with(req_tag)) {
+                return Err(format!(
+                    "{phase}: missing required probe '{req_tag}' at {width} ({lang:?}/{mode:?})"
+                ));
+            }
+        }
+        for (tag, bounds) in probed.iter() {
+            let pw = f32::from(bounds.size.width);
+            let ph = f32::from(bounds.size.height);
+            let pl = f32::from(bounds.left());
+            let pr = f32::from(bounds.right());
+            if pw <= 0.0 || ph <= 0.0 {
+                return Err(format!("{phase}: zero-size probe {tag}: {pw}x{ph}"));
+            }
+            if pw < 28.0 && ph > 44.0 {
+                return Err(format!("{phase}: vertical crush probe {tag}: {pw}x{ph}"));
+            }
+            if pl < -0.5 || pr > width + 0.5 {
+                return Err(format!(
+                    "{phase}: horizontal overflow probe {tag}: [{pl}..{pr}] outside [0..{width}]"
+                ));
+            }
+        }
+        #[cfg(feature = "gallery-observe")]
+        {
+            let texts: Vec<&str> = observed
+                .iter()
+                .filter_map(|n| n.text.as_ref().map(|t| t.text.as_str()))
+                .collect();
+            for want in required_texts {
+                if !texts.iter().any(|t| t.contains(want)) {
+                    return Err(format!(
+                        "{phase}: missing expected visible text '{want}' at {width} ({lang:?}/{mode:?})"
+                    ));
+                }
+            }
+        }
+        #[cfg(not(feature = "gallery-observe"))]
+        let _ = required_texts;
+        Ok(())
+    };
+
+    let (seq1, target1, req1) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected initial policy/evaluate request on Environment tab".to_string())?;
+    if target1 != PermissionScopeTarget::Conversation
+        || req1.surface != PolicySurface::Session
+        || req1.autonomy.as_deref() != Some("full")
+    {
+        return Err(format!(
+            "unexpected initial conversation evaluate req: {target1:?} {req1:?}"
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq1,
+            target1,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy_source: Some(PolicyAutonomySource::Request),
+                autonomy_restrictions: Some(vec![PolicyAutonomyRestriction {
+                    reason: PolicyAutonomyRestrictionReason::OwnerCap,
+                    cap: PolicyAutonomyLevel::Auto,
+                }]),
+            }),
+            cx,
+        ));
+    });
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for width in [640.0_f32, 1020.0] {
+            measure_and_assert_text(
+                "perm-scope-capped-session",
+                &pane,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+                mode,
+                width,
+                &[
+                    "선택한 권한과 실제 허용 범위",
+                    "상한으로 낮춤",
+                    "소유자 상한: 자동",
+                    "실제 적용: 자동",
+                    "설정이 적용되는 곳",
+                    "연결 서버",
+                    "이 Mac",
+                ],
+                window,
+                cx,
+            )?;
+        }
+    }
+    measure_and_assert_text(
+        "perm-scope-capped-session-en",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::En,
+        ThemeMode::Dark,
+        900.0,
+        &[
+            "Selected permission & effective access",
+            "Capped",
+            "Owner cap: Auto",
+            "Where settings apply",
+            "Connected server",
+            "This Mac",
+        ],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::Project, cx);
+    });
+    let (seq2, target2, req2) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected project policy/evaluate request".to_string())?;
+    if target2 != PermissionScopeTarget::Project
+        || req2.project_id.as_deref() != Some("proj-perm")
+        || req2.role.as_deref() != Some("worker")
+        || req2.autonomy.is_some()
+    {
+        return Err(format!(
+            "unexpected project evaluate req: {target2:?} {req2:?}"
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq2,
+            target2,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Supervised),
+                requested_autonomy: Some(PolicyAutonomyLevel::Supervised),
+                requested_autonomy_source: Some(PolicyAutonomySource::ProjectOverride),
+                autonomy_restrictions: Some(Vec::new()),
+            }),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-project-override",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["프로젝트 예외", "승인 필요", "프로젝트 예외 지우기"],
+        window,
+        cx,
+    )?;
+
+    if !settings_patches
+        .lock()
+        .expect("settings patches")
+        .is_empty()
+        || !project_patches.lock().expect("project patches").is_empty()
+    {
+        return Err(
+            "read-only permission scope inspection must trigger 0 settings/project writes"
+                .to_string(),
+        );
+    }
+
+    pane.update(cx, |p, cx| {
+        assert!(p.clear_selected_project_autonomy_override(cx));
+    });
+    {
+        let patches = project_patches.lock().expect("project patches");
+        if patches.len() != 1 || patches[0].0 != "proj-perm" || patches[0].1.autonomy != Some(None)
+        {
+            return Err(format!(
+                "clearing project override must dispatch autonomy=Some(None), got {:?}",
+                *patches
+            ));
+        }
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_project_patch_result(
+            ProjectPatchResult {
+                id: "proj-perm".to_string(),
+                name: "결제 API 개선".to_string(),
+                default_provider: Some("codex".to_string()),
+                default_model: None,
+                default_effort: None,
+                autonomy: None,
+                autonomy_mode: "assisted".to_string(),
+                agent_ci_env: Some(true),
+                project_mode: None,
+                code_scope_globs: Vec::new(),
+            },
+            cx,
+        );
+    });
+    let (seq3, target3, _) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected re-evaluate after project override clear".to_string())?;
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq3,
+            target3,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy_source: Some(PolicyAutonomySource::GlobalDefault),
+                autonomy_restrictions: Some(Vec::new()),
+            }),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-inheritance-restored",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Light,
+        900.0,
+        &["상속 복귀됨", "전체 기본 상속"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::ManagementRole, cx);
+    });
+    let (seq4, target4, req4) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected pm evaluate request".to_string())?;
+    if req4.role.as_deref() != Some("pm") {
+        return Err(format!("expected role=pm, got {req4:?}"));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq4,
+            target4,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::ReadOnly),
+                requested_autonomy: Some(PolicyAutonomyLevel::ReadOnly),
+                requested_autonomy_source: Some(PolicyAutonomySource::RoleDefault),
+                autonomy_restrictions: Some(Vec::new()),
+            }),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-pm-role",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["관리 역할 제한", "읽기 전용"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::Unattended, cx);
+    });
+    let (seq5, target5, req5) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected unattended evaluate request".to_string())?;
+    if req5.surface != PolicySurface::Automation {
+        return Err(format!("expected surface=automation, got {req5:?}"));
+    }
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq5,
+            target5,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Supervised),
+                requested_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy_source: Some(PolicyAutonomySource::AutomationApproved),
+                autonomy_restrictions: Some(vec![PolicyAutonomyRestriction {
+                    reason: PolicyAutonomyRestrictionReason::UnattendedCap,
+                    cap: PolicyAutonomyLevel::Supervised,
+                }]),
+            }),
+            cx,
+        ));
+    });
+    measure_and_assert_text(
+        "perm-scope-unattended",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["무인 상한 적용", "무인 실행 상한: 승인 필요"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.select_permission_scope_target(PermissionScopeTarget::GlobalDefault, cx);
+    });
+    let (seq6, target6, _) = eval_requests
+        .lock()
+        .expect("eval requests")
+        .last()
+        .cloned()
+        .ok_or_else(|| "expected legacy check request".to_string())?;
+    pane.update(cx, |p, cx| {
+        assert!(p.apply_policy_evaluation(
+            1,
+            seq6,
+            target6,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Auto),
+                requested_autonomy: None,
+                requested_autonomy_source: None,
+                autonomy_restrictions: None,
+            }),
+            cx,
+        ));
+    });
+    if !matches!(
+        pane.read(cx).permission_scope.eval_state,
+        PermissionScopeEvalState::LegacyServer { .. }
+    ) {
+        return Err("legacy response without additive fields must enter LegacyServer".to_string());
+    }
+    measure_and_assert_text(
+        "perm-scope-legacy",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["미확인 · 구버전 서버", "권한 출처: 미확인"],
+        window,
+        cx,
+    )?;
+
+    let before_offline_count = eval_requests.lock().expect("eval requests").len();
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_connected(false, cx);
+        assert!(!p.refresh_permission_scope_if_needed(true, cx));
+        assert!(!p.apply_policy_evaluation(
+            1,
+            seq6,
+            target6,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy_source: Some(PolicyAutonomySource::GlobalDefault),
+                autonomy_restrictions: Some(Vec::new()),
+            }),
+            cx,
+        ));
+    });
+    if eval_requests.lock().expect("eval requests").len() != before_offline_count {
+        return Err(
+            "offline permission scope must not dispatch new policy/evaluate requests".to_string(),
+        );
+    }
+    measure_and_assert_text(
+        "perm-scope-offline",
+        &pane,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+        ThemeMode::Dark,
+        900.0,
+        &["확인 불가", "확인 불가 (허용 추측 안 함)"],
+        window,
+        cx,
+    )?;
+
+    pane.update(cx, |p, cx| {
+        p.set_permission_scope_connected(true, cx);
+        p.reset_capabilities_for_connection(cx);
+        assert_eq!(
+            p.permission_scope.eval_state,
+            PermissionScopeEvalState::Idle
+        );
+        assert!(!p.apply_policy_evaluation(
+            1,
+            seq6,
+            target6,
+            Ok(PolicyEvaluateResponse {
+                allowed: true,
+                code: None,
+                reason: None,
+                effective_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy: Some(PolicyAutonomyLevel::Full),
+                requested_autonomy_source: Some(PolicyAutonomySource::GlobalDefault),
+                autonomy_restrictions: Some(Vec::new()),
+            }),
+            cx,
+        ));
+    });
+
+    if !settings_patches
+        .lock()
+        .expect("settings patches")
+        .is_empty()
+    {
+        return Err("permission scope flows must never write settings.json".to_string());
+    }
+    println!("verify_permission_scope_layout_and_flows: PASSED");
+    Ok(())
+}
+
 struct ProbeRoot(Rc<RefCell<bool>>);
 
 impl Render for ProbeRoot {
@@ -3573,6 +4163,7 @@ impl Render for ProbeRoot {
                     measure_factory_stop_row(window, cx)?;
                     verify_mac_app_update_layout_and_flows(window, cx)?;
                     verify_idle_compaction_layout_and_flows(window, cx)?;
+                    verify_permission_scope_layout_and_flows(window, cx)?;
                     verify_live_language_layout_and_switching(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;

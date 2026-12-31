@@ -62,10 +62,16 @@ use crate::ui_components::{
 
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_permission_scope.rs"]
+pub(crate) mod settings_permission_scope;
 #[path = "settings_privacy.rs"]
 mod settings_privacy;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
+
+pub use settings_permission_scope::{
+    PermissionScopeEvalState, PermissionScopeSessionContext, PermissionScopeTarget,
+};
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -176,6 +182,8 @@ pub struct SettingsPaneCallbacks {
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
     pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_evaluate_policy:
+        Arc<dyn Fn(u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -214,6 +222,7 @@ impl Default for SettingsPaneCallbacks {
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
             on_open_updates: Arc::new(|| {}),
+            on_evaluate_policy: Arc::new(|_, _, _| {}),
         }
     }
 }
@@ -1469,6 +1478,7 @@ pub struct SettingsPane {
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
     pub code_review: CodeReviewSettingsState,
+    pub permission_scope: settings_permission_scope::PermissionScopeState,
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
@@ -1554,6 +1564,7 @@ impl SettingsPane {
             selected_custom_provider_id: None,
             af_state: None,
             code_review: CodeReviewSettingsState::default(),
+            permission_scope: settings_permission_scope::PermissionScopeState::default(),
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
@@ -2053,6 +2064,9 @@ impl SettingsPane {
         if !server_version.trim().is_empty() {
             self.server_version = server_version.trim().to_string();
         }
+        if self.active_tab == SettingsTab::Environment {
+            self.refresh_permission_scope_if_needed(false, cx);
+        }
         cx.notify();
     }
 
@@ -2257,6 +2271,9 @@ impl SettingsPane {
                 !saved,
             ));
         }
+        if self.active_tab == SettingsTab::Environment {
+            self.refresh_permission_scope_if_needed(false, cx);
+        }
         cx.notify();
     }
 
@@ -2318,6 +2335,9 @@ impl SettingsPane {
     pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project_id = project_id;
         self.sync_selected_project_code_scope_globs(true);
+        if self.active_tab == SettingsTab::Environment {
+            self.refresh_permission_scope_if_needed(false, cx);
+        }
         cx.notify();
     }
 
@@ -2385,6 +2405,18 @@ impl SettingsPane {
         }
         if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
             self.sync_selected_project_code_scope_globs(true);
+        }
+        if res.autonomy.is_some()
+            && self
+                .permission_scope
+                .restored_inheritance_project_id
+                .as_deref()
+                == Some(res.id.as_str())
+        {
+            self.permission_scope.restored_inheritance_project_id = None;
+        }
+        if self.active_tab == SettingsTab::Environment {
+            self.refresh_permission_scope_if_needed(true, cx);
         }
         self.notice = Some((
             lang.text(
@@ -2610,8 +2642,10 @@ impl SettingsPane {
         self.update_notes = None;
         self.pending_updates_recheck = false;
         self.deferred_cli_versions.clear();
-        self.app_update
-            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
+        let next_gen = self.app_update.connection_generation.wrapping_add(1);
+        self.app_update.reset_for_connection(next_gen);
+        self.permission_scope
+            .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
         self.image_test_busy = false;
@@ -2710,6 +2744,7 @@ impl SettingsPane {
                 if !self.selected_project_is_general() {
                     (self.callbacks.on_refresh_github)();
                 }
+                self.refresh_permission_scope_if_needed(false, cx);
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
@@ -5876,6 +5911,8 @@ this.spawn_computer_action(cx, async move {
         let lang = self.display_lang;
         let mut col = render_section_stack();
 
+        col = col.child(self.render_permission_scope_sections(palette, cx));
+
         let mut autonomy_card = Self::render_section_card(
             palette,
             lang.text("기본 실행 권한", "Default run permission"),
@@ -6392,8 +6429,24 @@ this.spawn_computer_action(cx, async move {
                     .child(Self::render_setting_row(
                         palette,
                         lang.text("프로젝트 기본 권한 모드", "Project default permission mode"),
-                        Some(lang_format!(lang, "현재: {}", "Current: {}", autonomy_label(&current_autonomy, lang))),
+                        Some(if proj.autonomy.is_none() {
+                            lang_format!(
+                                lang,
+                                "기본 상속 ({})",
+                                "Inherited default ({})",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        } else {
+                            lang_format!(
+                                lang,
+                                "현재: {}",
+                                "Current: {}",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        }),
                         {
+                            let explicit_proj_autonomy =
+                                normalize_autonomy_level(proj.autonomy.as_deref());
                             let mut apills = div()
                                 .w_full()
                                 .min_w_0()
@@ -6401,6 +6454,16 @@ this.spawn_computer_action(cx, async move {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(space::S1U));
+                            apills = apills.child(Self::render_pill_button(
+                                "settings-proj-autonomy-inherit",
+                                lang.text("기본 상속", "Inherit default"),
+                                explicit_proj_autonomy.is_none(),
+                                palette,
+                                move |this, _, cx| {
+                                    this.clear_selected_project_autonomy_override(cx);
+                                },
+                                cx,
+                            ));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let title = lang.text(title[0], title[1]);
                                 let pid_au = proj.id.clone();
@@ -6408,13 +6471,22 @@ this.spawn_computer_action(cx, async move {
                                 apills = apills.child(Self::render_pill_button(
                                     format!("settings-proj-autonomy-{lvl}"),
                                     title,
-                                    current_autonomy == *lvl,
+                                    explicit_proj_autonomy == Some(*lvl),
                                     palette,
                                     move |this, _, _| {
+                                        if this
+                                            .permission_scope
+                                            .restored_inheritance_project_id
+                                            .as_deref()
+                                            == Some(pid_au.as_str())
+                                        {
+                                            this.permission_scope.restored_inheritance_project_id =
+                                                None;
+                                        }
                                         (this.callbacks.on_patch_project)(
                                             pid_au.clone(),
                                             ProjectSettingsPatch {
-                                                autonomy: Some(lvl_s.clone()),
+                                                autonomy: Some(Some(lvl_s.clone())),
                                                 ..Default::default()
                                             },
                                         );
@@ -9475,6 +9547,8 @@ pub fn measure_settings_pane_layout_in_window(
                     }
                     if tab == SettingsTab::Environment {
                         for req in [
+                            "perm-scope-policy",
+                            "perm-scope-table",
                             "autonomy-grid",
                             "autonomy-card-hdr",
                             "autonomy-guard-notice",
