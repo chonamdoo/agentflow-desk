@@ -1120,7 +1120,10 @@ export function evaluateProviderCoverage(registeredProviders, observations) {
       obs.status !== "ok" &&
       obs.status !== "complete" &&
       obs.status !== "unobserved";
-    const invalidOk = "ok" in obs && obs.ok !== undefined && obs.ok !== true;
+    const invalidOk =
+      "ok" in obs &&
+      obs.ok !== undefined &&
+      (obs.status === "unobserved" ? obs.ok !== false : obs.ok !== true);
     const isFailed = invalidStatus || invalidOk || invalidUnobserved;
     if (isUnobserved) {
       if (isUnconditional) unobservedSet.add(id);

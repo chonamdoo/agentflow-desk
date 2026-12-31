@@ -85,6 +85,19 @@ node tools/skill-eval-loop/cases/inspect.mjs release-decision answer.txt
 
 결론 위치는 첫 두 문장 안에 결론 단어가 나오는지 확인합니다. 목록과 문장 분리는 지정한 식별자가 서로 다른 행이나 문장에 나타나는지 확인합니다. 단어가 있어도 부정문이거나 ID와 상태가 뒤바뀔 수 있습니다. 따라서 모델과 실험 조건을 가린 채 수신자 관점에서 사실과 문맥을 별도 검토합니다. 이 관찰 결과와 고정 형식 합성 대조군만으로 지침을 제거하지 않습니다. diagnostic 계획은 ablation 합격 판정에 사용할 수 없습니다.
 
+## `workerSkills` 축 비교
+
+`axis`가 `workerSkills`이면 `on`(원본)과 `off`(변경본) 모두 스킬 활성 상태로 비교합니다. `remove`에는 빈 문자열을 쓰고 `autoSkills` 필드를 넣지 않습니다.
+
+- 계획의 모든 사례에 `expectedTrigger`와 `expectedRead`(불리언)를 반드시 지정합니다. 하나라도 빠지면 종료 코드 `2`로 거절합니다.
+- `split`(`train`|`validation`)은 전체 사례에 넣거나 전체에서 생략합니다. `workerSkills`에서 빠지거나 `train`·`validation` 각각 고유 입력 8건 미만이면 보류(`missing_split`, `insufficient_split_cases`)합니다. `validation`에 5종 `kind`가 빠지면 `validation_missing_kinds`로 보류합니다.
+- `permissions`는 비어 있지 않고 공백 키가 없는 불리언 맵입니다. 계획과 관측 쌍(`on`/`off`)이 같아야 하며, `workerSkills`에서 빠지면 `unverified_permissions`로 보류합니다.
+- `skillSha256`은 소문자 64자 SHA-256 hex입니다. 같은 조건 안에서는 값이 같아야 합니다. `workerSkills`에서 누락(`missing_skill_sha256`)하거나 `on`/`off` 해시가 같으면(`unchanged_skill_sha256`) 보류합니다.
+- `evidenceSource`(`live`|`simulated`|`replay`)는 한 비교 안에서 섞을 수 없습니다(생략 `None`과의 혼합 포함). `simulated`는 모든 축에서 `simulated_evidence_only`, `replay`는 `non_live_evidence`, `workerSkills` 생략은 `unmeasured_evidence_source`로 보류합니다.
+- 관측값 `readEvidence`, `permissionViolations`, `deliveredBytes`가 `null`이면 `passed`에 넣지 않고 `insufficient_evidence`로 보류합니다(`readEvidence: null`은 `unmeasured_read_evidence`, `triggered: null`은 `unmeasured_trigger`). 측정값이 기대와 다르면 `read_mismatch`/`trigger_mismatch`로 `retain` 판정합니다.
+- `deliveredBytesDelta`는 `on`과 `off` 모두 `exposures == attempts`이고 노출 수와 바이트 관측이 완전할 때만 계산합니다. 합산은 오버플로를 검사합니다.
+- `workerSkills`에서 모든 사례가 `expectedTrigger: false`·`expectedRead: false`인 음성 묶음은 `zero_triggers`·`zero_read_evidence`로 막지 않습니다. `claimsModelQuality`는 항상 `false`입니다.
+
 ## QA 재지시 비교
 
 `node tools/skill-eval-loop/qa-behavior.mjs pairs.json`은 관측 기록을 로컬에서 비교한다.

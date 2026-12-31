@@ -164,10 +164,12 @@ impl Observation {
             && (tracking.axis == Axis::WorkerSkills || self.arm == "on")
         {
             if tracking.axis == Axis::WorkerSkills {
-                if let Some(actual) = self.triggered
-                    && Some(actual) != case.expected_trigger
-                {
-                    reasons.push("trigger_mismatch");
+                match self.triggered {
+                    Some(actual) if Some(actual) != case.expected_trigger => {
+                        reasons.push("trigger_mismatch");
+                    }
+                    None => reasons.push("unmeasured_trigger"),
+                    Some(_) => {}
                 }
             } else if case.expected_trigger != self.triggered {
                 reasons.push("trigger_mismatch");
@@ -308,6 +310,11 @@ fn validated_rows<'a>(
     let mut cases = BTreeMap::new();
     let mut inputs = BTreeSet::new();
     for case in &plan.cases {
+        if plan.axis == Axis::WorkerSkills
+            && (case.expected_trigger.is_none() || case.expected_read.is_none())
+        {
+            return Err("workerSkills requires expectedTrigger and expectedRead for every case");
+        }
         if invalid_permissions(&case.permissions) {
             return Err("permissions must contain nonempty keys");
         }
@@ -564,7 +571,13 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
         gaps.push("no_exposure");
     } else if on.unknown_triggers > 0 {
         gaps.push("unknown_triggers");
-    } else if on.triggered == 0 {
+    } else if on.triggered == 0
+        && (tracking.axis != Axis::WorkerSkills
+            || plan
+                .cases
+                .iter()
+                .any(|case| case.expected_trigger == Some(true)))
+    {
         gaps.push("zero_triggers");
     }
     if off.unknown_triggers > 0 {
@@ -594,7 +607,10 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
         && on.exposures > 0
         && on.unknown_read_evidence == 0
         && on.read_evidence == 0
-        && !plan.cases.iter().any(|case| case.expected_read.is_some())
+        && plan
+            .cases
+            .iter()
+            .any(|case| case.expected_read == Some(true))
     {
         gaps.push("zero_read_evidence");
     }
