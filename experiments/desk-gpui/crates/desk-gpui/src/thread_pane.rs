@@ -8269,11 +8269,21 @@ impl ThreadPane {
                 failed_turn_id,
                 ..
             } => {
+                let other_turn_limit_view =
+                    self.session_limit_resume.as_ref().is_some_and(|r| {
+                        r.matches_turn(current_tid)
+                            && r.failed_turn_id.trim() != failed_turn_id.as_str()
+                    }) || self.session_limit_notification.as_ref().is_some_and(|n| {
+                        n.matches_turn(current_tid)
+                            && n.failed_turn_id.trim() != failed_turn_id.as_str()
+                    });
+                let no_limit_views = self.session_limit_resume.is_none()
+                    && self.session_limit_notification.is_none();
+                let different_from_failed_turn = current_tid != Some(failed_turn_id.as_str());
                 if *connection != current_conn
                     || current_sid != Some(session_id.as_str())
-                    || current_tid != Some(failed_turn_id.as_str())
-                    || (self.session_limit_resume.is_none()
-                        && self.session_limit_notification.is_none())
+                    || other_turn_limit_view
+                    || (!turn_active && (different_from_failed_turn || no_limit_views))
                 {
                     self.limit_resume_action_state = LimitResumeActionState::Idle;
                 }
@@ -19364,7 +19374,8 @@ fn apply_limit_resume_mutation_outcome(
     match result {
         Ok(receipt) => {
             if !turn_matches {
-                return false;
+                *action_state = LimitResumeActionState::Idle;
+                return true;
             }
             let matched_target = match action {
                 LimitResumeActionKind::Cancel => {
@@ -19423,7 +19434,8 @@ fn apply_limit_resume_mutation_outcome(
                         && n.failed_turn_id.trim() != target.response_failed_turn_id
                 });
             if has_other_turn_limit_view {
-                return false;
+                *action_state = LimitResumeActionState::Idle;
+                return true;
             }
             let resumed_turn_id = target
                 .current_turn_id
@@ -19440,7 +19452,8 @@ fn apply_limit_resume_mutation_outcome(
         }
         Err(kind) => {
             if !turn_matches {
-                return false;
+                *action_state = LimitResumeActionState::Idle;
+                return true;
             }
             *action_state = LimitResumeActionState::Failed {
                 connection: target.response_connection,
