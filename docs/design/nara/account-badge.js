@@ -65,7 +65,6 @@
     if (sessionKind(active) === "host") return !hasProviderRegistered(active.p);
     return providers.every(item => accounts[item.id].length <= 1) && !!selected(active);
   };
-  const isCurrent = (p, id) => sessionKind(active) === "registered" && active.p === p && active.id === id;
   const label = s => {
     const kind = sessionKind(s);
     if (kind === "host") return s.model + " · " + HOST_LABEL;
@@ -76,7 +75,7 @@
   const badgeIcon = (p, a, key, kind) => {
     const index = providers.findIndex(option => option.id === p);
     const src = typeof FD !== "undefined" ? FD[index] : null;
-    const badgeKind = kind || (a ? "multi" : "unknown");
+    const badgeKind = !kind || kind === "registered" ? (a ? "multi" : "unknown") : kind;
     const badge = badgeKind === "host" ? "@" : badgeKind === "unknown" ? "?" : badgeKind === "single" ? "" : (a?.badge || "");
     return `<span class="naraAcctIconWrap" aria-hidden="true">
       ${src ? `<img class="naraAcctProviderImg" src="${html(src)}" alt="">` : html(provider(p).name[0])}
@@ -93,7 +92,7 @@
     const original = line.querySelector("button.model:not(.naraAcctTrigger)");
     const single = singleLayout();
     const activeKind = sessionKind(active);
-    const triggerBadgeKind = activeKind === "host" ? "host" : activeKind === "unknown" ? "unknown" : "multi";
+    const triggerBadgeKind = single ? "single" : activeKind;
     if (original) {
       original.hidden = !single;
       if (single) {
@@ -148,7 +147,11 @@
       controls.querySelector('[data-testid="nara-acct-pick"]').onclick = e => open(false, e.currentTarget);
       host.before(controls);
     }
-    byId("pick").hidden = !single || !handheld;
+    const pick = byId("pick");
+    pick.hidden = !single || !handheld;
+    pick.setAttribute("aria-label", "모델 선택 · " + summary(active));
+    pick.setAttribute("aria-haspopup","dialog");
+    pick.setAttribute("aria-expanded",String(!!root && !newAccount));
     controls.querySelector("select").value = scenario;
     if (root && !previous?.isConnected) previous = openerFor(newAccount);
   }
@@ -202,7 +205,7 @@
     const p = provider(draft.p);
     const chosen = selected(draft);
     const current = selected(active);
-    const dirty = !isCurrent(p.id, draft.id) || active.model !== draft.model;
+    const dirty = sessionKind(draft) !== "unknown" && (active.p !== draft.p || active.id !== draft.id || active.model !== draft.model);
     const title = newAccount ? "계정 추가" : "모델과 계정 선택";
     root.innerHTML = `<div class="naraAcctDialog" tabindex="-1" data-testid="nara-acct-dialog">
       ${phone ? '<div class="naraAcctGrab" aria-hidden="true"></div>' : ""}
@@ -212,13 +215,13 @@
       ${newAccount ? addForm(p) : picker(p, current, chosen, dirty)}
       <div class="naraAcctFoot">
         <button type="button" class="naraAcctBtnCancel" data-testid="nara-acct-cancel">취소</button>
-        <button type="button" class="naraAcctBtnApply" data-testid="nara-acct-apply" ${newAccount || !chosen || !dirty ? "disabled":""}>${newAccount ? "추가" : "적용"}</button>
+        <button type="button" class="naraAcctBtnApply" data-testid="nara-acct-apply" ${newAccount || !dirty ? "disabled":""}>${newAccount ? "추가" : "적용"}</button>
       </div></div>`;
     byId("close").onclick = byId("cancel").onclick = () => close();
     if (newAccount) return connectForm();
     byId("apply").onclick = () => {
-      if (!selected(draft)) return;
-      active = { p:draft.p, id:draft.id, model:draft.model };
+      if (!dirty) return;
+      active = { p:draft.p, id:draft.id, model:draft.model, hostLoginInUse:draft.hostLoginInUse };
       close(label(active) + " 선택됨");
     };
     root.querySelectorAll("[data-key]").forEach(button => {
@@ -250,9 +253,7 @@
     })).join("");
     const activeKind = sessionKind(active);
     const draftKind = sessionKind(draft);
-    const activeBadgeKind = activeKind === "host"
-      ? (hasProviderRegistered(active.p) ? "host" : "single")
-      : activeKind === "unknown" ? "unknown" : "multi";
+    const activeBadgeKind = singleLayout() ? "single" : activeKind;
     const heading = draftKind === "host" ? HOST_LABEL : !chosen ? "계정 미확인" : showName(p.id) ? chosen.alias : "";
     const notice = draftKind === "host"
       ? '<div class="naraAcctNotice" data-testid="nara-acct-host-notice" role="status">서버 기본 로그인으로 대화 중이에요. 프로젝트 기본 계정과는 별개예요.</div>'
@@ -274,7 +275,7 @@
           ${chosen ? `<div class="naraAcctBalance">${html(chosen.balance)}</div>` : ""}
         </div>
       </div>
-      <div class="naraAcctPending" data-testid="nara-acct-preview-status" role="status">${dirty && chosen ? (draft.added ? "계정을 추가했어요. " : "") + "적용할 선택 · " + html(summary(draft)) : ""}</div>`;
+      <div class="naraAcctPending" data-testid="nara-acct-preview-status" role="status">${dirty ? (draft.added ? "계정을 추가했어요. " : "") + "적용할 선택 · " + html(summary(draft)) : ""}</div>`;
   }
 
   function renderModels() {
@@ -286,7 +287,6 @@
       const on = model === draft.model;
       const button = document.createElement("button");
       button.className = "naraAcctRow";
-      button.disabled = sessionKind(draft) === "host";
       button.type = "button";
       button.dataset.testid = "nara-acct-model-" + p.id + "-" + index;
       button.setAttribute("aria-pressed",String(on));
@@ -318,7 +318,7 @@
       submit.disabled = !result.ok;
       input.setAttribute("aria-invalid", String(!!input.value && !result.ok));
       root.querySelector("#account-hint").textContent = result.ok
-        ? "아이콘에 표시할 글자 · " + names.badges([...accounts[select.value], sample(select.value, accounts[select.value].length + 1, result.name)]).at(-1).badge
+        ? accounts[select.value].length ? "아이콘에 표시할 글자 · " + names.badges([...accounts[select.value], sample(select.value, accounts[select.value].length + 1, result.name)]).at(-1).badge : "이 이름을 사용할 수 있어요."
         : input.value ? result.msg : "이 계정을 구분할 이름을 14자 이내로 입력해 주세요.";
       return result;
     };
