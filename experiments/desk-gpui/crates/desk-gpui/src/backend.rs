@@ -178,6 +178,7 @@ pub struct ThreadLoadedPayload {
     pub autonomy: Option<String>,
     pub effective_autonomy: Option<String>,
     pub limit_resume: Option<desk_protocol::LimitResume>,
+    pub limit_notification: Option<desk_protocol::LimitNotification>,
     pub latest_turn_id: Option<String>,
     pub latest_limit_resets_at: Option<String>,
     pub item_error_resets_at: HashMap<String, String>,
@@ -451,6 +452,31 @@ pub enum BackendMsg {
         connection: u64,
         session_id: String,
         result: Result<UsageSessionSummary, String>,
+    },
+    LimitResumeCancelFinished {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+    },
+    LimitResumeChangeFinished {
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        target_mode: desk_protocol::LimitResumeChangeMode,
+        result: Result<
+            desk_protocol::LimitResumeMutationResponse,
+            desk_protocol::LimitResumeMutationErrorKind,
+        >,
+    },
+    RecheckSessionLimitStatus {
+        connection: u64,
+        session_id: String,
     },
     SessionExported {
         session_id: String,
@@ -1561,6 +1587,7 @@ pub enum BackendMsg {
     OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
+    OpenLimitSettings,
     DismissFailoverToast,
     OpenAfWorkflowModal {
         project_id: String,
@@ -2034,6 +2061,18 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionCompactionPolicyPatched {
+                connection: generation,
+                ..
+            }
+            | Self::LimitResumeCancelFinished {
+                connection: generation,
+                ..
+            }
+            | Self::LimitResumeChangeFinished {
+                connection: generation,
+                ..
+            }
+            | Self::RecheckSessionLimitStatus {
                 connection: generation,
                 ..
             }
@@ -4849,6 +4888,7 @@ impl BackendController {
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
                     let limit_resume = snap.session.limit_resume.clone();
+                    let limit_notification = snap.session.limit_notification.clone();
                     let (item_error_resets_at, latest_turn_id, latest_limit_resets_at) =
                         extract_error_resets_at(&snap);
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
@@ -4879,6 +4919,7 @@ impl BackendController {
                         autonomy,
                         effective_autonomy,
                         limit_resume,
+                        limit_notification,
                         latest_turn_id,
                         latest_limit_resets_at,
                         item_error_resets_at,
@@ -5122,6 +5163,108 @@ impl BackendController {
             if let Err(err) = client.stop_session(&session_id).await {
                 let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
             }
+        });
+    }
+
+    pub fn cancel_session_limit_resume(
+        &self,
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .cancel_session_limit_resume(&session_id, &failed_turn_id)
+                .await
+            {
+                Ok(receipt) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    Ok(receipt)
+                }
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::LimitResumeCancelFinished {
+                    connection,
+                    session_id,
+                    failed_turn_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn change_session_limit_resume(
+        &self,
+        connection: u64,
+        session_id: String,
+        failed_turn_id: String,
+        request_seq: u64,
+        mode: desk_protocol::LimitResumeChangeMode,
+        expected_revision: String,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                target_mode: mode,
+                result: Err(desk_protocol::LimitResumeMutationErrorKind::DisconnectedOrFailed),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .change_session_limit_resume(&session_id, &failed_turn_id, mode, &expected_revision)
+                .await
+            {
+                Ok(receipt) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    Ok(receipt)
+                }
+                Err(err) => Err(desk_protocol::LimitResumeMutationErrorKind::from_desk_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::LimitResumeChangeFinished {
+                    connection,
+                    session_id,
+                    failed_turn_id,
+                    request_seq,
+                    target_mode: mode,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -20238,6 +20381,7 @@ mod tests {
             autonomy: None,
             effective_autonomy: None,
             limit_resume: None,
+            limit_notification: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,

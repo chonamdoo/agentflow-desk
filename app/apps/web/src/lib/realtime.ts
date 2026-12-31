@@ -167,8 +167,8 @@ function hasSessionLimitResume(data: unknown): boolean {
   return Boolean(
     session &&
       typeof session === "object" &&
-      "limitResume" in session &&
-      session.limitResume != null,
+      (("limitResume" in session && session.limitResume != null) ||
+        ("limitNotification" in session && session.limitNotification != null)),
   );
 }
 
@@ -180,7 +180,9 @@ export function invalidateLimitResumeSessions(queryClient: QueryClient): void {
       const sessionId = query.queryKey[1];
       if (typeof sessionId !== "string") return false;
       return (
-        (Object.hasOwn(transcripts, sessionId) && transcripts[sessionId]?.limitResume != null) ||
+        (Object.hasOwn(transcripts, sessionId) &&
+          (transcripts[sessionId]?.limitResume != null ||
+            transcripts[sessionId]?.limitNotification != null)) ||
         hasSessionLimitResume(query.state.data)
       );
     },
@@ -1049,8 +1051,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if (env.type === "provider.limit_reached") {
         const known = queryClient.getQueryData<Snapshot>(snapshotKey);
         const session = known?.sessions.find((s) => s.id === env.payload.sessionId);
+        const splitSupported =
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_resume_policy") &&
+          isCapabilityAvailable(known?.capabilities, "sessions.limit_reset_notify") &&
+          known?.settings.sessions.limitResumeMode !== undefined;
+        const resumesByPolicy = splitSupported
+          ? known.settings.sessions.limitResumeMode === "auto_resume"
+          : (known?.settings.sessions.autoRetry ?? false);
         useSessionLimitsStore.getState().record(env.payload, {
-          autoRetry: known?.settings.sessions.autoRetry ?? false,
+          autoRetry: resumesByPolicy,
           turnId: limitedTurns.get(env.payload.sessionId),
           sessionAccountId: session && (session.accountId ?? null),
         });

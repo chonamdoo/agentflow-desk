@@ -6,6 +6,8 @@ import {
   ArchivedSessionsPage,
   Automation,
   agentEventToNewEvent,
+  CancelLimitResumeRequest,
+  ChangeLimitResumeRequest,
   ClaudeSdkStatus,
   ClientToServerMessage,
   CloneProjectRequest,
@@ -24,7 +26,9 @@ import {
   inboxAttempts,
   isAgentEnvelope,
   isKnownInboxItemKind,
+  LIMIT_NOTIFICATION_REASONS,
   LIMIT_RESUME_REASONS,
+  LimitResumeMutationResponse,
   Project,
   ProviderStatus,
   Role,
@@ -91,16 +95,92 @@ describe("agent events", () => {
     expect(ErrorInfo.parse({ message: "x", resetsAt: ts }).resetsAt).toBe(ts);
     expect(ErrorInfo.safeParse({ message: "x", resetsAt: "tomorrow" }).success).toBe(false);
     expect(Session.parse({ ...sampleSession, limitResume: null }).limitResume).toBeNull();
-    const scheduled = { state: "scheduled", failedTurnId: "t1", resumeAt: ts, reason: null };
+    const scheduled = {
+      state: "scheduled",
+      failedTurnId: "t1",
+      resumeAt: ts,
+      reason: null,
+      revision: "rev-1",
+    };
     expect(Session.parse({ ...sampleSession, limitResume: scheduled }).limitResume).toEqual(
       scheduled,
     );
+    expect(LIMIT_RESUME_REASONS).toContain("notify_only");
+    expect(LIMIT_RESUME_REASONS).toContain("cancelled");
     for (const reason of [...LIMIT_RESUME_REASONS, "future_reason"]) {
       const notScheduled = { state: "not_scheduled", failedTurnId: "t1", resumeAt: null, reason };
       expect(Session.parse({ ...sampleSession, limitResume: notScheduled }).limitResume).toEqual(
         notScheduled,
       );
     }
+    const notifyScheduled = {
+      state: "scheduled",
+      failedTurnId: "t1",
+      notifyAt: ts,
+      notifiedAt: null,
+      reason: null,
+      revision: "nrev-1",
+    };
+    expect(
+      Session.parse({ ...sampleSession, limitNotification: notifyScheduled }).limitNotification,
+    ).toEqual(notifyScheduled);
+    const notified = {
+      state: "notified",
+      failedTurnId: "t1",
+      notifyAt: null,
+      notifiedAt: ts,
+      reason: null,
+    };
+    expect(
+      Session.parse({ ...sampleSession, limitNotification: notified }).limitNotification,
+    ).toEqual(notified);
+    for (const reason of [...LIMIT_NOTIFICATION_REASONS, "future_reason"]) {
+      const notScheduled = {
+        state: "not_scheduled",
+        failedTurnId: "t1",
+        notifyAt: null,
+        notifiedAt: null,
+        reason,
+      };
+      expect(
+        Session.parse({ ...sampleSession, limitNotification: notScheduled }).limitNotification,
+      ).toEqual(notScheduled);
+    }
+    expect(
+      Session.safeParse({
+        ...sampleSession,
+        limitNotification: { state: "scheduled", failedTurnId: "t1", notifyAt: null, reason: null },
+      }).success,
+    ).toBe(false);
+    expect(CancelLimitResumeRequest.parse({ failedTurnId: "t1" })).toEqual({ failedTurnId: "t1" });
+    expect(
+      ChangeLimitResumeRequest.parse({
+        failedTurnId: "t1",
+        mode: "notify",
+        expectedRevision: "rev-1",
+      }),
+    ).toEqual({ failedTurnId: "t1", mode: "notify", expectedRevision: "rev-1" });
+    expect(
+      ChangeLimitResumeRequest.safeParse({
+        failedTurnId: "t1",
+        mode: "manual",
+        expectedRevision: "rev-1",
+      }).success,
+    ).toBe(false);
+    expect(
+      LimitResumeMutationResponse.parse({
+        ok: true,
+        sessionId: "s1",
+        failedTurnId: "t1",
+        limitResume: {
+          state: "not_scheduled",
+          failedTurnId: "t1",
+          resumeAt: null,
+          reason: "cancelled",
+        },
+        limitNotification: null,
+      }).ok,
+    ).toBe(true);
     expect(
       Session.safeParse({
         ...sampleSession,

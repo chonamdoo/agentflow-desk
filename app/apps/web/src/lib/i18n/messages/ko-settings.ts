@@ -221,7 +221,38 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     '직접 시작한 세션의 PR에서 체크 실패, 신뢰된 리뷰어의 수정 요청, 병합 충돌이 생기면 확인 탭에 항목을 만들고 "세션의 PR에 수정이 필요할 때" 이벤트로 설정한 자동화를 실행합니다. 커밋당 1회, PR당 최대 3회입니다. 세션에는 메시지를 직접 보내지 않습니다.',
   "settings.general.autoRetry": "일시적 실패 후 자동 재시도",
   "settings.general.autoRetryHelp":
-    "API 과부하나 연결 끊김으로 턴이 실패하면 20초, 90초, 5분 뒤에 자동으로 이어갑니다. 사용 한도가 차면, Nara를 켜 둔 동안 한도가 풀린 뒤 그때 대화에 정해진 계정으로 이어갑니다. 풀리는 시각을 모르거나 이미 멈춘 대화에는 적용되지 않습니다. 모든 에이전트 세션에 적용됩니다.",
+    "켬: API 과부하나 연결 끊김은 20초, 90초, 5분 뒤에 재시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 호출 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
+  "settings.sessions.legacyNotice":
+    "이 서버는 일시 오류 재시도와 사용 한도 후 자동 재개를 하나의 스위치로 함께 제어합니다. 분리 선택(직접 계속 · 알림만 · 자동으로 계속)은 분리 계약을 지원하는 서버에서만 열립니다.",
+  "settings.sessions.legacyBadge": "구형 서버 · 결합 스위치",
+  "settings.sessions.limitModeLabel": "사용 한도 도달 후 동작",
+  "settings.sessions.limitModeHelp":
+    "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 고급 설정에서 따로 바꿉니다.",
+  "settings.sessions.serverScope": "연결 서버 공통",
+  "settings.sessions.mode.manual": "직접 계속",
+  "settings.sessions.mode.manualDesc":
+    "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
+  "settings.sessions.mode.notify": "알림만",
+  "settings.sessions.mode.notifyDesc":
+    "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다(자동 모델 호출 0건).",
+  "settings.sessions.mode.auto_resume": "자동으로 계속",
+  "settings.sessions.mode.auto_resumeDesc":
+    "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청과 사용량·비용이 발생할 수 있습니다.",
+  "settings.sessions.autoResumeWarning":
+    "'자동으로 계속'은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 '이번 예약만 취소'를 누르세요.",
+  "settings.sessions.notifyFallbackNote":
+    "기기 알림이 꺼져 있어도 대화 속 한도 카드와 확인함에서 해제 시각과 예약 상태를 볼 수 있습니다.",
+  "settings.sessions.advancedSummary": "고급 · 일시 오류 재시도",
+  "settings.sessions.advancedBadge": "한도 후 동작과 분리",
+  "settings.sessions.transientRetry": "일시적 오류 시 자동 재시도",
+  "settings.sessions.transientRetryHelp":
+    "서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.",
+  "settings.sessions.ownerRequiredError":
+    "한도 후 자동 계속 권한을 켜는 변경은 소유자만 저장할 수 있어요.",
+  "settings.sessions.unreadableError":
+    "서버 설정을 확인할 수 없어 변경을 저장하지 못했어요. 설정 상태를 확인한 뒤 다시 시도해 주세요.",
+  "settings.sessions.saveFailedInline":
+    "설정을 저장하지 못했어요. 서버에 저장된 이전 값을 그대로 유지합니다.",
   "settings.compaction.threshold": "자동 압축 기준",
   "settings.compaction.thresholdHelp": "문맥을 {percent}%까지 쓰면 자동으로 압축해요.",
   "settings.compaction.thresholdDelegated": "지금은 프로바이더의 기본 압축 기준을 따라요.",

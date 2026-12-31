@@ -1328,7 +1328,6 @@ design/SPEC/notes/review-gate-rust-fable52.md factory.ts:100
 design/SPEC/notes/review-gate-rust-fable52.md factory.ts:56-63
 design/SPEC/notes/review-gate-rust-fable52.md factory.ts:73
 design/SPEC/notes/review-gate-rust-fable52.md fast-merge.ts:54,69,82,156
-design/SPEC/notes/review-gate-rust-fable52.md merge.ts:213
 design/SPEC/notes/review-gate-rust-fable52.md outcomes.ts:49-63
 design/SPEC/notes/review-gate-rust-fable52.md outcomes.ts:72-118
 design/SPEC/notes/review-gate-rust-fable52.md owned.ts:143-158

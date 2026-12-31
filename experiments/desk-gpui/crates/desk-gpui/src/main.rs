@@ -5432,6 +5432,47 @@ impl DeskApp {
                     session_id,
                 });
             }));
+            let backend_for_limit_cancel = backend.clone();
+            pane.on_cancel_limit_reservation = Some(Arc::new(
+                move |connection, session_id, failed_turn_id, request_seq| {
+                    backend_for_limit_cancel.cancel_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                    );
+                },
+            ));
+            let backend_for_limit_change = backend.clone();
+            pane.on_change_limit_reservation = Some(Arc::new(
+                move |connection,
+                      session_id,
+                      failed_turn_id,
+                      request_seq,
+                      mode,
+                      expected_revision| {
+                    backend_for_limit_change.change_session_limit_resume(
+                        connection,
+                        session_id,
+                        failed_turn_id,
+                        request_seq,
+                        mode,
+                        expected_revision,
+                    );
+                },
+            ));
+            let thread_open_limit_settings_tx = backend.ui_tx.clone();
+            pane.on_open_limit_settings = Some(Arc::new(move || {
+                let _ = thread_open_limit_settings_tx.try_send(BackendMsg::OpenLimitSettings);
+            }));
+            let thread_recheck_limit_tx = backend.ui_tx.clone();
+            let thread_recheck_limit_gen = quota_connection_generation.clone();
+            pane.on_recheck_limit_status = Some(Arc::new(move |session_id| {
+                let _ = thread_recheck_limit_tx.try_send(BackendMsg::RecheckSessionLimitStatus {
+                    connection: thread_recheck_limit_gen.load(Ordering::Acquire),
+                    session_id,
+                });
+            }));
             let thread_open_image_tx = backend.ui_tx.clone();
             pane.on_open_image_preview = Some(Arc::new(move |items, active_index| {
                 let _ = thread_open_image_tx.try_send(BackendMsg::OpenImagePreview {
@@ -12596,6 +12637,7 @@ impl DeskApp {
             self.failover_toast = None;
             self.thread_pane.update(cx, |pane, _| {
                 pane.clear_all_failover_notices();
+                pane.reset_limit_resume_for_connection(generation);
             });
             self.limit_switch_modal = limit_switch_modal::LimitSwitchModal::new(cx);
             self.pending_session_model_patches
@@ -16026,14 +16068,15 @@ impl DeskApp {
                                     requested_autonomy,
                                     effective_autonomy,
                                 );
-                                pane.set_limit_resume_state(
+                                pane.session_title = clean_title;
+                                pane.session_status = payload.status;
+                                pane.set_limit_resume_state_with_notification(
                                     payload.limit_resume,
+                                    payload.limit_notification,
                                     payload.latest_turn_id,
                                     payload.latest_limit_resets_at,
                                     payload.item_error_resets_at,
                                 );
-                                pane.session_title = clean_title;
-                                pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
                                 pane.af_bound_session =
@@ -22403,6 +22446,88 @@ impl DeskApp {
                 self.failover_toast = None;
                 self.navigate_to_settings(Some(SettingsTab::Models), cx);
             }
+            BackendMsg::OpenLimitSettings => {
+                self.navigate_to_settings(Some(SettingsTab::General), cx);
+            }
+            BackendMsg::LimitResumeCancelFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_cancel_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::LimitResumeChangeFinished {
+                connection,
+                session_id,
+                failed_turn_id,
+                request_seq,
+                target_mode,
+                result,
+            } => {
+                if connection != self.quota_connection_generation.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_refresh = matches!(
+                    &result,
+                    Ok(_)
+                        | Err(desk_protocol::LimitResumeMutationErrorKind::AlreadyStarted
+                            | desk_protocol::LimitResumeMutationErrorKind::AlreadyNotified
+                            | desk_protocol::LimitResumeMutationErrorKind::NotPending)
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    let _ = pane.apply_limit_resume_change_result(
+                        connection,
+                        &session_id,
+                        &failed_turn_id,
+                        request_seq,
+                        target_mode,
+                        result,
+                        cx,
+                    );
+                });
+                if should_refresh && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.request_active_thread_refresh();
+                }
+            }
+            BackendMsg::RecheckSessionLimitStatus {
+                connection,
+                session_id,
+            } => {
+                if connection == self.quota_connection_generation.load(Ordering::Acquire)
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.mark_limit_resume_recheck_requested();
+                    });
+                    self.request_active_thread_refresh();
+                }
+            }
             BackendMsg::DismissFailoverToast => {
                 self.failover_toast = None;
                 cx.notify();
@@ -23127,6 +23252,12 @@ impl DeskApp {
             });
             self.task_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
+            });
+            let limit_split_avail =
+                desk_protocol::is_limit_resume_split_available(snap_caps.as_ref())
+                    && settings_doc.sessions.limit_resume_mode.is_some();
+            self.thread_pane.update(cx, |p, cx| {
+                p.set_limit_resume_split_available(limit_split_avail, gen_id, cx);
             });
             self.workflow_modal.update(cx, |m, cx| {
                 m.set_capabilities(snap_caps.clone(), cx);
@@ -23958,8 +24089,18 @@ impl DeskApp {
             caps_for_panes.as_ref(),
             desk_protocol::CapabilityId::SessionsCompletionChecks,
         );
+        let limit_split_avail =
+            desk_protocol::is_limit_resume_split_available(caps_for_panes.as_ref())
+                && state.snapshot.as_ref().is_some_and(|snap| {
+                    desk_protocol::SettingsDocument::from_snapshot_value(&snap.settings)
+                        .sessions
+                        .limit_resume_mode
+                        .is_some()
+                });
+        let limit_conn_gen = self.quota_connection_generation.load(Ordering::Acquire);
         self.thread_pane.update(cx, |p, cx| {
             p.set_completion_checks_available(cc_available, cx);
+            p.set_limit_resume_split_available(limit_split_avail, limit_conn_gen, cx);
         });
         self.workflow_modal.update(cx, |m, cx| {
             m.set_capabilities(caps_for_panes.clone(), cx);
@@ -38397,6 +38538,7 @@ mod tests {
                 autonomy: None,
                 effective_autonomy: None,
                 limit_resume: None,
+                limit_notification: None,
                 status: desk_protocol::SessionStatus::Idle,
                 cwd: "/tmp".to_string(),
                 worktree_path: None,

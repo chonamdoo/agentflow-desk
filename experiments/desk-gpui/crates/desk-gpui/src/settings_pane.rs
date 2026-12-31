@@ -16,14 +16,14 @@ use desk_protocol::{
     CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry, DeskClient,
     GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
-    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, NotificationCategories, PermissionProbeState, Project,
-    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
+    ImageEnginesResponse, ImageTestResponse, LimitResumeMode, MAX_RESPONSE_STYLE_CUSTOM_CHARS,
+    NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, PermissionProbeState,
+    Project, ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
     RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
     SecretsListResponse, SettingsDocument, SetupStatusResponse, TokenSaverLevel,
     UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
-    UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    UpdateStatusResponse, VoiceInventoryResponse, is_limit_resume_split_available,
+    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
@@ -769,6 +769,39 @@ enum PendingSettingsPatchKind {
     NotificationCategory(NotificationCategoryKey),
     ResponseStyle,
     UpdateMode,
+    LimitResumeMode { requested: LimitResumeMode },
+    TransientAutoRetry { requested: bool },
+}
+
+pub(crate) fn limit_resume_split_ui_enabled(
+    capabilities: Option<&Capabilities>,
+    settings: &SettingsDocument,
+) -> bool {
+    is_limit_resume_split_available(capabilities) && settings.sessions.limit_resume_mode.is_some()
+}
+
+pub(crate) fn build_sessions_auto_retry_patch(
+    split_supported: bool,
+    next_auto_retry: bool,
+    current_limit_mode: Option<LimitResumeMode>,
+) -> Value {
+    if split_supported
+        && !next_auto_retry
+        && let Some(mode) = current_limit_mode
+    {
+        json!({
+            "sessions": {
+                "autoRetry": false,
+                "limitResumeMode": mode.as_str(),
+            }
+        })
+    } else {
+        json!({
+            "sessions": {
+                "autoRetry": next_auto_retry,
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -943,6 +976,18 @@ impl PendingPatchQueue {
             .any(|item| matches!(item, PendingSettingsPatchKind::MobileSecretRequests { .. }))
     }
 
+    fn has_limit_resume_mode(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::LimitResumeMode { .. }))
+    }
+
+    fn has_transient_auto_retry(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::TransientAutoRetry { .. }))
+    }
+
     fn resolve_dispatch_failure(
         &self,
         kind: PendingSettingsPatchKind,
@@ -976,6 +1021,16 @@ impl PendingPatchQueue {
             PendingSettingsPatchKind::UpdateMode => {
                 if !self.has(PendingSettingsPatchKind::UpdateMode) {
                     settings.updates = confirmed.updates.clone();
+                }
+            }
+            PendingSettingsPatchKind::LimitResumeMode { .. } => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+            }
+            PendingSettingsPatchKind::TransientAutoRetry { .. } => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
                 }
             }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
@@ -1029,6 +1084,18 @@ impl PendingPatchQueue {
             Some(PendingSettingsPatchKind::UpdateMode) => {
                 if !self.has(PendingSettingsPatchKind::UpdateMode) {
                     settings.updates = confirmed.updates.clone();
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::LimitResumeMode { .. }) => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::TransientAutoRetry { .. }) => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
                 }
                 false
             }
@@ -1438,6 +1505,11 @@ impl LanguagePatchTracker {
         }
     }
 
+    fn clear_pending(&mut self) {
+        self.pending_language_patches.clear();
+        self.pending_patch_is_language.clear();
+    }
+
     fn apply_error(
         &mut self,
         current: &mut SettingsDocument,
@@ -1526,6 +1598,7 @@ pub struct SettingsPane {
     pub global_compaction_threshold_input: ComposerBuffer,
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
+    pub limit_retry_advanced_open: bool,
     pending_patch_kinds: PendingPatchQueue,
     secret_request_access: SecretRequestSettingAccess,
     pub custom_model_id: ComposerBuffer,
@@ -1630,6 +1703,7 @@ impl SettingsPane {
                 buf
             },
             idle_compaction_error: None,
+            limit_retry_advanced_open: true,
             pending_patch_kinds: PendingPatchQueue::default(),
             secret_request_access: SecretRequestSettingAccess::default(),
             custom_model_id: ComposerBuffer::default(),
@@ -2342,6 +2416,44 @@ impl SettingsPane {
                 .to_string(),
                 !saved,
             ));
+        } else if let Some(PendingSettingsPatchKind::LimitResumeMode { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_limit_resume_mode()
+        {
+            let saved = self.settings.sessions.limit_resume_mode == Some(requested);
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "사용 한도 도달 후 동작을 저장했습니다.",
+                        "Saved usage limit behavior.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 사용 한도 도달 후 동작을 바꾸지 않았습니다.",
+                        "The server did not change the usage limit behavior.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
+        } else if let Some(PendingSettingsPatchKind::TransientAutoRetry { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            let saved = self.settings.sessions.auto_retry == requested;
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "일시 오류 재시도 설정을 저장했습니다.",
+                        "Saved transient error retry setting.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 일시 오류 재시도 설정을 바꾸지 않았습니다.",
+                        "The server did not change the transient error retry setting.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
         }
         self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
@@ -2701,6 +2813,55 @@ impl SettingsPane {
         }
     }
 
+    pub fn supports_limit_resume_split(&self) -> bool {
+        limit_resume_split_ui_enabled(self.capabilities.as_ref(), &self.settings)
+    }
+
+    pub fn select_limit_resume_mode(
+        &mut self,
+        mode: LimitResumeMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.supports_limit_resume_split()
+            || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+            || self.settings.sessions.limit_resume_mode == Some(mode)
+        {
+            return false;
+        }
+        self.settings.sessions.limit_resume_mode = Some(mode);
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "sessions": { "limitResumeMode": mode.as_str() } }),
+            PendingSettingsPatchKind::LimitResumeMode { requested: mode },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
+    pub fn toggle_sessions_auto_retry(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            return false;
+        }
+        let next = !self.settings.sessions.auto_retry;
+        let split_supported = self.supports_limit_resume_split();
+        let patch = build_sessions_auto_retry_patch(
+            split_supported,
+            next,
+            self.settings.sessions.limit_resume_mode,
+        );
+        self.settings.sessions.auto_retry = next;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            patch,
+            PendingSettingsPatchKind::TransientAutoRetry { requested: next },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
     pub fn reset_capabilities_for_connection(&mut self, cx: &mut Context<Self>) {
         let had_any = self.capabilities.is_some()
             || !self.server_version.is_empty()
@@ -2709,7 +2870,19 @@ impl SettingsPane {
             || !self.connected_devices.is_empty()
             || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
+        let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
+        let had_pending = self.settings_sync.pending_patches > 0
+            || !self.pending_patch_kinds.items.is_empty()
+            || !self.language_sync.pending_language_patches.is_empty()
+            || !self.language_sync.pending_patch_is_language.is_empty()
+            || self.response_style_ui.pending_patch;
         self.capabilities = None;
+        self.settings.sessions.limit_resume_mode = None;
+        self.settings_sync.confirmed.sessions.limit_resume_mode = None;
+        self.settings_sync.pending_patches = 0;
+        self.pending_patch_kinds.items.clear();
+        self.language_sync.clear_pending();
+        self.response_style_ui.pending_patch = false;
         self.server_version.clear();
         self.server_version_checked_at = None;
         self.server_connected = false;
@@ -2733,7 +2906,7 @@ impl SettingsPane {
         self.reset_personal_style();
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
-        if had_any || had_block {
+        if had_any || had_block || had_limit_mode || had_pending {
             cx.notify();
         }
     }
@@ -4862,10 +5035,20 @@ this.spawn_computer_action(cx, async move {
         let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
+        let split_limit_policy = self.supports_limit_resume_split();
+        let limit_resume_mode = self.settings.sessions.limit_resume_mode;
+        let limit_retry_saving = self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry();
+        let advanced_retry_open = self.limit_retry_advanced_open;
         let mut behavior = Self::render_section_card(
             palette,
             ui_lang.text("후속 제안 · 세션 동작", "Follow-ups & Sessions"),
-            Some(if pr_feedback_available {
+            Some(if split_limit_policy {
+                ui_lang.text(
+                    "대화 후속 제안 칩, 사용 한도 도달 후 동작, 고급 일시 오류 재시도를 따로 제어합니다.",
+                    "Control follow-up chips, post-limit behavior, and transient error retries separately.",
+                )
+            } else if pr_feedback_available {
                 ui_lang.text(
                     "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다.",
                     "Control follow-up chips, PR feedback, and auto-retry behavior.",
@@ -4963,32 +5146,381 @@ this.spawn_computer_action(cx, async move {
                     ),
                 ))
             })
-            .child(Self::render_setting_row(
-                palette,
-                ui_lang.text("일시적 오류 시 자동 재시도", "Auto-retry on transient errors"),
-                Some(
-                    ui_lang
-                        .text(
-                            "API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.",
-                            "Automatically resumes after API overload or rate-limit reset.",
+            .child(if split_limit_policy {
+                let current_mode = limit_resume_mode.unwrap_or(LimitResumeMode::Manual);
+                let choices: [(LimitResumeMode, &str, &str, &str); 3] = [
+                    (
+                        LimitResumeMode::Manual,
+                        "settings-sessions-limit-mode-manual",
+                        ui_lang.text("직접 계속", "Continue manually"),
+                        ui_lang.text(
+                            "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
+                            "Creates no reservation and sends no notification. Continue manually after the limit resets.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::Notify,
+                        "settings-sessions-limit-mode-notify",
+                        ui_lang.text("알림만", "Notify only"),
+                        ui_lang.text(
+                            "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
+                            "Notifies you when the limit resets. Work stays paused until you continue.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::AutoResume,
+                        "settings-sessions-limit-mode-auto-resume",
+                        ui_lang.text("자동으로 계속", "Auto-continue"),
+                        ui_lang.text(
+                            "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청·비용이 발생할 수 있습니다.",
+                            "Automatically resumes after reset while Nara stays open. May incur additional requests and cost.",
+                        ),
+                    ),
+                ];
+                let mut choice_grid = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2U));
+                for (mode, id, title, desc) in choices {
+                    let selected = current_mode == mode;
+                    let card = div()
+                        .id(id)
+                        .flex_1()
+                        .min_w(px(dim::legacy::D180))
+                        .px(px(space::S3U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::MD))
+                        .bg(if selected {
+                            rgba(palette.sel)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border(px(border::FOCUS))
+                        .border_color(if selected {
+                            rgb(palette.ring)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(palette.tint_bg(palette.done))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(palette.tint_border(palette.done))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text("선택됨", "Selected")),
+                                    )
+                                }),
                         )
-                        .to_string(),
-                ),
-                Self::render_toggle_button(
-                    "settings-sessions-auto-retry",
-                    auto_retry,
-                    on_lbl,
-                    off_lbl,
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.sessions.auto_retry;
-                        this.settings.sessions.auto_retry = next;
-                        this.dispatch_settings_patch(json!({ "sessions": { "autoRetry": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(desc),
+                        );
+                    let interactive_card = if limit_retry_saving {
+                        card.opacity(opacity::MUTED)
+                    } else {
+                        card.hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.select_limit_resume_mode(mode, cx);
+                            }))
+                    };
+                    choice_grid = choice_grid.child(interactive_card);
+                }
+                let policy_note = if current_mode == LimitResumeMode::AutoResume {
+                    div()
+                        .id("settings-sessions-limit-cost-warning")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border(px(border::HAIRLINE))
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(ui_lang.text(
+                            "자동 실행 비용 주의: '자동으로 계속'은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 '이번 예약만 취소'를 누르세요.",
+                            "Auto-continue cost notice: Auto-continue calls the model again after reset, which can incur extra requests and usage. To block a single conversation, use Cancel this reservation on its limit card.",
+                        ))
+                } else {
+                    div()
+                        .id("settings-sessions-limit-inbox-note")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(ui_lang.text(
+                            "기기 알림 권한을 거부해도 대화 속 한도 카드와 확인함에서 해제 시각과 예약 상태를 계속 볼 수 있습니다.",
+                            "Even if device notifications are denied, you can still check reset times and reservation status in the conversation card and Inbox.",
+                        ))
+                };
+                let advanced_section = div()
+                    .id("settings-sessions-transient-retry-advanced")
+                    .w_full()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("settings-sessions-transient-retry-advanced-toggle")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.limit_retry_advanced_open = !this.limit_retry_advanced_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        if advanced_retry_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        13.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "고급 · 일시 오류 재시도",
+                                                "Advanced · Transient error retry",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.bg))
+                                    .border(px(border::HAIRLINE))
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "한도 후 동작과 분리",
+                                        "Separate from limit behavior",
+                                    )),
+                            ),
+                    )
+                    .when(advanced_retry_open, |box_el| {
+                        box_el.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .pb(px(space::S2_5U))
+                                .border_t(px(border::HAIRLINE))
+                                .border_color(rgba(palette.line))
+                                .child(Self::render_setting_row(
+                                    palette,
+                                    ui_lang.text(
+                                        "일시적 오류 시 자동 재시도",
+                                        "Auto-retry on transient errors",
+                                    ),
+                                    Some(
+                                        ui_lang
+                                            .text(
+                                                "서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.",
+                                                "Retries only after server overload or brief disconnects at 20s, 90s, and 5m. Does not affect usage-limit notifications or auto-resume.",
+                                            )
+                                            .to_string(),
+                                    ),
+                                    Self::render_toggle_button_with_disabled(
+                                        "settings-sessions-auto-retry",
+                                        auto_retry,
+                                        (on_lbl, off_lbl),
+                                        limit_retry_saving,
+                                        palette,
+                                        |this, _, cx| {
+                                            let _ = this.toggle_sessions_auto_retry(cx);
+                                        },
+                                        cx,
+                                    ),
+                                )),
+                        )
+                    });
+                div()
+                    .id("settings-sessions-limit-mode-section")
+                    .w_full()
+                    .py(px(space::S2U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "사용 한도 도달 후 동작",
+                                                "After reaching a usage limit",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S2U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(ui_lang.text(
+                                                "연결 서버 공통",
+                                                "Shared across connected server",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 '고급'에서 따로 설정합니다.",
+                                        "Choose only what happens after a usage limit resets. Transient error retries are configured separately under Advanced below.",
+                                    )),
+                            ),
+                    )
+                    .child(choice_grid)
+                    .child(policy_note)
+                    .child(advanced_section)
+            } else {
+                div()
+                    .id("settings-sessions-limit-legacy-section")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("settings-sessions-limit-legacy-notice")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border(px(border::HAIRLINE))
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(ui_lang.text(
+                                "구형 서버 안내: 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택('직접 계속 · 알림만 · 자동으로 계속')은 연결 서버가 지원할 때만 열립니다.",
+                                "Legacy server notice: This switch controls both short transient retries and automatic resume after a usage limit resets. Split choices (Continue manually, Notify only, Auto-continue) open only when the connected server supports them.",
+                            )),
+                    )
+                    .child(Self::render_setting_row(
+                        palette,
+                        ui_lang.text(
+                            "일시적 실패 후 자동 재시도",
+                            "Auto-retry after temporary failures",
+                        ),
+                        Some(
+                            ui_lang
+                                .text(
+                                    "켜면 API 과부하·연결 끊김 시 20초, 90초, 5분 뒤에 다시 시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다. 끄면 두 동작이 모두 꺼집니다.",
+                                    "When on, retries transient API overload or disconnects at 20s, 90s, and 5m, and automatically resumes with the selected account after a usage limit resets while Nara stays open. When off, both stop.",
+                                )
+                                .to_string(),
+                        ),
+                        Self::render_toggle_button_with_disabled(
+                            "settings-sessions-auto-retry",
+                            auto_retry,
+                            (on_lbl, off_lbl),
+                            limit_retry_saving,
+                            palette,
+                            |this, _, cx| {
+                                let _ = this.toggle_sessions_auto_retry(cx);
+                            },
+                            cx,
+                        ),
+                    ))
+            })
             .child({
                 let current_compact_pct = self.settings.effective_auto_compact_threshold_percent();
                 let compact_help = match (current_compact_pct, ui_lang) {
@@ -10777,6 +11309,35 @@ mod tests {
     }
 
     #[test]
+    fn language_patch_clear_pending_allows_next_snapshot_to_sync_display_lang() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang = NaraDisplayLang::En;
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let _ = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+        assert!(!lang_sync.pending_language_patches.is_empty());
+        assert!(!lang_sync.pending_patch_is_language.is_empty());
+
+        sync.pending_patches = 0;
+        lang_sync.clear_pending();
+        assert!(lang_sync.pending_language_patches.is_empty());
+        assert!(lang_sync.pending_patch_is_language.is_empty());
+
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            (false, true, None),
+        );
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+    }
+
+    #[test]
     fn settings_sync_rolls_back_mobile_account_management_and_ignores_stale_snapshot() {
         let mut settings_sync = SettingsSyncState::default();
         let mut current = SettingsDocument::default();
@@ -11291,5 +11852,97 @@ mod tests {
         };
         apply_project_patch_fields(&mut patched, &invalid_res);
         assert_eq!(patched.project_mode, None);
+    }
+
+    #[test]
+    fn limit_resume_split_ui_requires_both_capabilities_and_support_field() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, CapabilityUnavailableReason,
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID, SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID,
+        };
+
+        let mut settings = SettingsDocument::default();
+        assert_eq!(settings.sessions.limit_resume_mode, None);
+        assert!(!limit_resume_split_ui_enabled(None, &settings));
+
+        let mut caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            ..Default::default()
+        };
+        caps.items.insert(
+            SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        assert!(
+            !limit_resume_split_ui_enabled(Some(&caps), &settings),
+            "must stay closed without sessions.limitResumeMode support field"
+        );
+
+        settings.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        assert!(limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        assert!(!limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        assert_eq!(
+            build_sessions_auto_retry_patch(false, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, true, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": true } })
+        );
+    }
+
+    #[test]
+    fn pending_patch_queue_rolls_back_limit_resume_mode_and_transient_retry_on_error() {
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let mut confirmed = SettingsDocument::default();
+        confirmed.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        confirmed.sessions.auto_retry = true;
+        current.sessions.limit_resume_mode = Some(LimitResumeMode::AutoResume);
+        current.sessions.auto_retry = false;
+        let mut style_ui = ResponseStyleUiState::default();
+
+        queue.push(PendingSettingsPatchKind::LimitResumeMode {
+            requested: LimitResumeMode::AutoResume,
+        });
+        queue.push(PendingSettingsPatchKind::TransientAutoRetry { requested: false });
+        assert!(queue.has_limit_resume_mode());
+        assert!(queue.has_transient_auto_retry());
+
+        let popped_mode = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_mode,
+            Some(PendingSettingsPatchKind::LimitResumeMode {
+                requested: LimitResumeMode::AutoResume
+            })
+        );
+        assert_eq!(
+            current.sessions.limit_resume_mode,
+            Some(LimitResumeMode::Notify)
+        );
+        assert!(!current.sessions.auto_retry);
+
+        let popped_retry = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_retry,
+            Some(PendingSettingsPatchKind::TransientAutoRetry { requested: false })
+        );
+        assert!(current.sessions.auto_retry);
     }
 }
