@@ -354,9 +354,16 @@ pub(super) async fn send_now(
             message: err.message,
         })?;
         let queued = db.list_queued_messages(&sid_db)?;
-        let (thread_id, turn_id, prompt, _files) =
-            db.put_queued_owner_turn_first_checked(&sid_db, &tid_db, is_owner)?;
-        crate::policy_shadow::record_last_turn_provenance_db(db, &sid_db, provenance)?;
+        let last_key = crate::policy_shadow::last_turn_provenance_key(&sid_db);
+        let last_val = provenance.encode();
+        let last_prov = af_desk_db::write_sessions::LastTurnProvenanceWrite {
+            key: &last_key,
+            value: &last_val,
+        };
+        let (thread_id, turn_id, prompt, _files) = db
+            .put_queued_owner_turn_first_checked_with_provenance(
+                &sid_db, &tid_db, is_owner, &last_prov,
+            )?;
         let (sent, waiting): (Vec<_>, Vec<_>) =
             queued.into_iter().partition(|message| message.id == mid_db);
         let params = (session, thread_id, turn_id, prompt, attachments, provenance);
