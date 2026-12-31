@@ -163,17 +163,79 @@ def client_scope_lock_path(folder, scope):
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
-def rust_target_scope(task, env=None):
+def check_cargo_config(base, value):
+    source = base / value
+    if "=" not in value or (len(os.fsencode(value)) <= 255 and source.is_file()):
+        config = tomllib.loads(source.read_text(encoding="utf-8"))
+    else:
+        config = tomllib.loads(value)
+    build = config.get("build", {})
+    if not isinstance(build, dict) or "target-dir" in build or "build-dir" in build or "include" in config:
+        raise ValueError("Cargo output paths in --config are not supported; use --target-dir")
+
+
+def explicit_target_dir(args, base):
+    flags = args[:args.index("--")] if "--" in args else args
+    found = None
+    it = iter(flags)
+    for flag in it:
+        if flag == "--config":
+            check_cargo_config(base, next(it, ""))
+        elif flag.startswith("--config="):
+            check_cargo_config(base, flag.split("=", 1)[1])
+        elif flag == "--target-dir":
+            value = next(it, "")
+            if value:
+                found = value
+        elif flag.startswith("--target-dir="):
+            value = flag.split("=", 1)[1]
+            if value:
+                found = value
+        elif flag in CARGO_VALUE_FLAGS:
+            next(it, None)
+    return found
+
+
+def rust_target_scope(task, env=None, args=()):
     if TASKS[task][0] != "rust":
         return None
     directory = TASKS[task][1]
     base = ROOT / directory if directory else ROOT
     source = os.environ if env is None else env
-    explicit = source.get("CARGO_TARGET_DIR", "").strip()
+    explicit = explicit_target_dir(args, base) or source.get("CARGO_TARGET_DIR") or source.get("CARGO_BUILD_TARGET_DIR")
     target = Path(explicit) if explicit else base / "target"
     if not target.is_absolute():
         target = base / target
-    return os.path.realpath(target), "rust-target"
+    target = os.path.realpath(target)
+    build_dir = source.get("CARGO_BUILD_BUILD_DIR")
+    if task in NIGHTLY_TASKS and build_dir and os.path.realpath(base / build_dir) != str(Path(target) / ".af-dev-check"):
+        raise ValueError("dev-check manages the build directory; unset CARGO_BUILD_BUILD_DIR and use --target-dir")
+    return target, "rust-target"
+
+
+def check_target_owner(task, scope, *, claim=True):
+    target = Path(scope[0])
+    workspace = (ROOT / (TASKS[task][1] or "")).resolve()
+    marker = target / ".af-dev-check-worktree"
+    owner = hashlib.sha256(os.fsencode(ROOT.resolve())).hexdigest()
+    if marker.is_symlink():
+        raise ValueError(f"unsafe workspace marker: {marker}")
+    if marker.exists():
+        if not marker.is_file() or marker.stat().st_size != len(owner) or marker.read_bytes() != owner.encode():
+            raise ValueError(f"Cargo target belongs to another workspace or has an invalid marker: {marker}; choose an empty CARGO_TARGET_DIR or --target-dir for server/gpui")
+        return
+    if target != workspace / "target" and target.exists() and any(target.iterdir()):
+        raise ValueError(f"unverified Cargo target: {target}; use the workspace target or an empty CARGO_TARGET_DIR")
+    if not claim:
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target) as stamp:
+        stamp.write(owner.encode("ascii"))
+        stamp.flush()
+        try:
+            os.link(stamp.name, marker)
+        except OSError as exc:
+            raise ValueError(f"cannot claim {target}: {exc}. Choose an empty CARGO_TARGET_DIR on a filesystem with hard link support") from exc
 
 
 def scope_lock_path(folder, lane, scope):
@@ -571,15 +633,22 @@ def linked_worktrees():
             if not any(field.split(b" ")[0] == b"locked" for field in fields)]
 
 
+def cache_locks(profile):
+    return tuple(name for name in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+                 if (profile / name).is_file() and not (profile / name).is_symlink())
+
+
 def cache_profiles(root):
     root = Path(os.path.realpath(root))
-    folders = [root / name / profile for name in RUST_TARGETS for profile in ("debug", "release", "dist")]
+    folders = [root / name / subdir / profile for name in RUST_TARGETS
+               for subdir in ("", ".af-dev-check") for profile in ("debug", "release", "dist")]
     return [folder for folder in folders
-            if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file()]
+            if os.path.realpath(folder) == str(folder) and cache_locks(folder)]
 
 
 def caches(profile):
-    return [profile / name for name in CACHE_FOLDERS if (profile / name).is_dir()]
+    names = (*CACHE_FOLDERS, "build") if profile.parent.name == ".af-dev-check" else CACHE_FOLDERS
+    return [profile / name for name in names if (profile / name).is_dir() and not (profile / name).is_symlink()]
 
 
 def last_use(profile):
@@ -607,14 +676,19 @@ def clean_profile(root, profile, idle):
     with ExitStack() as stack:
         folder = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
-        handle = stack.enter_context(lock_file(".cargo-lock", create=False, folder=folder))
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        locks = cache_locks(profile)
+        if not locks:
             return False
+        for name in locks:
+            handle = stack.enter_context(lock_file(name, create=False, folder=folder))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
         if root not in linked_worktrees() or time.time() - last_use(profile) <= idle or in_use(root):
             return False
-        if profile not in cache_profiles(root) or not os.path.samestat(os.fstat(folder), profile.stat()):
+        if (profile not in cache_profiles(root) or cache_locks(profile) != locks
+                or not os.path.samestat(os.fstat(folder), profile.stat())):
             return False
         for cache in caches(profile):
             shutil.rmtree(cache.name, dir_fd=folder)
@@ -1455,11 +1529,13 @@ def cacheable(task, args):
         return bool(names) and len(names) == len(args) and all(
             name.rsplit(":", 1)[-1].startswith("test") for name in names)
     if task == "server":
-        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR")
-        if migrations and migrations != str(ROOT / "server-rs/crates/af-desk-db/migrations"):
-            return False
+        migrations = os.environ.get("AFDESK_MIGRATIONS_DIR", "")
+        if migrations:
+            default_migrations = ROOT / "server-rs/crates/af-desk-db/migrations"
+            if not os.path.isabs(migrations) or os.path.realpath(migrations) != os.path.realpath(default_migrations):
+                return False
     if task in ("server", "gpui"):
-        return "--no-run" not in args
+        return "--no-run" not in args and "--list" not in args
     return True
 
 
@@ -1736,6 +1812,8 @@ def fingerprint(task, args, tools=None, require_passed=False):
     observe = gpui_observe_inputs() if gpui_observe_required(task, args) else None
     material = [task, TASKS[task][2] + list(args), toolchain(task, args=args) if tools is None else tools,
                 surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
+    if task in ("server", "gpui"):
+        material.append([os.path.realpath(ROOT), rust_target_scope(task, args=args)[0], "rust-isolated-build-v3"])
     if observe is not None:
         material.append(observe)
     if require_passed:
@@ -2445,6 +2523,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 if record and force:
                     clear(record)
                 elif record and passed(record):
+                    if task in NIGHTLY_TASKS:
+                        check_target_owner(task, rust_target_scope(task, env, args), claim=False)
                     waited = round(time.monotonic() - start, 3)
                     if spent is not None:
                         spent.append(waited)
@@ -2456,7 +2536,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     observe_dest = gpui_observe_dest()
                     lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
                     acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env, args)
                 level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
             except TimeoutError as exc:
                 reported = True
@@ -2467,9 +2547,13 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 spent.append(admitted - start)
             if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
                 record = None
+            if task in NIGHTLY_TASKS:
+                check_target_owner(task, scope)
+                env["CARGO_BUILD_BUILD_DIR"] = str(Path(scope[0]) / ".af-dev-check")
+            count_tests = task in ("server", "gpui") and "--no-run" not in args and "--list" not in args
             extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
             code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
-                                          capture_stdout=require_passed)
+                                          capture_stdout=require_passed or count_tests)
             if require_passed and code == 0:
                 missing = missing_passed_filters(out, args)
                 if missing:
@@ -2480,6 +2564,11 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     code = 1
                 elif passed_test_count(out) == 0:
                     print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
+                    code = 1
+            elif count_tests and code == 0 and passed_test_count(out) == 0:
+                record = None
+                if TEST_RESULT_RE.search(out):
+                    print(f"dev-check: {task} test step passed 0 tests", file=sys.stderr, flush=True)
                     code = 1
             if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
                 mark(record)
