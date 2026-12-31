@@ -18,7 +18,13 @@ const MAX_RECEIPT_LOG_READ_BYTES: u64 = 1024 * 1024;
 
 const RESOLVE_USAGE: &str = "Usage:
   desk-skills resolve --workspace <path> [--task <coding|code_review|general>] [--query <q>] [--limit <1..20>] [--json]
-  desk-skills verify --workspace <path> [--task <coding|code_review|general>] [--base <ref>] [--query <q>] [--limit <1..20>] [--loaded-receipt <slug@sha256>]... [--receipt-log <path>] [--test-evidence <path>] [--require-receipt] [--require-tests] [--json]";
+  desk-skills verify --workspace <path> [--task <coding|code_review|general>] [--base <ref>] [--query <q>] [--limit <1..20>] [--loaded-receipt <slug@sha256>]... [--receipt-log <path>] [--test-evidence <path>] [--require-receipt] [--require-tests] [--json]
+
+  --require-tests checks changed files. A changed test file alone remains advisory_only.
+  --test-evidence reads JSON with executed, exitCode, passedCount, failedCount, skippedCount,
+  filterMatched and inputDigest from testEvidence.inputDigest for the same verification input.
+  Optional preFixExitCode and preFixFailedCount describe the earlier failure.
+  Caller reports cannot verify execution. Exit 0 includes advisory_only. No test command runs.";
 
 /// Outcome of `desk-skills resolve` or `desk-skills verify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +214,11 @@ fn parse_common_args(
                 receipt_log = Some(PathBuf::from(next_value(args, &mut i, "--receipt-log")?));
             }
             "--test-evidence" if allow_verify_flags => {
+                if test_evidence.is_some() {
+                    return Err(ResolveCliError::Usage(
+                        "Duplicate '--test-evidence' flag".to_string(),
+                    ));
+                }
                 test_evidence = Some(PathBuf::from(next_value(args, &mut i, "--test-evidence")?));
             }
             "--require-receipt" if allow_verify_flags => {
@@ -384,6 +395,10 @@ fn run_verify(args: &[String]) -> Result<ResolveCliOutcome, ResolveCliError> {
         TestDiffStatus::TestFileChanged => "test_file_changed",
         TestDiffStatus::NoTestFileChange => "no_test_file_change",
     };
+    let exit_code_label = report
+        .test_evidence
+        .exit_code
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
     let passed_label = report
         .test_evidence
         .passed_count
@@ -419,11 +434,12 @@ fn run_verify(args: &[String]) -> Result<ResolveCliOutcome, ResolveCliError> {
             report.exit_code
         ),
         format!(
-            "test_evidence diff={} execution={} source={} executed={} passed={} failed={} skipped={} filter_matched={} input_matched={} defect_reproduced={} execution_verified={} file_change_only={} input={}",
+            "test_evidence diff={} execution={} source={} executed={} exit_code={} passed={} failed={} skipped={} filter_matched={} input_matched={} defect_reproduced={} execution_verified={} file_change_only={} input={}",
             diff_label,
             report.test_evidence.execution_status.as_str(),
             source_label,
             report.test_evidence.executed,
+            exit_code_label,
             passed_label,
             failed_label,
             skipped_label,

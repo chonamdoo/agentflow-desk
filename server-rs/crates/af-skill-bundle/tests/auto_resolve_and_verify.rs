@@ -580,7 +580,7 @@ fn verifier_enforces_test_evidence_receipts_and_advisory_honesty() {
             ..VerifyOptions::default()
         },
     );
-    assert_eq!(verified.verdict, VerifyVerdict::Verified);
+    assert_eq!(verified.verdict, VerifyVerdict::AdvisoryOnly);
     assert_eq!(verified.exit_code, 0);
     assert!(!verified.advisory_only.is_empty());
 }

@@ -260,7 +260,7 @@ fn cli_resolve_and_verify_work_offline_on_real_git_workspace() {
         String::from_utf8_lossy(&verified_out.stdout)
     );
     let verified: Value = serde_json::from_slice(&verified_out.stdout).expect("verified json");
-    assert_eq!(verified["verdict"], "verified");
+    assert_eq!(verified["verdict"], "advisory_only");
     assert_eq!(verified["exitCode"], 0);
     assert_eq!(verified["loadedReceipt"].as_array().expect("receipts").len(), 1);
 
