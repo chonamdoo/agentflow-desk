@@ -3903,7 +3903,10 @@ mod tests {
         state.active_range = UsageOverlayRange::Day;
         assert!(state.has_cached_report_for_active_range());
         state.active_range = UsageOverlayRange::Month;
-        assert!(!state.has_cached_report_for_active_range());
+        assert_eq!(
+            state.has_cached_report_for_active_range(),
+            day_from == day_to && day_to.ends_with("-01")
+        );
         state.active_range = UsageOverlayRange::Day;
 
         assert!(state.can_manual_refresh(true));
