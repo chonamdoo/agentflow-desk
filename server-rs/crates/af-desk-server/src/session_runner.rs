@@ -4699,6 +4699,15 @@ pub fn infer_session_auto_skills_policy(
     settings: &Value,
     turn_prompt: Option<&str>,
 ) -> AutoSkillsPolicy {
+    session_task_policy(session, settings, turn_prompt, || None)
+}
+
+fn session_task_policy(
+    session: &SessionRecord,
+    settings: &Value,
+    turn_prompt: Option<&str>,
+    previous: impl FnOnce() -> Option<&'static str>,
+) -> AutoSkillsPolicy {
     let role_lower = session.role.trim().to_ascii_lowercase();
     let meta_obj = session.start_meta.as_ref().and_then(Value::as_object);
 
@@ -4763,7 +4772,18 @@ pub fn infer_session_auto_skills_policy(
         .and_then(Value::as_str)
         .and_then(AutoSkillTaskKind::parse);
     let work_task = session.purpose == af_desk_db::WORK_SESSION_PURPOSE;
-    let turn_prompt = turn_prompt.map(|prompt| {
+    let answer = turn_prompt.filter(|_| work_task).and_then(|prompt| {
+        if prompt.starts_with("질문: ") {
+            prompt
+                .split_once("\n사용자의 답: ")
+                .map(|(_, answer)| answer)
+        } else {
+            prompt
+                .split_once("사용자의 말:\n")
+                .map(|(_, answer)| answer)
+        }
+    });
+    let turn_prompt = answer.or(turn_prompt).map(|prompt| {
         if work_task
             && prompt.starts_with("# ")
             && let Some((brief, _)) = prompt.split_once(WORK_INSTRUCTIONS_HEADER)
@@ -4784,7 +4804,7 @@ pub fn infer_session_auto_skills_policy(
     let prompt_requests_behavior_qa = turn_prompt.is_some_and(requests_behavior_qa);
     let prompt_review = turn_prompt.is_some_and(text_indicates_code_review);
     use crate::skill_mcp::TaskSkillRequest;
-    let request = turn_prompt
+    let mut request = turn_prompt
         .filter(|prompt| {
             enabled
                 && !is_everyday_session
@@ -4797,6 +4817,29 @@ pub fn infer_session_auto_skills_policy(
         })
         .map(|prompt| crate::skill_mcp::requested_task_skill(prompt, prompt_code))
         .unwrap_or(TaskSkillRequest::Unspecified);
+    if work_task
+        && enabled
+        && request == TaskSkillRequest::Unspecified
+        && explicit_task_kind.is_none()
+        && pinned_skill_ids.is_empty()
+        && !prompt_code
+        && !prompt_review
+        && !prompt_db
+        && !prompt_requests_behavior_qa
+        && !is_everyday_session
+        && !role_lower.contains("review")
+        && turn_prompt.is_some_and(|text| {
+            let text = text.trim();
+            !text.is_empty()
+                && !requests_choice_card(text)
+                && (answer.is_some()
+                    || matches!(text, "네" | "응" | "계속" | "진행해줘" | "yes" | "continue")
+                    || text.starts_with("네, ") && text.contains("진행"))
+        })
+        && let Some(skill) = previous()
+    {
+        request = TaskSkillRequest::Skill(skill);
+    }
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
         if let TaskSkillRequest::Skill(skill) = request {
             return if skill == "diagnosing-bugs" {
@@ -5672,7 +5715,9 @@ async fn prepare_session_turn_context_with_options(
         } else if let Some(dir) = skill_scan_dir {
             let data_dir_owned = data_dir.to_path_buf();
             let settings = read_settings_json(data_dir);
-            let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
+            let turn_policy = session_task_policy(session, &settings, Some(prompt), || {
+                crate::agent_instructions::previous_work_procedure(data_dir, &session.id)
+            });
             let policy_byte_budget = turn_policy.byte_budget;
             let reserve_behavior_qa_inline =
                 !options.skill_mcp_class_b_off && requests_behavior_qa(prompt);

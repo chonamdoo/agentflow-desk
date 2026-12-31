@@ -742,79 +742,157 @@ fn fault_noun(word: &str) -> bool {
         })
 }
 
-fn requests_diagnosis(text: &str) -> TaskSkillRequest {
-    let words: Vec<_> = text
+fn diagnosis_action(clause: &str) -> bool {
+    let words: Vec<_> = clause
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
-    let fault = words.iter().any(|w| fault_noun(w))
-        || words.windows(2).any(|pair| {
-            pair[0].strip_suffix('인').is_some_and(fault_noun)
-                && (pair[1].starts_with('것') || pair[1].starts_with("듯"))
-        });
-    let investigation = words.iter().any(|w| {
-        matches!(*w, "reproduce" | "diagnose" | "investigate")
-            || w.starts_with("재현")
-            || w.starts_with("원인")
-            || w.starts_with("분석")
-    }) || text.contains("root cause");
-    let repair = words.windows(2).any(|pair| {
-        fault_noun(pair[0])
-            && ["수정", "해결", "고쳐", "고치"]
-                .iter()
-                .any(|verb| pair[1].starts_with(verb))
-    }) || words.iter().enumerate().any(|(i, w)| {
-        if *w != "fix" {
-            return false;
-        }
-        let object = &words[i + 1..];
-        object.iter().take(5).enumerate().any(|(index, target)| {
-            fault_noun(target)
-                && matches!(
-                    object.get(index + 1).copied(),
-                    None | Some(
-                        "when"
-                            | "on"
-                            | "in"
-                            | "from"
-                            | "after"
-                            | "before"
-                            | "with"
-                            | "and"
-                            | "that"
-                            | "while"
-                            | "for"
-                            | "at"
-                    )
-                )
-        })
+    let words = words.as_slice();
+    let request = [
+        "can you ",
+        "could you ",
+        "would you ",
+        "please ",
+        "help me ",
+    ]
+    .into_iter()
+    .fold(clause, |text, intro| {
+        text.strip_prefix(intro).unwrap_or(text)
     });
-    let command = words.strip_prefix(&["please"]).unwrap_or(&words);
-    let direct = matches!(
-        command,
-        [
-            "debug" | "diagnose",
-            "the" | "this" | "that" | "my" | "our" | "it" | "a" | "an",
-            ..
-        ] | [
-            "debug" | "diagnose",
-            ..,
-            "flow" | "issue" | "problem" | "login" | "checkout" | "startup" | "failure"
-        ]
-    ) || words
+    let mut command = request.split_whitespace();
+    let verb = command.next();
+    let target = command.next();
+    if matches!(verb, Some("debug" | "diagnose"))
+        && (matches!(
+            target,
+            Some("the" | "this" | "that" | "my" | "our" | "it" | "a" | "an")
+        ) || matches!(
+            words.last(),
+            Some(&("flow" | "issue" | "problem" | "login" | "checkout" | "startup" | "failure"))
+        ))
+    {
+        return true;
+    }
+    if words
         .iter()
         .any(|w| w.starts_with("디버깅해") || w.starts_with("디버깅하"))
-        || words.windows(2).any(|pair| {
-            matches!(pair[0], "디버깅" | "디버깅을")
-                && (pair[1].starts_with("해") || pair[1].starts_with("부탁"))
-        });
-    if direct || repair || (fault && (investigation || command.first() == Some(&"debug"))) {
-        TaskSkillRequest::select(text, "diagnosing-bugs")
-    } else if fault || words.contains(&"debug") || text.contains("디버") || text.contains("장애")
+        || words.windows(2).any(|p| {
+            matches!(p[0], "디버깅" | "디버깅을")
+                && (p[1].starts_with("해") || p[1].starts_with("부탁"))
+        })
     {
-        TaskSkillRequest::Other
+        return true;
+    }
+    let fault = words.iter().any(|w| fault_noun(w))
+        || words.windows(2).any(|p| {
+            p[0].strip_suffix('인').is_some_and(fault_noun)
+                && (p[1].starts_with('것') || p[1].starts_with("듯"))
+        });
+    if !fault {
+        return false;
+    }
+    if matches!(verb, Some("reproduce" | "investigate" | "diagnose"))
+        || request.starts_with("find the root cause")
+    {
+        return true;
+    }
+    if verb == Some("fix") {
+        return words.iter().enumerate().any(|(i, w)| {
+            fault_noun(w)
+                && !matches!(
+                    words.get(i + 1),
+                    Some(
+                        &("message"
+                            | "messages"
+                            | "text"
+                            | "label"
+                            | "report"
+                            | "icon"
+                            | "dialog"
+                            | "button"
+                            | "logging"
+                            | "log")
+                    )
+                )
+        });
+    }
+    words.iter().enumerate().any(|(i, w)| {
+        let after = &words[i + 1..];
+        let next = after
+            .strip_prefix(&["좀"])
+            .unwrap_or(after)
+            .first()
+            .copied()
+            .unwrap_or_default();
+        let starts =
+            |s: &str, prefixes: &[&str]| prefixes.iter().any(|prefix| s.starts_with(prefix));
+        (fault_noun(w) && starts(next, &["수정", "해결", "고쳐", "고치"]))
+            || starts(
+                w,
+                &["재현해", "재현하", "분석해", "분석하", "조사해", "파악해"],
+            )
+            || (starts(w, &["재현", "원인", "분석"])
+                && (after.is_empty()
+                    || starts(
+                        next,
+                        &[
+                            "찾",
+                            "분석",
+                            "확인",
+                            "파악",
+                            "조사",
+                            "해줘",
+                            "해주세요",
+                            "부탁",
+                            "알려",
+                        ],
+                    )))
+    })
+}
+
+fn requests_diagnosis(text: &str) -> TaskSkillRequest {
+    let mentions = [
+        "debug",
+        "diagnos",
+        "bug",
+        "crash",
+        "error",
+        "failure",
+        "regression",
+        "디버",
+        "버그",
+        "오류",
+        "에러",
+        "크래시",
+        "충돌",
+        "장애",
+    ];
+    if !mentions.iter().any(|term| text.contains(term)) {
+        return TaskSkillRequest::Unspecified;
+    }
+    let mut clauses = text
+        .split(['\n', '.', '!', '?', ';', '。', ','])
+        .map(str::trim)
+        .filter(|clause| {
+            ![
+                "하지 말",
+                "하지 마",
+                "하지마",
+                "지 말고",
+                "말아",
+                "do not ",
+                "don't ",
+                "don’t ",
+                "never ",
+                "without ",
+            ]
+            .iter()
+            .any(|term| clause.contains(term))
+        });
+    if clauses.any(diagnosis_action) {
+        TaskSkillRequest::select(text, "diagnosing-bugs")
     } else {
-        TaskSkillRequest::Unspecified
+        TaskSkillRequest::Other
     }
 }
 
@@ -825,16 +903,25 @@ pub fn requested_task_skill(prompt: &str, development: bool) -> TaskSkillRequest
         return TaskSkillRequest::Other;
     }
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if !development
+    let drafting = has(&[
+        "메일을",
+        "보고서를",
+        "안내문을",
+        "원고를",
+        "공지문을",
+        "소개 메일",
+        "소개 이메일",
+    ]);
+    if (!development || drafting)
         && !has(&[
-            " api",
-            "parser",
-            "모듈",
-            "기능",
-            "endpoint",
+            "구현",
+            "개발해",
+            "implement",
+            "write a function",
             "email address",
             "이메일 주소",
         ])
+        && (drafting || !has(&[" api", "parser", "모듈", "기능", "endpoint"]))
         && let Some(name) = writing
             .into_iter()
             .find(|name| inferred_request(&text, name))

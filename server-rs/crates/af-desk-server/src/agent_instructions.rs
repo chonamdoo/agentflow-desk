@@ -2567,6 +2567,30 @@ pub fn reset_session_skill_receipts(
 }
 
 /// Reads the skill-set fingerprint of the latest persisted `user_message` receipt batch for `session_id`, returning `None` when absent, reset, or pre-upgrade.
+pub fn previous_work_procedure(data_dir: &Path, session_id: &str) -> Option<&'static str> {
+    let path = session_skill_receipts_path(data_dir, session_id);
+    let raw = read_utf8_no_follow_ancestors(&path, MAX_SESSION_RECEIPT_LOG_READ_BYTES).ok()?;
+    let mut batch = None;
+    for row in raw.lines().rev().filter(|line| !line.trim().is_empty()) {
+        let entry: PersistedSessionSkillReceiptLine = serde_json::from_str(row).ok()?;
+        let fp = entry.batch_fingerprint.filter(|v| !v.is_empty())?;
+        if entry.channel.as_deref() != Some(SESSION_SKILL_RECEIPT_CHANNEL_USER_MESSAGE)
+            || batch.get_or_insert_with(|| fp.clone()) != &fp
+        {
+            break;
+        }
+        if entry.receipt.source == "host_pre_turn_injection" {
+            match entry.receipt.slug.as_str() {
+                "write-for-work" => return Some("write-for-work"),
+                "edit-manuscript" => return Some("edit-manuscript"),
+                "diagnosing-bugs" => return Some("diagnosing-bugs"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 pub fn read_persisted_session_skill_fingerprint(
     data_dir: &Path,
     session_id: &str,

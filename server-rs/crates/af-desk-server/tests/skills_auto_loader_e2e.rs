@@ -4420,6 +4420,12 @@ async fn current_turn_routes_work_across_project_tasks() {
         "debug 빌드 설정을 수정해줘",
         "장애인지원 화면을 수정해줘",
         "debug 모드를 추가해줘",
+        "디버깅하지 말고 로그 문구만 바꿔줘",
+        "버그 수정은 하지 말고 README만 고쳐줘",
+        "Do not investigate the error, just rename the button",
+        "버그 제보 화면에 재현 단계 입력란을 추가해줘",
+        "에러 분석 대시보드를 구현해줘",
+        "Add a steps to reproduce field to the bug report form",
         "장애인 이용 현황을 분석해줘",
         "Fix the error message typo",
         "오류 메시지 문구만 수정해줘",
@@ -4440,6 +4446,10 @@ async fn current_turn_routes_work_across_project_tasks() {
         "장애인지원 화면에서 로그인 오류를 재현해줘",
         "로그인 버그를 고쳐줘",
         "Please debug the checkout flow",
+        "Can you debug the login flow?",
+        "Fix this bug please",
+        "Fix the bug where login fails",
+        "로그인 버그 좀 고쳐줘",
         "Debug login flow",
         "Fix a crash when opening settings",
     ] {
@@ -4458,6 +4468,69 @@ async fn current_turn_routes_work_across_project_tasks() {
     );
     let mut worker = session.clone();
     worker.purpose = af_desk_db::WORK_SESSION_PURPOSE.to_string();
+    assert_eq!(
+        policy(
+            &worker,
+            "# Checkout\n\nDebug the checkout flow\n\n## 일하는 방법\n- 작업"
+        )
+        .query_hint
+        .as_deref(),
+        Some("diagnosing-bugs")
+    );
+    let work_turn = |text| {
+        prepare_session_turn_context_for_permission(
+            &db,
+            &env.data_dir,
+            &worker,
+            &worker.cwd,
+            text,
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                false,
+            ),
+            None,
+        )
+    };
+    let initial =
+        work_turn("# 메일\n\n신규 기능 소개 메일을 작성해줘\n\n## 일하는 방법\n- 작업").await;
+    assert!(
+        initial
+            .loaded_receipt
+            .iter()
+            .any(|entry| entry.slug == "write-for-work")
+    );
+    persist_session_skill_receipts(&env.data_dir, &worker.id, &initial.loaded_receipt).unwrap();
+    let followup = work_turn(
+        "질문: 오류 원인을 분석해 드릴까요?\n사용자의 답: 네, 두 번째 안으로 진행해 주세요",
+    )
+    .await;
+    assert!(work_turn("날씨 알려줘").await.loaded_receipt.is_empty());
+    assert!(
+        followup
+            .loaded_receipt
+            .iter()
+            .any(|entry| entry.slug == "write-for-work")
+    );
+    assert!(
+        !work_turn("로그인 버그 좀 고쳐줘")
+            .await
+            .loaded_receipt
+            .iter()
+            .any(|entry| entry.slug == "write-for-work")
+    );
+    af_desk_server::agent_instructions::reset_session_skill_receipts(
+        &env.data_dir,
+        &worker.id,
+        "test",
+    )
+    .unwrap();
+    assert!(
+        work_turn("네, 두 번째 안으로 진행해 주세요")
+            .await
+            .loaded_receipt
+            .is_empty()
+    );
     let brief =
         "# 자료 조사\n\n자료를 정리해줘\n\n## 일하는 방법\n- 게시나 메일 발송은 요청만 해요.";
     assert!(!policy(&worker, brief).enabled);
