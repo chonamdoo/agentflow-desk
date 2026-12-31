@@ -725,6 +725,7 @@ public struct RootView: View {
             .accessibilityHidden(coversMainWithOverlay)
 
             if tier == .narrow && layoutState.isLeftDrawerOpen {
+                let drawerWidth = min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin))
                 ZStack(alignment: .leading) {
                     palette.scrim
                         .ignoresSafeArea()
@@ -736,8 +737,9 @@ public struct RootView: View {
                         .accessibilityAction {
                             layoutState.setLeftDrawerOpen(false)
                         }
+                        .padding(.leading, drawerWidth)
                     adaptiveSidebar(presentation: .overlayDrawer)
-                        .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
+                        .frame(width: drawerWidth)
                         .transition(.move(edge: .leading))
                 }
                 .zIndex(2)
