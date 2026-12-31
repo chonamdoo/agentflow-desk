@@ -514,9 +514,8 @@ internal fun AccountFields(
         }
     }
     val rawText = nameValue?.text ?: name
-    val isComposing = nameValue?.composition != null
-    val (hintText, showError) = remember(rawText, isComposing, existingNames, existingBadgeAccounts) {
-        AccountNameRules.hintForInput(rawText, isComposing, existingNames, existingBadgeAccounts)
+    val (hintText, showError) = remember(rawText, existingNames, existingBadgeAccounts) {
+        AccountNameRules.hintForInput(rawText, existingNames, existingBadgeAccounts)
     }
     val supporting: @Composable () -> Unit = {
         Text(

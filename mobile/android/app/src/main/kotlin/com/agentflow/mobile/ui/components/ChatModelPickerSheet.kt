@@ -211,6 +211,7 @@ internal fun formatModelOptionTitle(
             if (trimmed.isNotEmpty()) add(trimmed)
         }
     }.distinctBy { it.lowercase() }
+        .sortedByDescending { it.length }
     val rawLabel = option.label.trim()
     val separators = listOf(" · ", " - ", " / ")
     var stripped = rawLabel
@@ -408,12 +409,12 @@ internal fun ChatModelPickerContent(
             .sortedWith(compareBy<Map.Entry<String, String>> { providers.orderOf(it.key) }.thenBy { it.key })
             .map { it.key to it.value }
     }
-    val accountEntriesByProvider = remember(showAccountContext, railProviders, providers, accountDirectory, choices) {
+    val accountEntriesByProvider = remember(showAccountContext, railProviders, providers, accountDirectory, rawChoices) {
         if (!showAccountContext) {
             emptyMap()
         } else {
             railProviders.associate { (providerId, _) ->
-                providerId to buildProviderAccountEntries(providerId, providers, accountDirectory, choices)
+                providerId to buildProviderAccountEntries(providerId, providers, accountDirectory, rawChoices)
             }
         }
     }
@@ -452,7 +453,7 @@ internal fun ChatModelPickerContent(
     }
     val activeProviderRaw = selected?.provider ?: currentProvider
     val activeAccountIdRaw = selected?.accountId ?: currentAccountId
-    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, choices) {
+    val activeAccount = remember(showAccountContext, activeProviderRaw, activeAccountIdRaw, providers, accountDirectory, rawChoices) {
         if (!showAccountContext) {
             ResolvedActiveAccount()
         } else {
@@ -461,12 +462,12 @@ internal fun ChatModelPickerContent(
                 activeAccountId = activeAccountIdRaw,
                 providers = providers,
                 accountDirectory = accountDirectory,
-                choices = choices,
+                choices = rawChoices,
             )
         }
     }
-    val hasMultiAccountOrUnknown = remember(showAccountContext, railItems, activeAccount.isUnknown) {
-        showAccountContext && (railItems.any { it.accountId != null } || activeAccount.isUnknown)
+    val hasMultiAccountOrUnknown = remember(showAccountContext, railItems, activeAccount.isUnknown, activeAccount.isMultiAccount) {
+        showAccountContext && (railItems.any { it.accountId != null } || activeAccount.isUnknown || activeAccount.isMultiAccount)
     }
     val starred = choices.filter { it.favoriteKey() in favorites?.models.orEmpty() }
     fun railTabFor(provider: String?, accountId: String?): String? {
@@ -475,13 +476,20 @@ internal fun ChatModelPickerContent(
         val cleanAccount = accountId?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanAccount != null) {
             railItems.firstOrNull { it.providerId == pKey && it.accountId == cleanAccount }?.let { return it.tabKey }
+            if (accountDirectory.isHostDefaultAccount(pKey, cleanAccount, providers)) {
+                railItems.firstOrNull {
+                    it.providerId == pKey &&
+                        it.accountId != null &&
+                        accountDirectory.isHostDefaultAccount(pKey, it.accountId, providers)
+                }?.let { return it.tabKey }
+            }
         }
         return railItems.firstOrNull { it.providerId == pKey }?.tabKey
     }
     val initialTab = (if (selected != null) railTabFor(selected.provider, selected.accountId) else null)
         ?: choices.firstOrNull(::isDefault)?.let { railTabFor(it.provider, it.accountId) }
         ?: FAVORITES_TAB.takeIf { starred.isNotEmpty() }
-        ?: activeAccount.providerKey?.let { railTabFor(it, null) }
+        ?: activeAccount.providerKey?.let { railTabFor(it, activeAccount.accountId) }
         ?: railItems.firstOrNull()?.tabKey
         ?: FAVORITES_TAB
     val tab = pickedTab?.takeIf { id -> id == FAVORITES_TAB || railItems.any { it.tabKey == id } } ?: initialTab

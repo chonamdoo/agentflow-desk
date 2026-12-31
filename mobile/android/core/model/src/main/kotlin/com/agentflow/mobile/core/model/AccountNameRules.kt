@@ -82,7 +82,10 @@ object AccountNameRules {
     private val hasLetterOrDigitRegex = Regex("[\\p{L}\\p{N}]")
     private val allowedCharsRegex = Regex("^[\\p{L}\\p{N} _.-]+$")
     private val reservedNameRegex = Regex("^(계정|account) *[0-9]+$", RegexOption.IGNORE_CASE)
-    private val sensitivePrefixRegex = Regex("^(sk-|bearer\\s)", RegexOption.IGNORE_CASE)
+    private val sensitivePrefixRegex = Regex(
+        "^(?:sk-|gh[pousr]_|xox[baprs]-|aiza|ya29\\.|(?:basic|bearer)\\s)",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun normalize(raw: String?): String =
         Normalizer.normalize(raw.orEmpty(), Normalizer.Form.NFC)
@@ -199,14 +202,11 @@ object AccountNameRules {
     fun displayName(item: ProviderAccountItem, fallbackIndex: Int? = null): String {
         badgeAlias(item)?.let { return it }
         item.defaultDisplayNumber?.let { return "계정 $it" }
-        val label = normalize(item.label)
-        if (label.isNotEmpty() && !isSensitive(label) && !isReservedName(label)) return label
         return fallbackIndex?.let { "#$it" } ?: "계정"
     }
 
     fun hintForInput(
         raw: String,
-        isComposing: Boolean,
         existingNames: List<String>,
         existingBadgeAccounts: List<AccountBadgeInput>,
     ): Pair<String, Boolean> {

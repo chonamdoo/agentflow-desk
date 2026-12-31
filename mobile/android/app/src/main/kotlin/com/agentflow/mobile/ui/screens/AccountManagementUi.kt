@@ -232,8 +232,8 @@ internal fun AccountAddSheet(
     val validation = remember(aliasValue.text, existingNames) {
         AccountNameRules.validate(aliasValue.text, existingNames)
     }
-    val (hintText, showError) = remember(aliasValue.text, isComposing, existingNames, existingBadgeAccounts) {
-        AccountNameRules.hintForInput(aliasValue.text, isComposing, existingNames, existingBadgeAccounts)
+    val (hintText, showError) = remember(aliasValue.text, existingNames, existingBadgeAccounts) {
+        AccountNameRules.hintForInput(aliasValue.text, existingNames, existingBadgeAccounts)
     }
     val canSubmit = !state.busy && validation is AccountNameValidation.Valid
     val submit: () -> Unit = {

@@ -97,7 +97,7 @@ internal fun buildProviderAccountEntries(
         .toSet()
     val serverAccounts = accountDirectory.accountsFor(providerKey, providers)
         .filter { item ->
-            (item.enabled && item.isSubscriptionCli && item.isVerified) ||
+            (item.enabled && item.isSubscriptionCli && item.verificationState != "needs_login") ||
                 item.id in choiceAccountIds
         }
     val rawEntries = mutableListOf<Triple<String, String?, String>>()
@@ -129,6 +129,26 @@ internal fun buildProviderAccountEntries(
             badge = badges[id].orEmpty(),
         )
     }
+}
+
+private fun resolveSyntheticOrDirectAccount(
+    providerKey: String,
+    accountId: String,
+    alias: String?,
+    displayName: String,
+    entries: List<AccountDisplayEntry>,
+): ResolvedActiveAccount {
+    val badgeInputs = entries.map { AccountBadgeInput(it.id, it.alias) } + AccountBadgeInput(accountId, alias)
+    val computedBadge = AccountNameRules.badges(badgeInputs)[accountId].orEmpty()
+    val isMulti = entries.isNotEmpty()
+    return ResolvedActiveAccount(
+        providerKey = providerKey,
+        accountId = accountId,
+        badge = computedBadge.takeIf { it.isNotEmpty() },
+        displayName = displayName.takeIf { isMulti },
+        isMultiAccount = isMulti,
+        isUnknown = false,
+    )
 }
 
 internal fun resolveActiveAccountInfo(
@@ -178,18 +198,41 @@ internal fun resolveActiveAccountInfo(
             isUnknown = false,
         )
     }
-    val isHostDefault = accountDirectory.isHostDefaultAccount(providerKey, cleanAccountId, providers)
-    if (isHostDefault && choices.isEmpty() && !cleanAccountId.startsWith("legacy:", ignoreCase = true)) {
-        val badgeInputs = entries.map { AccountBadgeInput(it.id, it.alias) } + AccountBadgeInput(cleanAccountId, null)
-        val computedBadge = AccountNameRules.badges(badgeInputs)[cleanAccountId].orEmpty()
-        return ResolvedActiveAccount(
+    val providerAccounts = accountDirectory.accountsFor(providerKey, providers)
+    val directActive = providerAccounts.firstOrNull { it.id == cleanAccountId && it.enabled }
+    if (directActive != null) {
+        return resolveSyntheticOrDirectAccount(
             providerKey = providerKey,
-            accountId = cleanAccountId,
-            badge = computedBadge.takeIf { it.isNotEmpty() },
-            displayName = "기본".takeIf { entries.isNotEmpty() },
-            isMultiAccount = entries.isNotEmpty(),
-            isUnknown = false,
+            accountId = directActive.id,
+            alias = AccountNameRules.badgeAlias(directActive),
+            displayName = AccountNameRules.displayName(directActive, entries.size + 1),
+            entries = entries,
         )
+    }
+    if (accountDirectory.isHostDefaultAccount(providerKey, cleanAccountId, providers)) {
+        val hostEntry = entries.firstOrNull {
+            accountDirectory.isHostDefaultAccount(providerKey, it.id, providers)
+        }
+        if (hostEntry != null) {
+            return ResolvedActiveAccount(
+                providerKey = providerKey,
+                accountId = hostEntry.id,
+                badge = hostEntry.badge.takeIf { it.isNotEmpty() },
+                displayName = hostEntry.displayName.takeIf { isMulti },
+                isMultiAccount = isMulti,
+                isUnknown = false,
+            )
+        }
+        val hasRegisteredHostDefault = providerAccounts.any { it.isSubscriptionCli && it.isHostDefaultIsolation }
+        if (choices.isEmpty() && !hasRegisteredHostDefault) {
+            return resolveSyntheticOrDirectAccount(
+                providerKey = providerKey,
+                accountId = cleanAccountId,
+                alias = null,
+                displayName = "기본",
+                entries = entries,
+            )
+        }
     }
     val canJudgeUnknown = accountDirectory.isLoaded || entries.isNotEmpty()
     if (!canJudgeUnknown) {
@@ -444,6 +487,8 @@ internal fun rememberChatModelPickerSession(
     onLoad: suspend (String) -> Result<List<ChatModelOption>>,
     onSelect: (ChatModelOption?) -> Unit,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)?,
+    skipInitialLoad: Boolean = false,
+    onConsumeSkipInitialLoad: () -> Unit = {},
 ): ChatModelPickerSession {
     val providers = LocalProviderDirectory.current
     val cacheKey = chatModelPickerCacheKey(threadId)
@@ -453,6 +498,8 @@ internal fun rememberChatModelPickerSession(
     val latestOnRefreshModels by rememberUpdatedState(onRefreshModels)
     val latestOnResultChange by rememberUpdatedState(onResultChange)
     val latestResult by rememberUpdatedState(cachedResult)
+    val latestSkipInitialLoad by rememberUpdatedState(skipInitialLoad)
+    val latestOnConsumeSkipInitialLoad by rememberUpdatedState(onConsumeSkipInitialLoad)
     var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
     var refreshing by remember(cacheKey) { mutableStateOf(false) }
     var refreshNonce by remember(cacheKey) { mutableIntStateOf(0) }
@@ -460,6 +507,10 @@ internal fun rememberChatModelPickerSession(
     var refreshRequest by remember(cacheKey) { mutableStateOf<Pair<List<String>, Map<String, String>>?>(null) }
 
     LaunchedEffect(cacheKey, reloadNonce) {
+        if (reloadNonce == 0 && latestSkipInitialLoad && latestResult?.isSuccess == true) {
+            latestOnConsumeSkipInitialLoad()
+            return@LaunchedEffect
+        }
         val epoch = ++loadEpoch
         if (latestResult?.isFailure == true) {
             latestOnResultChange(null)
@@ -776,12 +827,42 @@ internal fun ChatModelPicker(
     showServiceTier: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
+    val providers = LocalProviderDirectory.current
+    val accountDirectory = LocalProviderAccounts.current
     val cacheKey = chatModelPickerCacheKey(threadId)
+    val latestOnLoad by rememberUpdatedState(onLoad)
     var open by remember(cacheKey) { mutableStateOf(false) }
     var effortSheetOpen by remember(cacheKey) { mutableStateOf(false) }
     var result by remember(cacheKey) { mutableStateOf<Result<List<ChatModelOption>>?>(null) }
+    var preloadAttempted by remember(cacheKey) { mutableStateOf(false) }
+    var skipInitialSheetLoad by remember(cacheKey) { mutableStateOf(false) }
     val snackbar = remember(cacheKey) { SnackbarHostState() }
     val chipEnabled = enabled && threadId.isNotBlank()
+    val activeProviderKey = providers.keyOf(selected?.provider ?: currentProvider)
+    val needsPreloadForAccountContext = remember(chipEnabled, activeProviderKey, providers, accountDirectory) {
+        if (!chipEnabled || activeProviderKey.isEmpty() || !accountDirectory.isLoaded) {
+            false
+        } else {
+            val providerAccounts = accountDirectory.accountsFor(activeProviderKey, providers)
+            providerAccounts.any { it.enabled && it.isSubscriptionCli } &&
+                providerAccounts.none { it.isSubscriptionCli && it.isHostDefaultIsolation }
+        }
+    }
+
+    LaunchedEffect(cacheKey, needsPreloadForAccountContext, open) {
+        if (!needsPreloadForAccountContext || open || preloadAttempted || result != null) {
+            return@LaunchedEffect
+        }
+        preloadAttempted = true
+        val loaded = latestOnLoad(threadId)
+        ensureActive()
+        if (result == null) {
+            result = loaded
+            if (loaded.isSuccess) {
+                skipInitialSheetLoad = true
+            }
+        }
+    }
 
     ChatModelPickerChips(
         selected = selected,
@@ -809,6 +890,8 @@ internal fun ChatModelPicker(
             onLoad = onLoad,
             onSelect = onSelect,
             onRefreshModels = onRefreshModels,
+            skipInitialLoad = skipInitialSheetLoad,
+            onConsumeSkipInitialLoad = { skipInitialSheetLoad = false },
         )
         ChatModelPickerSheet(
             result = session.result,
