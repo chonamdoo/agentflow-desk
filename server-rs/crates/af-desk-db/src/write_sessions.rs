@@ -2077,6 +2077,14 @@ fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbE
              FROM turns WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL)",
         [sid],
     )?;
+    tx.execute(
+        "DELETE FROM desk_flags WHERE key IN (
+             SELECT 'queued_turn_prov:' || session_id || ':' || id
+             FROM turns
+             WHERE session_id = ?1 AND status = 'queued' AND held_state IS NULL
+               AND COALESCE(kind, '') <> ?2)",
+        params![sid, crate::completion_checks::COMPLETION_CHECK_TURN_KIND],
+    )?;
     Ok(())
 }
 

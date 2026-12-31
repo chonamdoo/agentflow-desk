@@ -1818,6 +1818,15 @@ async fn dispatch_session_turn_action_locked_inner(
         let prov_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
         let has_prompt = extract_prompt_text(&body).is_some();
         let last_prov_val = (!is_control && has_prompt).then(|| turn_provenance.encode());
+        let mut record_last_prov_on_tx =
+            |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
+                if resp.get("status").and_then(Value::as_str) == Some("running")
+                    && let Some(value) = last_prov_val.as_deref()
+                {
+                    af_desk_db::write::set_policy_flag_on_tx(tx, &prov_key, value, now_ms)?;
+                }
+                Ok(())
+            };
         let mut claimed_queued: Option<QueuedMessageClaim> = None;
         let turn_append_res = if let Some(mid) = send_now_mid_for_db.as_deref() {
             let narrow = |previous: &str| {
@@ -1829,9 +1838,7 @@ async fn dispatch_session_turn_action_locked_inner(
             };
             let mut register_on_tx =
                 |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
-                    if let Some(value) = last_prov_val.as_deref() {
-                        af_desk_db::write::set_policy_flag_on_tx(tx, &prov_key, value, now_ms)?;
-                    }
+                    record_last_prov_on_tx(tx, resp)?;
                     if !is_control
                         && resp.get("status").and_then(Value::as_str) == Some("running")
                         && (clear_auto_pause || origin == TurnOrigin::Owner)
@@ -1894,13 +1901,6 @@ async fn dispatch_session_turn_action_locked_inner(
                 narrow: &narrow,
             };
             if let Some(ref meta) = side_chat_delivery_for_db {
-                let mut record_prov_on_tx =
-                    |tx: &af_desk_db::rusqlite::Connection, _resp: &Value| -> Result<(), DbError> {
-                        if let Some(value) = last_prov_val.as_deref() {
-                            af_desk_db::write::set_policy_flag_on_tx(tx, &prov_key, value, now_ms)?;
-                        }
-                        Ok(())
-                    };
                 db.append_session_turn_from_side_chat_on_tx(
                     &sid_c,
                     &body,
@@ -1908,16 +1908,14 @@ async fn dispatch_session_turn_action_locked_inner(
                     &prior,
                     meta,
                     af_desk_db::write_sessions::SessionTurnHooks {
-                        on_tx: Some(&mut record_prov_on_tx),
+                        on_tx: Some(&mut record_last_prov_on_tx),
                         publish: None,
                     },
                 )
             } else {
                 let mut register_on_tx =
                     |tx: &af_desk_db::rusqlite::Connection, resp: &Value| -> Result<(), DbError> {
-                        if let Some(value) = last_prov_val.as_deref() {
-                            af_desk_db::write::set_policy_flag_on_tx(tx, &prov_key, value, now_ms)?;
-                        }
+                        record_last_prov_on_tx(tx, resp)?;
                         if !is_control
                             && resp.get("status").and_then(Value::as_str) == Some("running")
                             && (clear_auto_pause || origin == TurnOrigin::Owner)
@@ -2080,9 +2078,6 @@ async fn dispatch_session_turn_action_locked_inner(
             }
             let did_interrupt_queued = interrupts_queued
                 && val.get("status").and_then(Value::as_str) != Some("queued");
-            if did_interrupt_queued {
-                crate::held_queue::clear_provenance_for_turn_ids(db, &sid_c, &cancelled_turn_ids)?;
-            }
             Ok(Ok((
                 val,
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
@@ -2113,9 +2108,6 @@ async fn dispatch_session_turn_action_locked_inner(
             let did_interrupt_queued = !is_duplicate
                 && interrupts_queued
                 && val.get("status").and_then(Value::as_str) != Some("queued");
-            if did_interrupt_queued {
-                crate::held_queue::clear_provenance_for_turn_ids(db, &sid_c, &cancelled_turn_ids)?;
-            }
             Ok(Ok((
                 val,
                 None,
