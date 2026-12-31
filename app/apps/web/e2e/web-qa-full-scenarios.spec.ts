@@ -485,11 +485,11 @@ koQA("S-06: Channels and Inbox filters have no console or page errors", async ({
     expect(overflow).toBeLessThanOrEqual(0);
   });
 
-  await test.step("exercise all 4 filter pills on /inbox", async () => {
+  await test.step("exercise all 5 filter pills on /inbox", async () => {
     await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
     const filterBar = page.getByTestId("inbox-filter-bar");
     await expect(filterBar).toBeVisible();
-    for (const label of ["전체", "응답 필요", "리뷰", "문제"]) {
+    for (const label of ["모두", "승인", "질문", "모아 정하기", "머지"]) {
       const btn = filterBar.getByRole("button", { name: new RegExp(`^${label}`) });
       await btn.click();
       await expect(btn).toHaveAttribute("aria-pressed", "true");
@@ -657,7 +657,7 @@ async function paletteModifier(page: Page) {
 }
 
 async function expectPaletteReady(page: Page) {
-  const search = page.getByTestId("app-sidebar").getByRole("button", { name: "검색", exact: true });
+  const search = page.getByTestId("app-sidebar").getByRole("link", { name: "검색", exact: true });
   await expect(search).toBeVisible();
   await expect(search).toBeEnabled();
 }
