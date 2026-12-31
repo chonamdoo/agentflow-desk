@@ -290,15 +290,19 @@ internal fun NaraResponsiveNavPane(
                 .testTag("nav-pane-fixed-settings-footer"),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
+            val settingsNotice = updateNoticeLabel?.takeIf {
+                it.isNotBlank() && activeKey !is AppDestination.Settings && activeKey != AppDestination.AppUpdates
+            }
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
                 leading = { Icon(DsIcons.Settings, null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd)) },
-                trailingContent = updateNoticeLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                trailingContent = settingsNotice?.let { label ->
                     {
                         NaraUpdateNoticeDot(
                             label = label,
                             testTag = "nav-pane-settings-update-dot",
+                            asRowState = true,
                         )
                     }
                 },

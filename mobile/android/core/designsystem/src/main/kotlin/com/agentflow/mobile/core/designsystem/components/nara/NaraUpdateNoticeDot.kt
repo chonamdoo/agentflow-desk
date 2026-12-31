@@ -10,6 +10,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
@@ -18,6 +19,7 @@ fun NaraUpdateNoticeDot(
     label: String,
     modifier: Modifier = Modifier,
     testTag: String = "update-notice-dot",
+    asRowState: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     Box(
@@ -26,6 +28,8 @@ fun NaraUpdateNoticeDot(
             .clip(CircleShape)
             .background(tokens.amb, CircleShape)
             .testTag(testTag)
-            .semantics { contentDescription = label },
+            .semantics {
+                if (asRowState) stateDescription = label else contentDescription = label
+            },
     )
 }
