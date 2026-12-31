@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use af_desk_db::conversation_quotes::ConversationWindow;
+use af_desk_db::pm_swarm::work::has_untruncated_work_result;
 use af_desk_db::{
     COMPOSITION_CHANGED, DbError, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
     START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
@@ -134,6 +135,30 @@ pub fn needs_provider_check(task: &PmWorkTask) -> bool {
 }
 
 impl WorkSnapshot {
+    pub fn missing_full_result_refs<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a str> {
+        if !task.runs_in_session() || self.is_done(task) || self.is_over(task) {
+            return Vec::new();
+        }
+        task.requires_full_results
+            .iter()
+            .map(String::as_str)
+            .filter(|needed| {
+                !self.tasks.iter().any(|other| {
+                    other.slice.plan_id == task.slice.plan_id
+                        && other.slice.project_id == task.slice.project_id
+                        && other.slice.plan_sha == task.slice.plan_sha
+                        && other.slice_ref == *needed
+                        && has_untruncated_work_result(other)
+                })
+            })
+            .collect()
+    }
+
+    pub fn has_unmet_dependency(&self, task: &PmWorkTask) -> bool {
+        (task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty())
+            || !self.missing_full_result_refs(task).is_empty()
+    }
+
     fn run(&self, task: &PmWorkTask) -> Option<&RunFacts> {
         self.runs.get(&task.slice.slice_id)
     }
@@ -156,12 +181,19 @@ impl WorkSnapshot {
     }
 
     pub fn waiting_for<'a>(&'a self, task: &'a PmWorkTask) -> Vec<&'a PmWorkTask> {
+        let check_full = task.runs_in_session() && !self.is_done(task) && !self.is_over(task);
+        let required = &task.requires_full_results;
         self.tasks
             .iter()
             .filter(|other| {
                 other.slice.plan_id == task.slice.plan_id
+                    && other.slice.project_id == task.slice.project_id
+                    && other.slice.plan_sha == task.slice.plan_sha
                     && task.depends_on.contains(&other.slice_ref)
-                    && !self.is_done(other)
+                    && (!self.is_done(other)
+                        || (check_full
+                            && required.iter().any(|needed| needed == &other.slice_ref)
+                            && !has_untruncated_work_result(other)))
             })
             .collect()
     }
@@ -294,7 +326,7 @@ impl WorkSnapshot {
     }
 
     fn queued(&self, task: &PmWorkTask) -> Standing {
-        if task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty() {
+        if self.has_unmet_dependency(task) {
             Standing::new(WorkStatus::Waiting, "dependency")
         } else if self.host_hold {
             Standing::new(WorkStatus::Waiting, "host_hold")
@@ -338,7 +370,7 @@ impl WorkSnapshot {
         }
         (task.outbox.is_empty() || task.failure_code.is_none())
             && task.slice.state == SliceState::Approved
-            && self.waiting_for(task).is_empty()
+            && !self.has_unmet_dependency(task)
     }
 
     pub fn can_resume_task(&self, task: &PmWorkTask) -> bool {
@@ -362,6 +394,7 @@ impl WorkSnapshot {
                 .is_none_or(|run| run.status != RunStatus::Blocked)
             && self.is_unfinished(task)
             && !self.estop
+            && self.missing_full_result_refs(task).is_empty()
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
                 || standing.is(WorkStatus::NeedsReview, "no_result"))
     }
@@ -377,7 +410,7 @@ impl WorkSnapshot {
             if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
                 return Standing::new(WorkStatus::Paused, &refusal.code);
             }
-            if task.slice.state == SliceState::Approved && !self.waiting_for(task).is_empty() {
+            if self.has_unmet_dependency(task) {
                 return Standing::new(WorkStatus::Waiting, "dependency");
             }
             if (task.session_id.is_some() || task.slice.state == SliceState::Approved)
@@ -401,6 +434,8 @@ impl WorkSnapshot {
             None => {
                 if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
                     Standing::new(WorkStatus::Paused, &refusal.code)
+                } else if self.has_unmet_dependency(task) {
+                    Standing::new(WorkStatus::Waiting, "dependency")
                 } else if self.session_lacks_mcp(task) {
                     Standing::new(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)
                 } else {
@@ -516,6 +551,24 @@ impl WorkSnapshot {
             && !standing.is(WorkStatus::NeedsReview, "start_unknown")
             && !standing.is(WorkStatus::NeedsReview, "run_blocked");
         let can_resume = self.can_resume_standing(task, &standing);
+        let mut waiting_for: Vec<Value> = self
+            .waiting_for(task)
+            .iter()
+            .map(|other| {
+                json!({
+                    "ref": other.slice_ref,
+                    "title": other.title.as_deref().unwrap_or(&other.slice_ref),
+                })
+            })
+            .collect();
+        for missing in self.missing_full_result_refs(task) {
+            if !waiting_for.iter().any(|item| item["ref"] == missing) {
+                waiting_for.push(json!({
+                    "ref": missing,
+                    "title": missing,
+                }));
+            }
+        }
         json!({
             "id": task.slice.slice_id,
             "ref": task.slice_ref,
@@ -526,14 +579,7 @@ impl WorkSnapshot {
             "reason": standing.reason,
             "activity": self.activity(task, &standing),
             "completion": task.completion,
-            "waitingFor": self
-                .waiting_for(task)
-                .iter()
-                .map(|other| json!({
-                    "ref": other.slice_ref,
-                    "title": other.title.as_deref().unwrap_or(&other.slice_ref),
-                }))
-                .collect::<Vec<_>>(),
+            "waitingFor": waiting_for,
             "todo": self.todo(task),
             "provider": task.slice.pinned_provider,
             "model": task.slice.pinned_model,
