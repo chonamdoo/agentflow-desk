@@ -23746,6 +23746,9 @@ impl DeskApp {
                     &snap.server_version,
                     cx,
                 );
+                if !ws_open {
+                    p.mark_server_connection_lost();
+                }
             });
             self.health_studio_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
