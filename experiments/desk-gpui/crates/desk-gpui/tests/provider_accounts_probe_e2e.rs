@@ -845,7 +845,11 @@ async fn remote_login_unlocks_a_new_conversation_without_pasting() {
 
     let capabilities = list.account_capabilities_by_provider["claude"];
     assert!(capabilities.official_login);
-    let account = login_account_for("claude", capabilities, &list.accounts, str::to_string);
+    let mut account = login_account_for("claude", capabilities, &list.accounts, str::to_string);
+    if let LoginAccount::Create(request) = &mut account {
+        request.label = Some("업무".to_string());
+        request.display_alias = request.label.clone();
+    }
     let begin = |account: LoginAccount| {
         let (tx, rx) = async_channel::unbounded();
         let spec = LoginRunSpec {

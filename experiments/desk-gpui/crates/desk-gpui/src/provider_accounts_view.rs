@@ -2858,10 +2858,10 @@ fn render_provider_accounts_settings_observed_internal(
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                        .flex_1()
+                                        .min_w(px(dim::legacy::D180))
                                         .max_w_full()
-                                        .overflow_hidden()
-                                        .truncate()
+                                        .whitespace_normal()
                                         .text_size(px(type_scale::UI))
                                         .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
