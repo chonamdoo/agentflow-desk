@@ -617,11 +617,15 @@ fn handle_client_stream(
         return;
     }
     match dispatch_rpc_request(req, catalog) {
-        DispatchOutcome::Reply(true) => {
-            let allowed = catalog.can_send_reply();
+        DispatchOutcome::ListAllowed => {
+            let allowed = catalog.can_send_reply_for_list();
             let _ = write_reply(stream, allowed);
         }
-        DispatchOutcome::Reply(false) => {
+        DispatchOutcome::DeliveredAllowed { name } => {
+            let allowed = catalog.can_send_reply_for_item(&name);
+            let _ = write_reply(stream, allowed);
+        }
+        DispatchOutcome::Denied => {
             let _ = write_reply(stream, false);
         }
         DispatchOutcome::ReadReserved {
@@ -629,7 +633,7 @@ fn handle_client_stream(
             rel,
             reservation_id,
         } => {
-            if !catalog.can_send_reply() {
+            if !catalog.can_send_reply_for_item(&name) {
                 catalog.rollback_pending_read(&name, &rel, reservation_id);
                 let _ = write_reply(stream, false);
             } else if !write_reply(stream, true) {
@@ -755,7 +759,11 @@ fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, &'static str> {
 
 #[cfg(unix)]
 enum DispatchOutcome {
-    Reply(bool),
+    Denied,
+    ListAllowed,
+    DeliveredAllowed {
+        name: String,
+    },
     ReadReserved {
         name: String,
         rel: String,
@@ -773,11 +781,16 @@ fn dispatch_rpc_request(
             grant,
             cursor,
             limit,
-        } => DispatchOutcome::Reply(
-            catalog
+        } => {
+            if catalog
                 .list_page_via_host(&grant, limit, cursor.as_deref())
-                .is_ok(),
-        ),
+                .is_ok()
+            {
+                DispatchOutcome::ListAllowed
+            } else {
+                DispatchOutcome::Denied
+            }
+        }
         ParsedRpcRequest::Read { grant, name, rel } => {
             match catalog.read_file_via_host(&grant, &name, &rel) {
                 Ok(reservation_id) => DispatchOutcome::ReadReserved {
@@ -785,11 +798,15 @@ fn dispatch_rpc_request(
                     rel,
                     reservation_id,
                 },
-                Err(_) => DispatchOutcome::Reply(false),
+                Err(_) => DispatchOutcome::Denied,
             }
         }
         ParsedRpcRequest::Delivered { grant, name, rel } => {
-            DispatchOutcome::Reply(catalog.confirm_delivered(&grant, &name, &rel).is_ok())
+            if catalog.confirm_delivered(&grant, &name, &rel).is_ok() {
+                DispatchOutcome::DeliveredAllowed { name }
+            } else {
+                DispatchOutcome::Denied
+            }
         }
     }
 }

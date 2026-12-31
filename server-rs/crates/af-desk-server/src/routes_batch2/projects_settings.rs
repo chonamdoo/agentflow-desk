@@ -815,15 +815,21 @@ pub async fn handle(
             let aliases = write_scope.aliases_in(db)?;
             let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
+            let mut server_skill_pins: Option<std::collections::BTreeMap<String, Value>> = None;
             if let Some(projects) = body.get("projects").and_then(Value::as_object) {
-                if af_desk_db::settings::touches_project_skill_approvals(&body) {
+                let touches_approvals =
+                    af_desk_db::settings::touches_project_skill_approvals(&body);
+                let approval_updates = if touches_approvals {
                     let base = af_desk_db::settings::try_read_persisted_settings_json(
                         &data_dir_for_write,
                     )?;
                     af_desk_db::settings::validate_project_skill_approval_patch_against_base(
                         &base, &body,
-                    )?;
-                }
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let mut captured_pins = std::collections::BTreeMap::new();
                 for (pid, entry) in projects {
                     let Some(list) = entry.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
                     else {
@@ -839,32 +845,67 @@ pub async fn handle(
                                 .to_owned(),
                         });
                     }
-                    if let Err(err) =
-                        crate::agent_instructions::project_skill_trust::validate_patch(
-                            &project.id,
-                            Path::new(&project.path),
-                            list,
-                        )
-                    {
-                        use crate::agent_instructions::project_skill_trust::PatchValidationError;
-                        let message = match err {
-                            PatchValidationError::DirectoryLimitExceeded { source, limit } => {
-                                format!(
-                                    "Project skill directory '{source}' exceeds the {limit}-item limit; reduce entries and refresh."
-                                )
-                            }
-                            PatchValidationError::Collision => {
-                                "Project skill names collide or are reserved; resolve conflicts and refresh."
-                                    .to_owned()
-                            }
-                            _ => "Refresh the project skills and approve the current files."
-                                .to_owned(),
-                        };
-                        return Err(af_desk_db::DbError::InvalidInput {
-                            code: "invalid_settings_patch",
-                            message,
+                    let Some((_, next_version)) =
+                        approval_updates.iter().find(|(key, _)| key == pid)
+                    else {
+                        return Err(af_desk_db::DbError::Conflict {
+                            code: af_desk_db::settings::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+                            message: format!(
+                                "Refresh project skills for '{pid}' and retry with the current {}.",
+                                af_desk_db::settings::PROJECT_APPROVED_SKILLS_VERSION_KEY
+                            ),
                         });
+                    };
+                    match crate::agent_instructions::project_skill_trust::capture_approval_pins(
+                        &project.id,
+                        Path::new(&project.path),
+                        list,
+                        *next_version,
+                    ) {
+                        Ok(Some(pin_value)) => {
+                            captured_pins.insert(pid.clone(), pin_value);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            use crate::agent_instructions::project_skill_trust::{
+                                PatchValidationError, ProjectSkillExclusionKind,
+                            };
+                            let message = match err {
+                                PatchValidationError::DirectoryLimitExceeded { source, limit } => {
+                                    format!(
+                                        "Project skill directory '{source}' exceeds the {limit}-item limit; reduce entries and refresh."
+                                    )
+                                }
+                                PatchValidationError::Collision => {
+                                    "Project skill names collide or are reserved; resolve conflicts and refresh."
+                                        .to_owned()
+                                }
+                                PatchValidationError::Excluded(
+                                    ProjectSkillExclusionKind::Security(reason),
+                                ) => {
+                                    format!(
+                                        "Project skill cannot be approved due to security policy ({reason}); fix or remove the flagged file and retry."
+                                    )
+                                }
+                                PatchValidationError::Excluded(
+                                    ProjectSkillExclusionKind::Capacity(reason),
+                                ) => {
+                                    format!(
+                                        "Project skill cannot be approved because a size or count limit was exceeded ({reason}); reduce files and retry."
+                                    )
+                                }
+                                _ => "Refresh the project skills and approve the current files."
+                                    .to_owned(),
+                            };
+                            return Err(af_desk_db::DbError::InvalidInput {
+                                code: "invalid_settings_patch",
+                                message,
+                            });
+                        }
                     }
+                }
+                if touches_approvals {
+                    server_skill_pins = Some(captured_pins);
                 }
             }
             if let Some(usage) = body.get_mut("usage") {
@@ -877,12 +918,13 @@ pub async fn handle(
             }
             let tracked_before =
                 crate::skill_evaluation::snapshot_tracked_settings(&data_dir_for_write, db);
-            let settings = crate::personal_access::change_owner_settings(
+            let settings = crate::personal_access::change_owner_settings_with_project_skill_pins(
                 db,
                 &personal_state,
                 &data_dir_for_write,
                 &body,
                 writer,
+                server_skill_pins.as_ref(),
             )?;
             if let Some(pg) = power_gate_for_write {
                 pg.sync_keep_awake_from_settings(&data_dir_for_write);

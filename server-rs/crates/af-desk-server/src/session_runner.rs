@@ -35,14 +35,15 @@ pub use crate::account_selection::{
     account_matches_enabled_provider, select_active_account_for_provider,
 };
 use crate::agent_instructions::{
-    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, RepoInstructionFiles, SkillDeliveryChannel,
-    SkillDeliveryMode, SkillPinDiagnostic, WorkerSkillCatalogSnapshot, append_bounded_skill_notes,
-    format_resumed_turn_skill_reminder, format_skill_pin_diagnostic_notes,
-    has_notable_pin_diagnostics, is_class_b_auto_skills_disabled, persist_session_skill_receipts,
-    project_instructions_path, read_persisted_session_skill_fingerprint,
-    reset_session_skill_receipts, resolve_local_slash_command_for_provider,
-    resolve_required_skills_injection_for_provider, resolve_worker_product_skill_catalog,
-    skill_receipt_set_fingerprint, worker_skill_catalog_scope_key,
+    AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, ProjectSkillCatalogContext,
+    RepoInstructionFiles, SkillDeliveryChannel, SkillDeliveryMode, SkillPinDiagnostic,
+    WorkerSkillCatalogSnapshot, append_bounded_skill_notes, format_resumed_turn_skill_reminder,
+    format_skill_pin_diagnostic_notes, has_notable_pin_diagnostics,
+    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
+    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
+    resolve_local_slash_command_for_provider, resolve_required_skills_injection_for_provider,
+    resolve_worker_product_skill_catalog_for_project, skill_receipt_set_fingerprint,
+    worker_skill_catalog_scope_key,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -1724,6 +1725,7 @@ pub enum SessionReseedReason {
     AccountChanged,
     OneShotQuoteIsolation,
     IdleCacheExpired,
+    ProjectSkillRevoked,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -5056,6 +5058,8 @@ struct ActiveSkillAttemptState {
         bool,
         Option<crate::skill_mcp::ProductSkillCatalogObservation>,
     )>,
+    exposed_project_approvals:
+        Vec<crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot>,
     recorded: bool,
 }
 
@@ -5263,6 +5267,7 @@ impl TurnSkillObservationTracker {
                 loaded_receipt: prepared.loaded_receipt.clone(),
                 attempt_reason,
                 captured_catalog: None,
+                exposed_project_approvals: Vec::new(),
                 recorded: false,
             },
         }
@@ -5280,6 +5285,7 @@ impl TurnSkillObservationTracker {
             loaded_receipt: prepared.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
+            exposed_project_approvals: Vec::new(),
             recorded: false,
         };
     }
@@ -5298,8 +5304,15 @@ impl TurnSkillObservationTracker {
             loaded_receipt: self.current.loaded_receipt.clone(),
             attempt_reason,
             captured_catalog: None,
+            exposed_project_approvals: Vec::new(),
             recorded: false,
         };
+    }
+
+    fn current_exposed_project_approvals(
+        &self,
+    ) -> &[crate::agent_instructions::project_skill_trust::ProjectSkillExposureSnapshot] {
+        &self.current.exposed_project_approvals
     }
 
     fn revoke_and_capture_current(
@@ -5309,11 +5322,21 @@ impl TurnSkillObservationTracker {
         if self.current.captured_catalog.is_some() {
             if let Some(active) = session_skill_mcp.take() {
                 active.revoke_product_catalog();
+                for exposure in active.exposed_project_approvals() {
+                    if !self.current.exposed_project_approvals.contains(&exposure) {
+                        self.current.exposed_project_approvals.push(exposure);
+                    }
+                }
             }
             return;
         }
         let snapshot = if let Some(active) = session_skill_mcp.take() {
             active.revoke_product_catalog();
+            for exposure in active.exposed_project_approvals() {
+                if !self.current.exposed_project_approvals.contains(&exposure) {
+                    self.current.exposed_project_approvals.push(exposure);
+                }
+            }
             let had_product_catalog = active.has_product_catalog();
             let obs = active.take_product_catalog_observation();
             (true, had_product_catalog, obs)
@@ -5443,7 +5466,9 @@ impl TurnSkillObservationTracker {
     }
 
     fn any_prompt_dispatched(&self) -> bool {
-        self.attempts.iter().any(|attempt| attempt.prompt_dispatched)
+        self.attempts
+            .iter()
+            .any(|attempt| attempt.prompt_dispatched)
     }
 
     fn finalize(mut self, attempt_outcome: &'static str, prompt_dispatched: bool) -> Value {
@@ -5696,6 +5721,21 @@ async fn prepare_session_turn_context_inner(
     .await
 }
 
+fn format_project_skill_catalog_unavailable_note(reason: &str) -> String {
+    let detail = match reason {
+        "project_unavailable" => "project is archived or could not be verified",
+        "project_skills_reapproval_required" => {
+            "approved project skill metadata is missing or invalid; owner re-approval is required"
+        }
+        "project_skills_root_unavailable" => "project directory could not be verified",
+        "project_skills_excluded" => {
+            "approved project skills were excluded by security or size checks"
+        }
+        _ => "approved project skills could not be verified",
+    };
+    format!("Project approved skills unavailable (reason={reason}): {detail}.")
+}
+
 fn format_product_catalog_unavailable_note(reason: &str) -> String {
     let detail = match reason {
         "auto_skills_disabled" => "optional skill catalog is disabled by session policy",
@@ -5916,14 +5956,41 @@ async fn prepare_session_turn_context_with_options(
             product_catalog_block_reason(official, &options, turn_policy.enabled);
         let allows_worker_skill_catalog = catalog_block_reason.is_none();
         let catalog_af_override = options.skill_mcp_af_bin_override.clone();
+        let project_skill_context =
+            if !is_everyday_session_record(session) && !session.is_af_bound() {
+                session
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .zip(project_meta.project_path.as_deref())
+                    .and_then(|(pid, root)| {
+                        let normalized_cwd = normalize_non_traversing_path(cwd)?;
+                        let cwd_in_project = verify_dir_within_allowed_root(&normalized_cwd, root);
+                        let cwd_in_worktree = session
+                            .worktree_path
+                            .as_deref()
+                            .and_then(normalize_non_traversing_path)
+                            .filter(|wt| verify_dir_no_symlinks_from_root(wt))
+                            .is_some_and(|wt| verify_dir_within_allowed_root(&normalized_cwd, &wt));
+                        (cwd_in_project || cwd_in_worktree).then(|| ProjectSkillCatalogContext {
+                            data_dir: data_dir_owned.clone(),
+                            project_id: pid.to_string(),
+                            project_root: root.to_path_buf(),
+                        })
+                    })
+            } else {
+                None
+            };
         let (injection, worker_skill_catalog, catalog_v2_ready, unavailable_reason) =
             tokio::task::spawn_blocking(move || {
                 let worker_skill_catalog = if allows_worker_skill_catalog {
-                    resolve_worker_product_skill_catalog(
+                    resolve_worker_product_skill_catalog_for_project(
                         &catalog_scope_key,
                         Some(official),
                         &turn_policy,
                         catalog_class_b_off,
+                        project_skill_context.as_ref(),
                     )
                 } else {
                     None
@@ -6246,6 +6313,29 @@ async fn prepare_session_turn_context_with_options(
     let resumed_instruction_prefix =
         (!resumed_instruction_prefix.is_empty()).then(|| resumed_instruction_prefix.join("\n\n"));
 
+    let project_catalog_active = match worker_skill_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.project_catalog.as_ref())
+        .map(|proj| proj.binding.project_id.clone())
+    {
+        Some(pid) => run_db(db, move |d| d.get_project(&pid))
+            .await
+            .is_ok_and(|proj| proj.archived_at.is_none()),
+        None => true,
+    };
+    let (mut worker_skill_catalog, mut project_skill_unavailable_reason) =
+        if !project_catalog_active {
+            (
+                worker_skill_catalog
+                    .and_then(crate::agent_instructions::strip_project_skills_from_catalog),
+                Some("project_unavailable"),
+            )
+        } else {
+            let reason = worker_skill_catalog
+                .as_ref()
+                .and_then(|catalog| catalog.project_catalog_unavailable_reason);
+            (worker_skill_catalog, reason)
+        };
     let project_path = project_meta.project_path;
     let skill_transport_label =
         crate::providers::contract::skill_transport_name(official.skill_transport());
@@ -6255,30 +6345,46 @@ async fn prepare_session_turn_context_with_options(
         {
             let data_dir_for_mcp = data_dir.to_path_buf();
             let af_override = options.skill_mcp_af_bin_override.clone();
+            let db_for_mcp = Arc::clone(db);
             let prepared_mcp = tokio::task::spawn_blocking(move || match af_override {
-                Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+                    Some(af_bin) => {
+                        crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
+                            &data_dir_for_mcp,
+                            &af_bin,
+                            official,
+                            &catalog_for_mcp,
+                            policy_byte_budget as u64,
+                            &[],
+                            db_for_mcp,
+                        )
+                    }
+                    None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                         &data_dir_for_mcp,
-                        &af_bin,
                         official,
                         &catalog_for_mcp,
                         policy_byte_budget as u64,
                         &[],
-                        false,
-                    )
-                }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
-                    &data_dir_for_mcp,
-                    official,
-                    &catalog_for_mcp,
-                    policy_byte_budget as u64,
-                    &[],
-                ),
-            })
-            .await
-            .ok()
-            .flatten();
+                        db_for_mcp,
+                    ),
+                })
+                .await
+                .ok()
+                .flatten();
             if let Some(active) = prepared_mcp {
+                if active.project_skills_dropped() {
+                    worker_skill_catalog = worker_skill_catalog
+                        .and_then(crate::agent_instructions::strip_project_skills_from_catalog);
+                    if project_skill_unavailable_reason.is_none() {
+                        project_skill_unavailable_reason = Some("project_unavailable");
+                    }
+                }
+                active.set_project_skill_exposure_target(
+                    crate::skill_mcp::ProjectSkillExposureTarget {
+                        data_dir: data_dir.to_path_buf(),
+                        session_id: session.id.clone(),
+                        resume_token: session.resume_token.clone(),
+                    },
+                );
                 let rule = truncate_utf8_prefix(&active.compact_index_section, policy_byte_budget)
                     .to_string();
                 (Some(Arc::new(active)), worker_skill_catalog, Some(rule))
@@ -6289,10 +6395,12 @@ async fn prepare_session_turn_context_with_options(
         } else {
             (None, None, None)
         };
+        let project_skill_unavailable_note =
+            project_skill_unavailable_reason.map(format_project_skill_catalog_unavailable_note);
         let catalog_attached = skill_mcp.is_some();
         let catalog_unavailable_note =
             catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
-        let skill_prefix = match (skill_prefix, catalog_unavailable_note) {
+        let mut skill_prefix = match (skill_prefix, catalog_unavailable_note) {
             (Some(rule), Some(note)) => {
                 let mut combined = rule;
                 append_bounded_skill_notes(&mut combined, &note, policy_byte_budget);
@@ -6302,6 +6410,17 @@ async fn prepare_session_turn_context_with_options(
             (None, Some(note)) => Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string()),
             (None, None) => None,
         };
+        if let Some(note) = project_skill_unavailable_note {
+            match skill_prefix.as_mut() {
+                Some(combined) => {
+                    append_bounded_skill_notes(combined, &note, policy_byte_budget);
+                }
+                None => {
+                    skill_prefix =
+                        Some(truncate_utf8_prefix(&note, policy_byte_budget).to_string());
+                }
+            }
+        }
         let combined_prefix = match (skill_prefix.as_deref(), slash_command_section.as_deref()) {
             (Some(rule), Some(cmd)) => Some(format!("{rule}\n\n{cmd}")),
             (Some(rule), None) => Some(rule.to_string()),
@@ -6366,30 +6485,46 @@ async fn prepare_session_turn_context_with_options(
             .map(|skill| skill.id.clone())
             .collect();
         if let Some(catalog_snapshot) = catalog_for_mcp {
+            let db_for_mcp = Arc::clone(db);
             let catalog_active = tokio::task::spawn_blocking(move || match af_override {
                 Some(af_bin) => {
-                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin(
+                    crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_af_bin_and_project_db(
                         &data_dir_for_mcp,
                         &af_bin,
                         official,
                         &catalog_snapshot,
                         policy_byte_budget as u64,
                         &mandatory_ids,
-                        false,
+                        db_for_mcp,
                     )
                 }
-                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp(
+                None => crate::skill_mcp::maybe_prepare_product_catalog_skill_mcp_with_project_db(
                     &data_dir_for_mcp,
                     official,
                     &catalog_snapshot,
                     policy_byte_budget as u64,
                     &mandatory_ids,
+                    db_for_mcp,
                 ),
             })
             .await
             .ok()
             .flatten();
             if let Some(active) = catalog_active {
+                if active.project_skills_dropped() {
+                    worker_skill_catalog = worker_skill_catalog
+                        .and_then(crate::agent_instructions::strip_project_skills_from_catalog);
+                    if project_skill_unavailable_reason.is_none() {
+                        project_skill_unavailable_reason = Some("project_unavailable");
+                    }
+                }
+                active.set_project_skill_exposure_target(
+                    crate::skill_mcp::ProjectSkillExposureTarget {
+                        data_dir: data_dir.to_path_buf(),
+                        session_id: session.id.clone(),
+                        resume_token: session.resume_token.clone(),
+                    },
+                );
                 product_catalog_index_rule = Some(active.compact_index_section.clone());
                 crate::skill_mcp::apply_product_catalog_to_injection(
                     &mut injection,
@@ -6408,9 +6543,14 @@ async fn prepare_session_turn_context_with_options(
         None
     };
 
+    let project_skill_unavailable_note =
+        project_skill_unavailable_reason.map(format_project_skill_catalog_unavailable_note);
     let catalog_unavailable_note =
         catalog_unavailable_reason.map(format_product_catalog_unavailable_note);
     if let Some(note) = catalog_unavailable_note.as_deref() {
+        append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
+    }
+    if let Some(note) = project_skill_unavailable_note.as_deref() {
         append_bounded_skill_notes(&mut injection.prompt_section, note, policy_byte_budget);
     }
 
@@ -6437,6 +6577,9 @@ async fn prepare_session_turn_context_with_options(
             };
             if !notable_notes.is_empty() {
                 append_bounded_skill_notes(&mut reminder, &notable_notes, policy_byte_budget);
+            }
+            if let Some(note) = project_skill_unavailable_note.as_deref() {
+                append_bounded_skill_notes(&mut reminder, note, policy_byte_budget);
             }
             if let Some(rule) = product_catalog_index_rule.as_deref() {
                 let trimmed_rule = rule.trim();
@@ -6805,6 +6948,20 @@ fn assess_session_reseed(
             effective_resume_token: None,
             reseed_reason: Some(SessionReseedReason::AccountChanged),
             use_structured_handoff: true,
+        };
+    } else if let Some(ref token) = decision.effective_resume_token
+        && crate::agent_instructions::project_skill_trust::resume_token_needs_project_skill_reseed(
+            d,
+            data_dir,
+            sid,
+            session.project_id.as_deref(),
+            token,
+        )
+    {
+        decision = SessionResumeDecision {
+            effective_resume_token: None,
+            reseed_reason: Some(SessionReseedReason::ProjectSkillRevoked),
+            use_structured_handoff: false,
         };
     } else if decision.effective_resume_token.is_none()
         && (crate::work_items::has_session_compaction_pending(d, sid)
@@ -15303,6 +15460,26 @@ pub fn spawn_session_turn_with_provenance(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        let exposures = skill_obs_tracker
+                            .current_exposed_project_approvals()
+                            .to_vec();
+                        let exposure_ok = if exposures.is_empty() {
+                            true
+                        } else {
+                            let exposure_dir = data_dir.clone();
+                            let exposure_sid = session.id.clone();
+                            let exposure_tok = tok.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                crate::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+                                    &exposure_dir,
+                                    &exposure_sid,
+                                    &exposure_tok,
+                                    &exposures,
+                                )
+                            })
+                            .await
+                            .is_ok_and(|res| res.is_ok())
+                        };
                         let sid_tok = session.id.clone();
                         let tok_owned = tok.to_string();
                         let exp_provider = session.provider.clone();
@@ -15314,6 +15491,10 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
                         let _ = run_db(&db, move |d| {
+                            if !exposure_ok {
+                                let _ = d.clear_session_resume_token(&sid_tok)?;
+                                return Ok(());
+                            }
                             d.set_session_resume_token_if_identity_matches_with_focus_delivery(
                                 &sid_tok,
                                 &tok_owned,
@@ -15394,12 +15575,40 @@ pub fn spawn_session_turn_with_provenance(
                     }
                 } else {
                     let observed_agy_id = output.observed_account_identity.clone();
-                    let persisted_resume_token = if has_one_shot_quotes {
+                    let mut persisted_resume_token = if has_one_shot_quotes {
                         None
                     } else {
                         output.parsed.resume_token
                     };
-                    let anchor_token = if has_one_shot_quotes {
+                    let mut exposure_persist_failed = false;
+                    let exposures = skill_obs_tracker
+                        .current_exposed_project_approvals()
+                        .to_vec();
+                    if !exposures.is_empty()
+                        && let Some(tok) = persisted_resume_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    {
+                        let exposure_dir = data_dir.clone();
+                        let exposure_sid = session.id.clone();
+                        let exposure_ok = tokio::task::spawn_blocking(move || {
+                            crate::agent_instructions::project_skill_trust::persist_project_skill_exposures(
+                                &exposure_dir,
+                                &exposure_sid,
+                                &tok,
+                                &exposures,
+                            )
+                        })
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+                        if !exposure_ok {
+                            persisted_resume_token = None;
+                            exposure_persist_failed = true;
+                        }
+                    }
+                    let anchor_token = if has_one_shot_quotes || exposure_persist_failed {
                         None
                     } else {
                         persisted_resume_token.clone().or_else(|| {
@@ -15413,6 +15622,7 @@ pub fn spawn_session_turn_with_provenance(
                         .as_ref()
                         .and_then(|u| normalize_optional_model(u.model.as_deref()));
                     let clear_stale_resume = has_one_shot_quotes
+                        || exposure_persist_failed
                         || (model_downgrade_clear_stale_resume && persisted_resume_token.is_none());
                     if let Err(err) =
                         finalize_open_todo_items_for_turn(&db, &realtime, &session.id, turn.turn_id)
@@ -15787,7 +15997,8 @@ pub fn spawn_session_turn_with_provenance(
                     state.limit_resume_notify.notify_one();
                 }
                 let sid_err = session.id.clone();
-                let dispatched = final_prompt_dispatched || skill_obs_tracker.any_prompt_dispatched();
+                let dispatched =
+                    final_prompt_dispatched || skill_obs_tracker.any_prompt_dispatched();
                 let mut telemetry = turn.model_telemetry_payload(ModelTelemetryParams {
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),

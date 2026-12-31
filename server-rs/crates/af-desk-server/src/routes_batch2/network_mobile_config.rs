@@ -1537,9 +1537,20 @@ async fn handle_agent_config(
         if let (Some(pid), Some(root)) = (pid_opt, proj_dir)
             && crate::personal_access::is_install_owner(ctx)
         {
-            let settings = af_desk_db::read_settings_json(ctx.data_dir);
-            payload["projectTrust"] =
-                crate::agent_instructions::project_skill_trust::catalog(&settings, &pid, &root);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let trust = tokio::task::spawn_blocking(move || {
+                match af_desk_db::settings::try_read_persisted_settings_json(&data_dir) {
+                    Ok(settings) => crate::agent_instructions::project_skill_trust::catalog(
+                        &settings, &pid, &root,
+                    ),
+                    Err(_) => crate::agent_instructions::project_skill_trust::unavailable_catalog(),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                crate::agent_instructions::project_skill_trust::unavailable_catalog()
+            });
+            payload["projectTrust"] = trust;
         }
         return Some(json_response_opts(
             StatusCode::OK,
