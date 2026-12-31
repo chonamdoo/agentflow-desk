@@ -49,12 +49,7 @@ fn scan(pid: &str, root: &Path, requested: Option<&[Approval]>) -> Option<Vec<Ca
     let identity = project.identity().ok()?;
     let scope = format!(
         "{:x}",
-        Sha256::digest(format!(
-            "{pid}\0{}\0{}:{}",
-            path.to_str()?,
-            identity.dev,
-            identity.ino
-        ))
+        Sha256::digest(format!("{pid}\0{}\0{}", path.to_str()?, identity.ino))
     );
     let mut reserved = reviewed_releases()
         .ok()?

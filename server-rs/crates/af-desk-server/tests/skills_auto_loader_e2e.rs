@@ -4463,6 +4463,17 @@ async fn project_skill_consent_binds_registered_source_and_content() {
     assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
     let other = json!({"projects":{"other":{"approvedSkills":[approval]}}});
     assert!(allowed(&other, "other", &env.workspace).is_empty());
+    #[cfg(unix)]
+    {
+        let previous = env.root.join("previous");
+        fs::rename(&env.workspace, &previous).unwrap();
+        assert!(allowed(&settings, pid, &previous).is_empty());
+        env.write_workspace(rel, &fs::read_to_string(previous.join(rel)).unwrap());
+        assert!(allowed(&settings, pid, &env.workspace).is_empty());
+        fs::remove_dir_all(&env.workspace).unwrap();
+        fs::rename(previous, &env.workspace).unwrap();
+        assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
+    }
     env.write_workspace(".claude/skills/customer-guide/SKILL.md", "duplicate");
     assert!(allowed(&settings, pid, &env.workspace).is_empty());
     fs::remove_dir_all(env.workspace.join(".claude")).unwrap();
