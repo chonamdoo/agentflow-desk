@@ -4517,6 +4517,58 @@ pub fn is_revoked_reviewed_pin(
     })
 }
 
+fn rewrite_v1_alias_frontmatter_name(
+    raw_skill_md: &[u8],
+    alias_name: &str,
+) -> Result<Vec<u8>, &'static str> {
+    if !af_skill_bundle::skill_md::is_valid_skill_name(alias_name) {
+        return Err("invalid_skill_name");
+    }
+    if raw_skill_md.starts_with(&[0xEF, 0xBB, 0xBF]) || raw_skill_md.contains(&0) {
+        return Err("skill_alias_rewrite_failed");
+    }
+    let text = std::str::from_utf8(raw_skill_md).map_err(|_| "skill_alias_rewrite_failed")?;
+    if text.contains('\r') {
+        return Err("skill_alias_rewrite_failed");
+    }
+    let after_open = text
+        .strip_prefix("---\n")
+        .ok_or("skill_alias_rewrite_failed")?;
+    let close_idx = after_open
+        .find("\n---\n")
+        .ok_or("skill_alias_rewrite_failed")?;
+    let frontmatter = &after_open[..close_idx];
+    let rest = &after_open[close_idx..];
+
+    let mut replaced = 0usize;
+    let mut out = String::with_capacity(text.len() + alias_name.len());
+    out.push_str("---\n");
+    for (idx, line) in frontmatter.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let is_top_level_name = !line.starts_with([' ', '\t', '#'])
+            && line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.trim() == "name");
+        if is_top_level_name {
+            replaced += 1;
+            if replaced > 1 {
+                return Err("skill_alias_rewrite_failed");
+            }
+            out.push_str("name: ");
+            out.push_str(alias_name);
+        } else {
+            out.push_str(line);
+        }
+    }
+    if replaced != 1 {
+        return Err("skill_alias_rewrite_failed");
+    }
+    out.push_str(rest);
+    Ok(out.into_bytes())
+}
+
 fn bot_skill_db_error_code(err: &af_desk_db::DbError) -> &'static str {
     match err {
         af_desk_db::DbError::Conflict { code, .. }
@@ -4924,8 +4976,25 @@ async fn prepare_pins_with_skipped_for_project(
                             companion_files: companions.clone(),
                         });
                     }
+                    let v1_skill_md_bytes = if binding.skill_id != resolved.name
+                        || rel.parsed.name != resolved.name
+                    {
+                        match rewrite_v1_alias_frontmatter_name(rel.raw_skill_md, &resolved.name) {
+                            Ok(bytes) => bytes,
+                            Err(reason_code) => {
+                                eprintln!("bot_skill_skipped reason={reason_code}");
+                                skipped.push(bot_skill_host::SkippedPin {
+                                    name: resolved.name,
+                                    reason_code,
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        rel.raw_skill_md.to_vec()
+                    };
                     (
-                        rel.raw_skill_md.to_vec(),
+                        v1_skill_md_bytes,
                         rel.parsed.description.clone(),
                         companions,
                         binding.skill_id == resolved.name,
