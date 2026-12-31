@@ -534,9 +534,13 @@ impl BotSkillContext {
     async fn attach(&mut self, active: ActiveSkillMcpSession, turn: BotTurnContext, query: &str) {
         if !matches!(turn, BotTurnContext::DeepDrillPass1) {
             self.resolve(&active, query).await;
-            if active.transport == SkillTransport::Host && !active.pins.is_empty() {
+            if has_undelivered_host_catalog(&active, query) {
                 eprintln!(
                     "bot_skill_catalog_unsupported transport=host reason=on_demand_mcp_unsupported"
+                );
+                let prompt = &self.prompt;
+                self.prompt = format!(
+                    "Skill catalog unavailable (reason=skill_transport_unsupported): provider does not support isolated skill catalog transport. Continuing without optional skill catalog.\n\n{prompt}"
                 );
             }
         }
@@ -774,6 +778,20 @@ pub(super) fn declines_named_skill(text: &str, name: &str) -> bool {
 
 fn skill_name_part(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+fn has_undelivered_host_catalog(active: &ActiveSkillMcpSession, query: &str) -> bool {
+    if active.transport != SkillTransport::Host || active.pins.is_empty() {
+        return false;
+    }
+    let names: Vec<&str> = active.pins.iter().map(|pin| pin.name.as_str()).collect();
+    if opted_out(query, &names) {
+        return false;
+    }
+    active
+        .pins
+        .iter()
+        .any(|pin| !named_request(query, &pin.name) && !declines_named_skill(query, &pin.name))
 }
 
 fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'a Pin> {
