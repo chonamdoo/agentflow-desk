@@ -2271,6 +2271,11 @@ impl SettingsPane {
             if rolled_back_idle {
                 self.idle_compaction_error = Some(err.clone());
             }
+            if popped_kind == Some(PendingSettingsPatchKind::UpdateMode)
+                && self.can_select_update_mode()
+            {
+                self.request_settled_updates_recheck(cx);
+            }
             self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
@@ -2473,8 +2478,26 @@ impl SettingsPane {
         }
     }
 
+    fn displayed_update_mode(&self) -> UpdateMode {
+        if self.settings_loaded {
+            self.settings.updates.effective_mode()
+        } else {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.mode)
+                .unwrap_or_else(|| self.settings.updates.effective_mode())
+        }
+    }
+
+    fn can_select_update_mode(&self) -> bool {
+        self.settings_loaded
+            && !self
+                .pending_patch_kinds
+                .has(PendingSettingsPatchKind::UpdateMode)
+    }
+
     pub fn select_update_mode(&mut self, mode: UpdateMode, cx: &mut Context<Self>) -> bool {
-        if self.settings.updates.effective_mode() == mode {
+        if !self.can_select_update_mode() || self.settings.updates.effective_mode() == mode {
             return false;
         }
         self.settings.updates.mode = mode;
@@ -5102,7 +5125,7 @@ this.spawn_computer_action(cx, async move {
         let cleanup = self.settings.worktrees.cleanup;
         let after_days = self.settings.worktrees.after_days;
         let automations_on = self.settings.automations.enabled;
-        let update_mode = self.settings.updates.effective_mode();
+        let update_mode = self.displayed_update_mode();
         let mut ops_card = Self::render_section_card(
             palette,
             ui_lang.text(
@@ -7436,7 +7459,7 @@ this.spawn_computer_action(cx, async move {
                 }),
             },
         );
-        let update_mode = self.settings.updates.effective_mode();
+        let update_mode = self.displayed_update_mode();
         let app_update_section = div()
             .w_full()
             .flex()
@@ -7456,6 +7479,9 @@ this.spawn_computer_action(cx, async move {
                 lang.text("업데이트 확인 방식", "Update check mode"),
                 Some(Self::update_mode_help(update_mode, lang).to_string()),
                 div()
+                    .when(!self.can_select_update_mode(), |row| {
+                        row.opacity(opacity::MUTED)
+                    })
                     .flex()
                     .flex_wrap()
                     .gap(px(space::S1U))
@@ -7598,15 +7624,7 @@ this.spawn_computer_action(cx, async move {
 
         let self_update_avail = self.is_capability_available(CapabilityId::AppSelfUpdate);
         let self_update_reason = self.capability_unavailable_text(CapabilityId::AppSelfUpdate);
-        let effective_upd_mode = if self.settings_loaded {
-            self.settings.updates.effective_mode()
-        } else {
-            self.updates
-                .as_ref()
-                .and_then(|u| u.mode)
-                .unwrap_or_else(|| self.settings.updates.effective_mode())
-        };
-        let upd_mode_label = Self::update_mode_label(effective_upd_mode, lang);
+        let upd_mode_label = Self::update_mode_label(update_mode, lang);
         let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
             Some("desktop") => lang.text("데스크톱 앱", "Desktop app"),
             Some("packaged") => lang.text("패키지", "Package"),

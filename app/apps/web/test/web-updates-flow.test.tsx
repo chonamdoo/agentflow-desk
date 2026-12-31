@@ -73,6 +73,9 @@ beforeEach(() => {
     useBotDraftStore.getState().purgeAll();
     useConnectionStore.setState({
       auth: "ok",
+      socket: "open",
+      disconnected: false,
+      viewOnly: false,
       checkingDrafts: false,
       hostInstanceId: "host-a",
       accountScope: "acct-a",
@@ -533,7 +536,12 @@ describe("unified update mode edit location (#4727)", () => {
   });
 
   it.each([
-    { mode: "off" as UpdateMode, lang: "ko" as const, label: "끄기", link: "업데이트 화면에서 변경" },
+    {
+      mode: "off" as UpdateMode,
+      lang: "ko" as const,
+      label: "끄기",
+      link: "업데이트 화면에서 변경",
+    },
     {
       mode: "notify" as UpdateMode,
       lang: "ko" as const,
@@ -593,6 +601,16 @@ describe("unified update mode edit location (#4727)", () => {
         expect(screen.getByTestId("update-mode-readonly-value").textContent).toBe(label);
       });
       expect(screen.queryByTestId("update-mode")).toBeNull();
+      if (mode === "notify") {
+        act(() => useConnectionStore.setState({ disconnected: true, socket: "closed" }));
+        await waitFor(() => {
+          expect(screen.getByTestId("update-check").getAttribute("data-phase")).toBe("offline");
+        });
+        act(() => useConnectionStore.setState({ disconnected: false, socket: "open" }));
+        await waitFor(() => {
+          expect(screen.getByTestId("update-check").getAttribute("data-phase")).not.toBe("offline");
+        });
+      }
       fireEvent.click(screen.getByRole("link", { name: link }));
       await screen.findByTestId("update-mode");
       expect(updateSpy).not.toHaveBeenCalled();
@@ -614,6 +632,13 @@ describe("unified update mode edit location (#4727)", () => {
       expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
     });
 
+    for (const lock of [{ viewOnly: true }, { disconnected: true }]) {
+      act(() => useConnectionStore.setState(lock));
+      expect((offBtn as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(offBtn);
+      act(() => useConnectionStore.setState({ disconnected: false, viewOnly: false }));
+      expect((offBtn as HTMLButtonElement).disabled).toBe(false);
+    }
     fireEvent.click(autoBtn);
     expect(updateSpy).not.toHaveBeenCalled();
 

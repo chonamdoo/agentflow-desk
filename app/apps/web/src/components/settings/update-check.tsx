@@ -8,6 +8,7 @@ import { useClient } from "@/lib/api";
 import { installSelfUpdate, rollbackSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { updatesKey, useUpdates } from "@/lib/updates";
 import {
@@ -67,7 +68,9 @@ export function UpdateCheck({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
-  const online = useBrowserOnline();
+  const browserOnline = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const online = browserOnline && !connectionLost;
   const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
   const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);

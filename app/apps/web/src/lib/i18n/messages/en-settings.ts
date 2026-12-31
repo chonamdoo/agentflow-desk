@@ -421,7 +421,6 @@ export const enSettings = {
   "settings.deployment.reason.recordUnreadable": "The deploy record could not be read.",
   "settings.deployment.reason.dataVolumeChanged": "The data disk changed.",
   "settings.deployment.reason.other": "Reason code: {code}",
-  "settings.updates.label": "Updates",
   "settings.updates.modeLabel": "Update check mode",
   "settings.updates.off": "Off",
   "settings.updates.notify": "Notify me",
@@ -434,8 +433,6 @@ export const enSettings = {
     "Checks for new versions periodically. You still start installation yourself.",
   "settings.updates.editOnlyInUpdatesHelp": "You can only change this on the Updates screen.",
   "settings.updates.openUpdatesAction": "Change in Updates",
-  "settings.updates.checkHelp":
-    "Use Check now to look for a new version in the configured update feed.",
   "settings.updates.sectionHeading": "App updates",
   "settings.updates.cardAria": "Update information",
   "settings.updates.productWeb": "Nara",
@@ -475,9 +472,6 @@ export const enSettings = {
   "settings.updates.retryBtn": "Try again",
   "settings.updates.checkingLabel": "Checking...",
   "settings.updates.deferredCopy": "The update notice is hidden during this session.",
-  "settings.updates.noticeToggleLabel": "New version notice",
-  "settings.updates.noticeToggleHelp":
-    "Shows a single dot next to Settings when a new version is confirmed.",
   "settings.updates.guideTitle": "Web update",
   "settings.updates.guideChannel": "Web browser · {version}",
   "settings.updates.guideStep1": "Save any in-progress edits and check running tasks.",

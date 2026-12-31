@@ -2747,6 +2747,7 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
                 ..SettingsPaneCallbacks::default()
             },
         );
+        assert!(!p.select_update_mode(desk_protocol::UpdateMode::Off, cx));
         p.active_tab = SettingsTab::General;
         p
     });
@@ -2794,6 +2795,7 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
     mode_pane.update(cx, |p, cx| {
         assert!(!p.select_update_mode(desk_protocol::UpdateMode::Auto, cx));
         assert!(p.select_update_mode(desk_protocol::UpdateMode::Off, cx));
+        assert!(!p.select_update_mode(desk_protocol::UpdateMode::Notify, cx));
         assert_eq!(
             p.settings.updates.effective_mode(),
             desk_protocol::UpdateMode::Off
