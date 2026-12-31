@@ -69,6 +69,7 @@ impl GlobalSearchModal {
         id: &str,
         result: Result<bool, &'static str>,
         queued: UnarchiveQueueState,
+        worktree_removed: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         self.restoring_sessions.remove(id);
@@ -85,7 +86,12 @@ impl GlobalSearchModal {
         match result {
             Ok(listed) => {
                 let entry = directory.entries.remove(at);
-                restore.restored = Some(restored_notice_text(Some(&entry.title), listed, queued));
+                restore.restored = Some(restored_notice_text(
+                    Some(&entry.title),
+                    listed,
+                    queued,
+                    worktree_removed,
+                ));
                 directory.matches = matching_entries(&directory.entries, &query);
                 self.selected_index = self
                     .selected_index
@@ -242,6 +248,7 @@ pub(crate) fn restored_notice_text(
     title: Option<&str>,
     listed: bool,
     queued: UnarchiveQueueState,
+    worktree_removed: bool,
 ) -> String {
     let head = match title.map(str::trim).filter(|t| !t.is_empty()) {
         Some(name) => format!("{name} 대화를 되돌렸어요."),
@@ -249,6 +256,11 @@ pub(crate) fn restored_notice_text(
     };
     let place = if listed {
         " 대화 목록에서 열 수 있어요."
+    } else {
+        ""
+    };
+    let folder = if worktree_removed {
+        " 이미 삭제한 작업 폴더는 복원되지 않아요."
     } else {
         ""
     };
@@ -270,7 +282,7 @@ pub(crate) fn restored_notice_text(
         ),
         UnarchiveQueueState::Loaded(_) => String::new(),
     };
-    format!("{head}{place}{tail}")
+    format!("{head}{place}{folder}{tail}")
 }
 
 fn request_restore(backend: &BackendController, session_id: String) {
@@ -279,6 +291,7 @@ fn request_restore(backend: &BackendController, session_id: String) {
         let _ = tx.try_send(BackendMsg::SessionUnarchived {
             session_id,
             session_title: None,
+            worktree_removed: false,
             result: Err("서버에 연결한 뒤 다시 눌러 주세요."),
             queued: UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
         });
@@ -288,42 +301,47 @@ fn request_restore(backend: &BackendController, session_id: String) {
     let realtime = backend.shared_realtime_slot();
     let current = Arc::clone(&backend.realtime_gen);
     backend.runtime.spawn(async move {
-        let (session_title, result, queued) = match client.unarchive_session(&session_id).await {
-            Ok(resp) => {
-                let title = resp
-                    .session
-                    .title
-                    .filter(|t| !t.trim().is_empty())
-                    .or_else(|| {
-                        let purpose = resp.session.purpose.trim();
-                        (!purpose.is_empty()).then(|| purpose.to_string())
-                    });
-                let queued = match client.list_session_queue(&session_id).await {
-                    Ok(msgs) => UnarchiveQueueState::Loaded(UnarchiveQueueSummary {
-                        total: msgs.len(),
-                        held: msgs.iter().filter(|m| m.is_held()).count(),
-                    }),
-                    Err(_) => UnarchiveQueueState::Unknown,
-                };
-                refresh_connection_snapshot(
-                    &client,
-                    &realtime,
-                    &ui_tx,
-                    Some((&current, tx.connection())),
-                )
-                .await;
-                (title, Ok(()), queued)
-            }
-            Err(err) => (
-                None,
-                Err(refusal_reason(&err)),
-                UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
-            ),
-        };
+        let (session_title, worktree_removed, result, queued) =
+            match client.unarchive_session(&session_id).await {
+                Ok(resp) => {
+                    let worktree_removed = resp.session.worktree_removed();
+                    let title = resp
+                        .session
+                        .session
+                        .title
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            let purpose = resp.session.session.purpose.trim();
+                            (!purpose.is_empty()).then(|| purpose.to_string())
+                        });
+                    let queued = match client.list_session_queue(&session_id).await {
+                        Ok(msgs) => UnarchiveQueueState::Loaded(UnarchiveQueueSummary {
+                            total: msgs.len(),
+                            held: msgs.iter().filter(|m| m.is_held()).count(),
+                        }),
+                        Err(_) => UnarchiveQueueState::Unknown,
+                    };
+                    refresh_connection_snapshot(
+                        &client,
+                        &realtime,
+                        &ui_tx,
+                        Some((&current, tx.connection())),
+                    )
+                    .await;
+                    (title, worktree_removed, Ok(()), queued)
+                }
+                Err(err) => (
+                    None,
+                    false,
+                    Err(refusal_reason(&err)),
+                    UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
+                ),
+            };
         let _ = tx
             .send(BackendMsg::SessionUnarchived {
                 session_id,
                 session_title,
+                worktree_removed,
                 result,
                 queued,
             })
@@ -346,6 +364,7 @@ impl DeskApp {
         &mut self,
         session_id: &str,
         session_title: Option<String>,
+        worktree_removed: bool,
         result: Result<(), &'static str>,
         queued: UnarchiveQueueState,
         cx: &mut Context<Self>,
@@ -355,7 +374,13 @@ impl DeskApp {
                 .task_pane
                 .update(cx, |pane, cx| pane.show_session(session_id, cx));
         let shown = self.global_search_modal.update(cx, |modal, cx| {
-            modal.finish_restore(session_id, result.map(|()| listed), queued, cx)
+            modal.finish_restore(
+                session_id,
+                result.map(|()| listed),
+                queued,
+                worktree_removed,
+                cx,
+            )
         });
         if !shown {
             match result {
@@ -364,10 +389,11 @@ impl DeskApp {
                     cx.notify();
                 }
                 Ok(()) => {
-                    let needs_notice = match queued {
-                        UnarchiveQueueState::Unknown => true,
-                        UnarchiveQueueState::Loaded(q) => q.total > 0,
-                    };
+                    let needs_notice = worktree_removed
+                        || match queued {
+                            UnarchiveQueueState::Unknown => true,
+                            UnarchiveQueueState::Loaded(q) => q.total > 0,
+                        };
                     if needs_notice {
                         let normalized = session_title
                             .as_deref()
@@ -375,7 +401,12 @@ impl DeskApp {
                             .filter(|t| !t.trim().is_empty());
                         let is_warning = matches!(queued, UnarchiveQueueState::Unknown);
                         self.action_notice = Some((
-                            restored_notice_text(normalized.as_deref(), listed, queued),
+                            restored_notice_text(
+                                normalized.as_deref(),
+                                listed,
+                                queued,
+                                worktree_removed,
+                            ),
                             is_warning,
                         ));
                         cx.notify();
@@ -498,18 +529,29 @@ mod tests {
                 Some("봄 안내"),
                 true,
                 UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 0, held: 0 }),
+                false,
             ),
             "봄 안내 대화를 되돌렸어요. 대화 목록에서 열 수 있어요."
+        );
+        assert_eq!(
+            restored_notice_text(
+                Some("봄 안내"),
+                true,
+                UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 0, held: 0 }),
+                true,
+            ),
+            "봄 안내 대화를 되돌렸어요. 대화 목록에서 열 수 있어요. 이미 삭제한 작업 폴더는 복원되지 않아요."
         );
         assert_eq!(
             restored_notice_text(
                 None,
                 false,
                 UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 0, held: 0 }),
+                false,
             ),
             "대화를 되돌렸어요."
         );
-        let unknown = restored_notice_text(None, true, UnarchiveQueueState::Unknown);
+        let unknown = restored_notice_text(None, true, UnarchiveQueueState::Unknown, false);
         assert!(unknown.starts_with("대화를 되돌렸어요."));
         assert!(!unknown.contains("대화 대화"));
         assert!(unknown.contains("대기 중인 메시지 상태를 확인하지 못했어요"));
@@ -517,6 +559,7 @@ mod tests {
             Some("봄 안내"),
             true,
             UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 2, held: 2 }),
+            false,
         );
         assert!(all_held.contains("멈춘 말 2건"));
         assert!(all_held.contains("자동 전송되지 않아요"));
@@ -524,6 +567,7 @@ mod tests {
             Some("봄 안내"),
             false,
             UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 3, held: 1 }),
+            false,
         );
         assert!(mixed.contains("대기 중인 말 3건 중 멈춘 말 1건"));
         assert!(mixed.contains("자동 전송되지 않아요"));
@@ -531,6 +575,7 @@ mod tests {
             Some("봄 안내"),
             true,
             UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 1, held: 0 }),
+            false,
         );
         assert!(pending.contains("대기 중인 말 1건"));
         assert!(pending.contains("진행 중인 답이 없어 자동 전송되지 않아요"));

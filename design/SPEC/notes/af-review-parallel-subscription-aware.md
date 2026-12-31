@@ -328,7 +328,7 @@ python -m pytest tests/test_review_parallel.py tests/test_review_floor.py tests/
 # Desk
 cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model
 cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-server review_status review_config review_preflight
-cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --test review_slots_layout
+cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui --features desk-gpui/test-support --test review_slots_layout
 cargo run --locked --quiet --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-feature-map-check -- --repo-root .
 sh tools/lint-diff.sh --staged
 ```

@@ -35,6 +35,8 @@ version = json.load(open(f"{here}/release.json"))["version"]
 home = f"{root}/home/afdesk/.agentflow-desk"
 with open(f"{root}/opened.log", "a") as log:
     log.write(f"{traits['name']}\n")
+if traits.get("crashBeforeDb"):
+    sys.exit(1)
 db = sqlite3.connect(f"{home}/agentflow.db", isolation_level=None)
 known = {name for name in os.listdir(f"{here}/drizzle") if os.path.isdir(f"{here}/drizzle/{name}")}
 applied = {row[0] for row in db.execute("SELECT name FROM __drizzle_migrations")}
@@ -45,6 +47,31 @@ for name in sorted(known - applied):
     db.execute("ALTER TABLE notes ADD COLUMN extra TEXT")
 if traits.get("undeclared"):
     db.execute("CREATE TABLE IF NOT EXISTS surprise(id INTEGER)")
+if traits.get("installOrigin"):
+    db.execute(
+        "INSERT OR IGNORE INTO desk_flags(key, value, updated_at) VALUES ('sessions_limit_resume_install_origin_v1', ?, 1)",
+        (traits["installOrigin"],),
+    )
+if traits.get("writeSettings") is not None:
+    settings_path = f"{home}/settings.json"
+    if not os.path.exists(settings_path):
+        with open(settings_path, "w", encoding="utf-8") as sf:
+            json.dump(traits["writeSettings"], sf)
+if traits.get("reconcileSettings") is not None:
+    with open(f"{home}/settings.json", "w", encoding="utf-8") as sf:
+        json.dump(traits["reconcileSettings"], sf)
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "desk_flags" in tables:
+        row = db.execute(
+            "SELECT value FROM desk_flags WHERE key = 'sessions_limit_resume_settings_generation_v1'"
+        ).fetchone()
+        next_gen = int(row[0]) + 1 if row and row[0].isdigit() else 1
+        db.execute(
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES ('sessions_limit_resume_settings_generation_v1', ?, 1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(next_gen),),
+        )
+        db.execute("DELETE FROM desk_flags WHERE key = 'sessions_limit_resume_rollback_v1'")
 db.execute("INSERT INTO notes(body) VALUES (?)", (traits["name"],))
 db.close()
 if traits.get("crash"):
@@ -68,9 +95,16 @@ Server(("127.0.0.1", port), Handler).serve_forever()
 '''
 
 HOST_CLI = r'''#!/usr/bin/env python3
-import json, os, shutil, sqlite3, sys
+import hashlib, json, os, shutil, sqlite3, sys
 root = os.environ["FAKE_ROOT"]
+here = os.path.dirname(os.path.realpath(__file__))
 args = sys.argv[1:]
+if args[:2] == ["host", "help"]:
+    traits = json.load(open(f"{here}/drizzle/traits.json"))
+    if traits.get("legacyRollbackCli"):
+        print("Usage:\n  af-desk-host host prepare-legacy-rollback [--inspect | --verify-only | --plan-json <json>]")
+        sys.exit(0)
+    sys.exit(2)
 home = args[args.index("--home") + 1]
 if args[:2] == ["host", "check-db"]:
     known = args[args.index("--migrations-dir") + 1]
@@ -88,6 +122,250 @@ elif args[:2] == ["host", "restore"]:
     shutil.copyfile(args[args.index("--backup") + 1], f"{home}/agentflow.db")
     if os.path.exists(f"{root}/restore-drifts"):
         sqlite3.connect(f"{home}/agentflow.db", isolation_level=None).execute("CREATE TABLE drift(id INTEGER)")
+elif args[:2] == ["host", "prepare-legacy-rollback"]:
+    traits = json.load(open(f"{here}/drizzle/traits.json"))
+    if not traits.get("legacyRollbackCli"):
+        sys.exit(2)
+    if os.path.exists(f"{root}/rollback-cli-fails"):
+        print("injected rollback cli failure", file=sys.stderr)
+        sys.exit(1)
+    lock_path = f"{home}/desk.server.lock"
+    if os.path.exists(lock_path):
+        try:
+            pid = int(open(lock_path, encoding="utf-8").read().strip())
+            os.kill(pid, 0)
+            print(f"Cannot prepare legacy server rollback while Nara server is active (pid {pid})", file=sys.stderr)
+            sys.exit(1)
+        except (ValueError, ProcessLookupError, OSError):
+            pass
+    inspect = "--inspect" in args
+    verify_only = "--verify-only" in args
+    plan_arg = json.loads(args[args.index("--plan-json") + 1]) if "--plan-json" in args else None
+    db_path = f"{home}/agentflow.db"
+    settings_path = f"{home}/settings.json"
+    ORIGIN_KEY = "sessions_limit_resume_install_origin_v1"
+    GEN_KEY = "sessions_limit_resume_settings_generation_v1"
+    REC_KEY = "sessions_limit_resume_rollback_v1"
+
+    def read_flag(conn, key):
+        row = conn.execute("SELECT value FROM desk_flags WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def compute_plan(origin):
+        if origin not in ("new_install", "existing_install"):
+            raise RuntimeError("rollback_origin_unknown")
+        if os.path.exists(settings_path):
+            raw = json.load(open(settings_path, encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise RuntimeError("settings must be object")
+        else:
+            raw = {"version": 1}
+        sessions = raw.get("sessions")
+        if sessions is not None and not isinstance(sessions, dict):
+            raise RuntimeError("sessions must be object")
+        sessions = dict(sessions or {})
+        auto_retry = sessions.get("autoRetry", True)
+        if not isinstance(auto_retry, bool):
+            raise RuntimeError("autoRetry must be bool")
+        explicit_mode = "limitResumeMode" in sessions
+        if explicit_mode:
+            mode = sessions["limitResumeMode"]
+            if mode not in ("manual", "notify", "auto_resume"):
+                raise RuntimeError("invalid limitResumeMode")
+        elif origin == "new_install":
+            mode = "notify"
+        else:
+            mode = "auto_resume" if auto_retry else "manual"
+        combined = auto_retry and (mode == "auto_resume")
+        legacy = dict(raw)
+        legacy["version"] = 1
+        legacy_sessions = dict(sessions)
+        legacy_sessions["autoRetry"] = combined
+        legacy_sessions.pop("limitResumeMode", None)
+        legacy["sessions"] = legacy_sessions
+        legacy_bytes = json.dumps(legacy, indent=2, sort_keys=True).encode("utf-8")
+        sha = hashlib.sha256(legacy_bytes).hexdigest()
+        return (
+            {
+                "origin": origin,
+                "preRollbackAutoRetry": auto_retry,
+                "preRollbackLimitResumeMode": mode,
+                "preRollbackLimitResumeModeExplicit": explicit_mode,
+                "combinedLegacyAutoRetry": combined,
+                "expectedLegacySettingsSha256": sha,
+            },
+            legacy,
+            legacy_bytes,
+        )
+
+    def verify_db(conn):
+        raw_rec = read_flag(conn, REC_KEY)
+        if not raw_rec:
+            raise RuntimeError("missing rollback record")
+        rec = json.loads(raw_rec)
+        if not rec.get("active"):
+            raise RuntimeError("inactive rollback record")
+        if read_flag(conn, ORIGIN_KEY) != rec["origin"]:
+            raise RuntimeError("origin mismatch")
+        if int(read_flag(conn, GEN_KEY) or "0") != rec["settingsGeneration"]:
+            raise RuntimeError("generation mismatch")
+        baseline = rec["baselineEventsMaxSeq"]
+        baseline_exists = (
+            baseline > 0
+            and conn.execute("SELECT 1 FROM events WHERE seq = ? LIMIT 1", (baseline,)).fetchone() is not None
+        )
+        max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+        if not baseline_exists or max_seq != baseline:
+            raise RuntimeError("event baseline mismatch")
+        data = open(settings_path, "rb").read()
+        if hashlib.sha256(data).hexdigest() != rec["expectedLegacySettingsSha256"]:
+            raise RuntimeError("settings digest mismatch")
+        parsed = json.loads(data.decode("utf-8"))
+        if parsed.get("version") != 1:
+            raise RuntimeError("settings version mismatch")
+        if parsed.get("sessions", {}).get("autoRetry") is not rec["combinedLegacyAutoRetry"]:
+            raise RuntimeError("autoRetry mismatch")
+        if "limitResumeMode" in parsed.get("sessions", {}):
+            raise RuntimeError("leftover limitResumeMode")
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if rec["preRollbackLimitResumeMode"] != "auto_resume" and "session_limit_resumes" in tables:
+            pending = conn.execute("SELECT COUNT(*) FROM session_limit_resumes WHERE resume_at IS NOT NULL").fetchone()[0]
+            if pending > 0:
+                raise RuntimeError("pending resumes remain")
+        return rec
+
+    try:
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        if verify_only:
+            rec = verify_db(conn)
+            print(json.dumps({"ok": True, "verified": True, "record": rec}))
+        elif inspect:
+            existing = read_flag(conn, REC_KEY)
+            if existing and json.loads(existing).get("active"):
+                rec = verify_db(conn)
+                plan = {
+                    "origin": rec["origin"],
+                    "preRollbackAutoRetry": rec["preRollbackAutoRetry"],
+                    "preRollbackLimitResumeMode": rec["preRollbackLimitResumeMode"],
+                    "preRollbackLimitResumeModeExplicit": rec["preRollbackLimitResumeModeExplicit"],
+                    "combinedLegacyAutoRetry": rec["combinedLegacyAutoRetry"],
+                    "expectedLegacySettingsSha256": rec["expectedLegacySettingsSha256"],
+                }
+            else:
+                plan, _, _ = compute_plan(read_flag(conn, ORIGIN_KEY))
+            print(json.dumps(plan))
+        else:
+            existing = read_flag(conn, REC_KEY)
+            existing_rec = json.loads(existing) if existing else None
+            record_matches = lambda rec, plan: (
+                rec.get("origin") == plan.get("origin")
+                and rec.get("preRollbackAutoRetry") is plan.get("preRollbackAutoRetry")
+                and rec.get("preRollbackLimitResumeMode") == plan.get("preRollbackLimitResumeMode")
+                and rec.get("preRollbackLimitResumeModeExplicit") is plan.get("preRollbackLimitResumeModeExplicit")
+                and rec.get("combinedLegacyAutoRetry") is plan.get("combinedLegacyAutoRetry")
+                and rec.get("expectedLegacySettingsSha256") == plan.get("expectedLegacySettingsSha256")
+            )
+            needs_reprepare = False
+            if isinstance(existing_rec, dict) and existing_rec.get("active") is True and plan_arg is not None:
+                raw_gen = read_flag(conn, GEN_KEY) or ""
+                origin_ok = read_flag(conn, ORIGIN_KEY) == existing_rec.get("origin")
+                gen_ok = raw_gen.isdigit() and int(raw_gen) == existing_rec.get("settingsGeneration")
+                baseline = existing_rec.get("baselineEventsMaxSeq", 0)
+                baseline_exists = (
+                    isinstance(baseline, int)
+                    and not isinstance(baseline, bool)
+                    and baseline > 0
+                    and conn.execute("SELECT 1 FROM events WHERE seq = ? LIMIT 1", (baseline,)).fetchone() is not None
+                )
+                max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+                disk_bytes = open(settings_path, "rb").read() if os.path.exists(settings_path) else None
+                disk_matches = (
+                    disk_bytes is not None
+                    and hashlib.sha256(disk_bytes).hexdigest() == existing_rec.get("expectedLegacySettingsSha256")
+                )
+                needs_reprepare = (
+                    origin_ok
+                    and gen_ok
+                    and record_matches(existing_rec, plan_arg)
+                    and (not baseline_exists or max_seq > baseline or not disk_matches)
+                )
+            if isinstance(existing_rec, dict) and existing_rec.get("active") is True and not needs_reprepare:
+                rec = verify_db(conn)
+                if plan_arg is not None and not record_matches(rec, plan_arg):
+                    raise RuntimeError("existing rollback record does not match plan")
+                print(json.dumps({"ok": True, "verified": True, "closedUnconsentedExecResumes": 0, "record": rec}))
+            else:
+                if plan_arg is not None:
+                    plan = plan_arg
+                    origin = plan["origin"]
+                    disk_bytes = open(settings_path, "rb").read() if os.path.exists(settings_path) else None
+                    if disk_bytes is not None and hashlib.sha256(disk_bytes).hexdigest() == plan["expectedLegacySettingsSha256"]:
+                        legacy = json.loads(disk_bytes.decode("utf-8"))
+                        legacy_bytes = None
+                    else:
+                        computed, legacy, legacy_bytes = compute_plan(origin)
+                        if computed != plan:
+                            raise RuntimeError("settings changed since inspect")
+                    cur_origin = read_flag(conn, ORIGIN_KEY)
+                    if cur_origin is None:
+                        conn.execute(
+                            "INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, 1)",
+                            (ORIGIN_KEY, origin),
+                        )
+                    elif cur_origin != origin:
+                        raise RuntimeError("origin mismatch")
+                else:
+                    origin = read_flag(conn, ORIGIN_KEY)
+                    plan, legacy, legacy_bytes = compute_plan(origin)
+                closed = 0
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if plan["preRollbackLimitResumeMode"] != "auto_resume" and "session_limit_resumes" in tables:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info('session_limit_resumes')")}
+                    if "revision" in cols and "single_exec_grant" in cols:
+                        cur = conn.execute(
+                            "UPDATE session_limit_resumes SET resume_at = NULL, reason = 'setting_off', revision = 'closed', single_exec_grant = 0 WHERE resume_at IS NOT NULL"
+                        )
+                    else:
+                        cur = conn.execute(
+                            "UPDATE session_limit_resumes SET resume_at = NULL, reason = 'setting_off' WHERE resume_at IS NOT NULL"
+                        )
+                    closed = cur.rowcount
+                gen = int(read_flag(conn, GEN_KEY) or "0") + 1
+                conn.execute(
+                    "INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (GEN_KEY, str(gen)),
+                )
+                cur = conn.execute(
+                    "INSERT INTO events(session_id, type, payload, ts) VALUES (NULL, 'settings.updated', ?, '2026-12-31T00:00:00Z')",
+                    (json.dumps({"settings": legacy}),),
+                )
+                seq = cur.lastrowid
+                rec = {
+                    "schema": 1,
+                    "active": True,
+                    "origin": plan["origin"],
+                    "preRollbackAutoRetry": plan["preRollbackAutoRetry"],
+                    "preRollbackLimitResumeMode": plan["preRollbackLimitResumeMode"],
+                    "preRollbackLimitResumeModeExplicit": plan["preRollbackLimitResumeModeExplicit"],
+                    "combinedLegacyAutoRetry": plan["combinedLegacyAutoRetry"],
+                    "settingsGeneration": gen,
+                    "baselineEventsMaxSeq": seq,
+                    "expectedLegacySettingsSha256": plan["expectedLegacySettingsSha256"],
+                    "recordedAt": "2026-12-31T00:00:00Z",
+                }
+                conn.execute(
+                    "INSERT INTO desk_flags(key, value, updated_at) VALUES (?, ?, 1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (REC_KEY, json.dumps(rec)),
+                )
+                if legacy_bytes is not None:
+                    with open(settings_path, "wb") as sf:
+                        sf.write(legacy_bytes)
+                verified = verify_db(conn)
+                print(json.dumps({"ok": True, "verified": True, "closedUnconsentedExecResumes": closed, "record": verified}))
+        conn.close()
+    except Exception as err:
+        print(f"legacy rollback failed: {err}", file=sys.stderr)
+        sys.exit(1)
 else:
     sys.exit(2)
 '''
@@ -873,6 +1151,441 @@ def killed_restore(base, name, step, reboot):
         desk.kill()
 
 
+def seed_limit_resume_tables(desk, with_pending=True):
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS desk_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, type TEXT NOT NULL, payload TEXT NOT NULL, ts TEXT NOT NULL)")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS session_limit_resumes("
+            "session_id TEXT PRIMARY KEY NOT NULL, failed_turn_id TEXT NOT NULL, "
+            "resume_at TEXT, reason TEXT)"
+        )
+        if with_pending:
+            db.execute(
+                "INSERT OR REPLACE INTO session_limit_resumes(session_id, failed_turn_id, resume_at, reason) "
+                "VALUES ('sess-1', 'turn-1', '2027-01-01T00:00:00Z', NULL)"
+            )
+    finally:
+        db.close()
+
+
+def read_desk_flag(desk, key):
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        row = db.execute("SELECT value FROM desk_flags WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+    finally:
+        db.close()
+
+
+def read_settings_file(desk):
+    with open(f"{os.path.dirname(desk.database)}/settings.json", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def legacy_rollback_converts_settings_and_verifies_before_starting_old_server(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    settings = read_settings_file(desk)
+    expect(settings["version"], 1)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((rec["active"], rec["origin"], rec["combinedLegacyAutoRetry"]), (True, "new_install", False))
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        row = db.execute("SELECT resume_at, reason FROM session_limit_resumes WHERE session_id='sess-1'").fetchone()
+    finally:
+        db.close()
+    expect(row, (None, "setting_off"))
+    expect(os.path.exists(f"{desk.root}/var/lib/afdesk/deploy/legacy-rollback.json"), False)
+
+
+def deploy_auto_rollback_converts_and_verifies_for_legacy_server(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        crash=True,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    done = desk.deploy(v2)
+    expect(done.returncode, 3, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((rec["active"], rec["combinedLegacyAutoRetry"]), (True, False))
+
+
+def restore_db_rollback_preserves_rollback_record_and_origin_after_restore(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crash=True,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v2))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    expect(read_desk_flag(desk, "sessions_limit_resume_install_origin_v1"), "new_install")
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((rec["active"], rec["origin"], rec["combinedLegacyAutoRetry"]), (True, "new_install", False))
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        row = db.execute("SELECT resume_at, reason FROM session_limit_resumes WHERE session_id='sess-1'").fetchone()
+    finally:
+        db.close()
+    expect(row, (None, "setting_off"))
+    expect(os.path.exists(f"{desk.root}/var/lib/afdesk/deploy/legacy-rollback.json"), False)
+
+
+def legacy_rollback_failures_halt_without_starting_old_server(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="existing_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "manual"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+    settings_path = f"{os.path.dirname(desk.database)}/settings.json"
+    bad_raw = '{"version":1,"sessions":{"autoRetry":"bad"}}'
+    write(settings_path, bad_raw)
+    opened_before = desk.opened()
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 4, done.stderr)
+    expect_ended(desk, "halted", None, "return_failed", desk.name(v2))
+    expect(open(settings_path, encoding="utf-8").read(), bad_raw)
+    expect(desk.opened(), opened_before)
+
+    write(settings_path, {"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "manual"}})
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        db.execute("DELETE FROM desk_flags WHERE key='sessions_limit_resume_install_origin_v1'")
+    finally:
+        db.close()
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 4, done.stderr)
+    expect_ended(desk, "halted", None, "return_failed", desk.name(v2))
+    expect(desk.opened(), opened_before)
+
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        db.execute(
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES ('sessions_limit_resume_install_origin_v1', 'existing_install', 1)"
+        )
+    finally:
+        db.close()
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=7)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    expect(desk.record["phase"], "returning")
+    expect(desk.selected, desk.v1)
+    write(settings_path, {"version": 1, "sessions": {"autoRetry": True}})
+    done = desk.hostctl("deploy-recover")
+    expect(done.returncode, 4, done.stderr)
+    expect_ended(desk, "halted", None, "return_failed", desk.v1)
+    expect(desk.opened(), opened_before)
+
+
+def missing_rollback_cli_with_limit_resume_state_halts(desk):
+    seed_limit_resume_tables(desk, with_pending=False)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+    opened_before = desk.opened()
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 4, done.stderr)
+    expect_ended(desk, "halted", None, "return_failed", desk.name(v2))
+    expect(desk.opened(), opened_before)
+
+
+def interrupted_returning_after_select_verifies_via_saved_helper(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=8)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    expect(desk.record["phase"], "returning")
+    expect(desk.selected, desk.v1)
+    done = desk.hostctl("deploy-recover")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
+
+
+def crash_before_db_open_returns_to_legacy_for_deploy_rollback_and_restore(desk):
+    seed_limit_resume_tables(desk, with_pending=False)
+    v2_same = desk.bundle("v2same", 2, crashBeforeDb=True, legacyRollbackCli=True)
+    done = desk.deploy(v2_same)
+    expect(done.returncode, 3, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
+
+    v2_mig = desk.bundle(
+        "v2mig",
+        3,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crashBeforeDb=True,
+        legacyRollbackCli=True,
+    )
+    expect(desk.deploy(v2_mig).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v2_mig))
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.hostctl("resume").returncode, 0)
+
+    v2_mig2 = desk.bundle(
+        "v2mig2",
+        4,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crashBeforeDb=True,
+        legacyRollbackCli=True,
+    )
+    expect(desk.deploy(v2_mig2).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v2_mig2))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+
+
+def wait_ready(desk):
+    for _ in range(200):
+        try:
+            urlopen(desk).close()
+            return
+        except OSError:
+            time.sleep(0.02)
+    raise AssertionError("server did not become ready in time")
+
+
+def max_event_seq(desk):
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        return db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+    finally:
+        db.close()
+
+
+def post_start_return_recovery_and_subsequent_failed_deploy_succeed(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    split_settings = {"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}}
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings=split_settings,
+    )
+    expect(desk.deploy(v2).returncode, 0)
+
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=10)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    wait_ready(desk)
+    expect(desk.record["phase"], "returning")
+    expect(desk.running, desk.v1)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect(max_event_seq(desk), rec["baselineEventsMaxSeq"])
+    done = desk.hostctl("deploy-recover")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.running, desk.v1)
+
+    v3 = desk.bundle("v3", 3, crashBeforeDb=True, legacyRollbackCli=True)
+    done = desk.deploy(v3)
+    expect(done.returncode, 3, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", "not_confirmed", desk.v1)
+    expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((rec["active"], rec["combinedLegacyAutoRetry"]), (True, False))
+
+    v4 = desk.bundle(
+        "v4",
+        4,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crash=True,
+        legacyRollbackCli=True,
+        reconcileSettings=split_settings,
+    )
+    expect(desk.deploy(v4).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v4))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    next_rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((next_rec["active"], next_rec["combinedLegacyAutoRetry"]), (True, False))
+    expect(next_rec["baselineEventsMaxSeq"] > rec["baselineEventsMaxSeq"], True)
+    expect(desk.hostctl("resume").returncode, 0)
+
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        db.execute("DELETE FROM events WHERE seq <= ?", (next_rec["baselineEventsMaxSeq"],))
+    finally:
+        db.close()
+
+    v5 = desk.bundle(
+        "v5",
+        5,
+        migrations=(MIGRATION, NEW_MIGRATION),
+        crash=True,
+        legacyRollbackCli=True,
+        reconcileSettings=split_settings,
+    )
+    expect(desk.deploy(v5).returncode, 4)
+    expect_ended(desk, "halted", None, "migration_present", desk.name(v5))
+    done = desk.hostctl("rollback", "--restore-db")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], False)
+    expect("limitResumeMode" in settings["sessions"], False)
+    pruned_rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect((pruned_rec["active"], pruned_rec["combinedLegacyAutoRetry"]), (True, False))
+    expect(pruned_rec["baselineEventsMaxSeq"] > next_rec["baselineEventsMaxSeq"], True)
+    db = sqlite3.connect(desk.database, isolation_level=None)
+    try:
+        row = db.execute("SELECT resume_at, reason FROM session_limit_resumes WHERE session_id='sess-1'").fetchone()
+    finally:
+        db.close()
+    expect(row, (None, "setting_off"))
+
+
+def post_start_return_reboot_after_legacy_events_recovers(desk):
+    seed_limit_resume_tables(desk, with_pending=True)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+
+    write(f"{desk.root}/no-stop-post", "")
+    desk.settings(killAt=10)
+    desk.hostctl("rollback")
+    desk.settings()
+    os.unlink(f"{desk.root}/no-stop-post")
+    wait_ready(desk)
+    expect(desk.record["phase"], "returning")
+    expect(desk.running, desk.v1)
+    rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+    expect(max_event_seq(desk), rec["baselineEventsMaxSeq"])
+    done = desk.reboot()
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+    expect(desk.mode, "boot-hold")
+    expect(read_settings_file(desk)["sessions"]["autoRetry"], False)
+
+
+def rollback_between_limit_resume_aware_releases_preserves_split_settings(desk):
+    seed_limit_resume_tables(desk, with_pending=False)
+    v2 = desk.bundle(
+        "v2",
+        2,
+        legacyRollbackCli=True,
+        installOrigin="new_install",
+        writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+    )
+    expect(desk.deploy(v2).returncode, 0)
+    v3 = desk.bundle("v3", 3, legacyRollbackCli=True)
+    expect(desk.deploy(v3).returncode, 0)
+    done = desk.hostctl("rollback")
+    expect(done.returncode, 0, done.stderr)
+    expect_ended(desk, "settled", "rolled_back", None, desk.name(v2))
+    settings = read_settings_file(desk)
+    expect(settings["sessions"]["autoRetry"], True)
+    expect(settings["sessions"]["limitResumeMode"], "notify")
+    expect(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"), None)
+
+
+def killed_legacy_restore(base, name, step, reboot):
+    desk = Desk(base, name)
+    try:
+        seed_limit_resume_tables(desk, with_pending=True)
+        v2 = desk.bundle(
+            "v2",
+            2,
+            migrations=(MIGRATION, NEW_MIGRATION),
+            crash=True,
+            legacyRollbackCli=True,
+            installOrigin="new_install",
+            writeSettings={"version": 1, "sessions": {"autoRetry": True, "limitResumeMode": "notify"}},
+        )
+        expect(desk.deploy(v2).returncode, 4)
+        write(f"{desk.root}/no-stop-post", "")
+        desk.settings(killAt=step)
+        desk.hostctl("rollback", "--restore-db")
+        desk.settings()
+        finished = desk.record["phase"] == "settled"
+        desk.reboot() if reboot else desk.hostctl("deploy-recover")
+        if desk.record["phase"] == "halted":
+            expect(desk.running, None)
+            expect(desk.record["fallback"]["backup"] is not None, True)
+            done = desk.hostctl("rollback", "--restore-db")
+            expect(done.returncode, 0, done.stderr)
+        expect_ended(desk, "settled", "rolled_back", None, desk.v1)
+        expect(desk.mode, "boot-hold")
+        settings = read_settings_file(desk)
+        expect(settings["sessions"]["autoRetry"], False)
+        expect("limitResumeMode" in settings["sessions"], False)
+        rec = json.loads(read_desk_flag(desk, "sessions_limit_resume_rollback_v1"))
+        expect((rec["active"], rec["origin"], rec["combinedLegacyAutoRetry"]), (True, "new_install", False))
+        return finished
+    finally:
+        desk.kill()
+
+
 SCENARIOS = (
     confirms_a_newer_release,
     returns_when_the_new_release_does_not_start,
@@ -897,6 +1610,16 @@ SCENARIOS = (
     unusable_records_halt,
     quarantine_keeps_the_record,
     a_failed_recovery_does_not_open_the_gate,
+    legacy_rollback_converts_settings_and_verifies_before_starting_old_server,
+    deploy_auto_rollback_converts_and_verifies_for_legacy_server,
+    restore_db_rollback_preserves_rollback_record_and_origin_after_restore,
+    legacy_rollback_failures_halt_without_starting_old_server,
+    missing_rollback_cli_with_limit_resume_state_halts,
+    interrupted_returning_after_select_verifies_via_saved_helper,
+    crash_before_db_open_returns_to_legacy_for_deploy_rollback_and_restore,
+    post_start_return_recovery_and_subsequent_failed_deploy_succeed,
+    post_start_return_reboot_after_legacy_events_recovers,
+    rollback_between_limit_resume_aware_releases_preserves_split_settings,
 )
 FIRST_RELEASE = (moves_the_installed_server_into_the_layout, installs_the_first_release_of_a_new_host)
 KILLED = {
@@ -941,6 +1664,8 @@ def main():
                 way = "reboot" if reboot else "deploy-recover"
                 attempt = lambda step, r=reboot: killed_restore(base, "r", step, r)
                 jobs[pool.submit(every_step, attempt)] = f"restore: killed at every step, then {way}"
+                legacy_attempt = lambda step, r=reboot: killed_legacy_restore(base, "lr", step, r)
+                jobs[pool.submit(every_step, legacy_attempt)] = f"legacy restore: killed at every step, then {way}"
             for again in range(1, 8):
                 jobs[pool.submit(killed_deploy, base, "a", 9, {"crash": True}, again % 2 == 0, again)] = (
                     f"recovery itself killed at step {again}, then recovered"

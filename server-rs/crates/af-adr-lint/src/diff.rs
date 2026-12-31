@@ -443,7 +443,7 @@ pub fn load_source_tree_rs_files(
     out
 }
 
-pub(crate) fn load_git_batch_blobs_map_lossy(
+pub fn load_git_batch_blobs_map_lossy(
     repo_root: &Path,
     rev_prefix: &str,
     paths: &[String],

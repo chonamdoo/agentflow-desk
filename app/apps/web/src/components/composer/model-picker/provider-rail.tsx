@@ -4,14 +4,21 @@ import { ProviderMark } from "@/components/common/bits";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import type { PickerTab } from "./logic";
+import type { AccountBadgeState, PickerTab } from "./logic";
+import { AccountCornerBadge } from "./trigger";
 
-function tabLabel(tab: PickerTab): string {
+export interface RailAccountDisplay {
+  badge: AccountBadgeState | null;
+  label: string | null;
+}
+
+function tabLabel(tab: PickerTab, account?: RailAccountDisplay): string {
   if (tab.kind === "favorites") return "즐겨찾기";
   if (tab.lockedReason) return tab.lockedReason;
   const { availability, provider } = tab;
-  if (availability.ready) return provider.displayName;
-  return `${provider.displayName}: ${availability.reason}${availability.detail ? `. ${availability.detail}` : ""}`;
+  const name = account?.label ? `${provider.displayName} · ${account.label}` : provider.displayName;
+  if (availability.ready) return name;
+  return `${name}: ${availability.reason}${availability.detail ? `. ${availability.detail}` : ""}`;
 }
 
 /** A locked provider's tile that opens the handoff dialog instead of a tab (§9). */
@@ -68,6 +75,7 @@ export function ProviderRail({
   onFocusSearch,
   onHandoff,
   refresh,
+  accountDisplays,
 }: {
   tabs: PickerTab[];
   selectedId: string;
@@ -77,6 +85,7 @@ export function ProviderRail({
   onHandoff?: (providerId: string) => void;
   /** "Refresh models" at the foot of the rail, for the shown tab's provider(s). */
   refresh?: { label: string; busy: boolean; onRefresh: () => void };
+  accountDisplays?: Readonly<Record<string, RailAccountDisplay>>;
 }) {
   const { t } = useI18n();
   return (
@@ -92,7 +101,8 @@ export function ProviderRail({
         const selected = tab.id === selectedId;
         const handoff = offersHandoff(tab, onHandoff) ? onHandoff : undefined;
         const locked = Boolean(tab.lockedReason) && !handoff;
-        const label = tabLabel(tab);
+        const account = tab.kind === "provider" ? accountDisplays?.[tab.id] : undefined;
+        const label = tabLabel(tab, account);
         return (
           <Fragment key={tab.id}>
             <Tooltip>
@@ -120,18 +130,24 @@ export function ProviderRail({
                   {tab.kind === "favorites" ? (
                     <Star className="size-4 fill-current text-status-waiting" aria-hidden />
                   ) : (
-                    <ProviderMark
-                      provider={tab.provider.id}
-                      className={cn(
-                        "size-6 text-[length:var(--t-2xs)]",
-                        !tab.availability.ready && "opacity-50",
-                      )}
-                    />
+                    <span className="relative flex shrink-0">
+                      <ProviderMark
+                        provider={tab.provider.id}
+                        className={cn(
+                          "size-6 text-[length:var(--t-2xs)]",
+                          !tab.availability.ready && "opacity-50",
+                        )}
+                      />
+                      {account?.badge && <AccountCornerBadge badge={account.badge} surface="s1" />}
+                    </span>
                   )}
                   {tab.kind === "provider" && !tab.availability.ready && !tab.lockedReason && (
                     <span
                       aria-hidden
-                      className="absolute right-1 bottom-1 size-1.5 rounded-full bg-status-waiting ring-2 ring-popover"
+                      className={cn(
+                        "absolute right-1 size-1.5 rounded-full bg-status-waiting ring-2 ring-popover",
+                        account?.badge ? "top-1" : "bottom-1",
+                      )}
                     />
                   )}
                   {selected && (

@@ -457,9 +457,20 @@ package struct WorkspaceClient: Sendable {
 
     package func addAccount(_ provider: ProviderId, label: String) async throws {
         try await execute(write: true) { context in
-            let body: [String: JsonValue] = ["providerKind": .string(provider.wire), "label": .string(label), "authMode": .string("subscription_cli"), "profileIsolation": .string("isolated_dir"), "enabled": .bool(false)]
+            let validation = AccountNameRules.validate(label, existingNames: [])
+            guard case .valid(let name) = validation else {
+                throw DomainError.invalidInput(validation.message ?? AccountNameRules.emptyMessage)
+            }
+            let body: [String: JsonValue] = [
+                "providerKind": .string(provider.wire),
+                "label": .string(name),
+                "displayAlias": .string(name),
+                "authMode": .string("subscription_cli"),
+                "profileIsolation": .string("isolated_dir"),
+                "enabled": .bool(false),
+            ]
             let receipt: ProviderAccountEnvelopeDTO = try await api.post(baseURL: context.profile.baseURL, path: "/api/provider-accounts", body: body, bearerToken: context.token)
-            guard let account = receipt.account, account.providerKind == provider.wire, account.label == label, account.enabled == false else { throw Self.mismatch }
+            guard let account = receipt.account, account.providerKind == provider.wire, account.label == name, account.enabled == false else { throw Self.mismatch }
         }
     }
 
@@ -469,6 +480,10 @@ package struct WorkspaceClient: Sendable {
 
     package func swarmBatchRepository() -> LiveSwarmBatchClient {
         LiveSwarmBatchClient(api: api, profileStore: profiles, boundHost: host)
+    }
+
+    package func pmWorkTasksRepository() -> LivePmWorkTasksClient {
+        LivePmWorkTasksClient(api: api, profileStore: profiles, boundHost: host)
     }
 
     package func secretRequestClient() -> LiveSecretRequestClient {

@@ -295,7 +295,7 @@
   max-height: calc(100% - 24px);
   overflow-y: auto;
   background: var(--card);
-  border: var(--border-hairline) solid var(--line);
+  border: 0;
   border-radius: var(--r4);
   box-shadow: var(--sh2);
   padding: 0;
@@ -332,8 +332,8 @@
 }
 
 .naraGalleryPreview {
-  background: var(--well);
-  border: var(--border-hairline) solid var(--line);
+  background: transparent;
+  border: 0;
   border-radius: var(--r2);
   padding: var(--s3u);
   display: flex;
@@ -360,8 +360,8 @@
 
 .naraGalleryDraftDialog .note0 {
   box-shadow: none;
-  border: var(--border-hairline) solid var(--line);
-  background: var(--s1);
+  border: 0;
+  background: transparent;
   padding: var(--s2_5u) var(--s3u);
   border-radius: var(--r2);
   gap: var(--s2u);

@@ -378,7 +378,11 @@ fn build_viewer_url(
     Ok(url)
 }
 
-fn header_str(resp: &Response, name: http::header::HeaderName) -> Option<String> {
+pub fn is_executable_artifact_name(name: &str) -> bool {
+    af_protocol::is_executable_name_and_mode(name, None, false)
+}
+
+pub(crate) fn header_str(resp: &Response, name: http::header::HeaderName) -> Option<String> {
     resp.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -387,7 +391,7 @@ fn header_str(resp: &Response, name: http::header::HeaderName) -> Option<String>
         .map(str::to_string)
 }
 
-async fn map_error_status(
+pub(crate) async fn map_error_status(
     client: &DeskClient,
     status: StatusCode,
     resp: Response,
@@ -421,7 +425,7 @@ async fn map_error_status(
     }
 }
 
-async fn read_capped_bytes(
+pub(crate) async fn read_capped_bytes(
     mut resp: Response,
     max_bytes: u64,
 ) -> Result<Vec<u8>, FileViewerClientError> {

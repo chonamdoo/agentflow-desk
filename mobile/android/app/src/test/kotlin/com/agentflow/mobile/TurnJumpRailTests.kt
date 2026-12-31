@@ -11,15 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.core.designsystem.components.nara.InMemoryTurnJumpBookmarkPersistence
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
@@ -822,9 +815,11 @@ class TurnJumpRailTests {
     }
 
     @Test
-    fun railHidesForSingleTurnAndClearsOverlayOnConversationSwitchAndAuthLoss() {
+    fun railStaysHiddenOnPhoneWhilePreservingBookmarksAcrossSwitchAndAuthLoss() {
         val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
         val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
+        val sessionScope = turnJumpScopeForSession("sess-a")
+        store.toggle(sessionScope, "m-2")
         val twoTurns = listOf(
             TurnJumpRailItem(id = "m-1", turnIndex = 0, preview = "첫 질문", speakerLabel = "나"),
             TurnJumpRailItem(id = "m-2", turnIndex = 1, preview = "첫 답변", speakerLabel = "봇"),
@@ -859,42 +854,25 @@ class TurnJumpRailTests {
         }
 
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
-
-        compose.runOnIdle { items = twoTurns }
-        compose.onNodeWithTag("nara-turn-jump-rail").assertIsDisplayed()
-        compose.onNodeWithContentDescription("대화 목차 열기").performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag("nara-turn-jump-panel").assertIsDisplayed()
-
-        compose.onNodeWithTag("nara-turn-jump-star-m-2")
-            .assertIsDisplayed()
-            .performSemanticsAction(SemanticsActions.OnClick)
-        compose.waitForIdle()
-        assertTrue(store.isBookmarked(turnJumpScopeForSession("sess-a"), "m-2"))
-
-        compose.onNodeWithTag("nara-turn-jump-filter-bookmarked").performSemanticsAction(SemanticsActions.OnClick)
-        compose.waitForIdle()
-        compose.onNodeWithTag("nara-turn-jump-item-m-2").assertIsDisplayed()
-        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-item-m-1").fetchSemanticsNodes().size)
-
-        compose.runOnIdle { conversationKey = "sess-b" }
-        compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
 
-        compose.runOnIdle { conversationKey = "" }
+        compose.runOnIdle { items = twoTurns }
         compose.waitForIdle()
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
+        assertTrue(store.isBookmarked(sessionScope, "m-2"))
 
         compose.runOnIdle {
             conversationKey = "sess-b"
             darkTheme = true
         }
-        compose.onNodeWithContentDescription("대화 목차 열기").performClick()
-        compose.onNodeWithTag("nara-turn-jump-panel").assertIsDisplayed()
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
+        assertTrue(store.isBookmarked(sessionScope, "m-2"))
 
         compose.runOnIdle { scopeRevoked = true }
         compose.waitForIdle()
-        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
 
         compose.runOnIdle {
@@ -906,10 +884,52 @@ class TurnJumpRailTests {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w960dp-h720dp-xhdpi")
-    fun tabletPopoverSupportsExpandStarAndNavigation() {
+    @Config(sdk = [34], qualifiers = "w844dp-h390dp-xhdpi")
+    fun railStaysHiddenOnPhoneLandscapeWhilePreservingBookmarks() {
         val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
         val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
+        val roomScope = turnJumpScopeForRoom("room-landscape")
+        store.toggle(roomScope, "m-2")
+        val turns = listOf(
+            TurnJumpRailItem(id = "m-1", turnIndex = 0, preview = "가로 질문", speakerLabel = "나"),
+            TurnJumpRailItem(id = "m-2", turnIndex = 1, preview = "가로 답변", speakerLabel = "봇"),
+            TurnJumpRailItem(id = "m-3", turnIndex = 2, preview = "후속 질문", speakerLabel = "나"),
+        )
+
+        compose.setContent {
+            CompositionLocalProvider(LocalTurnJumpBookmarkStore provides store) {
+                AgentFlowTheme(darkTheme = false) {
+                    val listState = rememberLazyListState()
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(state = listState) {
+                            items(turns, key = { it.id }) { item ->
+                                Text(item.preview)
+                            }
+                        }
+                        NaraTurnJumpRail(
+                            items = turns,
+                            listState = listState,
+                            scopeKey = roomScope,
+                            conversationKey = "room-landscape",
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
+        assertTrue(store.isBookmarked(roomScope, "m-2"))
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w960dp-h720dp-xhdpi")
+    fun railStaysHiddenOnAndroidTabletWhilePreservingBookmarks() {
+        val ownerKey = requireNotNull(turnJumpHostOwnerKey(testHost()))
+        val store = TurnJumpBookmarkStore(InMemoryTurnJumpBookmarkPersistence(), initialOwnerKey = ownerKey)
+        val roomScope = turnJumpScopeForRoom("room-tablet")
+        store.toggle(roomScope, "m-2")
         val turns = listOf(
             TurnJumpRailItem(id = "m-1", turnIndex = 0, preview = "아키텍처 점검", speakerLabel = "나"),
             TurnJumpRailItem(id = "m-2", turnIndex = 1, preview = "리스크 2건 발견", speakerLabel = "봇", hasError = true),
@@ -929,7 +949,7 @@ class TurnJumpRailTests {
                         NaraTurnJumpRail(
                             items = turns,
                             listState = listState,
-                            scopeKey = turnJumpScopeForRoom("room-tablet"),
+                            scopeKey = roomScope,
                             conversationKey = "room-tablet",
                         )
                     }
@@ -937,13 +957,9 @@ class TurnJumpRailTests {
             }
         }
 
-        compose.onNodeWithTag("nara-turn-jump-rail").assertIsDisplayed()
-        compose.onNodeWithContentDescription("대화 목차 열기").performClick()
-        compose.onNodeWithTag("nara-turn-jump-panel").assertIsDisplayed()
-        compose.onNodeWithTag("nara-turn-jump-star-m-2").performClick()
-        assertTrue(store.isBookmarked(turnJumpScopeForRoom("room-tablet"), "m-2"))
-        compose.onNodeWithTag("nara-turn-jump-item-m-3").performClick()
         compose.waitForIdle()
+        assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-rail").fetchSemanticsNodes().size)
         assertEquals(0, compose.onAllNodesWithTag("nara-turn-jump-panel").fetchSemanticsNodes().size)
+        assertTrue(store.isBookmarked(roomScope, "m-2"))
     }
 }

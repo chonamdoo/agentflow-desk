@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use af_adr_lint::diff::FileStatus;
-use af_adr_lint::rules::is_forbidden_secret_filename;
-use af_arch_lint::glob::normalize_posix_path;
 use af_desk_db::completion_checks::{
     COMPLETION_CHECK_TURN_KIND, CompletionCheckChainRecord, CompletionCheckFailureSummary,
     REASON_LIMIT_REACHED, REASON_NO_PROGRESS, REASON_RETRY_UNAVAILABLE, REASON_STOPPED,
     STATE_REPORTED, STATUS_FAILED, STATUS_NOT_RUN, STATUS_PASSED, parse_last_result,
 };
 use af_desk_db::models::{ProjectRecord, TurnRecord};
+use af_diff_text::diff::FileStatus;
+use af_diff_text::glob::normalize_posix_path;
+use af_diff_text::secret_names::is_forbidden_secret_filename;
 use af_redact::redact_sensitive_text_untruncated;
 use af_review_gate::manifest::{
     DiffIntegrity, ExcludeReason, ItemDisposition, MANIFEST_SCHEMA, ManifestItem, ReviewManifest,

@@ -513,12 +513,28 @@ pub fn deduplicate_cli_update_provider_ids(
     rows
 }
 
+pub fn panel_auto_update_enabled(
+    state: &ProviderAccountsViewState,
+    targets: &[(String, String)],
+) -> bool {
+    state.cli_auto_update_available
+        && targets
+            .iter()
+            .any(|(provider_id, _)| state.provider_supports_cli_auto_update(provider_id))
+}
+
 pub fn render_cli_updates_panel(
     state: &ProviderAccountsViewState,
     palette: &'static ThemePalette,
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
     let lang = state.display_lang;
+    let targets = if state.cli_update_available {
+        deduplicate_cli_update_provider_ids(state)
+    } else {
+        Vec::new()
+    };
+    let auto_update_enabled = panel_auto_update_enabled(state, &targets);
     let mut panel = div()
         .w_full()
         .flex_shrink_0()
@@ -538,7 +554,7 @@ pub fn render_cli_updates_panel(
             div()
                 .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.text_tertiary))
-                .child(if state.cli_auto_update_available {
+                .child(if auto_update_enabled {
                     format!(
                         "{} {}",
                         lang.text(AUTO_UPDATE_CONSENT_SUMMARY, AUTO_UPDATE_CONSENT_SUMMARY_EN),
@@ -571,7 +587,6 @@ pub fn render_cli_updates_panel(
         );
     }
 
-    let targets = deduplicate_cli_update_provider_ids(state);
     if targets.is_empty() {
         return panel.child(
             div()
@@ -1620,5 +1635,43 @@ mod tests {
             .expect("paused")
             .contains("일시 중지")
         );
+    }
+
+    #[test]
+    fn panel_auto_update_enabled_requires_provider_opt_in_flag() {
+        let mut state = ProviderAccountsViewState {
+            registry: ProviderRegistry::new(vec![ProviderDescriptorDto {
+                id: "codex".into(),
+                display_name: "Codex".into(),
+                ..Default::default()
+            }]),
+            installed_providers: vec![ProviderInfo {
+                id: "codex".into(),
+                display_name: "Codex".into(),
+                capabilities: Default::default(),
+                models: Vec::new(),
+            }],
+            cli_update_available: true,
+            cli_auto_update_available: true,
+            ..Default::default()
+        };
+        state
+            .cli_updates
+            .insert("codex".into(), sample_status("codex"));
+        let targets = deduplicate_cli_update_provider_ids(&state);
+        assert_eq!(targets.len(), 1);
+        assert!(!panel_auto_update_enabled(&state, &targets));
+
+        state.account_capabilities_by_provider.insert(
+            "codex".into(),
+            desk_protocol::ProviderAccountCapabilities {
+                opt_in_auto_update: true,
+                ..desk_protocol::ProviderAccountCapabilities::DEFAULT_DISABLED
+            },
+        );
+        assert!(panel_auto_update_enabled(&state, &targets));
+
+        state.cli_auto_update_available = false;
+        assert!(!panel_auto_update_enabled(&state, &targets));
     }
 }

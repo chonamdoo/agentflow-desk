@@ -49,25 +49,45 @@ export interface RowMenuState {
   onKeyDown: (event: KeyboardEvent) => void;
   onContextMenu: (event: MouseEvent) => void;
   keepFocus: { current: boolean };
+  openerRef: { current: HTMLElement | null };
 }
 
 export function useRowMenu(): RowMenuState {
   const [open, setOpen] = useState(false);
   const keyboardAt = useRef(0);
   const keepFocus = useRef(false);
+  const openerRef = useRef<HTMLElement | null>(null);
   return useMemo(
     () => ({
       open,
       setOpen,
       keepFocus,
+      openerRef,
       onKeyDown(event: KeyboardEvent) {
         if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
         event.preventDefault();
+        openerRef.current =
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement !== document.body &&
+          document.activeElement !== document.documentElement
+            ? document.activeElement
+            : null;
         keyboardAt.current = Date.now();
         setOpen(true);
       },
       onContextMenu(event: MouseEvent) {
-        if (Date.now() - keyboardAt.current < 1000) event.preventDefault();
+        if (Date.now() - keyboardAt.current < 1000) {
+          event.preventDefault();
+          return;
+        }
+        const active = document.activeElement;
+        openerRef.current =
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          active !== document.documentElement &&
+          event.currentTarget.contains(active)
+            ? active
+            : null;
       },
     }),
     [open],
@@ -221,9 +241,17 @@ export function RowMenuButton({
   label: string;
   className?: string;
 }) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
   return (
-    <DropdownMenu open={menu.open} onOpenChange={menu.setOpen}>
+    <DropdownMenu
+      open={menu.open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) menu.openerRef.current = triggerRef.current;
+        menu.setOpen(nextOpen);
+      }}
+    >
       <DropdownMenuTrigger
+        ref={triggerRef}
         aria-label={label}
         title="More actions"
         onPointerDown={(e) => e.stopPropagation()}

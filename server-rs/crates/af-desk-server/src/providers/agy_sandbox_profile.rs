@@ -107,6 +107,7 @@ pub struct AgyPmSandboxTurnInputs {
     pub extra_readable_dirs: Vec<PathBuf>,
     pub skill_mcp_args: Vec<String>,
     pub skill_mcp_config_path: Option<PathBuf>,
+    pub allow_skill_catalog_unix_socket: bool,
     pub staged_skills_dir_name: Option<String>,
     pub allowed_loopback_ports: Vec<u16>,
     pub denied_home_dirs: Vec<&'static str>,
@@ -652,6 +653,13 @@ fn collect_metadata_ancestors(denied_paths: &[PathBuf], allowed_paths: &[PathBuf
 fn build_seatbelt_profile_with_leader(
     config: &AgyPmSandboxConfig,
 ) -> Result<(String, PathBuf), AgyPmSandboxError> {
+    build_seatbelt_profile_with_leader_and_socket(config, None)
+}
+
+fn build_seatbelt_profile_with_leader_and_socket(
+    config: &AgyPmSandboxConfig,
+    allowed_unix_socket: Option<&Path>,
+) -> Result<(String, PathBuf), AgyPmSandboxError> {
     let canon_leader_tmp =
         validate_leader_tmp_dir(&config.leader_tmp_dir, config.workspace_root.as_deref())?;
     let mut denied_paths = Vec::with_capacity(config.denied_read_paths.len());
@@ -796,6 +804,20 @@ fn build_seatbelt_profile_with_leader(
             out.push_str(
                 "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
             );
+            #[cfg(target_os = "macos")]
+            if let Some(sock_path) = allowed_unix_socket {
+                let escaped = validate_allowed_unix_socket_path(sock_path)?;
+                out.push_str(&format!(
+                    "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n"
+                ));
+            }
+            #[cfg(not(target_os = "macos"))]
+            if allowed_unix_socket.is_some() {
+                return Err(AgyPmSandboxError::InvalidPath {
+                    field: "allowed_unix_socket",
+                    detail: "unix socket allowlist is unsupported on this platform".to_string(),
+                });
+            }
         }
     }
     for port in denied_ports {
@@ -809,6 +831,210 @@ fn build_seatbelt_profile_with_leader(
 #[cfg(target_os = "macos")]
 pub(crate) fn sandbox_catalog_root() -> std::io::Result<PathBuf> {
     Ok(fs::canonicalize(std::env::temp_dir())?.join("af-private-skill-catalogs"))
+}
+
+#[cfg(target_os = "macos")]
+const SKILL_CATALOG_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "macos")]
+const ZERO_SKILL_HOST_KEY: &str = "00000000000000000000000000000000";
+#[cfg(target_os = "macos")]
+const ZERO_SKILL_SNAPSHOT_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[cfg(target_os = "macos")]
+fn is_valid_skill_host_key(key: &str) -> bool {
+    af_skill_bundle::lock::is_lower_hex(key, 32) && key != ZERO_SKILL_HOST_KEY
+}
+
+#[cfg(target_os = "macos")]
+fn is_valid_skill_snapshot_sha256(digest: &str) -> bool {
+    af_skill_bundle::lock::is_lower_hex(digest, 64) && digest != ZERO_SKILL_SNAPSHOT_SHA256
+}
+
+#[cfg(target_os = "macos")]
+fn parse_single_pin_manifest_arg(skill_mcp_args: &[String]) -> Option<&Path> {
+    if skill_mcp_args.len() < 3 || skill_mcp_args[0] != "skill" || skill_mcp_args[1] != "mcp" {
+        return None;
+    }
+    let mut found: Option<&Path> = None;
+    let mut idx = 2;
+    while idx < skill_mcp_args.len() {
+        let arg = skill_mcp_args[idx].as_str();
+        let value = if arg == "--pin-manifest" {
+            idx += 1;
+            skill_mcp_args.get(idx).map(String::as_str)?
+        } else if let Some(val) = arg.strip_prefix("--pin-manifest=") {
+            val
+        } else {
+            return None;
+        };
+        if found.is_some() || value.is_empty() {
+            return None;
+        }
+        found = Some(Path::new(value));
+        idx += 1;
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn verify_private_dir_meta(
+    path: &Path,
+    expected_uid: Option<u32>,
+    require_rwx: bool,
+) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || (meta.mode() & 0o077) != 0 {
+        return None;
+    }
+    if require_rwx && (meta.mode() & 0o700) != 0o700 {
+        return None;
+    }
+    if expected_uid.is_some_and(|uid| meta.uid() != uid) {
+        return None;
+    }
+    Some(meta.uid())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_skill_socket_path(sock_path: &Path, expected_uid: Option<u32>) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if sock_path.file_name() != Some(OsStr::new("rpc")) {
+        return None;
+    }
+    let sock_dir = sock_path.parent()?;
+    let tmp_root = fs::canonicalize("/tmp").ok()?;
+    let tmp_meta = fs::symlink_metadata(&tmp_root).ok()?;
+    if tmp_meta.file_type().is_symlink()
+        || !tmp_meta.is_dir()
+        || (((tmp_meta.mode() & 0o002) != 0) && ((tmp_meta.mode() & 0o1000) == 0))
+    {
+        return None;
+    }
+    if sock_dir.parent() != Some(tmp_root.as_path()) {
+        return None;
+    }
+    let dir_name = sock_dir.file_name().and_then(OsStr::to_str)?;
+    let host_key = dir_name.strip_prefix("afskill-")?;
+    if !is_valid_skill_host_key(host_key) {
+        return None;
+    }
+    let dir_uid = verify_private_dir_meta(sock_dir, expected_uid, true)?;
+    let sock_meta = fs::symlink_metadata(sock_path).ok()?;
+    if sock_meta.file_type().is_symlink()
+        || !sock_meta.file_type().is_socket()
+        || sock_meta.uid() != dir_uid
+        || (sock_meta.mode() & 0o077) != 0
+        || (sock_meta.mode() & 0o600) != 0o600
+    {
+        return None;
+    }
+    let raw = sock_path.to_str()?;
+    validate_seatbelt_string(raw, "allowed_unix_socket").ok()?;
+    Some(sock_path.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_allowed_unix_socket_path(path: &Path) -> Result<String, AgyPmSandboxError> {
+    let normalized = normalize_lexical_absolute(path, "allowed_unix_socket")?;
+    let verified = verify_skill_socket_path(&normalized, None).ok_or_else(|| {
+        AgyPmSandboxError::InvalidPath {
+            field: "allowed_unix_socket",
+            detail: format!(
+                "path is not a verified host skill catalog socket: {}",
+                normalized.display()
+            ),
+        }
+    })?;
+    let raw = verified
+        .to_str()
+        .ok_or_else(|| AgyPmSandboxError::InvalidPath {
+            field: "allowed_unix_socket",
+            detail: "path must be valid UTF-8".to_string(),
+        })?;
+    escape_seatbelt_string(raw, "allowed_unix_socket")
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_verified_skill_catalog_socket(
+    turn_inputs: Option<&AgyPmSandboxTurnInputs>,
+    leader_tmp_dir: &Path,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let inputs = turn_inputs?;
+    if !inputs.allow_skill_catalog_unix_socket {
+        return None;
+    }
+    let raw_manifest = parse_single_pin_manifest_arg(&inputs.skill_mcp_args)?;
+    let expected_uid = verify_private_dir_meta(leader_tmp_dir, None, true)?;
+    let catalog_root = sandbox_catalog_root().ok()?;
+    let temp_parent = catalog_root.parent()?;
+    verify_private_dir_meta(temp_parent, Some(expected_uid), false)?;
+    verify_private_dir_meta(&catalog_root, Some(expected_uid), false)?;
+    let normalized = normalize_lexical_absolute(raw_manifest, "skill_catalog").ok()?;
+    if normalized.file_name() != Some(OsStr::new("pin-manifest.json")) {
+        return None;
+    }
+    let parent = normalized.parent()?;
+    let resolved_parent = resolve_checked_path(parent, "skill_catalog", true, true).ok()?;
+    if !is_sandbox_catalog(&resolved_parent, &catalog_root) {
+        return None;
+    }
+    verify_private_dir_meta(&resolved_parent, Some(expected_uid), true)?;
+    let manifest_path = resolved_parent.join("pin-manifest.json");
+    let manifest_lstat = fs::symlink_metadata(&manifest_path).ok()?;
+    if manifest_lstat.file_type().is_symlink()
+        || !manifest_lstat.is_file()
+        || manifest_lstat.uid() != expected_uid
+        || (manifest_lstat.mode() & 0o077) != 0
+    {
+        return None;
+    }
+    let (file, opened_meta) =
+        af_skill_bundle::fs_no_follow::open_regular_no_follow(&manifest_path).ok()?;
+    if !opened_meta.is_file()
+        || opened_meta.dev() != manifest_lstat.dev()
+        || opened_meta.ino() != manifest_lstat.ino()
+        || opened_meta.uid() != expected_uid
+        || (opened_meta.mode() & 0o077) != 0
+    {
+        return None;
+    }
+    let bytes = af_skill_bundle::fs_no_follow::read_bounded(
+        file,
+        SKILL_CATALOG_MANIFEST_MAX_BYTES,
+        &manifest_path,
+    )
+    .ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.get("schema").and_then(serde_json::Value::as_u64)
+        != Some(crate::skill_mcp::SKILL_MCP_PIN_MANIFEST_SCHEMA_V3)
+    {
+        return None;
+    }
+    let snapshot_sha256 = obj
+        .get("snapshot_sha256")
+        .and_then(serde_json::Value::as_str)?;
+    if !is_valid_skill_snapshot_sha256(snapshot_sha256) {
+        return None;
+    }
+    let host_key = obj.get("host_key").and_then(serde_json::Value::as_str)?;
+    if !is_valid_skill_host_key(host_key) {
+        return None;
+    }
+    let tmp_root = fs::canonicalize("/tmp").ok()?;
+    let sock_path = tmp_root.join(format!("afskill-{host_key}")).join("rpc");
+    verify_skill_socket_path(&sock_path, Some(expected_uid))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_verified_skill_catalog_socket(
+    _turn_inputs: Option<&AgyPmSandboxTurnInputs>,
+    _leader_tmp_dir: &Path,
+) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1457,8 +1683,15 @@ pub fn prepare_agy_pm_sandbox_command(
         },
     };
     let effective_ports = effective_allowed_loopback_ports(&config);
-    let (wrapped, profile_guard) =
-        wrap_tokio_command_with_options(command, &config, support, clear_inherited_env)?;
+    let allowed_unix_socket =
+        resolve_verified_skill_catalog_socket(turn_inputs, leader_guard.path());
+    let (wrapped, profile_guard) = wrap_tokio_command_with_options_and_socket(
+        command,
+        &config,
+        support,
+        clear_inherited_env,
+        allowed_unix_socket.as_deref(),
+    )?;
     Ok((
         wrapped,
         AgyPmSandboxSession {
@@ -1651,8 +1884,19 @@ pub fn wrap_tokio_command_with_options(
     support: AgyPmSandboxSupport,
     clear_inherited_env: bool,
 ) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
+    wrap_tokio_command_with_options_and_socket(command, config, support, clear_inherited_env, None)
+}
+
+fn wrap_tokio_command_with_options_and_socket(
+    command: Command,
+    config: &AgyPmSandboxConfig,
+    support: AgyPmSandboxSupport,
+    clear_inherited_env: bool,
+    allowed_unix_socket: Option<&Path>,
+) -> Result<(Command, SandboxProfileGuard), AgyPmSandboxError> {
     require_sandbox_support(support)?;
-    let (profile_text, canon_leader_tmp) = build_seatbelt_profile_with_leader(config)?;
+    let (profile_text, canon_leader_tmp) =
+        build_seatbelt_profile_with_leader_and_socket(config, allowed_unix_socket)?;
     let std_cmd = command.as_std();
     let program = std_cmd.get_program().to_os_string();
     let args: Vec<OsString> = std_cmd.get_args().map(OsStr::to_os_string).collect();
@@ -2020,6 +2264,7 @@ mod tests {
                 manifest_path.display().to_string(),
             ],
             skill_mcp_config_path: None,
+            allow_skill_catalog_unix_socket: false,
             staged_skills_dir_name: Some("skills-readonly".to_string()),
             allowed_loopback_ports: vec![45679],
             denied_home_dirs: other_provider_dirs(),

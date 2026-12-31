@@ -33,6 +33,7 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         kind: String = "file",
         name: String = "summary.html",
         mediaType: String = "text/html",
+        sizeBytes: Int64? = nil,
         sha256: String? = nil,
         sessionId: String? = "s1",
         threadId: String? = "t1",
@@ -45,7 +46,7 @@ final class SessionHtmlArtifactsTests: XCTestCase {
             name: name,
             mediaType: mediaType,
             path: "artifacts/s1/results/\(name)",
-            sizeBytes: Int64(rawHtml.utf8.count),
+            sizeBytes: sizeBytes ?? Int64(rawHtml.utf8.count),
             sha256: sha256 ?? sha,
             projectId: "p1",
             sessionId: sessionId,
@@ -112,7 +113,7 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: obj, options: [])
     }
 
-    private func makeWorkspace(
+    private static func makeWorkspace(
         scope: MobileScope = .standard,
         hostId: String = "host-a"
     ) async throws -> (workspace: WorkspaceClient, profiles: RemoteProfileStore, host: RemoteHostProfile) {
@@ -164,9 +165,22 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         let userMsg = ProjectSessionMessage(id: "m1", threadId: "t1", role: .user, content: "질문")
         let errorMsg = ProjectSessionMessage(id: "m1", threadId: "t1", role: .assistant, content: "오류", isError: true)
         let queuedMsg = ProjectSessionMessage(id: "m1", threadId: "t1", role: .assistant, content: "대기", turnState: .queued)
+        let missingThreadMsg = ProjectSessionMessage(id: "m1", threadId: nil, role: .assistant, content: "스레드 없음")
+        let blankThreadMsg = ProjectSessionMessage(id: "m1", threadId: "   ", role: .assistant, content: "빈 스레드")
+        let paddedThreadMsg = ProjectSessionMessage(id: "m1", threadId: " t1 ", role: .assistant, content: "공백 스레드")
+        let nulThreadMsg = ProjectSessionMessage(id: "m1", threadId: "t1\0", role: .assistant, content: "널 스레드")
         XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: userMsg, in: grouped, sessionId: "s1").isEmpty)
         XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: errorMsg, in: grouped, sessionId: "s1").isEmpty)
         XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: queuedMsg, in: grouped, sessionId: "s1").isEmpty)
+        XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: missingThreadMsg, in: grouped, sessionId: "s1").isEmpty)
+        XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: blankThreadMsg, in: grouped, sessionId: "s1").isEmpty)
+        XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: paddedThreadMsg, in: grouped, sessionId: "s1").isEmpty)
+        XCTAssertTrue(SessionHtmlArtifactPolicy.attributedArtifacts(for: nulThreadMsg, in: grouped, sessionId: "s1").isEmpty)
+        XCTAssertFalse(SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(valid, sessionId: "s1", threadId: nil, requireThreadId: true))
+        XCTAssertFalse(SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(valid, sessionId: "s1", threadId: "", requireThreadId: false))
+        XCTAssertFalse(SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(valid, sessionId: " s1 ", threadId: "t1", requireThreadId: true))
+        XCTAssertFalse(SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(makeArtifact(threadId: " t1"), sessionId: "s1", threadId: "t1", requireThreadId: true))
+        XCTAssertFalse(SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(makeArtifact(itemId: "m1\0"), sessionId: "s1", threadId: "t1", requireThreadId: true))
     }
 
     func testCoexistsWithInlineReportV1OnSameAssistantMessage() throws {
@@ -261,7 +275,7 @@ final class SessionHtmlArtifactsTests: XCTestCase {
     }
 
     func testWorkspaceClientFetchMapsNoStoreQueryAndErrorsWithoutLeakingRawSource() async throws {
-        let (workspace, _, _) = try await makeWorkspace()
+        let (workspace, _, _) = try await Self.makeWorkspace()
         let okData = try makePreviewJSON()
         final class RequestCapture: @unchecked Sendable {
             private let lock = NSLock()
@@ -721,5 +735,191 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         XCTAssertTrue(model.groupedByItem.isEmpty)
         XCTAssertTrue(model.errorsByArtifactId.isEmpty)
         XCTAssertEqual(model.listRetryNonce, retryNonceAfterManual)
+    }
+
+    @MainActor
+    func testSizeLimitNulFingerprintChangeAndPermissionLossClearStaleState() async throws {
+        let exactLimitSource = String(repeating: "a", count: SessionHtmlArtifactPolicy.maxPreviewBytes)
+        let overLimitSource = String(repeating: "a", count: SessionHtmlArtifactPolicy.maxPreviewBytes + 1)
+        let exactLimitPayload = try JSONSerialization.data(withJSONObject: [
+            "artifactId": art1,
+            "sessionId": "s1",
+            "itemId": "m1",
+            "title": "limit.html",
+            "rawSource": exactLimitSource,
+            "htmlPreview": [
+                "schema": "afdesk.html-preview/1",
+                "supported": true,
+                "strippedCount": 0,
+                "truncated": false,
+                "nodes": [["kind": "paragraph", "text": "ok"]]
+            ]
+        ])
+        let decodedExact = try SessionHtmlArtifactPreview.decodeStrict(
+            from: exactLimitPayload,
+            expectedArtifactId: art1,
+            expectedSessionId: "s1",
+            expectedItemId: "m1"
+        )
+        XCTAssertEqual(decodedExact.rawSource.utf8.count, SessionHtmlArtifactPolicy.maxPreviewBytes)
+
+        let overLimitPayload = try JSONSerialization.data(withJSONObject: [
+            "artifactId": art1,
+            "sessionId": "s1",
+            "itemId": "m1",
+            "title": "over.html",
+            "rawSource": overLimitSource,
+            "htmlPreview": [
+                "schema": "afdesk.html-preview/1",
+                "supported": true,
+                "strippedCount": 0,
+                "truncated": false,
+                "nodes": [["kind": "paragraph", "text": "too big"]]
+            ]
+        ])
+        XCTAssertThrowsError(try SessionHtmlArtifactPreview.decodeStrict(
+            from: overLimitPayload,
+            expectedArtifactId: art1,
+            expectedSessionId: "s1",
+            expectedItemId: "m1"
+        )) { error in
+            XCTAssertEqual(error as? SessionHtmlArtifactPreviewError, .tooLarge)
+        }
+
+        let nulSourcePayload = try JSONSerialization.data(withJSONObject: [
+            "artifactId": art1,
+            "sessionId": "s1",
+            "itemId": "m1",
+            "title": "nul.html",
+            "rawSource": "<p>bad\0html</p>",
+            "htmlPreview": [
+                "schema": "afdesk.html-preview/1",
+                "supported": true,
+                "strippedCount": 0,
+                "truncated": false,
+                "nodes": [["kind": "paragraph", "text": "ok"]]
+            ]
+        ])
+        XCTAssertThrowsError(try SessionHtmlArtifactPreview.decodeStrict(
+            from: nulSourcePayload,
+            expectedArtifactId: art1,
+            expectedSessionId: "s1",
+            expectedItemId: "m1"
+        )) { error in
+            XCTAssertEqual(error as? SessionHtmlArtifactPreviewError, .invalidPayload)
+        }
+
+        let nullUnsupportedReasonPayload = Data("""
+        {
+          "artifactId": "\(art1)",
+          "sessionId": "s1",
+          "itemId": "m1",
+          "title": "null-reason.html",
+          "rawSource": "<p>ok</p>",
+          "htmlPreview": {
+            "schema": "afdesk.html-preview/1",
+            "supported": false,
+            "strippedCount": 0,
+            "truncated": false,
+            "unsupportedReason": null,
+            "nodes": []
+          }
+        }
+        """.utf8)
+        XCTAssertThrowsError(try SessionHtmlArtifactPreview.decodeStrict(
+            from: nullUnsupportedReasonPayload,
+            expectedArtifactId: art1,
+            expectedSessionId: "s1",
+            expectedItemId: "m1"
+        )) { error in
+            XCTAssertEqual(error as? SessionHtmlArtifactPreviewError, .invalidPayload)
+        }
+
+        let (workspace, _, _) = try await Self.makeWorkspace()
+        do {
+            _ = try await workspace.fetchArtifactHtmlPreview(
+                artifactId: art1,
+                sessionId: " s1 ",
+                itemId: "m1"
+            )
+            XCTFail("Expected invalidPayload for padded sessionId")
+        } catch let error as SessionHtmlArtifactPreviewError {
+            XCTAssertEqual(error, .invalidPayload)
+        }
+        do {
+            _ = try await workspace.fetchArtifactHtmlPreview(
+                artifactId: art1,
+                sessionId: "s1",
+                itemId: "m1\0"
+            )
+            XCTFail("Expected invalidPayload for NUL itemId")
+        } catch let error as SessionHtmlArtifactPreviewError {
+            XCTAssertEqual(error, .invalidPayload)
+        }
+
+        let model = SessionHtmlArtifactsModel()
+        let scope = SessionHtmlArtifactScope(
+            sessionId: "s1",
+            hostId: "host-a",
+            origin: "https://desk.tail.ts.net",
+            hostEnvironmentId: "env-a",
+            authContextKey: "host-a:1:standard:1",
+            pairedGeneration: 1,
+            scope: .standard
+        )
+        let shaRev1 = String(repeating: "a", count: 64)
+        let shaRev2 = String(repeating: "b", count: 64)
+        let rev1Artifact = makeArtifact(id: art1, name: "summary.html", sha256: shaRev1)
+        let rev2Artifact = makeArtifact(id: art1, name: "summary.html", sha256: shaRev2)
+        let oversizedArtifact = makeArtifact(
+            id: art2,
+            name: "oversized.html",
+            sizeBytes: Int64(SessionHtmlArtifactPolicy.maxPreviewBytes + 1)
+        )
+        let rev1Preview = makePreview(artifactId: art1, title: "summary.html")
+
+        await model.loadList(scope: scope, refreshToken: 0) { _ in [rev1Artifact, oversizedArtifact] }
+        await model.loadPreview(for: rev1Artifact, scope: scope, itemId: "m1", threadId: "t1") { _, _, _ in rev1Preview }
+        model.setShowRaw(true, for: art1)
+        model.setExpanded(true, for: art1)
+        XCTAssertTrue(model.isExpanded(art1))
+        XCTAssertTrue(model.isShowingRaw(art1))
+
+        final class FetchFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var called = false
+            func mark() { lock.withLock { called = true } }
+            var wasCalled: Bool { lock.withLock { called } }
+        }
+        let oversizedFetch = FetchFlag()
+        await model.loadPreview(for: oversizedArtifact, scope: scope, itemId: "m1", threadId: "t1") { _, _, _ in
+            oversizedFetch.mark()
+            return rev1Preview
+        }
+        XCTAssertFalse(oversizedFetch.wasCalled)
+        XCTAssertEqual(model.errorsByArtifactId[art2], .tooLarge)
+
+        await model.loadList(scope: scope, refreshToken: 1) { _ in [rev2Artifact] }
+        XCTAssertNil(model.previewsByArtifactId[art1])
+        XCTAssertFalse(model.isExpanded(art1))
+        XCTAssertFalse(model.isShowingRaw(art1))
+        XCTAssertNil(model.expandedArtifactId)
+        XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
+
+        await model.loadPreview(for: rev2Artifact, scope: scope, itemId: "m1", threadId: "t2") { _, _, _ in rev1Preview }
+        XCTAssertNil(model.previewsByArtifactId[art1])
+
+        await model.loadPreview(for: rev2Artifact, scope: scope, itemId: "m1", threadId: "t1") { _, _, _ in rev1Preview }
+        model.setShowRaw(true, for: art1)
+        model.setExpanded(true, for: art1)
+        XCTAssertTrue(model.isExpanded(art1))
+
+        await model.loadList(scope: scope, refreshToken: 2) { _ in
+            throw DomainError.serverRefused(code: "project_forbidden", message: "forbidden")
+        }
+        XCTAssertTrue(model.isAuthRevoked(for: scope))
+        XCTAssertTrue(model.previewsByArtifactId.isEmpty)
+        XCTAssertNil(model.expandedArtifactId)
+        XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
     }
 }

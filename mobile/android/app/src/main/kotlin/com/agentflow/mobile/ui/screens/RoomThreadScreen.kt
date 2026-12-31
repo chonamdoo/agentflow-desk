@@ -33,6 +33,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
@@ -52,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -70,10 +73,25 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerActionSurface
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageActionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageToastHost
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionQuoteScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTranscriptEntry
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
+import com.agentflow.mobile.core.designsystem.components.nara.SentMessageCopyButton
+import com.agentflow.mobile.core.designsystem.components.nara.copyTextHonestly
 import com.agentflow.mobile.core.designsystem.components.nara.extractRoomTurnJumpItems
+import com.agentflow.mobile.core.designsystem.components.nara.formatTranscriptJson
+import com.agentflow.mobile.core.designsystem.components.nara.formatTranscriptMarkdown
 import com.agentflow.mobile.core.designsystem.components.nara.isValidTurnJumpScopeKey
+import com.agentflow.mobile.core.designsystem.components.nara.rememberNaraSelectionController
+import com.agentflow.mobile.core.designsystem.components.nara.showNaraMessageToast
 import com.agentflow.mobile.core.designsystem.components.nara.turnJumpScopeForRoom
+import com.agentflow.mobile.core.model.appendQuotedReply
+import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
@@ -374,6 +392,46 @@ fun RoomThreadScreen(
     val roomTurnJumpItems = remember(room?.messages, roomParticipantNames) {
         extractRoomTurnJumpItems(room?.messages.orEmpty(), roomParticipantNames)
     }
+    val roomTranscriptEntries = remember(room?.messages, roomParticipantNames) {
+        room?.messages.orEmpty().mapNotNull { msg ->
+            if (msg.isPassSignal || msg.content.isBlank()) return@mapNotNull null
+            val role = when {
+                msg.isUser -> "user"
+                msg.isSystem -> "system"
+                else -> "assistant"
+            }
+            val speaker = when {
+                msg.isUser -> "나"
+                msg.isSystem -> "시스템"
+                else -> {
+                    val senderId = msg.senderBotId?.trim().orEmpty()
+                    roomParticipantNames[senderId]?.takeIf { it.isNotBlank() } ?: senderId.ifBlank { "봇" }
+                }
+            }
+            val time = if (msg.createdAtEpochMs > 0L) {
+                runCatching {
+                    java.time.Instant.ofEpochMilli(msg.createdAtEpochMs)
+                        .atZone(java.time.ZoneId.systemDefault())
+                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+            NaraTranscriptEntry(
+                role = role,
+                speaker = speaker,
+                time = time,
+                text = msg.content,
+            )
+        }
+    }
+    val messageToastHostState = remember { SnackbarHostState() }
+    val messageToastScope = rememberCoroutineScope()
+    val showMessageToast: (Boolean, String) -> Unit = { ok, msg ->
+        messageToastScope.launch {
+            showNaraMessageToast(messageToastHostState, msg, isError = !ok)
+        }
+    }
     val roomConversationKey = room?.roomId ?: state.roomId.orEmpty()
     val roomTurnJumpScopeKey = remember(roomConversationKey) {
         turnJumpScopeForRoom(roomConversationKey)
@@ -390,10 +448,11 @@ fun RoomThreadScreen(
         !state.isAccessForbidden &&
         !authExpired
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         ChatScreenList(
             conversationKey = roomConversationKey,
             hasMessages = room != null && (room.messages.isNotEmpty() || workingCard != null || state.isSending),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxSize(),
             bottomPadding = AgentFlowSpacing.s5u,
             overlayContent = { listState, resolveKeyIndex, onBeforeJump ->
                 if (canShowRoomTurnJumpRail) {
@@ -600,6 +659,16 @@ fun RoomThreadScreen(
                         } else {
                             null
                         },
+                        transcriptEntries = roomTranscriptEntries,
+                        onFollowUpQuote = if (canMutate && !connectionLost && room.canSendMessage) {
+                            { quote ->
+                                onEditInput(appendQuotedReply(state.composerInput, quote))
+                                runCatching { composerFocusRequester.requestFocus() }
+                            }
+                        } else {
+                            null
+                        },
+                        onToast = showMessageToast,
                     )
                     room.replyProgress?.pairs?.forEach { pair ->
                         if (pair.originMessageId == message.messageId) {
@@ -643,6 +712,13 @@ fun RoomThreadScreen(
                     )
                 }
             }
+        }
+        NaraMessageToastHost(
+            hostState = messageToastHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+        )
         }
         if (room != null && connectionLost) {
             ConversationDisconnectedNote(
@@ -1197,6 +1273,9 @@ private fun RoomMessageRow(
     participant: RoomParticipantInfo?,
     activeMemberBotIds: Set<String> = emptySet(),
     onReplyToBot: ((botId: String, botName: String) -> Unit)? = null,
+    transcriptEntries: List<NaraTranscriptEntry> = emptyList(),
+    onFollowUpQuote: ((String) -> Unit)? = null,
+    onToast: ((ok: Boolean, message: String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -1224,24 +1303,37 @@ private fun RoomMessageRow(
                     }
                 }
             }
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = AgentFlowComponentSize.composerPanel)
-                        .clip(bubbleShape)
-                        .background(tokens.s2, bubbleShape)
-                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    SelectionContainer {
-                        Text(
-                            text = annotated,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
-                        )
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = AgentFlowComponentSize.composerPanel)
+                            .clip(bubbleShape)
+                            .background(tokens.s2, bubbleShape)
+                            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg,
+                            )
+                        }
                     }
+                }
+                if (message.content.isNotBlank()) {
+                    SentMessageCopyButton(
+                        text = message.content,
+                        messageId = message.messageId,
+                        onCopyResult = { ok, msg -> onToast?.invoke(ok, msg) },
+                    )
                 }
             }
         }
@@ -1259,53 +1351,140 @@ private fun RoomMessageRow(
             val senderName = participant?.displayName ?: message.senderBotId ?: "봇"
             val seed = participant?.avatarSeed ?: message.senderBotId ?: message.messageId
             val badge = message.providerModelBadge ?: participant?.providerModelBadge
-            DsCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    NaraBotFace(
-                        seed = seed,
-                        state = if (message.isFailed) BotCharacterState.BLOCKED else BotCharacterState.IDLE,
-                        size = AgentFlowComponentSize.avatarMd,
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    ) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                            itemVerticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = senderName,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = tokens.fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            message.durationBadgeKo?.let { durationLabel ->
-                                MonoTag(durationLabel)
-                            }
-                            if (badge != null) {
-                                MonoTag(badge)
-                            }
-                            if (message.hop > 0) {
-                                MonoTag("${message.hop}단계")
-                            }
-                            if (message.isFailed) {
-                                StatusPill("실패", StatusTone.FAILED)
-                            }
-                        }
+            val clipboard = LocalClipboard.current
+            val copyScope = rememberCoroutineScope()
+            val selectionController = rememberNaraSelectionController()
+            val notifyToast: (Boolean, String) -> Unit = { ok, msg -> onToast?.invoke(ok, msg) }
+            val menuGroups = if (message.content.isNotBlank()) {
+                buildList {
+                    if (onFollowUpQuote != null) {
+                        add(
+                            NaraAnswerMenuGroup(
+                                title = "이어서 하기",
+                                items = listOf(
+                                    NaraAnswerMenuItem(
+                                        id = "msg-quote",
+                                        label = "이 답변으로 이어 묻기",
+                                        onClick = {
+                                            if (selectionController.hasActiveSelection) {
+                                                selectionController.captureSelectedText { selected ->
+                                                    selectionController.hide()
+                                                    onFollowUpQuote(selected)
+                                                    notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
+                                                }
+                                            } else {
+                                                onFollowUpQuote(message.content)
+                                                notifyToast(true, NaraMessageActionCopy.QUOTE_FULL_TOAST)
+                                            }
+                                        },
+                                    ),
+                                ),
+                            ),
+                        )
                     }
+                    val entries = transcriptEntries.ifEmpty {
+                        listOf(
+                            NaraTranscriptEntry(
+                                role = "assistant",
+                                speaker = senderName,
+                                text = message.content,
+                            ),
+                        )
+                    }
+                    add(
+                        NaraAnswerMenuGroup(
+                            title = "복사하기",
+                            items = listOf(
+                                NaraAnswerMenuItem(
+                                    id = "msg-sel",
+                                    label = "선택 영역 복사",
+                                    enabled = selectionController.hasActiveSelection,
+                                    onClick = {
+                                        selectionController.copySelectedText()
+                                        selectionController.hide()
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-copy",
+                                    label = "답변 복사",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, message.content, notifyToast)
+                                        }
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-md",
+                                    label = "대화 전체 · Markdown",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, formatTranscriptMarkdown(entries), notifyToast)
+                                        }
+                                    },
+                                ),
+                                NaraAnswerMenuItem(
+                                    id = "msg-json",
+                                    label = "대화 전체 · JSON",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, formatTranscriptJson(entries), notifyToast)
+                                        }
+                                    },
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            } else {
+                emptyList()
+            }
+            NaraAnswerActionSurface(
+                messageId = message.messageId,
+                groups = menuGroups,
+                selectionActive = selectionController.hasActiveSelection,
+                onMenuOpened = { selectionController.snapshotSelection() },
+                onMenuClosed = { selectionController.clearMenuSnapshot() },
+            ) {
+                DsCard {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (message.content.isNotBlank()) {
-                            CopyTextButton(text = message.content)
+                        NaraBotFace(
+                            seed = seed,
+                            state = if (message.isFailed) BotCharacterState.BLOCKED else BotCharacterState.IDLE,
+                            size = AgentFlowComponentSize.avatarMd,
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = senderName,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = tokens.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                message.durationBadgeKo?.let { durationLabel ->
+                                    MonoTag(durationLabel)
+                                }
+                                if (badge != null) {
+                                    MonoTag(badge)
+                                }
+                                if (message.hop > 0) {
+                                    MonoTag("${message.hop}단계")
+                                }
+                                if (message.isFailed) {
+                                    StatusPill("실패", StatusTone.FAILED)
+                                }
+                            }
                         }
                         val replyBotId = message.senderBotId?.trim()?.takeIf { it.isNotEmpty() }
                         val canQuickReply = message.senderRole.equals("assistant", ignoreCase = true) &&
@@ -1319,27 +1498,37 @@ private fun RoomMessageRow(
                             )
                         }
                     }
-                }
-                if (message.content.isNotBlank()) {
-                    SelectionContainer {
-                        MarkdownBlocks(
-                            blocks = remember(message.content) { roomBotMessageBlocks(message.content) },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
+                    if (message.content.isNotBlank()) {
+                        NaraSelectionQuoteScope(
+                            controller = selectionController,
+                            onQuoteSelected = onFollowUpQuote?.let { quote ->
+                                { selected ->
+                                    quote(selected)
+                                    notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
+                                }
+                            },
+                            onSideChatSelected = null,
+                            onCopyResult = notifyToast,
+                        ) {
+                            MarkdownBlocks(
+                                blocks = remember(message.content) { roomBotMessageBlocks(message.content) },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg,
+                            )
+                        }
+                    }
+                    BotToolActivityStrip(activities = message.toolEvents)
+                    if (!message.handoffTo.isNullOrBlank()) {
+                        val handoffText = buildString {
+                            append("다음 차례 전달 → @${message.handoffTo}")
+                            message.handoffSummary?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                        }
+                        Text(
+                            text = handoffText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
                         )
                     }
-                }
-                BotToolActivityStrip(activities = message.toolEvents)
-                if (!message.handoffTo.isNullOrBlank()) {
-                    val handoffText = buildString {
-                        append("다음 차례 전달 → @${message.handoffTo}")
-                        message.handoffSummary?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
-                    }
-                    Text(
-                        text = handoffText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg3,
-                    )
                 }
             }
         }

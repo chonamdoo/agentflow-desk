@@ -261,4 +261,38 @@ Class B 끔 상태에서 Desk 시작                       상태     1075  전�
 중단 불가 네이티브 허용                                상태     1075  전이      2248  반례: D22A9
 D22 abort 변이 검출: 12 / 12
 
+== 모델 17: encrypted-remote 연결 전환·재연결 중단·티켓 복구·철회 ==
+설계(모든 장치 켬)                                  상태     4917  전이     20412  반례 0
+transport_lost가 진행 중 턴을 중단함                  상태     4692  전이     19223  반례: ER1
+transport_lost가 hold를 호출함                    상태     4692  전이     19223  반례: ER1
+단절 중 낙관적 중단 완료 표시                            상태     4352  전이     17556  반례: ER2, ER3
+전환 중 이전 세대 중단 유실                             상태     5119  전이     19975  반례: ER3
+재연결 뒤 중단 재전송 생략                              상태     3948  전이     15351  반례: ER3
+ack 유실 뒤 내구 상태 대조 생략                         상태     4917  전이     19907  반례: ER3
+전환 뒤 이전 세대 쓰기 허용                             상태     4686  전이     19387  반례: ER4
+전환 뒤 이전 세대 중단 수락                             상태     4419  전이     17728  반례: ER3, ER4
+clientMessageId 중복 방지 끔                      상태     5307  전이     20802  반례: ER3, ER4
+기기 철회 시 활성 연결 유지                             상태     6421  전이     21916  반례: ER5
+기기 철회 시 복구 티켓 유지                             상태     5537  전이     21032  반례: ER5
+철회된 기기 재연결 허용                                상태     4917  전이     20412  반례: ER5
+만료된 복구 티켓 수락                                 상태     4917  전이     20412  반례: ER3, ER5
+재사용된 복구 티켓 수락                                상태     4917  전이     20412  반례: ER3, ER5
+변경된 호스트 공개키 수락                               상태     4917  전이     20412  반례: ER5
+AUTH 전 0-RTT 업무 데이터 전송                       상태     4917  전이     22084  반례: ER6
+모델 17 변이 검출: 16 / 16
+
+agy 취소 대기 승인 #4187  경로 294  반례 0
+  NoTrackPendingIds -> pending_not_cancelled_once
+  NoReplyPendingOnCancel -> pending_not_cancelled_once
+  ReplyPendingBeforeCancelNotify -> cancel_after_pending_reply
+  NoDedupAnsweredIds -> duplicate_reply
+  IgnoreWriteStartedGuard -> write_started_double_reply
+  AddSecondCloseGrace -> exceeded_single_deadline
+  IgnoreUnrepliedFailure -> missing_unreplied_failure
+  SkipDbExpireOnCancel -> db_pending_left
+  SkipTurnIdCheck -> cross_turn_approval_reuse
+  SendAllowOnCancelRace -> late_allow_sent
+  SendCancelWithoutSessionId -> unauth_cancel_notify
+agy 취소 대기 승인 변이 검출: 11 / 11
+
 결과: 기대대로

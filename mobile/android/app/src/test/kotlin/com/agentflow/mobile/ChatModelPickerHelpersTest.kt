@@ -16,6 +16,7 @@ import com.agentflow.mobile.ui.components.formatServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.reconcileSelectedModelWithCatalog
 import com.agentflow.mobile.ui.components.resolveModelSelectionWithEffort
 import com.agentflow.mobile.ui.components.resolveScopedModelOption
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -330,5 +331,12 @@ class ChatModelPickerHelpersTest {
         )
         assertEquals("high", resolveActiveDefaultOption(defaultWithEfforts, "HIGH", null).effort)
         assertEquals("호스트 기본 설정 (gpt-5.4-mini · high)", formatDefaultModelCaption("gpt-5.4-mini", "high"))
+
+        val decodedWithoutAccount = Json { ignoreUnknownKeys = true }.decodeFromString(
+            SessionDto.serializer(),
+            """{"id":"s-no-account","provider":"codex","model":"gpt-5.4-mini"}""",
+        )
+        assertNull(decodedWithoutAccount.accountId)
+        assertNull(DeskMappers.mapProjectSession(decodedWithoutAccount).accountId)
     }
 }

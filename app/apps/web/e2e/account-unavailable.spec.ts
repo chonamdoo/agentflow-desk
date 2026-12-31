@@ -1,8 +1,8 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { providerBin } from "./support/account-probe";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const HELP = /계정을 골라 다시 보내 주세요|Pick an account and send again/;
@@ -47,8 +47,9 @@ async function chat(page: Page, provider: string) {
       label: id,
       providerKind: provider,
       authMode: "subscription_cli",
-      profileIsolation: "isolated_dir",
-      profileDir: `profiles/${id}`,
+      ...(provider === "agy" && id === other
+        ? { profileIsolation: "host_default" }
+        : { profileIsolation: "isolated_dir", profileDir: `profiles/${id}` }),
       enabled: true,
     });
   }
@@ -126,7 +127,7 @@ for (const { provider, botBindingHarness } of [
           .poll(async () => (await run.detail()).turns.at(-1)?.error?.code)
           .toBe("account_unavailable");
         await expect(
-          page.getByText(`선택한 계정(${run.used})이 비활성화되었거나 보관되었습니다.`).first(),
+          page.getByText("Account is unavailable.", { exact: true }).first(),
         ).toBeVisible();
         await expect(page.getByRole("alert")).toHaveCount(0);
         await expect(page.getByRole("button", { name: PICK })).toHaveCount(0);
@@ -167,7 +168,13 @@ for (const { provider, botBindingHarness } of [
       await expect(page.getByRole("alert")).toHaveCount(0);
       await page.keyboard.press("Escape");
       await send.click();
-      await expect(page.getByText(`confirmed-${run.other}`, { exact: true }).first()).toBeVisible();
+      await expect(
+        page
+          .getByText(`confirmed-${provider === "agy" ? "antigravity-cli" : run.other}`, {
+            exact: true,
+          })
+          .first(),
+      ).toBeVisible();
 
       await run.turnOff(run.other);
       await input.fill("keep again");

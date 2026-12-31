@@ -10,14 +10,16 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
-import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
-import { useClient } from "@/lib/api";
+import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData } from "@/lib/queries";
-import { clearDismissedUpdate, updatesKey, useUpdates } from "@/lib/updates";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
+import { clearDismissedUpdate, updatesHostKey, updatesKey, useUpdates } from "@/lib/updates";
 import { cn } from "@/lib/utils";
 import {
   createUpdateCheckCoordinator,
@@ -29,6 +31,7 @@ import {
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
 import { useConnectionStore } from "@/stores/connection";
+import { UpdateModeSetting } from "./update-mode";
 import { WebRefreshGuideDialog } from "./web-refresh-guide-dialog";
 
 export function WebUpdateCard({
@@ -57,7 +60,7 @@ export function WebUpdateCard({
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
   const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
   const clearDeferral = useUpdateNoticeStore((s) => s.clearDeferral);
-  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const isSameHost = activeHostKey === hostKey;
   const effectiveDeferred = isSameHost
     ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)
     : null;
@@ -115,7 +118,10 @@ export function WebUpdateCard({
     if (!hostOnline || viewOnly || isDisabled || isQueryFetching) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
-    const requestHostKey = hostKey;
+    const guard = captureConnectionResponseGuard();
+    const requestHostKey = guard.hostInstanceId ?? "local";
+    const requestPeriod = useConnectionStore.getState().connectionPeriod;
+    const requestOrigin = serverOrigin;
     setIsChecking(true);
     clearFailure();
     focusStatusBody();
@@ -123,28 +129,44 @@ export function WebUpdateCard({
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
-      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod ||
+        serverOrigin !== requestOrigin
+      ) {
         setIsChecking(false);
         return;
       }
-      queryClient.setQueryData(updatesKey, next);
+      queryClient.setQueryData(updatesHostKey(requestHostKey), next);
       if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
-        recordSuccess({
-          latest: next.latest,
-          checkedAt: next.checkedAt,
-          serverVersion: next.current,
-        });
+        recordSuccess(
+          {
+            latest: next.latest,
+            checkedAt: next.checkedAt,
+            serverVersion: next.current,
+          },
+          requestHostKey,
+        );
       }
       setIsChecking(false);
     } catch (error) {
       if (!coordinatorRef.current.finish(token)) return;
-      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+      const current = useConnectionStore.getState();
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        (current.hostInstanceId ?? "local") !== requestHostKey ||
+        current.connectionPeriod !== requestPeriod ||
+        serverOrigin !== requestOrigin
+      ) {
         setIsChecking(false);
         return;
       }
       recordFailure(
         error instanceof Error ? error.message : String(error),
         status?.checkedAt ?? null,
+        requestHostKey,
       );
       setIsChecking(false);
     }
@@ -449,20 +471,7 @@ export function WebUpdateCard({
 }
 
 export function WebUpdateSection() {
-  const { settings, updateAsync, isPending: savingSettings } = useSettings();
-  const queryClient = useQueryClient();
-  const online = useBrowserOnline();
-  const connectionLost = useLiveConnectionLost();
-  const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const hostOnline = online && !connectionLost;
   const { t } = useI18n();
-  const noticesOn = settings.updates.mode !== "off";
-
-  const handleNoticeToggle = (checked: boolean) => {
-    void updateAsync({ updates: { mode: checked ? "notify" : "off" } })
-      .then(() => queryClient.invalidateQueries({ queryKey: updatesKey }))
-      .catch(() => {});
-  };
 
   return (
     <div data-testid="web-update-section" className="pb-[var(--s5u)]">
@@ -470,23 +479,7 @@ export function WebUpdateSection() {
         {t("settings.updates.sectionHeading")}
       </h4>
       <WebUpdateCard />
-      <div className="flex min-h-[var(--s9u)] items-center justify-between gap-[var(--s4u)] border-b border-[var(--line-2,var(--border))] py-[var(--s4u)]">
-        <div className="min-w-0 flex-1">
-          <b className="block text-[length:var(--t-title)] font-semibold text-[var(--fg,var(--foreground))]">
-            {t("settings.updates.noticeToggleLabel")}
-          </b>
-          <small className="mt-[var(--s1u)] block text-[length:var(--t-ui)] leading-[var(--lh-ui)] text-[var(--fg3,var(--muted-foreground))]">
-            {t("settings.updates.noticeToggleHelp")}
-          </small>
-        </div>
-        <Switch
-          aria-label={t("settings.updates.noticeToggleLabel")}
-          data-testid="web-update-notice-toggle"
-          checked={noticesOn}
-          disabled={savingSettings || viewOnly || !hostOnline}
-          onCheckedChange={handleNoticeToggle}
-        />
-      </div>
+      <UpdateModeSetting />
     </div>
   );
 }

@@ -190,13 +190,15 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         afReinstallNeeded: false,
         afReinstallRoots: [],
       }),
-    getUpdates: () =>
-      delay({
+    getUpdates: () => {
+      const mode = world.snapshot.settings.updates.mode;
+      const enabled = mode !== "off";
+      return delay({
         current: CODEDEN_VERSION,
-        latest: mockUpdate ? `${major}.${minor}.${patch + 1}` : CODEDEN_VERSION,
-        updateAvailable: mockUpdate,
-        enabled: true,
-        mode: "notify" as const,
+        latest: enabled ? (mockUpdate ? `${major}.${minor}.${patch + 1}` : CODEDEN_VERSION) : null,
+        updateAvailable: enabled && mockUpdate,
+        enabled,
+        mode,
         checkedAt: new Date().toISOString(),
         error: null,
         command: "npm i -g codeden@latest",
@@ -211,7 +213,8 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         rollbackTo: null,
         canRollback: false,
         warning: null,
-      }),
+      });
+    },
     // The fixtures are the provider lists; a refresh finds them unchanged.
     refreshModels: (providerId) => {
       const provider = world.snapshot.runner.providers.find((p) => p.id === providerId);

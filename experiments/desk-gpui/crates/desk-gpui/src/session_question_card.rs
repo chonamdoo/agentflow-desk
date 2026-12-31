@@ -37,12 +37,17 @@ pub(crate) enum QuestionCardOrigin {
         expected_run_id: Option<String>,
         transcript_item: Option<UserQuestionItemFields>,
     },
+    WorkTaskQuestion {
+        expected_session_id: Option<String>,
+    },
 }
 
 impl QuestionCardOrigin {
     fn forces_free_text_open(&self, question: &UserQuestionPrompt) -> bool {
-        matches!(self, Self::SwarmDecision { .. })
-            && question.allow_free_text
+        matches!(
+            self,
+            Self::SwarmDecision { .. } | Self::WorkTaskQuestion { .. }
+        ) && question.allow_free_text
             && question.options.is_empty()
     }
 
@@ -154,7 +159,35 @@ impl SessionQuestionMeta {
             } => {
                 self.verify_for_swarm_decision(expected_run_id.as_deref(), transcript_item.as_ref())
             }
+            QuestionCardOrigin::WorkTaskQuestion {
+                expected_session_id,
+            } => self.verify_for_work_task_question(expected_session_id.as_deref()),
         }
+    }
+
+    fn verify_for_work_task_question(
+        &self,
+        expected_session_id: Option<&str>,
+    ) -> Result<(), SessionQuestionValidationError> {
+        if !self
+            .inbox_id
+            .strip_prefix("wreq-")
+            .is_some_and(|rest| !rest.is_empty())
+        {
+            return Err(SessionQuestionValidationError::InvalidIdentifier("inboxId"));
+        }
+        validate_session_question_identifier(&self.inbox_id, "inboxId")?;
+        validate_session_question_identifier(&self.session_id, "sessionId")?;
+        validate_session_question_identifier(&self.request_id, "requestId")?;
+        if self.inbox_id != self.request_id {
+            return Err(SessionQuestionValidationError::RequestIdMismatch);
+        }
+        if let Some(expected_sid) = expected_session_id
+            && expected_sid != self.session_id
+        {
+            return Err(SessionQuestionValidationError::SessionMismatch);
+        }
+        validate_question_schema(&self.questions)
     }
 
     fn verify_for_swarm_decision(
@@ -715,6 +748,12 @@ impl SessionQuestionDraftStore {
                 )?;
                 self.collect_validated_answer(meta, true)
             }
+            QuestionCardOrigin::WorkTaskQuestion {
+                expected_session_id,
+            } => {
+                meta.verify_for_work_task_question(expected_session_id.as_deref())?;
+                self.collect_validated_answer(meta, true)
+            }
         }
     }
 
@@ -782,7 +821,8 @@ impl SessionQuestionDraftStore {
                 transcript_item.as_ref(),
                 gate_blocked,
             ),
-            QuestionCardOrigin::SwarmDecision { .. } => {
+            QuestionCardOrigin::SwarmDecision { .. }
+            | QuestionCardOrigin::WorkTaskQuestion { .. } => {
                 self.begin_submit_inner(meta, gate_blocked, |store| {
                     store.build_validated_answer_for_origin(meta, origin)
                 })
@@ -831,6 +871,25 @@ impl SessionQuestionDraftStore {
             .remove(&flight_key);
         self.status_notice = None;
         self.inline_errors.insert(flight_key, error_message);
+    }
+
+    pub(crate) fn finish_work_task_request(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        error_message: Option<String>,
+    ) {
+        match error_message {
+            Some(msg) => self.abort_in_flight(session_id, request_id, msg),
+            None => {
+                let flight_key = (session_id.to_string(), request_id.to_string());
+                self.in_flight
+                    .lock()
+                    .expect("question_in_flight")
+                    .remove(&flight_key);
+                self.clear_request_draft(session_id, request_id);
+            }
+        }
     }
 
     pub(crate) fn clear_request_draft(&mut self, session_id: &str, request_id: &str) {
@@ -1761,6 +1820,18 @@ pub(crate) fn render_swarm_decision_card<V: 'static>(
         transcript_item: config.transcript_item.clone(),
     };
     render_question_card_with_origin(&question.meta, origin, view, config, cx)
+}
+
+pub(crate) fn render_work_task_question_card<V: 'static>(
+    meta: &SessionQuestionMeta,
+    view: &V,
+    config: SessionQuestionCardConfig<V>,
+    cx: &mut Context<V>,
+) -> Div {
+    let origin = QuestionCardOrigin::WorkTaskQuestion {
+        expected_session_id: config.expected_session_id.clone(),
+    };
+    render_question_card_with_origin(meta, origin, view, config, cx)
 }
 
 fn render_question_card_with_origin<V: 'static>(
@@ -3424,6 +3495,60 @@ mod tests {
                     vec!["결정 첫 줄\n결정 둘째 줄".to_string()],
                 )]),
             })
+        );
+    }
+
+    #[test]
+    fn work_task_question_origin_forces_open_disallows_cancel_and_verifies_wreq_target() {
+        let meta = SessionQuestionMeta {
+            inbox_id: "wreq-survey".to_string(),
+            session_id: "session-survey".to_string(),
+            request_id: "wreq-survey".to_string(),
+            item_id: "wreq-survey".to_string(),
+            title: "지역 확인".to_string(),
+            body: "어느 지역을 볼까요?".to_string(),
+            questions: vec![UserQuestionPrompt {
+                id: "answer".to_string(),
+                header: Some("지역 확인".to_string()),
+                question: "어느 지역을 볼까요?".to_string(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_free_text: true,
+            }],
+        };
+        let origin = QuestionCardOrigin::WorkTaskQuestion {
+            expected_session_id: Some("session-survey".to_string()),
+        };
+        assert!(origin.forces_free_text_open(&meta.questions[0]));
+        assert!(!origin.allows_cancel());
+
+        let mut store = SessionQuestionDraftStore::default();
+        let key = meta.draft_key();
+        store.set_custom_text(&key, &meta.questions[0], "대전으로 조사해 주세요".to_string());
+        assert_eq!(
+            store.build_validated_answer_for_origin(&meta, &origin),
+            Ok(RuntimeResponse::Answer {
+                answers: BTreeMap::from([(
+                    "answer".to_string(),
+                    vec!["대전으로 조사해 주세요".to_string()],
+                )]),
+            })
+        );
+
+        let wrong_origin = QuestionCardOrigin::WorkTaskQuestion {
+            expected_session_id: Some("other-session".to_string()),
+        };
+        assert_eq!(
+            store.build_validated_answer_for_origin(&meta, &wrong_origin),
+            Err(SessionQuestionValidationError::SessionMismatch)
+        );
+
+        let mut non_wreq = meta;
+        non_wreq.inbox_id = "inb-1".to_string();
+        non_wreq.request_id = "inb-1".to_string();
+        assert_eq!(
+            store.build_validated_answer_for_origin(&non_wreq, &origin),
+            Err(SessionQuestionValidationError::InvalidIdentifier("inboxId"))
         );
     }
 }

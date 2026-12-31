@@ -414,7 +414,10 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
         </Button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-[var(--s3u)] overflow-y-auto px-[var(--s3u)] py-[var(--s3u)] scroll-thin">
+      <div
+        data-panel-scroll="work-items"
+        className="min-h-0 flex-1 space-y-[var(--s3u)] overflow-y-auto px-[var(--s3u)] py-[var(--s3u)] scroll-thin"
+      >
         {(noLiveTodos || noLiveSubagents) && (
           <p
             data-testid="work-items-live-unsupported"

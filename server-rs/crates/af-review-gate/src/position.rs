@@ -1,8 +1,8 @@
 use std::path::Path;
 
-use af_adr_lint::diff::FileDiff;
-use af_adr_lint::rules::is_forbidden_secret_filename;
-use af_arch_lint::glob::normalize_posix_path;
+use af_diff_text::diff::FileDiff;
+use af_diff_text::glob::normalize_posix_path;
+use af_diff_text::secret_names::is_forbidden_secret_filename;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{

@@ -189,7 +189,10 @@ async fn desk_client_merge_github_pr_with_sha_canonical_id_roundtrip() {
     let token = "desk-proto-gh-e2e-token-0123456789abcdef";
     let (base_url, _server_guard) = start_real_desk_server(&root, &fake_gh, token);
 
-    let created = reqwest::Client::new()
+    let created = reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .post(format!("{base_url}/api/projects"))
         .bearer_auth(token)
         .json(&json!({ "name": "Demo Repo", "path": repo_dir }))

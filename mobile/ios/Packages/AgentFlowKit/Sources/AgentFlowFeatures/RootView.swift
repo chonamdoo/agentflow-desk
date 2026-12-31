@@ -653,8 +653,19 @@ public struct RootView: View {
         let sidebarWidth = tier.sidebarWidth(containerWidth: containerSize.width)
         let hidesTabsForCompactQuestion = isCompactLandscape && isOnChat && hasExpandedQuestionDock
         let showsTabs = visibility == .tabs && tier == .phone && !hidesTabsForCompactQuestion
-        let showsAdaptiveStrip = tier != .phone
         let rightPanelId = layoutState.effectiveRightPanelId
+        let showsAdaptiveStrip = Self.showsAdaptiveControlStrip(
+            tier: tier,
+            isOnChat: isOnChat,
+            hidesTabsForCompactQuestion: hidesTabsForCompactQuestion,
+            rightPanelOpen: rightPanelId != nil
+        )
+        let showsPhoneRightPanel = Self.showsPhoneRightPanel(
+            tier: tier,
+            rightPanelOpen: rightPanelId != nil
+        )
+        let coversMainWithOverlay = (tier == .narrow && layoutState.isLeftDrawerOpen)
+            || (!tier.docksRightPanelInline && tier != .phone && rightPanelId != nil)
 
         return ZStack(alignment: .leading) {
             HStack(spacing: 0) {
@@ -670,22 +681,36 @@ public struct RootView: View {
                     if showsAdaptiveStrip {
                         adaptiveControlStrip(tier: tier, rightPanelOpen: rightPanelId != nil, palette: palette)
                     }
-                    topShellBanner
-                    tabContent(layout: layout, visibility: visibility)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if showsTabs {
-                        AgentFlowTabBar(
-                            selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
-                            layout: layout,
-                            confirmationsBadgeCount: stores.board.state.titleCount
-                        ) { tab in
-                            if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
-                               !stores.orchestrator.state.isSending {
-                                stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                    ZStack {
+                        VStack(spacing: 0) {
+                            topShellBanner
+                            tabContent(layout: layout, visibility: visibility)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if showsTabs {
+                                AgentFlowTabBar(
+                                    selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
+                                    layout: layout,
+                                    confirmationsBadgeCount: stores.board.state.titleCount
+                                ) { tab in
+                                    if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
+                                       !stores.orchestrator.state.isSending {
+                                        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                                    }
+                                    router.selectedTab = tab
+                                }
                             }
-                            router.selectedTab = tab
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityHidden(showsPhoneRightPanel)
+
+                        if showsPhoneRightPanel, let panelId = rightPanelId {
+                            adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.move(edge: .trailing))
+                                .zIndex(1)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -697,17 +722,27 @@ public struct RootView: View {
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                 }
             }
+            .accessibilityHidden(coversMainWithOverlay)
 
             if tier == .narrow && layoutState.isLeftDrawerOpen {
-                palette.scrim
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        layoutState.setLeftDrawerOpen(false)
-                    }
-                adaptiveSidebar(presentation: .overlayDrawer)
-                    .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
-                    .transition(.move(edge: .leading))
-                    .zIndex(2)
+                let drawerWidth = min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin))
+                ZStack(alignment: .leading) {
+                    palette.scrim
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                        .accessibilityLabel("대화 목록 닫기")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            layoutState.setLeftDrawerOpen(false)
+                        }
+                        .padding(.leading, drawerWidth)
+                    adaptiveSidebar(presentation: .overlayDrawer)
+                        .frame(width: drawerWidth)
+                        .transition(.move(edge: .leading))
+                }
+                .zIndex(2)
             }
 
             if !tier.docksRightPanelInline && tier != .phone,
@@ -836,6 +871,13 @@ public struct RootView: View {
                 isConnected: !stores.connection.state.requiresRepair
             )
         })
+        .environment(
+            \.composerAccountDirectory,
+            ComposerAccountDirectory(
+                accounts: stores.accountFailover.state.snapshot.accounts,
+                hasLoaded: stores.accountFailover.state.hasLoadedSnapshot
+            )
+        )
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
     }
@@ -1782,6 +1824,8 @@ public struct RootView: View {
                 workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
+                pmWorkTasksRepository: stores.connection.state.workspace?.pmWorkTasksRepository(),
+                inboxRepository: stores.inboxRepo,
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
@@ -1791,6 +1835,29 @@ public struct RootView: View {
                         created.projectId.isEmpty ? projectId : created.projectId,
                         projectName,
                         created.id
+                    )
+                },
+                onOpenWorkTaskSession: { targetProjectId, targetSessionId, targetTitle, parentPmId in
+                    router.openWorkTaskSession(
+                        projectId: targetProjectId.isEmpty ? projectId : targetProjectId,
+                        projectName: projectName,
+                        sessionId: targetSessionId,
+                        title: targetTitle,
+                        parentSessionId: parentPmId
+                    )
+                },
+                onReturnToParentPm: { targetProjectId, parentPmId, resolvedProjectName in
+                    let resolvedProject = targetProjectId.isEmpty ? projectId : targetProjectId
+                    let parentTitle = stores.projects.state.projects
+                        .filter { resolvedProject.isEmpty || $0.id == resolvedProject }
+                        .flatMap(\.sessions)
+                        .first { $0.id == parentPmId }?.title
+                        ?? "\(resolvedProjectName) PM"
+                    router.returnToParentPm(
+                        projectId: resolvedProject,
+                        projectName: resolvedProjectName,
+                        parentSessionId: parentPmId,
+                        parentTitle: parentTitle
                     )
                 },
                 onInsertIntoParentMainChat: { parentId, reply in
@@ -2287,6 +2354,22 @@ public struct RootView: View {
                 refresh()
             }
         }
+    }
+
+    static func showsAdaptiveControlStrip(
+        tier: NaraLayoutTier,
+        isOnChat: Bool,
+        hidesTabsForCompactQuestion: Bool,
+        rightPanelOpen: Bool
+    ) -> Bool {
+        tier != .phone || (isOnChat && (!hidesTabsForCompactQuestion || rightPanelOpen))
+    }
+
+    static func showsPhoneRightPanel(
+        tier: NaraLayoutTier,
+        rightPanelOpen: Bool
+    ) -> Bool {
+        tier == .phone && rightPanelOpen
     }
 
     static func handleHostResourcesEvent(

@@ -6,8 +6,8 @@ use af_skill_bundle::auto_resolve::{
 };
 use af_skill_bundle::fs_no_follow::read_utf8_no_follow_ancestors;
 use af_skill_bundle::verify::{
-    CheckStatus, LoadedSkillReceiptEntry, VerifyOptions, VerifyVerdict, validate_git_base_ref,
-    verify_workspace_diff,
+    CheckStatus, LoadedSkillReceiptEntry, TestDiffStatus, TestExecutionEvidence, VerifyOptions,
+    VerifyVerdict, validate_git_base_ref, verify_workspace_diff,
 };
 use serde_json::{Value, json};
 
@@ -18,7 +18,16 @@ const MAX_RECEIPT_LOG_READ_BYTES: u64 = 1024 * 1024;
 
 const RESOLVE_USAGE: &str = "Usage:
   desk-skills resolve --workspace <path> [--task <coding|code_review|general>] [--query <q>] [--limit <1..20>] [--json]
-  desk-skills verify --workspace <path> [--task <coding|code_review|general>] [--base <ref>] [--query <q>] [--limit <1..20>] [--loaded-receipt <slug@sha256>]... [--receipt-log <path>] [--require-receipt] [--require-tests] [--json]";
+  desk-skills verify --workspace <path> [--task <coding|code_review|general>] [--base <ref>] [--query <q>] [--limit <1..20>] [--loaded-receipt <slug@sha256>]... [--receipt-log <path>] [--test-evidence <path>] [--require-receipt] [--require-tests] [--json]
+
+  --base accepts a single Git revision, not a revision range.
+  The digest covers HEAD, base, the tracked diff and scanned untracked source files.
+  Untracked non-source files are outside its scope. Default verification checks static rules.
+  --require-tests checks changed files. A changed test file alone remains advisory_only.
+  --test-evidence reads JSON with executed, exitCode, passedCount, failedCount, skippedCount,
+  filterMatched and inputDigest from testEvidence.inputDigest for the same verification input.
+  Optional preFixExitCode and preFixFailedCount describe the earlier failure.
+  Caller reports cannot verify execution. Exit 0 includes advisory_only. No test command runs.";
 
 /// Outcome of `desk-skills resolve` or `desk-skills verify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +69,7 @@ struct CommonArgs {
     require_receipt: bool,
     loaded_receipts: Vec<LoadedSkillReceiptEntry>,
     receipt_log: Option<PathBuf>,
+    test_evidence: Option<PathBuf>,
     json_output: bool,
 }
 
@@ -120,6 +130,21 @@ fn read_receipt_log_entries(path: &Path) -> Result<Vec<LoadedSkillReceiptEntry>,
     Ok(entries)
 }
 
+fn read_test_evidence(path: &Path) -> Result<TestExecutionEvidence, ResolveCliError> {
+    let raw = read_utf8_no_follow_ancestors(path, MAX_RECEIPT_LOG_READ_BYTES).map_err(|err| {
+        ResolveCliError::Failed(format!(
+            "Failed to read test evidence '{}': {err}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_str::<TestExecutionEvidence>(&raw).map_err(|err| {
+        ResolveCliError::Failed(format!(
+            "Invalid test evidence JSON '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
 fn parse_common_args(
     args: &[String],
     allow_verify_flags: bool,
@@ -133,6 +158,7 @@ fn parse_common_args(
     let mut require_receipt = false;
     let mut loaded_receipts = Vec::new();
     let mut receipt_log: Option<PathBuf> = None;
+    let mut test_evidence: Option<PathBuf> = None;
     let mut json_output = false;
 
     let mut i = 0usize;
@@ -190,6 +216,14 @@ fn parse_common_args(
             "--receipt-log" if allow_verify_flags => {
                 receipt_log = Some(PathBuf::from(next_value(args, &mut i, "--receipt-log")?));
             }
+            "--test-evidence" if allow_verify_flags => {
+                if test_evidence.is_some() {
+                    return Err(ResolveCliError::Usage(
+                        "Duplicate '--test-evidence' flag".to_string(),
+                    ));
+                }
+                test_evidence = Some(PathBuf::from(next_value(args, &mut i, "--test-evidence")?));
+            }
             "--require-receipt" if allow_verify_flags => {
                 require_receipt = true;
             }
@@ -231,6 +265,7 @@ fn parse_common_args(
         require_receipt,
         loaded_receipts,
         receipt_log,
+        test_evidence,
         json_output,
     })
 }
@@ -321,11 +356,17 @@ fn run_verify(args: &[String]) -> Result<ResolveCliOutcome, ResolveCliError> {
         let log_entries = read_receipt_log_entries(log_path)?;
         parsed.loaded_receipts.extend(log_entries);
     }
+    let test_execution = parsed
+        .test_evidence
+        .as_deref()
+        .map(read_test_evidence)
+        .transpose()?;
     let options = VerifyOptions {
         disabled_checks: Default::default(),
         require_test_evidence: parsed.require_tests,
         require_loaded_receipt: parsed.require_receipt,
         loaded_receipt: parsed.loaded_receipts,
+        test_execution,
         max_skills: Some(parsed.limit),
     };
     let report = verify_workspace_diff(
@@ -352,14 +393,67 @@ fn run_verify(args: &[String]) -> Result<ResolveCliOutcome, ResolveCliError> {
         VerifyVerdict::AdvisoryOnly => "advisory_only",
         VerifyVerdict::Blocked => "blocked",
     };
-    let mut lines = vec![format!(
-        "verify workspace={} task={} verdict={} receipts={} exit_code={}",
-        report.workspace,
-        report.task_kind.as_str(),
-        verdict_label,
-        report.loaded_receipt.len(),
-        report.exit_code
-    )];
+    let diff_label = match report.test_evidence.diff_status {
+        TestDiffStatus::NoProdChanges => "no_prod_changes",
+        TestDiffStatus::TestFileChanged => "test_file_changed",
+        TestDiffStatus::NoTestFileChange => "no_test_file_change",
+    };
+    let exit_code_label = report
+        .test_evidence
+        .exit_code
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let passed_label = report
+        .test_evidence
+        .passed_count
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let failed_label = report
+        .test_evidence
+        .failed_count
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let skipped_label = report
+        .test_evidence
+        .skipped_count
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let filter_matched_label = report
+        .test_evidence
+        .filter_matched
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let input_matched_label = report
+        .test_evidence
+        .input_matched
+        .map_or_else(|| "none".to_string(), |value| value.to_string());
+    let source_label = if report.test_evidence.self_reported {
+        "caller_reported"
+    } else {
+        "none"
+    };
+    let mut lines = vec![
+        format!(
+            "verify workspace={} task={} verdict={} receipts={} exit_code={}",
+            report.workspace,
+            report.task_kind.as_str(),
+            verdict_label,
+            report.loaded_receipt.len(),
+            report.exit_code
+        ),
+        format!(
+            "test_evidence diff={} execution={} source={} executed={} exit_code={} passed={} failed={} skipped={} filter_matched={} input_matched={} defect_reproduced={} execution_verified={} file_change_only={} input={}",
+            diff_label,
+            report.test_evidence.execution_status.as_str(),
+            source_label,
+            report.test_evidence.executed,
+            exit_code_label,
+            passed_label,
+            failed_label,
+            skipped_label,
+            filter_matched_label,
+            input_matched_label,
+            report.test_evidence.defect_reproduced_before_fix,
+            report.test_evidence.execution_verified,
+            report.test_evidence.file_change_only,
+            report.test_evidence.input_digest
+        ),
+    ];
     for check in &report.compliance_checks {
         let status_label = match check.status {
             CheckStatus::Passed => "passed",

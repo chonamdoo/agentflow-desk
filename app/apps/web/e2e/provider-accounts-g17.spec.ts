@@ -48,7 +48,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     const dialog = page.getByTestId("add-account-dialog");
     await expect(dialog).toBeVisible();
     await dialog.getByLabel("서비스").selectOption("claude");
-    await dialog.getByLabel("별칭 (선택)").fill("클로드일");
+    await dialog.getByLabel("계정 이름 (필수)").fill("클로드일");
     await dialog.getByLabel("인증 방식").selectOption("subscription_cli");
     await dialog.getByRole("button", { name: "추가" }).click();
 
@@ -109,7 +109,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await page.getByTestId("add-provider-account-btn").click();
     await expect(dialog).toBeVisible();
     await dialog.getByLabel("서비스").selectOption("agy");
-    await dialog.getByLabel("별칭 (선택)").fill("에이지수동");
+    await dialog.getByLabel("계정 이름 (필수)").fill("에이지수동");
     await dialog.getByLabel("인증 방식").selectOption("subscription_cli");
     await dialog.getByRole("button", { name: "추가" }).click();
     await expect(dialog).toBeHidden();
@@ -137,7 +137,7 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await page.getByTestId("add-provider-account-btn").click();
     await expect(dialog).toBeVisible();
     await dialog.getByLabel("서비스").selectOption("claude");
-    await dialog.getByLabel("별칭 (선택)").fill("클로드키");
+    await dialog.getByLabel("계정 이름 (필수)").fill("클로드키");
     await dialog.getByLabel("인증 방식").selectOption("api_key");
     await dialog.getByLabel("API 키").fill("sk-ant-synthetic-e2e-only");
     await dialog.getByRole("button", { name: "추가" }).click();

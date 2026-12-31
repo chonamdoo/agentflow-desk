@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
@@ -49,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
+import com.agentflow.mobile.R
 import com.agentflow.mobile.notification.hasNotificationPermission
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
@@ -449,6 +451,30 @@ fun SettingsScreen(
                 )
                 ReadAloudScopeSetting(prefs, onReadAloudScope)
                 HorizontalDivider(color = tokens.line)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                ) {
+                    Text(
+                        text = stringResource(R.string.voice_input_label),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg2,
+                    )
+                    Text(
+                        text = stringResource(R.string.voice_input_settings_hint),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                    )
+                    Text(
+                        text = stringResource(R.string.voice_processing_location_android),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        modifier = Modifier.testTag("settings-voice-processing-location"),
+                    )
+                }
+                HorizontalDivider(color = tokens.line)
                 NaraFormToggleRow(
                     label = "조용한 시간",
                     checked = prefs.quietHours,
@@ -745,10 +771,15 @@ fun SettingsScreen(
 
     if (quiet) QuietRangeDialog(prefs, { quiet = false }, onQuietRange)
     if (account && host != null && writable) {
+        val failoverSnapshot = accountFailoverState()
+        val existingAccounts = remember(failoverSnapshot) {
+            failoverSnapshot.slices.flatMap { it.allAccounts }
+        }
         AccountDialog(
             close = { account = false },
             onSaveFailure = { sheetSaveError = it },
             saveScope = settingsScope,
+            existingAccounts = existingAccounts,
         ) { edit ->
             workspace.apply(host, edit).onSuccess { accountCreated = true; sheetSaveError = null; onLoadAccountFailover() }
         }

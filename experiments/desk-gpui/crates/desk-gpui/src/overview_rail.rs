@@ -8,6 +8,14 @@ use crate::theme::{
     StatusTone, ThemePalette, component_size, nara_layout, radius, space, target_switcher,
     type_scale,
 };
+use crate::session_html_view::{
+    HtmlResultCardActions, HtmlResultCardIds, render_html_result_card,
+};
+use crate::ui_components::file_viewer::{
+    FileViewerCallbacks, FileViewerFindInput, FileViewerLoadState, FileViewerState, FileViewerTab,
+    MAX_EXPORT_BYTES, MAX_HEX_PREVIEW_BYTES, decode_raster_preview_bytes, decode_safe_svg_preview,
+    format_hex_dump, is_executable_file, render_file_viewer,
+};
 use crate::ui_components::nara::{
     NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
     nara_flow, nara_rstack, nara_running_servers_section_interactive, nara_thread_dock,
@@ -16,13 +24,19 @@ use crate::ui_components::nara::{
 use crate::ui_components::render_toolbar_icon_button;
 use crate::workbench_git_pane::WorkbenchSectionTab;
 use crate::workflow_progress::WorkflowDrawer;
+use desk_protocol::bot_pages::{HTML_PREVIEW_SCHEMA, HtmlResultPreview};
+use desk_protocol::client::is_valid_artifact_id;
+use desk_protocol::file_viewer::{
+    FileMetaResponse, FileViewerClientError, MAX_IMAGE_PREVIEW_BYTES, MAX_SVG_PREVIEW_BYTES,
+    MAX_TEXT_PREVIEW_BYTES, ViewerKind, is_executable_artifact_name,
+};
 use desk_protocol::{
-    SessionArtifactRecord, SessionFlowResponse, SessionFlowStep, SessionGithubResponse,
-    SessionWorkItem,
+    ArtifactHtmlPreviewResponse, SessionArtifactRecord, SessionFlowResponse, SessionFlowStep,
+    SessionGithubResponse, SessionWorkItem, is_attributed_html_turn_artifact, sha256_hex,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Div, FontWeight, Hsla, IntoElement, Pixels,
-    Stateful, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, Hsla,
+    IntoElement, Pixels, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -404,12 +418,809 @@ pub(super) fn render_session_flow_detail_drawer(
         )
 }
 
+const MAX_NOTEBOOK_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+const UNSUPPORTED_HTML_ARTIFACT_MSG: &str = "귀속이 확인되지 않은 HTML 결과는 보안상 열 수 없어요";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionArtifactViewerAction {
+    SelectTab(FileViewerTab),
+    SetHtmlRaw(bool),
+    ToggleExpand,
+    Copy,
+    PageTable(usize),
+    PageCode(usize),
+    SetFindQuery { epoch: u64, query: String },
+    StepFind { epoch: u64, delta: isize },
+    Retry,
+    Close,
+}
+
+pub(super) enum SessionArtifactFetchResult {
+    HtmlPreview {
+        expected_item_id: String,
+        result: Result<ArtifactHtmlPreviewResponse, Option<u16>>,
+    },
+    File {
+        meta: SessionArtifactRecord,
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
+    MetaOnly(SessionArtifactRecord),
+    UnsupportedHtml,
+    Error(FileViewerClientError),
+}
+
+pub(super) struct SessionArtifactViewer {
+    pub(super) active_artifact: Option<SessionArtifactRecord>,
+    scope_connection_gen: Option<u64>,
+    scope_connection_scope: Option<String>,
+    scope_session_id: Option<String>,
+    pub(super) viewer_state: FileViewerState,
+    pub(super) html_preview: Option<HtmlResultPreview>,
+    pub(super) html_show_raw: bool,
+    pub(super) scroll: ScrollHandle,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) find_input: Entity<FileViewerFindInput>,
+    tracked_viewer_image: Option<Arc<gpui::RenderImage>>,
+    retired_viewer_images: Vec<Arc<gpui::RenderImage>>,
+}
+
+fn take_replaced_viewer_image(
+    tracked: &mut Option<Arc<gpui::RenderImage>>,
+    current: Option<&Arc<gpui::RenderImage>>,
+) -> Option<Arc<gpui::RenderImage>> {
+    let changed = match (tracked.as_ref(), current) {
+        (Some(prev), Some(next)) => !Arc::ptr_eq(prev, next),
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if !changed {
+        return None;
+    }
+    let retired = tracked.take();
+    if let Some(next) = current {
+        *tracked = Some(Arc::clone(next));
+    }
+    retired
+}
+
+fn artifact_copyable_text(viewer: &FileViewerState) -> Option<String> {
+    if viewer.load_state != FileViewerLoadState::Ready {
+        return None;
+    }
+    let meta = viewer.meta.as_ref()?;
+    if is_executable_file(meta) || meta.size_bytes > MAX_EXPORT_BYTES {
+        return None;
+    }
+    match meta.viewer_kind {
+        ViewerKind::Image | ViewerKind::Pdf | ViewerKind::Audio | ViewerKind::Video => None,
+        ViewerKind::Binary => (viewer.active_tab == FileViewerTab::Hex)
+            .then(|| {
+                viewer
+                    .raw_bytes
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .map(|b| format_hex_dump(b, MAX_HEX_PREVIEW_BYTES))
+            })
+            .flatten(),
+        ViewerKind::Html
+        | ViewerKind::Svg
+        | ViewerKind::Markdown
+        | ViewerKind::Csv
+        | ViewerKind::Json
+        | ViewerKind::Code
+        | ViewerKind::Executable => viewer
+            .text_content
+            .clone()
+            .or_else(|| viewer.sanitized_preview.clone()),
+    }
+}
+
+impl SessionArtifactViewer {
+    pub(super) fn new(focus_handle: FocusHandle, find_input: Entity<FileViewerFindInput>) -> Self {
+        Self {
+            active_artifact: None,
+            scope_connection_gen: None,
+            scope_connection_scope: None,
+            scope_session_id: None,
+            viewer_state: FileViewerState::new(false),
+            html_preview: None,
+            html_show_raw: false,
+            scroll: ScrollHandle::new(),
+            focus_handle,
+            find_input,
+            tracked_viewer_image: None,
+            retired_viewer_images: Vec::new(),
+        }
+    }
+
+    pub(super) fn sync_tracked_viewer_image(&mut self) {
+        if let Some(retired) = take_replaced_viewer_image(
+            &mut self.tracked_viewer_image,
+            self.viewer_state.decoded_image.as_ref(),
+        ) {
+            self.retired_viewer_images.push(retired);
+        }
+        self.retired_viewer_images
+            .extend(self.viewer_state.take_retired_viewer_images());
+    }
+
+    pub(super) fn release_retired_viewer_images(&mut self, cx: &mut App) {
+        self.sync_tracked_viewer_image();
+        let retired = std::mem::take(&mut self.retired_viewer_images);
+        if !retired.is_empty() {
+            cx.defer(move |cx| {
+                for image in retired {
+                    cx.drop_image(image, None);
+                }
+            });
+        }
+    }
+
+    pub(super) fn copyable_text(&self) -> Option<String> {
+        artifact_copyable_text(&self.viewer_state)
+    }
+
+    pub(super) fn prepare_find_input(
+        &self,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        action_tx: async_channel::Sender<crate::backend::BackendMsg>,
+        cx: &mut App,
+    ) {
+        let epoch = self.viewer_state.find_epoch;
+        let query = self.viewer_state.find_query.clone();
+        let tx_change = action_tx.clone();
+        let tx_step = action_tx;
+        self.find_input.update(cx, |input, _| {
+            input.sync_state(
+                epoch,
+                &query,
+                palette,
+                lang,
+                Arc::new(move |epoch, query| {
+                    let _ = tx_change.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::SetFindQuery { epoch, query },
+                        ),
+                    );
+                }),
+                Arc::new(move |epoch, delta| {
+                    let _ = tx_step.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::StepFind { epoch, delta },
+                        ),
+                    );
+                }),
+            );
+        });
+    }
+
+    pub(super) fn is_visible(&self) -> bool {
+        self.active_artifact.is_some()
+            || self.viewer_state.load_state == FileViewerLoadState::Revoked
+    }
+
+    pub(super) fn is_attributed_html_ready(&self) -> bool {
+        self.viewer_state.load_state == FileViewerLoadState::Ready && self.html_preview.is_some()
+    }
+
+    pub(super) fn begin_open(
+        &mut self,
+        artifact: SessionArtifactRecord,
+        conn_gen: u64,
+        conn_scope: String,
+        session_id: String,
+    ) -> Option<u64> {
+        if !is_valid_artifact_id(&artifact.id)
+            || artifact.session_id.as_deref() != Some(session_id.as_str())
+        {
+            self.close();
+            self.viewer_state.load_state =
+                FileViewerLoadState::Failed("이 결과 파일은 현재 대화에서 열 수 없어요".to_string());
+            self.viewer_state.error_message =
+                Some("이 결과 파일은 현재 대화에서 열 수 없어요".to_string());
+            self.active_artifact = Some(artifact);
+            return None;
+        }
+        let req_gen = self
+            .viewer_state
+            .begin_open(format!("artifact:{session_id}"), artifact.id.clone());
+        self.viewer_state.status_message = None;
+        self.html_preview = None;
+        self.html_show_raw = false;
+        self.scope_connection_gen = Some(conn_gen);
+        self.scope_connection_scope = Some(conn_scope);
+        self.scope_session_id = Some(session_id);
+        self.active_artifact = Some(artifact);
+        self.sync_tracked_viewer_image();
+        Some(req_gen)
+    }
+
+    pub(super) fn apply_loaded(
+        &mut self,
+        conn_gen: u64,
+        conn_scope: Option<&str>,
+        active_session_id: Option<&str>,
+        request_gen: u64,
+        result: SessionArtifactFetchResult,
+    ) -> bool {
+        if self.scope_connection_gen != Some(conn_gen)
+            || self.scope_connection_scope.as_deref() != conn_scope
+            || self.scope_session_id.as_deref() != active_session_id
+            || self.viewer_state.request_generation != request_gen
+        {
+            return false;
+        }
+        let (Some(active), Some(session_id)) = (
+            self.active_artifact.clone(),
+            self.scope_session_id.clone(),
+        ) else {
+            return false;
+        };
+        match result {
+            SessionArtifactFetchResult::HtmlPreview {
+                expected_item_id,
+                result,
+            } => match result {
+                Ok(preview) => {
+                    if preview.artifact_id != active.id
+                        || preview.session_id != session_id
+                        || preview.item_id != expected_item_id
+                        || preview.html_preview.schema != HTML_PREVIEW_SCHEMA
+                        || preview.raw_source.contains('\0')
+                    {
+                        self.set_failed("결과 미리보기 응답이 일치하지 않아요".to_string());
+                        return true;
+                    }
+                    let size_bytes = u64::try_from(active.size_bytes.max(0))
+                        .unwrap_or(0)
+                        .max(preview.raw_source.len() as u64);
+                    let etag = artifact_etag_for_viewer(&active, preview.raw_source.as_bytes());
+                    self.viewer_state.meta = Some(FileMetaResponse {
+                        exists: true,
+                        path: active.id.clone(),
+                        name: if preview.title.trim().is_empty() {
+                            active.name.clone()
+                        } else {
+                            preview.title
+                        },
+                        size_bytes,
+                        etag: etag.clone(),
+                        viewer_kind: ViewerKind::Html,
+                        mime_type: "text/html".to_string(),
+                        is_executable: false,
+                        previewable: true,
+                        max_preview_bytes: MAX_TEXT_PREVIEW_BYTES,
+                    });
+                    self.viewer_state.active_etag = Some(etag);
+                    self.viewer_state.text_content = Some(preview.raw_source);
+                    self.viewer_state.sanitized_preview = None;
+                    self.viewer_state.decoded_image = None;
+                    self.viewer_state.raw_bytes = None;
+                    self.viewer_state.raw_bytes_is_complete = false;
+                    self.viewer_state.active_tab = FileViewerTab::Preview;
+                    self.viewer_state.reset_find();
+                    self.viewer_state.load_state = FileViewerLoadState::Ready;
+                    self.viewer_state.status_message = None;
+                    self.viewer_state.error_message = None;
+                    self.html_preview = Some(preview.html_preview);
+                    self.html_show_raw = false;
+                }
+                Err(status) if is_artifact_access_denied_status(status) => {
+                    self.wipe_on_revocation();
+                }
+                Err(Some(413)) => {
+                    self.set_failed("파일 크기가 미리보기 제한을 넘었어요".to_string());
+                }
+                Err(Some(409)) => {
+                    self.set_failed("결과 내용이 바뀌어 다시 확인이 필요해요".to_string());
+                }
+                Err(Some(422)) => {
+                    self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                }
+                Err(_) => {
+                    self.set_failed("결과 미리보기를 불러오지 못했어요".to_string());
+                }
+            },
+            SessionArtifactFetchResult::MetaOnly(meta) => {
+                if meta.id != active.id
+                    || meta.session_id.as_deref() != Some(session_id.as_str())
+                {
+                    self.wipe_on_revocation();
+                    return true;
+                }
+                if active.is_executable
+                    || meta.is_executable
+                    || is_executable_artifact_name(&meta.name)
+                {
+                    self.set_failed("실행 파일은 보안상 미리 볼 수 없어요".to_string());
+                    return true;
+                }
+                let (viewer_kind, mime_type) = classify_meta_only_kind(&meta);
+                let etag = artifact_etag_for_viewer(&meta, meta.id.as_bytes());
+                self.viewer_state.meta = Some(FileMetaResponse {
+                    exists: true,
+                    path: meta.id.clone(),
+                    name: meta.name.clone(),
+                    size_bytes: u64::try_from(meta.size_bytes.max(0)).unwrap_or(0),
+                    etag: etag.clone(),
+                    viewer_kind,
+                    mime_type,
+                    is_executable: false,
+                    previewable: false,
+                    max_preview_bytes: 0,
+                });
+                self.viewer_state.active_etag = Some(etag);
+                self.viewer_state.active_tab = FileViewerTab::Preview;
+                self.viewer_state.reset_find();
+                self.viewer_state.load_state = FileViewerLoadState::Ready;
+                self.viewer_state.status_message = None;
+                self.viewer_state.error_message = None;
+                self.active_artifact = Some(meta);
+            }
+            SessionArtifactFetchResult::File {
+                meta,
+                content_type,
+                bytes,
+            } => {
+                if meta.id != active.id
+                    || meta.session_id.as_deref() != Some(session_id.as_str())
+                {
+                    self.wipe_on_revocation();
+                    return true;
+                }
+                if active.is_executable
+                    || meta.is_executable
+                    || is_executable_artifact_name(&meta.name)
+                    || has_executable_magic(&bytes)
+                {
+                    self.set_failed("실행 파일은 보안상 미리 볼 수 없어요".to_string());
+                    return true;
+                }
+                let (viewer_kind, mime_type, previewable) =
+                    classify_artifact_viewer_meta(&meta, content_type.as_deref(), &bytes);
+                let etag = artifact_etag_for_viewer(&meta, &bytes);
+                let size_bytes = u64::try_from(meta.size_bytes.max(0))
+                    .unwrap_or(0)
+                    .max(bytes.len() as u64);
+                let max_preview_bytes = if viewer_kind == ViewerKind::Json
+                    && (is_notebook_artifact_meta(&meta)
+                        || content_type.as_deref().map(normalized_mime).as_deref()
+                            == Some("application/x-ipynb+json"))
+                {
+                    MAX_NOTEBOOK_PREVIEW_BYTES
+                } else {
+                    viewer_kind.max_preview_bytes()
+                };
+                let file_meta = FileMetaResponse {
+                    exists: true,
+                    path: meta.id.clone(),
+                    name: meta.name.clone(),
+                    size_bytes,
+                    etag: etag.clone(),
+                    viewer_kind,
+                    mime_type,
+                    is_executable: false,
+                    previewable,
+                    max_preview_bytes,
+                };
+                self.viewer_state.meta = Some(file_meta);
+                self.viewer_state.active_etag = Some(etag);
+                self.viewer_state.text_content = None;
+                self.viewer_state.sanitized_preview = None;
+                self.viewer_state.decoded_image = None;
+                self.viewer_state.raw_bytes = None;
+                self.viewer_state.raw_bytes_is_complete = false;
+                self.viewer_state.svg_decode_attempted = false;
+                self.viewer_state.svg_block_reason = None;
+                self.viewer_state.table_page = 0;
+                self.viewer_state.code_page = 0;
+                self.viewer_state.reset_find();
+                self.viewer_state.status_message = None;
+                self.viewer_state.error_message = None;
+                match viewer_kind {
+                    ViewerKind::Executable => {
+                        self.set_failed("실행 파일은 보안상 미리 볼 수 없어요".to_string());
+                        return true;
+                    }
+                    ViewerKind::Image => match decode_raster_preview_bytes(&bytes) {
+                        Ok(img) => {
+                            self.viewer_state.decoded_image = Some(img);
+                            self.viewer_state.active_tab = FileViewerTab::Preview;
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        Err(msg) => {
+                            self.set_failed(msg);
+                            return true;
+                        }
+                    },
+                    ViewerKind::Svg => match valid_utf8_no_nul(&bytes) {
+                        Some(text) => {
+                            self.viewer_state.svg_decode_attempted = true;
+                            match decode_safe_svg_preview(&text, Some(&text)) {
+                                Ok(img) => {
+                                    self.viewer_state.decoded_image = Some(img);
+                                    self.viewer_state.svg_block_reason = None;
+                                }
+                                Err(reason) => {
+                                    self.viewer_state.decoded_image = None;
+                                    self.viewer_state.svg_block_reason = Some(reason);
+                                }
+                            }
+                            self.viewer_state.text_content = Some(text);
+                            self.viewer_state.active_tab = FileViewerTab::Preview;
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        None => {
+                            self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                            return true;
+                        }
+                    },
+                    ViewerKind::Html => {
+                        self.set_failed(UNSUPPORTED_HTML_ARTIFACT_MSG.to_string());
+                        return true;
+                    }
+                    ViewerKind::Markdown => match valid_utf8_no_nul(&bytes) {
+                        Some(text) => {
+                            self.viewer_state.text_content = Some(text);
+                            self.viewer_state.active_tab = FileViewerTab::Preview;
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        None => {
+                            self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                            return true;
+                        }
+                    },
+                    ViewerKind::Csv => match valid_utf8_no_nul(&bytes) {
+                        Some(text) => {
+                            self.viewer_state.text_content = Some(text);
+                            self.viewer_state.active_tab = FileViewerTab::Table;
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        None => {
+                            self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                            return true;
+                        }
+                    },
+                    ViewerKind::Json => match valid_utf8_no_nul(&bytes) {
+                        Some(text) => {
+                            self.viewer_state.active_tab = self.viewer_state.initial_json_tab(&text);
+                            self.viewer_state.text_content = Some(text);
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        None => {
+                            self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                            return true;
+                        }
+                    },
+                    ViewerKind::Code => match valid_utf8_no_nul(&bytes) {
+                        Some(text) => {
+                            self.viewer_state.text_content = Some(text);
+                            self.viewer_state.active_tab = FileViewerTab::Source;
+                            self.viewer_state.load_state = FileViewerLoadState::Ready;
+                        }
+                        None => {
+                            self.set_failed("UTF-8 텍스트로 읽을 수 없는 파일이에요".to_string());
+                            return true;
+                        }
+                    },
+                    ViewerKind::Binary => {
+                        let cap = bytes.len().min(MAX_HEX_PREVIEW_BYTES);
+                        self.viewer_state.raw_bytes = Some(bytes[..cap].to_vec());
+                        self.viewer_state.active_tab = FileViewerTab::Hex;
+                        self.viewer_state.load_state = FileViewerLoadState::Ready;
+                    }
+                    ViewerKind::Pdf | ViewerKind::Audio | ViewerKind::Video => {
+                        self.viewer_state.active_tab = FileViewerTab::Preview;
+                        self.viewer_state.load_state = FileViewerLoadState::Ready;
+                    }
+                }
+                self.active_artifact = Some(meta);
+            }
+            SessionArtifactFetchResult::UnsupportedHtml => {
+                self.set_failed(UNSUPPORTED_HTML_ARTIFACT_MSG.to_string());
+            }
+            SessionArtifactFetchResult::Error(err) => {
+                if err.is_auth_revoked() || matches!(err, FileViewerClientError::NotFound { .. }) {
+                    self.wipe_on_revocation();
+                } else if matches!(err, FileViewerClientError::TooLarge { .. }) {
+                    self.set_failed("파일 크기가 미리보기 제한을 넘었어요".to_string());
+                } else {
+                    self.set_failed(err.to_string());
+                }
+            }
+        }
+        self.sync_tracked_viewer_image();
+        true
+    }
+
+    fn set_failed(&mut self, msg: String) {
+        self.html_preview = None;
+        self.html_show_raw = false;
+        self.viewer_state.meta = None;
+        self.viewer_state.active_etag = None;
+        self.viewer_state.text_content = None;
+        self.viewer_state.sanitized_preview = None;
+        self.viewer_state.decoded_image = None;
+        self.viewer_state.raw_bytes = None;
+        self.viewer_state.raw_bytes_is_complete = false;
+        self.viewer_state.expanded = false;
+        self.viewer_state.reset_find();
+        self.viewer_state.status_message = None;
+        self.viewer_state.error_message = Some(msg.clone());
+        self.viewer_state.load_state = FileViewerLoadState::Failed(msg);
+        self.viewer_state.clear_json_cache();
+        self.sync_tracked_viewer_image();
+    }
+
+    pub(super) fn wipe_on_revocation(&mut self) {
+        self.active_artifact = None;
+        self.scope_connection_gen = None;
+        self.scope_connection_scope = None;
+        self.scope_session_id = None;
+        self.html_preview = None;
+        self.html_show_raw = false;
+        self.viewer_state.wipe_on_revocation();
+        self.sync_tracked_viewer_image();
+    }
+
+    pub(super) fn close(&mut self) {
+        self.active_artifact = None;
+        self.scope_connection_gen = None;
+        self.scope_connection_scope = None;
+        self.scope_session_id = None;
+        self.html_preview = None;
+        self.html_show_raw = false;
+        self.viewer_state.close();
+        self.sync_tracked_viewer_image();
+    }
+}
+
+fn is_artifact_access_denied_status(status: Option<u16>) -> bool {
+    matches!(status, Some(401 | 403 | 404))
+}
+
+fn is_lower_hex_64(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn artifact_etag_for_viewer(record: &SessionArtifactRecord, bytes: &[u8]) -> String {
+    if let Some(sha) = record.sha256.as_deref()
+        && is_lower_hex_64(sha)
+    {
+        return format!("\"{sha}\"");
+    }
+    let digest = sha256_hex(bytes);
+    format!("\"{digest}\"")
+}
+
+fn artifact_ext_lower(name: &str) -> Option<String> {
+    let last = name.rsplit(['/', '\\']).next()?;
+    let (stem, ext) = last.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn normalized_mime(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_notebook_artifact_meta(record: &SessionArtifactRecord) -> bool {
+    let ext = artifact_ext_lower(&record.name);
+    let mime = normalized_mime(&record.media_type);
+    matches!(ext.as_deref(), Some("ipynb")) || mime == "application/x-ipynb+json"
+}
+
+fn is_html_artifact_meta(record: &SessionArtifactRecord) -> bool {
+    let ext = artifact_ext_lower(&record.name);
+    let mime = normalized_mime(&record.media_type);
+    matches!(ext.as_deref(), Some("html" | "htm")) || mime == "text/html"
+}
+
+fn artifact_fetch_cap_bytes(record: &SessionArtifactRecord) -> u64 {
+    if record.is_executable || is_executable_artifact_name(&record.name) {
+        return 0;
+    }
+    let ext = artifact_ext_lower(&record.name);
+    let mime = normalized_mime(&record.media_type);
+    if matches!(
+        ext.as_deref(),
+        Some("pdf" | "mp4" | "m4v" | "mov" | "webm" | "mp3" | "wav" | "ogg" | "flac" | "m4a")
+    ) || mime == "application/pdf"
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+    {
+        return 0;
+    }
+    if matches!(ext.as_deref(), Some("svg")) || mime == "image/svg+xml" {
+        return MAX_SVG_PREVIEW_BYTES;
+    }
+    if is_notebook_artifact_meta(record) {
+        return MAX_NOTEBOOK_PREVIEW_BYTES;
+    }
+    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif"))
+        || mime.starts_with("image/")
+    {
+        return MAX_IMAGE_PREVIEW_BYTES;
+    }
+    MAX_TEXT_PREVIEW_BYTES
+}
+
+fn has_executable_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"#!")
+        || matches!(
+            bytes.get(0..4),
+            Some(
+                [0xfe, 0xed, 0xfa, 0xce]
+                    | [0xfe, 0xed, 0xfa, 0xcf]
+                    | [0xce, 0xfa, 0xed, 0xfe]
+                    | [0xcf, 0xfa, 0xed, 0xfe]
+                    | [0xca, 0xfe, 0xba, 0xbe]
+                    | [0xbe, 0xba, 0xfe, 0xca]
+            )
+        )
+}
+
+fn sniff_magic_artifact_kind(bytes: &[u8]) -> Option<(ViewerKind, &'static str)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']) {
+        return Some((ViewerKind::Image, "image/png"));
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some((ViewerKind::Image, "image/jpeg"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some((ViewerKind::Image, "image/webp"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some((ViewerKind::Image, "image/gif"));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some((ViewerKind::Pdf, "application/pdf"));
+    }
+    None
+}
+
+fn valid_utf8_no_nul(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn classify_meta_only_kind(record: &SessionArtifactRecord) -> (ViewerKind, String) {
+    let ext = artifact_ext_lower(&record.name);
+    let mime = normalized_mime(&record.media_type);
+    if matches!(ext.as_deref(), Some("pdf")) || mime == "application/pdf" {
+        return (ViewerKind::Pdf, "application/pdf".to_string());
+    }
+    if matches!(ext.as_deref(), Some("mp3" | "wav" | "ogg" | "flac" | "m4a"))
+        || mime.starts_with("audio/")
+    {
+        return (
+            ViewerKind::Audio,
+            if mime.starts_with("audio/") {
+                mime
+            } else {
+                "audio/mpeg".to_string()
+            },
+        );
+    }
+    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov" | "webm")) || mime.starts_with("video/") {
+        return (
+            ViewerKind::Video,
+            if mime.starts_with("video/") {
+                mime
+            } else {
+                "video/mp4".to_string()
+            },
+        );
+    }
+    (ViewerKind::Binary, "application/octet-stream".to_string())
+}
+
+fn classify_artifact_viewer_meta(
+    record: &SessionArtifactRecord,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) -> (ViewerKind, String, bool) {
+    if record.is_executable
+        || is_executable_artifact_name(&record.name)
+        || has_executable_magic(bytes)
+    {
+        return (
+            ViewerKind::Executable,
+            "application/octet-stream".to_string(),
+            false,
+        );
+    }
+    if let Some((kind, mime)) = sniff_magic_artifact_kind(bytes) {
+        let previewable = kind == ViewerKind::Image;
+        return (kind, mime.to_string(), previewable);
+    }
+    let ext = artifact_ext_lower(&record.name);
+    if matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf")
+    ) {
+        return (
+            ViewerKind::Binary,
+            "application/octet-stream".to_string(),
+            false,
+        );
+    }
+    if matches!(ext.as_deref(), Some("mp3" | "wav" | "ogg" | "flac" | "m4a")) {
+        return (ViewerKind::Audio, "audio/mpeg".to_string(), false);
+    }
+    if matches!(ext.as_deref(), Some("mp4" | "m4v" | "mov" | "webm")) {
+        return (ViewerKind::Video, "video/mp4".to_string(), false);
+    }
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return (
+            ViewerKind::Binary,
+            "application/octet-stream".to_string(),
+            false,
+        );
+    }
+    match ext.as_deref() {
+        Some("svg") => return (ViewerKind::Svg, "image/svg+xml".to_string(), true),
+        Some("html" | "htm") => return (ViewerKind::Html, "text/html".to_string(), true),
+        Some("md" | "markdown" | "mdx") => {
+            return (ViewerKind::Markdown, "text/markdown".to_string(), true);
+        }
+        Some("ipynb") => {
+            return (
+                ViewerKind::Json,
+                "application/x-ipynb+json".to_string(),
+                true,
+            );
+        }
+        Some("json" | "jsonl") => {
+            return (ViewerKind::Json, "application/json".to_string(), true);
+        }
+        Some("csv") => return (ViewerKind::Csv, "text/csv".to_string(), true),
+        Some("tsv") => {
+            return (
+                ViewerKind::Csv,
+                "text/tab-separated-values".to_string(),
+                true,
+            );
+        }
+        _ => {}
+    }
+    let mime = content_type
+        .map(normalized_mime)
+        .filter(|m| !m.is_empty() && m != "application/octet-stream")
+        .unwrap_or_else(|| normalized_mime(&record.media_type));
+    match mime.as_str() {
+        "image/svg+xml" => (ViewerKind::Svg, mime, true),
+        "text/html" => (ViewerKind::Html, mime, true),
+        "text/markdown" => (ViewerKind::Markdown, mime, true),
+        "application/json" | "application/x-ipynb+json" => (ViewerKind::Json, mime, true),
+        "text/csv" | "text/tab-separated-values" => (ViewerKind::Csv, mime, true),
+        _ => (ViewerKind::Code, "text/plain".to_string(), true),
+    }
+}
+
 pub(super) fn render_session_artifacts_detail_drawer(
     artifacts: &[SessionArtifactRecord],
     lang: NaraDisplayLang,
     palette: &'static ThemePalette,
     close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_open: impl Fn(&SessionArtifactRecord, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let on_open = Rc::new(on_open);
     let mut body = div()
         .p(px(space::S3U))
         .flex()
@@ -423,7 +1234,7 @@ pub(super) fn render_session_artifacts_detail_drawer(
                 .child(lang.text("아직 생성된 결과 파일이 없어요.", "No turn artifacts yet.")),
         );
     } else {
-        for artifact in artifacts {
+        for (idx, artifact) in artifacts.iter().enumerate() {
             let mut meta_parts: Vec<String> = Vec::new();
             let path = artifact.path.trim();
             if !path.is_empty() {
@@ -437,8 +1248,11 @@ pub(super) fn render_session_artifacts_detail_drawer(
             if !media.is_empty() {
                 meta_parts.push(media.to_string());
             }
+            let on_open = Rc::clone(&on_open);
+            let artifact_for_click = artifact.clone();
             body = body.child(
                 div()
+                    .id(("session-artifact-row", idx))
                     .w_full()
                     .flex_shrink_0()
                     .min_w(px(nara_layout::ZERO_PX))
@@ -446,6 +1260,13 @@ pub(super) fn render_session_artifacts_detail_drawer(
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover(|s| s.bg(rgba(palette.hov)))
+                    .on_click(move |_, window, cx| {
+                        on_open(&artifact_for_click, window, cx);
+                    })
                     .flex()
                     .items_start()
                     .gap(px(space::S2U))
@@ -543,6 +1364,300 @@ pub(super) fn render_session_artifacts_detail_drawer(
         )
 }
 
+pub(super) fn render_session_artifact_html_copy_bar(
+    button_id: &'static str,
+    viewer: &SessionArtifactViewer,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    action_tx: async_channel::Sender<crate::backend::BackendMsg>,
+) -> Div {
+    let tx_copy = action_tx;
+    let can_copy = viewer.copyable_text().is_some();
+    let status = viewer.viewer_state.status_message.as_deref();
+    let error = viewer.viewer_state.error_message.as_deref();
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .when(can_copy, |col| {
+            col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(space::S1_5U))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .child(
+                        div()
+                            .id(button_id)
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .hover(|s| s.bg(rgba(palette.hov)))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.text_secondary))
+                            .on_click(move |_, _, _| {
+                                let _ = tx_copy.try_send(
+                                    crate::backend::BackendMsg::SessionArtifactViewerAction(
+                                        SessionArtifactViewerAction::Copy,
+                                    ),
+                                );
+                            })
+                            .child(lang.text("복사", "Copy")),
+                    ),
+            )
+        })
+        .when_some(status, |col, msg| {
+            col.child(
+                div()
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
+                    .bg(rgb(palette.s1))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(msg.to_string()),
+            )
+        })
+        .when_some(error, |col, msg| {
+            col.child(
+                div()
+                    .px(px(space::S3U))
+                    .py(px(space::S1U))
+                    .bg(rgb(palette.s1))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.failed))
+                    .child(msg.to_string()),
+            )
+        })
+}
+
+pub(super) fn render_session_artifact_viewer_drawer(
+    viewer: &SessionArtifactViewer,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    action_tx: async_channel::Sender<crate::backend::BackendMsg>,
+    on_back: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let title = viewer
+        .active_artifact
+        .as_ref()
+        .map(|a| a.name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| lang.text("결과 미리보기", "Result preview"));
+    let body: AnyElement = if viewer.is_attributed_html_ready() && !viewer.html_show_raw {
+        let preview = viewer.html_preview.as_ref();
+        let raw_source = viewer.viewer_state.text_content.as_deref().unwrap_or("");
+        let tx_prev = action_tx.clone();
+        let tx_raw = action_tx.clone();
+        let tx_expand = action_tx.clone();
+        let tx_copy_bar = action_tx;
+        let card = render_html_result_card(
+            HtmlResultCardIds::SessionArtifact(0),
+            title,
+            raw_source,
+            preview,
+            viewer.html_show_raw,
+            viewer.viewer_state.expanded,
+            palette,
+            HtmlResultCardActions {
+                on_show_preview: Box::new(move |_, _| {
+                    let _ = tx_prev.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::SetHtmlRaw(false),
+                    ));
+                }),
+                on_show_raw: Box::new(move |_, _| {
+                    let _ = tx_raw.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::SetHtmlRaw(true),
+                    ));
+                }),
+                on_toggle_expand: Box::new(move |_, _| {
+                    let _ = tx_expand.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::ToggleExpand,
+                        ),
+                    );
+                }),
+                button_focuses: None,
+            },
+        );
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(render_session_artifact_html_copy_bar(
+                "session-artifact-html-copy",
+                viewer,
+                lang,
+                palette,
+                tx_copy_bar,
+            ))
+            .child(
+                div()
+                    .id("session-artifact-html-scroll")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p(px(space::S3U))
+                    .child(card),
+            )
+            .into_any_element()
+    } else {
+        let tx_tab = action_tx.clone();
+        let tx_lb = action_tx.clone();
+        let tx_exp = action_tx.clone();
+        let tx_copy = action_tx.clone();
+        let tx_pt = action_tx.clone();
+        let tx_pc = action_tx.clone();
+        let tx_find_step = action_tx.clone();
+        let tx_retry = action_tx.clone();
+        let tx_close = action_tx;
+        render_file_viewer(
+            &viewer.viewer_state,
+            palette,
+            lang,
+            &viewer.scroll,
+            Some(viewer.find_input.clone().into_any_element()),
+            FileViewerCallbacks {
+                on_select_tab: Arc::new(move |tab| {
+                    let _ = tx_tab.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::SelectTab(tab),
+                    ));
+                }),
+                on_open_lightbox: Arc::new(move || {
+                    let _ = tx_lb.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::ToggleExpand,
+                    ));
+                }),
+                on_toggle_expand: Arc::new(move || {
+                    let _ = tx_exp.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::ToggleExpand,
+                    ));
+                }),
+                on_copy: Arc::new(move || {
+                    let _ = tx_copy.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::Copy,
+                    ));
+                }),
+                on_page_table: Arc::new(move |page| {
+                    let _ = tx_pt.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::PageTable(page),
+                    ));
+                }),
+                on_page_code: Arc::new(move |page| {
+                    let _ = tx_pc.try_send(crate::backend::BackendMsg::SessionArtifactViewerAction(
+                        SessionArtifactViewerAction::PageCode(page),
+                    ));
+                }),
+                on_find_step: Arc::new(move |epoch, delta| {
+                    let _ = tx_find_step.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::StepFind { epoch, delta },
+                        ),
+                    );
+                }),
+                on_retry: Arc::new(move || {
+                    let _ = tx_retry.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::Retry,
+                        ),
+                    );
+                }),
+                on_close: Arc::new(move || {
+                    let _ = tx_close.try_send(
+                        crate::backend::BackendMsg::SessionArtifactViewerAction(
+                            SessionArtifactViewerAction::Close,
+                        ),
+                    );
+                }),
+                ..Default::default()
+            },
+            None,
+            |text, palette, scroll| {
+                crate::diff_pane::render_markdown_preview(text, palette, scroll).into_any_element()
+            },
+        )
+        .into_any_element()
+    };
+    div()
+        .track_focus(&viewer.focus_handle)
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .child(
+                    div()
+                        .id("session-artifact-viewer-back")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.text_secondary))
+                        .on_click(on_back)
+                        .child(lang.text("← 결과", "← Results")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .id("close-session-artifact-viewer")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.text_secondary))
+                        .on_click(on_close)
+                        .child(lang.text("닫기", "Close")),
+                ),
+        )
+        .child(body)
+}
+
 pub(super) fn running_server_copied_notice(url: &str, lang: NaraDisplayLang) -> String {
     match lang {
         NaraDisplayLang::Ko => format!("서버 주소를 복사했어요: {url}"),
@@ -580,6 +1695,14 @@ pub(super) fn holds_conversation(mode: CenterMode) -> bool {
     )
 }
 
+pub(super) fn overview_override_matches_mode(
+    override_mode: CenterMode,
+    center_mode: CenterMode,
+) -> bool {
+    override_mode == center_mode
+        || (holds_conversation(override_mode) && holds_conversation(center_mode))
+}
+
 pub(super) fn is_workflow_chat_mode(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
     center_mode == CenterMode::Home
         || (center_mode == CenterMode::Project && project_tab == ProjectTab::Chat)
@@ -601,12 +1724,7 @@ pub(super) fn should_open_overview(
         return false;
     }
     match overview_override {
-        Some((mode, open))
-            if mode == center_mode
-                || (holds_conversation(mode) && holds_conversation(center_mode)) =>
-        {
-            open
-        }
+        Some((mode, open)) if overview_override_matches_mode(mode, center_mode) => open,
         _ => {
             viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
                 && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
@@ -652,11 +1770,16 @@ impl DeskApp {
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
+        let narrow_left_drawer_open = self.narrow_start_rail_expanded
+            && crate::ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            ) == crate::ui_components::nara::NaraDesktopTier::Narrow;
         should_open_overview(
             self.center_mode,
             self.project_tab,
             self.show_target_switcher_menu,
-            self.right_drawer_hides_overview(),
+            self.right_drawer_hides_overview() || narrow_left_drawer_open,
             self.overview_override,
             viewport_width,
             viewport_height,
@@ -893,12 +2016,12 @@ impl DeskApp {
                         crate::theme::transparent()
                     })
                     .when(overview_toggle_blocked, |button| {
-                        button
-                            .opacity(crate::theme::opacity::DISABLED)
-                            .tooltip(crate::ui_components::build_room_hint_tooltip(
+                        button.opacity(crate::theme::opacity::DISABLED).tooltip(
+                            crate::ui_components::build_room_hint_tooltip(
                                 UiCopyKey::ShellThreadBlockedByMirror.text(lang),
                                 palette,
-                            ))
+                            ),
+                        )
                     })
                     .when(!overview_toggle_blocked, |button| {
                         button
@@ -1072,6 +2195,8 @@ impl DeskApp {
         self.narrow_start_rail_expanded = false;
         self.nara_fold.set_left_drawer_open(false);
         self.right_panel.close_image_preview();
+        self.session_artifact_viewer.close();
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
         if self.is_active_context_general() {
             self.right_panel.close_live_surface();
             self.sync_live_surface_slot_collapsed(cx);
@@ -1091,6 +2216,248 @@ impl DeskApp {
             .update(cx, |pane, cx| pane.set_tab(InspectorTab::Files, cx));
         self.diff_pane.read(cx).focus_handle.focus(window);
         cx.notify();
+    }
+
+    fn spawn_session_artifact_fetch(
+        &mut self,
+        artifact: SessionArtifactRecord,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(client) = self.backend.current_desk_client() else {
+            self.session_artifact_viewer.wipe_on_revocation();
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            return false;
+        };
+        let conn_gen = self.backend.connection_generation();
+        let Some(conn_scope) = self.backend.draft_connection_scope(conn_gen) else {
+            self.session_artifact_viewer.wipe_on_revocation();
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            return false;
+        };
+        let Some(session_id) = self.active_session_id.clone() else {
+            self.session_artifact_viewer.close();
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            return false;
+        };
+        let req_gen_opt = self.session_artifact_viewer.begin_open(
+            artifact.clone(),
+            conn_gen,
+            conn_scope.to_string(),
+            session_id.clone(),
+        );
+        self.session_artifact_viewer.release_retired_viewer_images(cx);
+        let Some(req_gen) = req_gen_opt else {
+            return false;
+        };
+        let is_html_turn = is_attributed_html_turn_artifact(&artifact, &session_id, None);
+        if !is_html_turn && is_html_artifact_meta(&artifact) {
+            self.session_artifact_viewer
+                .set_failed(UNSUPPORTED_HTML_ARTIFACT_MSG.to_string());
+            self.session_artifact_viewer.release_retired_viewer_images(cx);
+            return true;
+        }
+        let aid = artifact.id.clone();
+        let expected_item_id = artifact.item_id.clone().unwrap_or_default();
+        let read = self.backend.runtime.spawn(async move {
+            if is_html_turn {
+                let res = client
+                    .get_artifact_html_preview(&aid, &session_id, &expected_item_id)
+                    .await
+                    .map_err(|err| match err {
+                        desk_protocol::DeskError::HttpStatus { status, .. } => Some(status),
+                        desk_protocol::DeskError::SessionRevoked => Some(401),
+                        _ => None,
+                    });
+                return SessionArtifactFetchResult::HtmlPreview {
+                    expected_item_id,
+                    result: res,
+                };
+            }
+            let meta = match client.get_artifact_meta(&aid).await {
+                Ok(meta) => meta,
+                Err(err) => return SessionArtifactFetchResult::Error(err),
+            };
+            if is_html_artifact_meta(&meta) {
+                return SessionArtifactFetchResult::UnsupportedHtml;
+            }
+            let cap = artifact_fetch_cap_bytes(&meta);
+            if cap == 0 {
+                return SessionArtifactFetchResult::MetaOnly(meta);
+            }
+            let declared = u64::try_from(meta.size_bytes.max(0)).unwrap_or(0);
+            if declared > cap {
+                return SessionArtifactFetchResult::Error(FileViewerClientError::TooLarge {
+                    max_bytes: cap,
+                });
+            }
+            match client.get_artifact_bytes(&aid, cap).await {
+                Ok((content_type, bytes)) => SessionArtifactFetchResult::File {
+                    meta,
+                    content_type,
+                    bytes,
+                },
+                Err(err) => SessionArtifactFetchResult::Error(err),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                let cur_conn_gen = app.backend.connection_generation();
+                let cur_scope = app.backend.draft_connection_scope(cur_conn_gen);
+                let cur_sid = app.active_session_id.clone();
+                if app.session_artifact_viewer.apply_loaded(
+                    cur_conn_gen,
+                    cur_scope.as_deref(),
+                    cur_sid.as_deref(),
+                    req_gen,
+                    result,
+                ) {
+                    app.session_artifact_viewer.release_retired_viewer_images(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn open_session_artifact(
+        &mut self,
+        artifact: SessionArtifactRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.spawn_session_artifact_fetch(artifact, cx) {
+            self.session_artifact_viewer.focus_handle.focus(window);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_session_artifact_viewer_action(
+        &mut self,
+        action: SessionArtifactViewerAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SessionArtifactViewerAction::SelectTab(tab) => {
+                self.session_artifact_viewer.viewer_state.active_tab = tab;
+                if self.session_artifact_viewer.html_preview.is_some() {
+                    self.session_artifact_viewer.html_show_raw = tab == FileViewerTab::Source;
+                }
+                self.session_artifact_viewer.viewer_state.code_page = 0;
+                self.session_artifact_viewer.viewer_state.table_page = 0;
+                if let Some(row) = self
+                    .session_artifact_viewer
+                    .viewer_state
+                    .sync_page_for_active_find_match()
+                {
+                    self.session_artifact_viewer.scroll.scroll_to_item(row);
+                }
+                cx.notify();
+            }
+            SessionArtifactViewerAction::SetHtmlRaw(raw) => {
+                self.session_artifact_viewer.html_show_raw = raw;
+                self.session_artifact_viewer.viewer_state.active_tab = if raw {
+                    FileViewerTab::Source
+                } else {
+                    FileViewerTab::Preview
+                };
+                if raw
+                    && let Some(row) = self
+                        .session_artifact_viewer
+                        .viewer_state
+                        .sync_page_for_active_find_match()
+                {
+                    self.session_artifact_viewer.scroll.scroll_to_item(row);
+                }
+                cx.notify();
+            }
+            SessionArtifactViewerAction::ToggleExpand => {
+                let viewer = &mut self.session_artifact_viewer;
+                if viewer.viewer_state.expanded {
+                    viewer.viewer_state.expanded = false;
+                } else if viewer.viewer_state.load_state == FileViewerLoadState::Ready
+                    && viewer.viewer_state.meta.as_ref().is_some_and(|m| {
+                        !crate::ui_components::file_viewer::is_executable_file(m)
+                            && matches!(
+                                m.viewer_kind,
+                                ViewerKind::Html
+                                    | ViewerKind::Svg
+                                    | ViewerKind::Markdown
+                                    | ViewerKind::Csv
+                                    | ViewerKind::Json
+                                    | ViewerKind::Image
+                            )
+                    })
+                {
+                    viewer.viewer_state.expanded = true;
+                }
+                cx.notify();
+            }
+            SessionArtifactViewerAction::Copy => {
+                if let Some(text) = self.session_artifact_viewer.copyable_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.session_artifact_viewer.viewer_state.status_message = Some(
+                        self.display_lang
+                            .text("클립보드에 복사했어요", "Copied to clipboard")
+                            .to_string(),
+                    );
+                    self.session_artifact_viewer.viewer_state.error_message = None;
+                } else {
+                    self.session_artifact_viewer.viewer_state.status_message = None;
+                    self.session_artifact_viewer.viewer_state.error_message = Some(
+                        self.display_lang
+                            .text("복사할 텍스트 원문이 없어요", "No text source available to copy")
+                            .to_string(),
+                    );
+                }
+                cx.notify();
+            }
+            SessionArtifactViewerAction::PageTable(page) => {
+                self.session_artifact_viewer.viewer_state.table_page = page;
+                cx.notify();
+            }
+            SessionArtifactViewerAction::PageCode(page) => {
+                self.session_artifact_viewer.viewer_state.code_page = page;
+                cx.notify();
+            }
+            SessionArtifactViewerAction::SetFindQuery { epoch, query } => {
+                let (applied, scroll_row) = self
+                    .session_artifact_viewer
+                    .viewer_state
+                    .apply_find_query(epoch, query);
+                if applied {
+                    if let Some(row) = scroll_row {
+                        self.session_artifact_viewer.scroll.scroll_to_item(row);
+                    }
+                    cx.notify();
+                }
+            }
+            SessionArtifactViewerAction::StepFind { epoch, delta } => {
+                if let Some(row) = self
+                    .session_artifact_viewer
+                    .viewer_state
+                    .step_find_match(epoch, delta)
+                {
+                    self.session_artifact_viewer.scroll.scroll_to_item(row);
+                    cx.notify();
+                }
+            }
+            SessionArtifactViewerAction::Retry => {
+                if let Some(artifact) = self.session_artifact_viewer.active_artifact.clone() {
+                    let _ = self.spawn_session_artifact_fetch(artifact, cx);
+                    cx.notify();
+                }
+            }
+            SessionArtifactViewerAction::Close => {
+                self.session_artifact_viewer.close();
+                self.session_artifact_viewer.release_retired_viewer_images(cx);
+                self.workflow_drawer = WorkflowDrawer::Closed;
+                cx.notify();
+            }
+        }
     }
 
     fn open_github_workbench_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1176,10 +2543,8 @@ impl DeskApp {
         } else {
             None
         };
-        let active_sid = overview_conversation_session_id(
-            self.center_mode,
-            self.active_session_id.as_deref(),
-        );
+        let active_sid =
+            overview_conversation_session_id(self.center_mode, self.active_session_id.as_deref());
         let active_session_entry = active_sid.and_then(|sid| {
             self.task_pane
                 .read(cx)
@@ -1273,7 +2638,18 @@ impl DeskApp {
                         .h(px(nara_layout::ONE_PX))
                         .bg(rgba(palette.line)),
                 )
-            });
+            })
+            .when_some(
+                self.render_pm_work_tasks_rail_section(palette, cx),
+                |col, section| {
+                    col.child(section).child(
+                        div()
+                            .w_full()
+                            .h(px(nara_layout::ONE_PX))
+                            .bg(rgba(palette.line)),
+                    )
+                },
+            );
         let mut has_summary_rows = false;
         let in_conversation = holds_conversation(self.center_mode);
         let data_matches_session =

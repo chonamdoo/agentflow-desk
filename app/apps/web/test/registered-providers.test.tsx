@@ -575,6 +575,7 @@ describe("screens follow the server's provider list", () => {
     expect(select.value).toBe("kimi");
     expect([...select.options].map((opt) => opt.value)).toEqual(["kimi", "custom-cli"]);
     fireEvent.change(select, { target: { value: "custom-cli" } });
+    fireEvent.change(screen.getByLabelText("계정 이름 (필수)"), { target: { value: "업무용" } });
     fireEvent.change(screen.getByLabelText("인증 방식"), { target: { value: "api_key" } });
     fireEvent.change(screen.getByLabelText("API 키"), { target: { value: "secret-key" } });
     fireEvent.click(screen.getByRole("button", { name: "추가" }));

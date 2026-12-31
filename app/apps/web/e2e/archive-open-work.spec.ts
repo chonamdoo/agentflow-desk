@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const evidenceDir = process.env.AF_EVIDENCE_DIR;
@@ -21,6 +21,47 @@ async function expectNoHorizontalOverflow(page: Page, dialogTestId: string, labe
   }, dialogTestId);
   expect(result.docOverflow, `${label} document overflow`).toBeLessThanOrEqual(1);
   expect(result.dialogOverflow, `${label} dialog overflow`).toBeLessThanOrEqual(1);
+}
+
+async function expectDialogSurface(
+  page: Page,
+  dialogTestId: string,
+  theme: "light" | "dark",
+  label: string,
+) {
+  const result = await page.evaluate((id) => {
+    const dialog = document.querySelector(`[data-testid="${id}"]`);
+    if (!dialog) return null;
+    const read = (el: Element | null) => {
+      if (!el) return null;
+      const s = getComputedStyle(el);
+      return {
+        bg: s.backgroundColor,
+        borders: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth],
+        shadow: s.boxShadow,
+      };
+    };
+    return {
+      outer: read(dialog),
+      header: read(dialog.querySelector('[data-slot="alert-dialog-header"]')),
+      body: read(dialog.querySelector('[data-slot="alert-dialog-description"]')),
+      footer: read(dialog.querySelector('[data-slot="alert-dialog-footer"]')),
+    };
+  }, dialogTestId);
+  expect(result, `${label} dialog missing`).not.toBeNull();
+  const expectedBg = theme === "light" ? "rgb(255, 255, 255)" : "rgb(24, 24, 26)";
+  expect(result?.outer?.bg, `${label} outer bg`).toBe(expectedBg);
+  expect(result?.outer?.borders, `${label} outer border`).toEqual(["0px", "0px", "0px", "0px"]);
+  expect(result?.outer?.shadow, `${label} outer shadow`).not.toContain("inset");
+  for (const [part, style] of [
+    ["header", result?.header],
+    ["body", result?.body],
+    ["footer", result?.footer],
+  ] as const) {
+    expect(style, `${label} ${part} missing`).not.toBeNull();
+    expect(style?.bg, `${label} ${part} bg`).toBe("rgba(0, 0, 0, 0)");
+    expect(style?.borders, `${label} ${part} border`).toEqual(["0px", "0px", "0px", "0px"]);
+  }
 }
 
 async function apiJson<T>(
@@ -82,11 +123,12 @@ async function openProjectInSidebar(
     const state = { expandedProjects: { [id]: true } };
     localStorage.setItem("codeden.layout", JSON.stringify({ state, version: 0 }));
   }, projectId);
-  await page.goto(`${server.url}/projects/${projectId}`);
   if (waitForSidebar) {
+    await page.goto(`${server.url}/projects/${projectId}`);
     await expect(page.locator("aside").first()).toBeVisible();
   } else {
-    await expect(page.locator("header button").first()).toBeVisible();
+    await page.goto(`${server.url}/projects`);
+    await page.getByTestId("mobile-nav-button").click();
   }
 }
 
@@ -103,6 +145,23 @@ async function setTheme(page: Page, theme: "light" | "dark") {
     document.documentElement.dataset.theme = next;
   }, theme);
   await page.waitForTimeout(250);
+}
+
+async function expectCloseRestoresFocus(
+  page: Page,
+  dialog: Locator,
+  trigger: Locator,
+  close: "escape" | "cancel",
+  touch = false,
+) {
+  if (close === "escape") {
+    await page.keyboard.press("Escape");
+  } else {
+    const cancelBtn = dialog.getByRole("button", { name: "취소" });
+    await (touch ? cancelBtn.tap() : cancelBtn.click());
+  }
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
 }
 
 test("archive and project removal dialogs show open PM work tasks against real server (#2778)", async ({
@@ -185,19 +244,18 @@ test("archive and project removal dialogs show open PM work tasks against real s
     expect(viewRes.json.schema).toBe("desk-work-tasks/1");
     expect(viewRes.json.tasks.some((t) => t.id === sliceId)).toBe(true);
 
-    const mobileCtx = await browser.newContext({ viewport: { width: 320, height: 740 } });
+    const mobileCtx = await browser.newContext({
+      hasTouch: true,
+      viewport: { width: 320, height: 740 },
+    });
     const mobilePage = await mobileCtx.newPage();
     await openProjectInSidebar(mobilePage, server, projectId, false);
-    const menuBtn = mobilePage
-      .locator('button[aria-label*="사이드바"], button[aria-label*="메뉴"], header button')
-      .first();
-    await menuBtn.click();
     const mobileNav = mobilePage.getByTestId("mobile-nav");
     await expect(mobileNav).toBeVisible();
     const mobileGroup = mobileNav.locator(`[data-project-id="${projectId}"]`);
     await expect(mobileGroup).toBeVisible();
-    await mobileGroup.hover();
-    await mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`).click({ force: true });
+    const mobileProjectDelete = mobileGroup.getByTestId(`sidebar-project-delete-${projectId}`);
+    await mobileProjectDelete.tap();
 
     const mobileDialog = mobilePage.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(mobileDialog).toBeVisible();
@@ -208,6 +266,12 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `archive-project-dialog-${projectId}`,
       "proj light 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "light",
+      "proj light 320",
+    );
     await captureIfRequested(mobilePage, "project-remove-light-320.png");
     await setTheme(mobilePage, "dark");
     await expectNoHorizontalOverflow(
@@ -215,13 +279,18 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `archive-project-dialog-${projectId}`,
       "proj dark 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `archive-project-dialog-${projectId}`,
+      "dark",
+      "proj dark 320",
+    );
     await captureIfRequested(mobilePage, "project-remove-dark-320.png");
-    await mobilePage.keyboard.press("Escape");
-    await expect(mobileDialog).toBeHidden();
+    await expectCloseRestoresFocus(mobilePage, mobileDialog, mobileProjectDelete, "escape");
 
     const mobilePmDelete = mobileGroup.getByTestId(`sidebar-project-task-delete-${wtSessionId}`);
     await expect(mobilePmDelete).toBeVisible();
-    await mobilePmDelete.click({ force: true });
+    await mobilePmDelete.tap();
     const mobileSessionDialog = mobilePage.getByTestId(`delete-task-dialog-${wtSessionId}`);
     await expect(mobileSessionDialog).toBeVisible();
     await expect(mobileSessionDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(
@@ -236,6 +305,12 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session light 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "light",
+      "session light 320",
+    );
     await captureIfRequested(mobilePage, "session-archive-light-320.png");
     await setTheme(mobilePage, "dark");
     await expectNoHorizontalOverflow(
@@ -243,7 +318,14 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session dark 320",
     );
+    await expectDialogSurface(
+      mobilePage,
+      `delete-task-dialog-${wtSessionId}`,
+      "dark",
+      "session dark 320",
+    );
     await captureIfRequested(mobilePage, "session-archive-dark-320.png");
+    await expectCloseRestoresFocus(mobilePage, mobileSessionDialog, mobilePmDelete, "cancel", true);
     await mobileCtx.close();
 
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -253,15 +335,17 @@ test("archive and project removal dialogs show open PM work tasks against real s
     const group = page.locator("aside").first().locator(`[data-project-id="${projectId}"]`);
     await expect(group).toBeVisible();
     await page.goto(`${server.url}/sessions/${wtSessionId}`);
-    await page
-      .getByLabel(/더보기|More/)
-      .first()
-      .click();
+    const moreBtn = page.getByLabel(/더보기|More/).first();
     const threadArchiveItem = page.getByTestId("thread-archive-session");
-    await expect(threadArchiveItem).toBeVisible();
-    await threadArchiveItem.click();
-    const headerDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
-    await expect(headerDialog).toBeVisible();
+    const openHeaderArchiveDialog = async () => {
+      await moreBtn.click();
+      await expect(threadArchiveItem).toBeVisible();
+      await threadArchiveItem.click();
+      const target = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
+      await expect(target).toBeVisible();
+      return target;
+    };
+    const headerDialog = await openHeaderArchiveDialog();
     await expect(headerDialog.getByTestId("archive-stop-work-tasks-btn")).toContainText(
       "작업을 멈추고 보관하기",
     );
@@ -274,6 +358,12 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session-3btn light 1440",
     );
+    await expectDialogSurface(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "light",
+      "session-3btn light 1440",
+    );
     await captureIfRequested(page, "session-archive-light-1440.png");
     await setTheme(page, "dark");
     await expectNoHorizontalOverflow(
@@ -281,7 +371,16 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `delete-task-dialog-${wtSessionId}`,
       "session-3btn dark 1440",
     );
+    await expectDialogSurface(
+      page,
+      `delete-task-dialog-${wtSessionId}`,
+      "dark",
+      "session-3btn dark 1440",
+    );
     await captureIfRequested(page, "session-archive-dark-1440.png");
+
+    await expectCloseRestoresFocus(page, headerDialog, moreBtn, "cancel");
+    await openHeaderArchiveDialog();
 
     const keepResPromise = page.waitForResponse(
       (res) =>
@@ -309,13 +408,7 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     await setTheme(page, "light");
     await page.goto(`${server.url}/sessions/${wtSessionId}`);
-    await page
-      .getByLabel(/더보기|More/)
-      .first()
-      .click();
-    await page.getByTestId("thread-archive-session").click();
-    const stopDialog = page.getByTestId(`delete-task-dialog-${wtSessionId}`);
-    await expect(stopDialog).toBeVisible();
+    const stopDialog = await openHeaderArchiveDialog();
     const stopResPromise = page.waitForResponse(
       (res) =>
         res.request().method() === "POST" &&
@@ -339,8 +432,9 @@ test("archive and project removal dialogs show open PM work tasks against real s
 
     await openProjectInSidebar(page, server, projectId);
 
+    const deleteBtn = group.getByTestId(`sidebar-project-delete-${projectId}`);
     await group.locator("a").first().hover();
-    await group.getByTestId(`sidebar-project-delete-${projectId}`).click();
+    await deleteBtn.click();
 
     const dialog = page.getByTestId(`archive-project-dialog-${projectId}`);
     await expect(dialog).toBeVisible();
@@ -355,10 +449,27 @@ test("archive and project removal dialogs show open PM work tasks against real s
       `archive-project-dialog-${projectId}`,
       "proj light 1440",
     );
+    await expectDialogSurface(
+      page,
+      `archive-project-dialog-${projectId}`,
+      "light",
+      "proj light 1440",
+    );
     await captureIfRequested(page, "project-remove-light-1440.png");
     await setTheme(page, "dark");
     await expectNoHorizontalOverflow(page, `archive-project-dialog-${projectId}`, "proj dark 1440");
+    await expectDialogSurface(
+      page,
+      `archive-project-dialog-${projectId}`,
+      "dark",
+      "proj dark 1440",
+    );
     await captureIfRequested(page, "project-remove-dark-1440.png");
+
+    await expectCloseRestoresFocus(page, dialog, deleteBtn, "cancel");
+    await group.locator("a").first().hover();
+    await deleteBtn.click();
+    await expect(dialog).toBeVisible();
 
     const removeResPromise = page.waitForResponse(
       (res) =>

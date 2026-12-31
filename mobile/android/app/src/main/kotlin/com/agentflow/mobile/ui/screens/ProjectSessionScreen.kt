@@ -1,6 +1,5 @@
 package com.agentflow.mobile.ui.screens
 
-import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,15 +17,16 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import androidx.compose.material3.MaterialTheme
@@ -48,15 +49,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.SideEffect
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
-import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerActionSurface
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuGroup
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAnswerMenuItem
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageActionCopy
+import com.agentflow.mobile.core.designsystem.components.nara.NaraMessageToastHost
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSelectionQuoteScope
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTranscriptEntry
+import com.agentflow.mobile.core.designsystem.components.nara.SentMessageCopyButton
+import com.agentflow.mobile.core.designsystem.components.nara.copyTextHonestly
+import com.agentflow.mobile.core.designsystem.components.nara.formatTranscriptMarkdown
+import com.agentflow.mobile.core.designsystem.components.nara.rememberNaraSelectionController
+import com.agentflow.mobile.core.designsystem.components.nara.showNaraMessageToast
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraSheetController
@@ -306,6 +317,15 @@ fun ProjectSessionScreen(
     htmlPreviewsByArtifactId: Map<String, SessionHtmlPreviewState> = emptyMap(),
     htmlPreviewScopeKey: String = "",
     htmlPreviewEnabled: Boolean = false,
+    pmWorkTasksTopBarSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksHeaderCardSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksRightRailSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksAboveComposerSlot: (@Composable () -> Unit)? = null,
+    composerPlaceholderOverride: String? = null,
+    isPastAttemptReadOnly: Boolean = false,
+    composerLockNoticeOverride: String? = null,
+    initialScrollPosition: Pair<Int, Int>? = null,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -354,7 +374,7 @@ fun ProjectSessionScreen(
         isOffline = effectiveOffline,
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
-        isArchived = session?.isArchived == true,
+        isArchived = session?.isArchived == true || isPastAttemptReadOnly,
         sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null && !state.isDeleted
@@ -566,9 +586,31 @@ fun ProjectSessionScreen(
     } else {
         maxWidth > maxHeight && maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
     }
+    val isWideWorkTasksRail = pmWorkTasksRightRailSlot != null && maxWidth >= NaraResponsiveMetrics.wideMinWidth
+    Row(modifier = Modifier.fillMaxSize()) {
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight(),
     ) {
+        val overviewActions = if (
+            isPhoneFrame &&
+            onOpenHostResourcesSheet != null &&
+            state.sessionId.isNotBlank() &&
+            !state.isDeleted &&
+            !isInaccessible
+        ) {
+            listOf(
+                NaraHeadAction(
+                    contentDescription = "한눈에 보기",
+                    icon = DsIcons.TabBoard,
+                    enabled = !effectiveOffline && !hostResourcesState.offline,
+                    onClick = onOpenHostResourcesSheet,
+                ),
+            )
+        } else {
+            emptyList()
+        }
         NaraHead(
             title = session?.displayTitle ?: "프로젝트 대화",
             subtitle = null,
@@ -579,7 +621,9 @@ fun ProjectSessionScreen(
             } else {
                 null
             },
+            actions = overviewActions,
         )
+        pmWorkTasksTopBarSlot?.invoke()
         if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
             val connectionNotice = remember(hostName, state.isReconnecting, lastReceivedAt) {
                 HomeBriefingHelpers.resolveConnectionNotice(
@@ -661,6 +705,40 @@ fun ProjectSessionScreen(
                 turnJumpBookmarkStore.clearScope(turnJumpScopeKey)
             }
         }
+        val messageToastHostState = remember { SnackbarHostState() }
+        val messageToastScope = rememberCoroutineScope()
+        val showMessageToast: (Boolean, String) -> Unit = { ok, msg ->
+            messageToastScope.launch {
+                showNaraMessageToast(messageToastHostState, msg, isError = !ok)
+            }
+        }
+        val sessionTranscriptEntries = remember(state.messages) {
+            state.messages.mapNotNull { msg ->
+                val text = if (msg.role == BotChatRole.USER) msg.content else msg.displayContent
+                if (text.isBlank()) return@mapNotNull null
+                val speaker = when (msg.role) {
+                    BotChatRole.USER -> "나"
+                    BotChatRole.ASSISTANT -> "어시스턴트"
+                    BotChatRole.SYSTEM -> "시스템"
+                    BotChatRole.TOOL -> "도구"
+                }
+                val time = if (msg.createdAtEpochMs > 0L) {
+                    runCatching {
+                        java.time.Instant.ofEpochMilli(msg.createdAtEpochMs)
+                            .atZone(java.time.ZoneId.systemDefault())
+                            .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+                    }.getOrDefault("")
+                } else {
+                    ""
+                }
+                NaraTranscriptEntry(
+                    role = msg.role.name.lowercase(),
+                    speaker = speaker,
+                    time = time,
+                    text = text,
+                )
+            }
+        }
         val canShowTurnJumpRail = !turnJumpScopeRevoked &&
             sessionSynced &&
             state.sessionId.isNotBlank() &&
@@ -683,6 +761,8 @@ fun ProjectSessionScreen(
             onHasNewResponseChanged = { hasNew ->
                 hasNewResponse = hasNew
             },
+            initialScrollPosition = initialScrollPosition,
+            onScrollPositionChanged = onScrollPositionChanged,
             modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
                 state = state,
@@ -752,6 +832,11 @@ fun ProjectSessionScreen(
                 if (swarmPlanSlot != null) {
                     item(key = "session-swarm-plans") {
                         swarmPlanSlot()
+                    }
+                }
+                if (pmWorkTasksHeaderCardSlot != null) {
+                    item(key = "session-pm-work-task-detail") {
+                        pmWorkTasksHeaderCardSlot()
                     }
                 }
             }
@@ -945,10 +1030,14 @@ fun ProjectSessionScreen(
                                 null
                             },
                             onSideChatQuote = if (showSideChatEntry && sideChatAllowedNow) {
-                                { replyText -> onOpenSideChat(formatReplyQuote(replyText)) }
+                                { replyText ->
+                                    onOpenSideChat(formatReplyQuote(replyText))
+                                }
                             } else {
                                 null
                             },
+                            transcriptEntries = sessionTranscriptEntries,
+                            onToast = showMessageToast,
                             htmlArtifacts = itemHtmlArtifacts,
                             htmlPreviewsByArtifactId = effectiveHtmlPreviewsByArtifactId,
                             htmlPreviewScopeKey = htmlPreviewScopeKey,
@@ -1039,21 +1128,27 @@ fun ProjectSessionScreen(
                 }
             }
         }
-        NaraLiveActivityScrollDock(
-            device = overlayDevice,
-            activeAgents = overlayActiveAgents,
-            totalAgents = overlayTotalAgents,
-            onOpenAgents = { subagentSheetOpen = true },
-            canScrollToBottom = canScrollToBottom,
-            hasNewResponse = hasNewResponse,
-            onScrollToBottom = { scrollToBottomAction?.invoke() },
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(
                     horizontal = AgentFlowSpacing.s3u,
                     vertical = AgentFlowSpacing.s2u,
                 ),
-        )
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        ) {
+            NaraMessageToastHost(hostState = messageToastHostState)
+            NaraLiveActivityScrollDock(
+                device = overlayDevice,
+                activeAgents = overlayActiveAgents,
+                totalAgents = overlayTotalAgents,
+                onOpenAgents = { subagentSheetOpen = true },
+                canScrollToBottom = canScrollToBottom,
+                hasNewResponse = hasNewResponse,
+                onScrollToBottom = { scrollToBottomAction?.invoke() },
+            )
+        }
         }
         val latestMessageId = state.messages.lastOrNull()?.messageId
         val isStaleDone = state.compaction.phase == SessionCompactionPhase.DONE &&
@@ -1388,7 +1483,11 @@ fun ProjectSessionScreen(
                     )
                 } else if (lockReason != ProjectSessionComposerLockReason.OFFLINE) {
                     Text(
-                        text = projectSessionLockNoticeText(lockReason),
+                        text = if (isPastAttemptReadOnly) {
+                            composerLockNoticeOverride ?: "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
+                        } else {
+                            projectSessionLockNoticeText(lockReason)
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                         modifier = Modifier
@@ -1496,9 +1595,12 @@ fun ProjectSessionScreen(
                         .testTag("composer-offline-draft-hint"),
                 )
             }
+            if (!isWideWorkTasksRail && pmWorkTasksAboveComposerSlot != null) {
+                pmWorkTasksAboveComposerSlot()
+            }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = if (state.messages.isEmpty()) {
+                placeholder = composerPlaceholderOverride ?: if (state.messages.isEmpty()) {
                     "무엇을 할까요?"
                 } else {
                     "이어서 시키기"
@@ -1544,6 +1646,7 @@ fun ProjectSessionScreen(
                 currentModel = session?.model,
                 currentProvider = session?.provider,
                 currentAccountId = session?.accountId,
+                currentHostLoginInUse = session?.let { it.hostLoginInUse && it.accountId.isNullOrBlank() } == true,
                 selectedModel = state.selectedModel,
                 currentServiceTier = session?.serviceTier,
                 showModelPicker = true,
@@ -1621,7 +1724,32 @@ fun ProjectSessionScreen(
         }
         }
         }
+    if (isWideWorkTasksRail && pmWorkTasksRightRailSlot != null) {
+        VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        Box(
+            modifier = Modifier
+                .width(300.dp)
+                .fillMaxHeight(),
+        ) {
+            pmWorkTasksRightRailSlot()
+        }
+    }
+    }
         if (state.sideChat.isOpen) {
+            val sideChatCanSend = sideChatAvailable &&
+                session?.isSideChat != true &&
+                canSendRole &&
+                providerSupportsReadOnly &&
+                !effectiveOffline
+            val sideChatBlockedReason = when {
+                effectiveOffline -> "연결이 끊겨 있어요. 글은 그대로 남아 있어요."
+                session?.isSideChat == true -> "이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요."
+                !sideChatAvailable -> "현재 연결된 서버에서 읽기 전용 보조 대화(side_chat)를 지원하지 않아요. 글은 그대로 보존했어요."
+                lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 잠깐 물어보기를 보낼 수 없어요."
+                lockReason != null -> projectSessionLockNoticeText(lockReason)
+                !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 잠깐 물어보기를 보낼 수 없어요."
+                else -> null
+            }
             SideChatSheet(
                 draft = state.sideChat.draft,
                 activeChildSessionId = state.sideChat.activeChildSessionId,
@@ -1634,6 +1762,8 @@ fun ProjectSessionScreen(
                 onNewQuestion = onNewSideChatQuestion,
                 onSend = onSendSideChat,
                 onDismiss = onCloseSideChat,
+                sendEnabled = sideChatCanSend,
+                sendBlockedReason = sideChatBlockedReason,
                 onInsertIntoParent = onInsertSideAnswer.takeIf {
                     canSendRole && session != null && !session.isArchived && !state.isDeleted
                 },
@@ -1863,6 +1993,8 @@ internal fun SessionMessageRow(
     onRestoreUnsent: ((String) -> Unit)? = null,
     onFollowUpQuote: ((String) -> Unit)? = null,
     onSideChatQuote: ((String) -> Unit)? = null,
+    transcriptEntries: List<NaraTranscriptEntry> = emptyList(),
+    onToast: ((ok: Boolean, message: String) -> Unit)? = null,
     htmlArtifacts: List<SessionArtifactSummary> = emptyList(),
     htmlPreviewsByArtifactId: Map<String, SessionHtmlPreviewState> = emptyMap(),
     htmlPreviewScopeKey: String = "",
@@ -1914,6 +2046,15 @@ internal fun SessionMessageRow(
                         }
                     }
                 }
+                val copyText = message.rawUserText?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: message.content.trim().takeIf { !message.hasAttachments && it.isNotEmpty() }
+                if (copyText != null) {
+                    SentMessageCopyButton(
+                        text = copyText,
+                        messageId = message.messageId,
+                        onCopyResult = { ok, msg -> onToast?.invoke(ok, msg) },
+                    )
+                }
                 if (isQueued) {
                     Text(
                         text = if (isSessionActive) "답변이 끝나면 이어서 볼게요" else "아직 보내지 않았어요",
@@ -1951,171 +2092,221 @@ internal fun SessionMessageRow(
             )
         }
         else -> {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = AgentFlowSpacing.s1u)
-                    .testTag("nara-assistant-msg"),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            val clipboard = LocalClipboard.current
+            val copyScope = rememberCoroutineScope()
+            val selectionController = rememberNaraSelectionController()
+            val notifyToast: (Boolean, String) -> Unit = { ok, msg -> onToast?.invoke(ok, msg) }
+            val showTellPm = !projectId.isNullOrBlank() && sessionRole == "agent" && !isSideChat && onTellPm != null
+            val menuGroups = if (message.content.isNotBlank()) {
+                buildList {
+                    val followItems = buildList {
+                        if (onFollowUpQuote != null) {
+                            add(
+                                NaraAnswerMenuItem(
+                                    id = "msg-quote",
+                                    label = "이 답변으로 이어 묻기",
+                                    onClick = {
+                                        if (selectionController.hasActiveSelection) {
+                                            selectionController.captureSelectedText { selected ->
+                                                selectionController.hide()
+                                                onFollowUpQuote(selected)
+                                                notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
+                                            }
+                                        } else {
+                                            onFollowUpQuote(message.content)
+                                            notifyToast(true, NaraMessageActionCopy.QUOTE_FULL_TOAST)
+                                        }
+                                    },
+                                ),
+                            )
+                        }
+                        if (onSideChatQuote != null) {
+                            add(
+                                NaraAnswerMenuItem(
+                                    id = "msg-aside",
+                                    label = "사이드 채팅에서 질문",
+                                    onClick = {
+                                        if (selectionController.hasActiveSelection) {
+                                            selectionController.captureSelectedText { selected ->
+                                                selectionController.hide()
+                                                onSideChatQuote(selected)
+                                                notifyToast(true, NaraMessageActionCopy.SIDE_CHAT_SELECTED_TOAST)
+                                            }
+                                        } else {
+                                            onSideChatQuote(message.content)
+                                            notifyToast(true, NaraMessageActionCopy.SIDE_CHAT_SELECTED_TOAST)
+                                        }
+                                    },
+                                ),
+                            )
+                        }
+                        if (showTellPm) {
+                            val pmProjectId = requireNotNull(projectId)
+                            val tellPm = requireNotNull(onTellPm)
+                            add(
+                                NaraAnswerMenuItem(
+                                    id = "msg-tell-pm",
+                                    label = "PM에게 전달",
+                                    subtitle = if (!answerActionEnabled && !answerActionBlockedReason.isNullOrBlank()) {
+                                        answerActionBlockedReason
+                                    } else {
+                                        null
+                                    },
+                                    enabled = answerActionEnabled && !isAnswerActionBusy,
+                                    onClick = { tellPm(pmProjectId, sessionTitle, message.content) },
+                                ),
+                            )
+                        }
+                    }
+                    if (followItems.isNotEmpty()) {
+                        add(NaraAnswerMenuGroup(title = "이어서 하기", items = followItems))
+                    }
+                    val copyItems = buildList {
+                        add(
+                            NaraAnswerMenuItem(
+                                id = "msg-sel",
+                                label = "선택 영역 복사",
+                                enabled = selectionController.hasActiveSelection,
+                                onClick = {
+                                    selectionController.copySelectedText()
+                                    selectionController.hide()
+                                },
+                            ),
+                        )
+                        add(
+                            NaraAnswerMenuItem(
+                                id = "msg-copy",
+                                label = "답변 복사",
+                                onClick = {
+                                    copyScope.launch {
+                                        copyTextHonestly(clipboard, message.content, notifyToast)
+                                    }
+                                },
+                            ),
+                        )
+                        add(
+                            NaraAnswerMenuItem(
+                                id = "msg-md",
+                                label = "대화 전체 · Markdown",
+                                onClick = {
+                                    val entries = transcriptEntries.ifEmpty {
+                                        listOf(
+                                            NaraTranscriptEntry(
+                                                role = "assistant",
+                                                speaker = "어시스턴트",
+                                                text = message.displayContent,
+                                            ),
+                                        )
+                                    }
+                                    copyScope.launch {
+                                        copyTextHonestly(clipboard, formatTranscriptMarkdown(entries), notifyToast)
+                                    }
+                                },
+                            ),
+                        )
+                        if (sessionId.isNotBlank() && onExportSessionJson != null) {
+                            add(
+                                NaraAnswerMenuItem(
+                                    id = "msg-json",
+                                    label = "대화 전체 · JSON",
+                                    enabled = !isAnswerActionBusy,
+                                    onClick = {
+                                        onExportSessionJson { jsonText ->
+                                            val copied = copyTextHonestly(clipboard, jsonText) { _, _ -> }
+                                            if (!copied) {
+                                                error(NaraMessageActionCopy.COPY_FAILURE)
+                                            }
+                                        }
+                                    },
+                                ),
+                            )
+                        }
+                        if (sessionId.isNotBlank()) {
+                            add(
+                                NaraAnswerMenuItem(
+                                    id = "msg-session-id",
+                                    label = "세션 ID 복사",
+                                    onClick = {
+                                        copyScope.launch {
+                                            copyTextHonestly(clipboard, sessionId, notifyToast)
+                                        }
+                                    },
+                                ),
+                            )
+                        }
+                    }
+                    add(NaraAnswerMenuGroup(title = "복사하기", items = copyItems))
+                }
+            } else {
+                emptyList()
+            }
+            NaraAnswerActionSurface(
+                messageId = message.messageId,
+                groups = menuGroups,
+                selectionActive = selectionController.hasActiveSelection,
+                onMenuOpened = { selectionController.snapshotSelection() },
+                onMenuClosed = { selectionController.clearMenuSnapshot() },
+                modifier = Modifier.testTag("nara-assistant-msg"),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = AgentFlowSpacing.s1u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     Text(
                         text = "어시스턴트",
                         style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                         color = tokens.fg3,
                     )
-                    if (message.content.isNotBlank()) {
-                        val showTellPm = !projectId.isNullOrBlank() && sessionRole == "agent" && !isSideChat && onTellPm != null
-                        val hasPrimaryActions = onFollowUpQuote != null || onSideChatQuote != null || showTellPm
-                        val hasMenuActions = hasPrimaryActions || sessionId.isNotBlank()
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CopyTextButton(text = message.content)
-                            if (hasMenuActions) {
-                                val clipboard = LocalClipboard.current
-                                val copyScope = rememberCoroutineScope()
-                                var menuOpen by remember(message.messageId) { mutableStateOf(false) }
-                                fun copyText(value: String) {
-                                    copyScope.launch {
-                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("agentflow", value)))
-                                    }
-                                }
-                                Box {
-                                    TextButton(
-                                        onClick = { menuOpen = true },
-                                        modifier = Modifier
-                                            .heightIn(min = NaraTouchMetrics.touchTarget)
-                                            .testTag("assistant-msg-more-${message.messageId}"),
-                                    ) {
-                                        Text("더 보기", color = tokens.fg2)
-                                    }
-                                    DropdownMenu(
-                                        expanded = menuOpen,
-                                        onDismissRequest = { menuOpen = false },
-                                        containerColor = tokens.sheetBg,
-                                    ) {
-                                        if (onFollowUpQuote != null) {
-                                            DropdownMenuItem(
-                                                text = { Text("이 답변으로 이어 묻기", color = tokens.fg) },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    onFollowUpQuote(message.content)
-                                                },
-                                            )
-                                        }
-                                        if (onSideChatQuote != null) {
-                                            DropdownMenuItem(
-                                                text = { Text("하던 일은 두고 잠깐 물어보기", color = tokens.fg) },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    onSideChatQuote(message.content)
-                                                },
-                                            )
-                                        }
-                                        if (showTellPm) {
-                                            val pmProjectId = requireNotNull(projectId)
-                                            val tellPm = requireNotNull(onTellPm)
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Column {
-                                                        Text("PM에게 전달", color = tokens.fg)
-                                                        if (!answerActionEnabled && !answerActionBlockedReason.isNullOrBlank()) {
-                                                            Text(
-                                                                answerActionBlockedReason,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = tokens.fg3,
-                                                            )
-                                                        }
-                                                    }
-                                                },
-                                                enabled = answerActionEnabled && !isAnswerActionBusy,
-                                                onClick = {
-                                                    menuOpen = false
-                                                    tellPm(pmProjectId, sessionTitle, message.content)
-                                                },
-                                            )
-                                        }
-                                        if (sessionId.isNotBlank()) {
-                                            if (hasPrimaryActions) {
-                                                HorizontalDivider(color = tokens.line)
-                                            }
-                                            DropdownMenuItem(
-                                                text = { Text("답변 복사", color = tokens.fg) },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    copyText(message.content)
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("마크다운 복사", color = tokens.fg) },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    copyText(message.displayContent)
-                                                },
-                                            )
-                                            if (onExportSessionJson != null) {
-                                                DropdownMenuItem(
-                                                    text = { Text("JSON 복사", color = tokens.fg) },
-                                                    enabled = !isAnswerActionBusy,
-                                                    onClick = {
-                                                        menuOpen = false
-                                                        onExportSessionJson { jsonText ->
-                                                            clipboard.setClipEntry(
-                                                                ClipEntry(ClipData.newPlainText("agentflow", jsonText)),
-                                                            )
-                                                        }
-                                                    },
-                                                )
-                                            }
-                                            DropdownMenuItem(
-                                                text = { Text("세션 ID 복사", color = tokens.fg) },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    copyText(sessionId)
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
+                    val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
+                        partitionInlineReportBlocks(message.genuiBlocks)
+                    }
+                    if (reportBlocks.isNotEmpty()) {
+                        NaraInlineReportGroup(blocks = reportBlocks)
+                    }
+                    NaraSelectionQuoteScope(
+                        controller = selectionController,
+                        onQuoteSelected = onFollowUpQuote?.let { quote ->
+                            { selected ->
+                                quote(selected)
+                                notifyToast(true, NaraMessageActionCopy.QUOTE_SELECTED_TOAST)
                             }
+                        },
+                        onSideChatSelected = onSideChatQuote?.let { sideChat ->
+                            { selected ->
+                                sideChat(selected)
+                                notifyToast(true, NaraMessageActionCopy.SIDE_CHAT_SELECTED_TOAST)
+                            }
+                        },
+                        onCopyResult = notifyToast,
+                    ) {
+                        MarkdownText(
+                            text = message.displayContent,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                        )
+                    }
+                    otherBlocks.forEach { block ->
+                        val allowed = block as? GenUiGateResult.Allowed
+                        val isHidden = allowed != null && (
+                            allowed.id in hiddenChoiceBlockIds ||
+                                allowed.blockId in hiddenChoiceBlockIds
+                            )
+                        if (!isHidden) {
+                            SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                         }
                     }
-                }
-                val (reportBlocks, otherBlocks) = remember(message.genuiBlocks) {
-                    partitionInlineReportBlocks(message.genuiBlocks)
-                }
-                if (reportBlocks.isNotEmpty()) {
-                    NaraInlineReportGroup(blocks = reportBlocks)
-                }
-                SelectionContainer {
-                    MarkdownText(
-                        text = message.displayContent,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg,
-                    )
-                }
-                otherBlocks.forEach { block ->
-                    val allowed = block as? GenUiGateResult.Allowed
-                    val isHidden = allowed != null && (
-                        allowed.id in hiddenChoiceBlockIds ||
-                            allowed.blockId in hiddenChoiceBlockIds
+                    if (htmlArtifacts.isNotEmpty()) {
+                        SessionHtmlArtifactCards(
+                            sessionId = sessionId,
+                            threadId = message.threadId,
+                            itemId = message.messageId,
+                            artifacts = htmlArtifacts,
+                            previewsByArtifactId = htmlPreviewsByArtifactId,
+                            scopeKey = htmlPreviewScopeKey,
                         )
-                    if (!isHidden) {
-                        SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                     }
-                }
-                if (htmlArtifacts.isNotEmpty()) {
-                    SessionHtmlArtifactCards(
-                        sessionId = sessionId,
-                        threadId = message.threadId,
-                        itemId = message.messageId,
-                        artifacts = htmlArtifacts,
-                        previewsByArtifactId = htmlPreviewsByArtifactId,
-                        scopeKey = htmlPreviewScopeKey,
-                    )
                 }
             }
         }

@@ -7,7 +7,13 @@ use super::pm_mcp::{PmPlanSlice, PmToolError};
 
 pub use crate::role_turn_types::PM_WORK_TASKS_GUIDANCE;
 
-pub(crate) const WORK_FIELDS: [&str; 4] = ["kind", "title", "completion", "dependsOn"];
+pub(crate) const WORK_FIELDS: [&str; 5] = [
+    "kind",
+    "title",
+    "completion",
+    "dependsOn",
+    "requiresFullResults",
+];
 pub(crate) const DEPENDENCY_REJECTED: &str = "dependency_rejected";
 
 const MAX_KIND_CHARS: usize = 40;
@@ -26,6 +32,8 @@ pub struct PmWorkFields {
     pub completion: WorkCompletion,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub requires_full_results: Vec<String>,
 }
 
 fn completes_with_checks() -> WorkCompletion {
@@ -39,6 +47,7 @@ impl Default for PmWorkFields {
             title: None,
             completion: completes_with_checks(),
             depends_on: Vec::new(),
+            requires_full_results: Vec::new(),
         }
     }
 }
@@ -58,30 +67,41 @@ impl PmWorkFields {
                     invalid("`completion` must be checks, human_choice, or human_approval")
                 })?,
         };
-        let depends_on = match args.get("dependsOn") {
-            None => Vec::new(),
-            Some(value) => {
-                let items = value
-                    .as_array()
-                    .filter(|items| items.len() <= MAX_DEPENDENCIES)
-                    .ok_or_else(|| invalid("`dependsOn` must be a short array of slice refs"))?;
-                items
-                    .iter()
-                    .map(|item| read_text(item, "dependsOn", MAX_REF_CHARS))
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-        };
+        let depends_on = read_ref_list(args, "dependsOn")?;
+        if completion == WorkCompletion::Checks && args.contains_key("requiresFullResults") {
+            return Err(invalid(
+                "`requiresFullResults` is only supported for human_choice or human_approval tasks",
+            ));
+        }
+        let requires_full_results = read_ref_list(args, "requiresFullResults")?;
         Ok(Self {
             kind: optional_text(args, "kind", MAX_KIND_CHARS)?,
             title: optional_text(args, "title", MAX_TITLE_CHARS)?,
             completion,
             depends_on,
+            requires_full_results,
         })
     }
 }
 
 fn invalid(message: impl Into<String>) -> PmToolError {
     PmToolError::new("invalid_params", message)
+}
+
+fn read_ref_list(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, PmToolError> {
+    match args.get(key) {
+        None => Ok(Vec::new()),
+        Some(value) => {
+            let items = value
+                .as_array()
+                .filter(|items| items.len() <= MAX_DEPENDENCIES)
+                .ok_or_else(|| invalid(format!("`{key}` must be a short array of slice refs")))?;
+            items
+                .iter()
+                .map(|item| read_text(item, key, MAX_REF_CHARS))
+                .collect()
+        }
+    }
 }
 
 fn read_text(value: &Value, key: &str, max_chars: usize) -> Result<String, PmToolError> {
@@ -116,8 +136,18 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
         return;
     };
     input["required"] = json!(["slices"]);
+    input["properties"]["baseOid"]["description"] =
+        json!("Base commit (required if any slice uses checks).");
     let item = &mut input["properties"]["slices"]["items"];
     item["required"] = json!(["ref", "task", "provider", "model"]);
+    item["properties"]["provider"] = super::pm_mcp::registered_provider_schema();
+    item["properties"]["ownedPaths"]["description"] =
+        json!("Paths owned by a checks slice (omit for human_choice or human_approval).");
+    item["properties"]["acceptanceCommand"]["description"] =
+        json!("Acceptance command for a checks slice (omit for human_choice or human_approval).");
+    item["properties"]["task"]["description"] = json!(
+        "Self-contained worker instructions delivered verbatim (include path scope and acceptance command only for checks slices)."
+    );
     let text = |description: &str, max: usize| json!({ "type": "string", "description": description, "minLength": 1, "maxLength": max });
     item["properties"]["kind"] = text(
         "Short label shown to the owner, such as dev, design, or ad. It never changes behavior.",
@@ -135,19 +165,62 @@ pub(crate) fn extend_slice_schema(definitions: &mut [Value], tool: &str) {
         "items": { "type": "string", "minLength": 1, "maxLength": MAX_REF_CHARS },
         "maxItems": MAX_DEPENDENCIES,
     });
+    item["properties"]["requiresFullResults"] = json!({
+        "type": "array",
+        "description": "Subset of `dependsOn` refs (for human_choice or human_approval tasks) whose approved full result text must fit without truncation before this task starts.",
+        "items": { "type": "string", "minLength": 1, "maxLength": MAX_REF_CHARS },
+        "maxItems": MAX_DEPENDENCIES,
+    });
 }
 
 pub(crate) fn check_dependencies(slices: &[PmPlanSlice]) -> Result<(), PmToolError> {
     let fail = |message: String| PmToolError::new("invalid_dependency", message);
+    let by_ref: BTreeMap<&str, &PmPlanSlice> = slices
+        .iter()
+        .map(|slice| (slice.slice_ref.as_str(), slice))
+        .collect();
     let mut waiting: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for slice in slices {
         let needed: BTreeSet<&str> = slice.work.depends_on.iter().map(String::as_str).collect();
         for reference in &needed {
-            if *reference == slice.slice_ref
-                || !slices.iter().any(|other| other.slice_ref == *reference)
-            {
+            if *reference == slice.slice_ref || !by_ref.contains_key(reference) {
                 return Err(fail(format!(
                     "slice {} depends on {reference}, which is not another slice of this plan",
+                    slice.slice_ref
+                )));
+            }
+        }
+        if slice.work.uses_checks() && !slice.work.requires_full_results.is_empty() {
+            return Err(invalid(
+                "`requiresFullResults` is only supported for human_choice or human_approval tasks",
+            ));
+        }
+        let mut seen_required = BTreeSet::new();
+        for reference in &slice.work.requires_full_results {
+            let trimmed = reference.trim();
+            if trimmed.is_empty()
+                || trimmed != reference
+                || trimmed.chars().count() > MAX_REF_CHARS
+                || trimmed.chars().any(char::is_control)
+                || !seen_required.insert(trimmed)
+            {
+                return Err(fail(format!(
+                    "slice {} has invalid or duplicate requiresFullResults entry {reference}",
+                    slice.slice_ref
+                )));
+            }
+            if !needed.contains(trimmed) {
+                return Err(fail(format!(
+                    "slice {} requires full result of {trimmed}, which is not in its dependsOn",
+                    slice.slice_ref
+                )));
+            }
+            if by_ref
+                .get(trimmed)
+                .is_some_and(|other| other.work.uses_checks())
+            {
+                return Err(fail(format!(
+                    "slice {} cannot require full result of checks slice {trimmed}",
                     slice.slice_ref
                 )));
             }
@@ -218,6 +291,9 @@ pub(crate) fn stored_slice_json(
         stored["title"] = json!(slice.work.title);
         stored["completion"] = json!(slice.work.completion);
         stored["dependsOn"] = json!(slice.work.depends_on);
+        if !slice.work.requires_full_results.is_empty() {
+            stored["requiresFullResults"] = json!(slice.work.requires_full_results);
+        }
     }
     stored
 }

@@ -1,3 +1,4 @@
+use af_desk_db::conversation_quotes::ConversationMessage;
 use af_desk_db::{
     PAUSED_BY_RESTART, PmSwarmSlice, SliceMode, SliceProvenance, WorkMessage, WorkOption,
     WorkOwnerMessage, WorkRequest, WorkRequestType, WorkTurn,
@@ -36,6 +37,7 @@ fn task(slice_ref: &str, completion: WorkCompletion) -> PmWorkTask {
         kind: None,
         title: Some(slice_ref.to_string()),
         depends_on: Vec::new(),
+        requires_full_results: Vec::new(),
         parent_session_id: "pm".to_string(),
         session_id: Some(format!("session-{slice_ref}")),
         stopped_at: None,
@@ -94,6 +96,7 @@ fn snapshot(tasks: Vec<PmWorkTask>) -> WorkSnapshot {
         notes: HashMap::new(),
         session_providers: HashMap::new(),
         provider_refusals: HashMap::new(),
+        read_only_blocked_providers: HashSet::new(),
         runs: HashMap::new(),
         answers: PmAnswerSummary::default(),
         estop: false,
@@ -468,8 +471,28 @@ fn talking_to_a_paused_task_reaches_the_pm_and_time_never_changes_the_revision()
     });
     let snapshot = snapshot(vec![task]);
     assert_eq!(
-        snapshot.digest(),
-        ["- poster [poster] status=running owner_said_in_task=\"더 밝게\""]
+        snapshot.digest(|id, limit| {
+            assert_eq!(id, "session-poster");
+            assert_eq!(limit, 8);
+            Ok(ConversationWindow {
+                messages: vec![ConversationMessage {
+                    message_id: "direct".to_string(),
+                    text: "더 밝게\n부탁해요".to_string(),
+                }],
+                omitted: false,
+            })
+        }),
+        [r#"- poster [poster] status=running owner_said_in_task="더 밝게\n부탁해요""#]
+    );
+    let unavailable = snapshot.digest(|_, _| {
+        Err(DbError::NotFound {
+            code: "session_not_found",
+            message: "unavailable".into(),
+        })
+    });
+    assert_eq!(
+        unavailable,
+        ["- poster [poster] status=running owner_messages_incomplete=true"]
     );
     let early = snapshot.to_json(later());
     let late = snapshot.to_json(later() + chrono::Duration::seconds(30));
@@ -478,6 +501,32 @@ fn talking_to_a_paused_task_reaches_the_pm_and_time_never_changes_the_revision()
         early["tasks"][0]["elapsedMs"],
         late["tasks"][0]["elapsedMs"]
     );
+}
+
+#[test]
+fn pm_sees_the_last_constraint_without_treating_a_partial_message_as_complete() {
+    let token = ["ghp", "_", &"a1B2".repeat(9)].concat();
+    let mut digest = String::new();
+    append_direct_messages(
+        &mut digest,
+        ConversationWindow {
+            messages: vec![ConversationMessage {
+                message_id: "long".to_string(),
+                text: format!(
+                    "포스터 {token}\n{}\n게시하지 마세요",
+                    "구성".repeat(MAX_DIRECT_CHARS)
+                ),
+            }],
+            omitted: false,
+        },
+    );
+    assert!(digest.contains("owner_messages_incomplete=true"));
+    assert!(digest.contains("포스터") && digest.contains("게시하지 마세요"));
+    assert!(!digest.contains(&token) && !digest.contains('\n'));
+    assert!(digest.chars().count() < MAX_DIRECT_CHARS + 100);
+    digest.clear();
+    append_direct_messages(&mut digest, ConversationWindow::default());
+    assert_eq!(digest, " owner_messages_incomplete=true");
 }
 
 #[test]
@@ -525,7 +574,7 @@ fn completed_work_session_without_mcp_transport_reports_explicit_reason() {
         });
         let view = first(&snapshot(vec![completed]));
         assert_eq!(view["status"], "needs_review", "{}", provider.id());
-        if provider.skill_transport() == SkillTransport::Host {
+        if !provider.supports_session_work_tools_mcp() {
             assert_eq!(
                 view["reason"],
                 "provider_mcp_unsupported",
@@ -543,14 +592,14 @@ fn completed_work_session_without_mcp_transport_reports_explicit_reason() {
 
     let mcp_provider = SupportedProvider::ALL
         .into_iter()
-        .find(|provider| provider.skill_transport() != SkillTransport::Host)
+        .find(|provider| provider.supports_session_work_tools_mcp())
         .expect("mcp provider");
-    let host_provider = SupportedProvider::ALL
+    let unsupported_provider = SupportedProvider::ALL
         .into_iter()
-        .find(|provider| provider.skill_transport() == SkillTransport::Host);
-    if let Some(host_provider) = host_provider {
+        .find(|provider| !provider.supports_session_work_tools_mcp());
+    if let Some(unsupported_provider) = unsupported_provider {
         let switched_to_mcp = with(session_task(Some("completed")), |task| {
-            task.slice.pinned_provider = host_provider.id().to_string();
+            task.slice.pinned_provider = unsupported_provider.id().to_string();
         });
         let mut snap = snapshot(vec![switched_to_mcp]);
         snap.session_providers
@@ -561,12 +610,14 @@ fn completed_work_session_without_mcp_transport_reports_explicit_reason() {
         assert!(snap.can_resume_task(&snap.tasks[0]));
         assert!(!snap.is_mcp_unsupported(&snap.tasks[0]));
 
-        let switched_to_host = with(session_task(Some("completed")), |task| {
+        let switched_to_unsupported = with(session_task(Some("completed")), |task| {
             task.slice.pinned_provider = mcp_provider.id().to_string();
         });
-        let mut snap = snapshot(vec![switched_to_host]);
-        snap.session_providers
-            .insert("slice-poster".to_string(), host_provider.id().to_string());
+        let mut snap = snapshot(vec![switched_to_unsupported]);
+        snap.session_providers.insert(
+            "slice-poster".to_string(),
+            unsupported_provider.id().to_string(),
+        );
         let view = first(&snap);
         assert_eq!(view["reason"], "provider_mcp_unsupported");
         assert_eq!(view["canResume"], false);
@@ -632,22 +683,212 @@ fn approved_check_run_with_provider_refusal_reports_refusal_instead_of_waiting_s
 fn for_past_attempt_preserves_session_provider_override() {
     let mcp_provider = SupportedProvider::ALL
         .into_iter()
-        .find(|provider| provider.skill_transport() != SkillTransport::Host)
+        .find(|provider| provider.supports_session_work_tools_mcp())
         .expect("mcp provider");
-    let host_provider = SupportedProvider::ALL
+    let unsupported_provider = SupportedProvider::ALL
         .into_iter()
-        .find(|provider| provider.skill_transport() == SkillTransport::Host);
-    if let Some(host_provider) = host_provider {
+        .find(|provider| !provider.supports_session_work_tools_mcp());
+    if let Some(unsupported_provider) = unsupported_provider {
         let past = with(session_task(Some("completed")), |task| {
             task.slice.pinned_provider = mcp_provider.id().to_string();
         });
         let mut parent = snapshot(Vec::new());
-        parent
-            .session_providers
-            .insert("slice-poster".to_string(), host_provider.id().to_string());
+        parent.session_providers.insert(
+            "slice-poster".to_string(),
+            unsupported_provider.id().to_string(),
+        );
         let view = first(&parent.for_past_attempt(past, HashMap::new()));
         assert_eq!(view["status"], "needs_review");
         assert_eq!(view["reason"], "provider_mcp_unsupported");
         assert_eq!(view["canResume"], false);
     }
+}
+
+#[test]
+fn approved_runnable_task_without_work_tool_mcp_stops_before_slot_and_host_hold() {
+    let approved = |provider: &str| {
+        with(session_task(None), |task| {
+            task.slice.state = SliceState::Approved;
+            task.session_id = None;
+            task.slice.pinned_provider = provider.to_string();
+        })
+    };
+    for provider in SupportedProvider::ALL {
+        let mut snap = snapshot(vec![approved(provider.id())]);
+        let view = first(&snap);
+        if provider.supports_session_work_tools_mcp() {
+            assert_eq!(view["status"], "waiting", "{}", provider.id());
+            assert_eq!(view["reason"], "slot", "{}", provider.id());
+            assert!(
+                !snap.is_mcp_unsupported(&snap.tasks[0]),
+                "{}",
+                provider.id()
+            );
+        } else {
+            assert_eq!(view["status"], "needs_review", "{}", provider.id());
+            assert_eq!(
+                view["reason"],
+                "provider_mcp_unsupported",
+                "{}",
+                provider.id()
+            );
+            assert_eq!(view["canPause"], false, "{}", provider.id());
+            assert_eq!(view["canResume"], false, "{}", provider.id());
+            assert!(snap.is_mcp_unsupported(&snap.tasks[0]), "{}", provider.id());
+            assert!(!snap.can_resume_task(&snap.tasks[0]), "{}", provider.id());
+
+            snap.host_hold = true;
+            let held = first(&snap);
+            assert_eq!(held["status"], "needs_review", "{}", provider.id());
+            assert_eq!(
+                held["reason"],
+                "provider_mcp_unsupported",
+                "{}",
+                provider.id()
+            );
+            assert_eq!(held["canPause"], false, "{}", provider.id());
+            assert_eq!(held["canResume"], false, "{}", provider.id());
+        }
+    }
+
+    let checks = with(task("app", WorkCompletion::Checks), |task| {
+        task.slice.state = SliceState::Approved;
+        task.session_id = None;
+        task.slice.pinned_provider = SupportedProvider::Grok.id().to_string();
+    });
+    let checks_snap = snapshot(vec![checks]);
+    assert_eq!(first(&checks_snap)["status"], "waiting");
+    assert_eq!(first(&checks_snap)["reason"], "slot");
+    assert!(!checks_snap.is_mcp_unsupported(&checks_snap.tasks[0]));
+
+    let mcp_provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|provider| provider.supports_session_work_tools_mcp())
+        .expect("mcp provider");
+    let mut overridden_to_unsupported = snapshot(vec![approved(mcp_provider.id())]);
+    overridden_to_unsupported.session_providers.insert(
+        "slice-poster".to_string(),
+        SupportedProvider::Grok.id().to_string(),
+    );
+    assert_eq!(
+        first(&overridden_to_unsupported)["reason"],
+        "provider_mcp_unsupported"
+    );
+    assert!(overridden_to_unsupported.is_mcp_unsupported(&overridden_to_unsupported.tasks[0]));
+
+    let mut overridden_to_supported = snapshot(vec![approved(SupportedProvider::Grok.id())]);
+    overridden_to_supported
+        .session_providers
+        .insert("slice-poster".to_string(), mcp_provider.id().to_string());
+    assert_eq!(first(&overridden_to_supported)["status"], "waiting");
+    assert_eq!(first(&overridden_to_supported)["reason"], "slot");
+    assert!(!overridden_to_supported.is_mcp_unsupported(&overridden_to_supported.tasks[0]));
+}
+
+#[test]
+fn approved_unsupported_task_preserves_existing_status_priorities() {
+    let base = || {
+        with(session_task(None), |task| {
+            task.slice.state = SliceState::Approved;
+            task.session_id = None;
+            task.slice.pinned_provider = SupportedProvider::Grok.id().to_string();
+        })
+    };
+
+    let dep = task("copy", WorkCompletion::HumanApproval);
+    let waiting = with(base(), |task| {
+        task.depends_on = vec!["copy".to_string()];
+    });
+    let waiting_snap = snapshot(vec![waiting, dep]);
+    assert_eq!(first(&waiting_snap)["status"], "waiting");
+    assert_eq!(first(&waiting_snap)["reason"], "dependency");
+    assert!(!waiting_snap.is_mcp_unsupported(&waiting_snap.tasks[0]));
+
+    let mut refused_snap = snapshot(vec![base()]);
+    refused_snap.provider_refusals.insert(
+        "slice-poster".to_string(),
+        FactoryWorkerRefusal {
+            provider: Some(SupportedProvider::Grok.id().to_string()),
+            code: "provider_disabled".to_string(),
+            missing: None,
+            message: "Grok disabled".to_string(),
+        },
+    );
+    assert_eq!(first(&refused_snap)["status"], "paused");
+    assert_eq!(first(&refused_snap)["reason"], "provider_disabled");
+    assert!(!refused_snap.is_mcp_unsupported(&refused_snap.tasks[0]));
+
+    let paused = with(base(), |task| {
+        task.stopped_at = Some(AT.to_string());
+        task.stop_reason = Some("user".to_string());
+    });
+    let paused_snap = snapshot(vec![paused]);
+    assert_eq!(first(&paused_snap)["status"], "paused");
+    assert_eq!(first(&paused_snap)["reason"], "user");
+    assert_eq!(first(&paused_snap)["canResume"], false);
+    assert!(paused_snap.is_mcp_unsupported(&paused_snap.tasks[0]));
+
+    let mut estop_snap = snapshot(vec![base()]);
+    estop_snap.estop = true;
+    estop_snap.estop_epoch = 1;
+    assert_eq!(first(&estop_snap)["status"], "paused");
+    assert_eq!(first(&estop_snap)["reason"], "estop");
+    assert_eq!(first(&estop_snap)["canResume"], false);
+
+    let open_req = with(base(), |task| {
+        task.request = Some(request(WorkRequestType::Question, WorkRequestPhase::Open));
+    });
+    let req_snap = snapshot(vec![open_req]);
+    assert_eq!(first(&req_snap)["status"], "needs_review");
+    assert_eq!(first(&req_snap)["reason"], "question");
+    assert!(!req_snap.is_mcp_unsupported(&req_snap.tasks[0]));
+
+    let running = with(base(), |task| {
+        task.turn = Some(WorkTurn {
+            id: "turn".to_string(),
+            status: "running".to_string(),
+            started_at: AT.to_string(),
+            completed_at: None,
+            first_started_at: AT.to_string(),
+        });
+    });
+    let running_snap = snapshot(vec![running]);
+    assert_eq!(first(&running_snap)["status"], "running");
+    assert!(!running_snap.is_mcp_unsupported(&running_snap.tasks[0]));
+
+    let unapproved = with(base(), |task| {
+        task.plan_approved = false;
+        task.slice.state = SliceState::Scoped;
+    });
+    let unapproved_snap = snapshot(vec![unapproved]);
+    assert_eq!(first(&unapproved_snap)["status"], "not_started");
+    assert_eq!(first(&unapproved_snap)["reason"], "plan_not_approved");
+    assert!(!unapproved_snap.is_mcp_unsupported(&unapproved_snap.tasks[0]));
+
+    let withdrawn = with(base(), |task| {
+        task.slice.state = SliceState::Withdrawn;
+    });
+    let withdrawn_snap = snapshot(vec![withdrawn]);
+    assert_eq!(first(&withdrawn_snap)["status"], "failed");
+    assert_eq!(first(&withdrawn_snap)["reason"], "withdrawn");
+    assert!(!withdrawn_snap.is_mcp_unsupported(&withdrawn_snap.tasks[0]));
+
+    let done = with(base(), |task| {
+        task.accepted_at = Some(LATER.to_string());
+    });
+    let done_snap = snapshot(vec![done]);
+    assert_eq!(first(&done_snap)["status"], "done");
+    assert!(!done_snap.is_mcp_unsupported(&done_snap.tasks[0]));
+
+    let start_failed = with(base(), |task| {
+        task.outbox = vec![WorkMessage {
+            key: "k".to_string(),
+            text: "t".to_string(),
+        }];
+        task.failure_code = Some("start_failed".to_string());
+    });
+    let failed_snap = snapshot(vec![start_failed]);
+    assert_eq!(first(&failed_snap)["status"], "failed");
+    assert_eq!(first(&failed_snap)["reason"], "start_failed");
+    assert!(!failed_snap.is_mcp_unsupported(&failed_snap.tasks[0]));
 }

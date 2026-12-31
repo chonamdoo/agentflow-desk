@@ -63,7 +63,7 @@
 - [질문 바로가기](Nara-설정-비교.html?screen=jump&platform=mac)에서 질문과 답변을 미리 보고 북마크만 찾는다. 선택과 복귀 뒤 작성 중인 글을 대조한다. #4275
 - [새 일정](Nara-설정-비교.html?screen=scheduleNew&platform=phone&layout=b)에서 담당 봇과 할 일, 반복, 시간대와 다음 3회를 확인한다. 저장한 일정은 처음에 일시정지다. 상세에서 켜고 다른 일정이 유지되는지 본다. #4288, #4374, #4375, #4376
 - [미러 도구](Nara-설정-비교.html?screen=mirrorAndroid&platform=mac)는 아래 한 줄에 모았다. [기기 선택](Nara-설정-비교.html?screen=mirrorTargets&platform=phone&layout=b)과 더보기의 전원 종료를 구분한다. iOS 시험용 앱과 Android Compose의 첫 기기 선택 화면은 카드 구성이 다르다. 제품 일치 판정은 보류한다. #4377
-- [HTML 예시](Nara-설정-비교.html?screen=rendered&platform=web)에서 미리 보기, 원문, 확대와 복귀를 확인한다. 고정된 자료를 사용한다. 사용자 HTML의 안전한 변환, 권한과 만료는 제품 검증 범위다. #4378
+- [HTML 예시](Nara-설정-비교.html?screen=rendered&platform=web)는 대화에서 이미 바로 보여 주는 인라인 HTML 응답(미리 보기·원문·확대·복귀)으로 유지한다. 별도로 [결과 파일 미리 보기 A안](Nara-설정-비교.html?screen=desktopPreview&platform=web)([Mac](Nara-설정-비교.html?screen=desktopPreview&platform=mac), 2026-12-31 01:56 승인)은 대화에서 명시적으로 결과 파일 6종(HTML·차트·CSV/TSV 표·Markdown·저장된 셀·출력만의 노트북·이미지/SVG)을 눌러 열 때 기존 오른쪽 패널(좁은 창 한 화면씩 `←` 복귀)로 열어 원문·찾기·복사(실패 안내 포함)·확대/`Esc` 초점 복귀·대화 스크롤·초안 유지·웹 리사이즈 복구를 확인한다. PNG·JPG는 기존 이미지 보기와 확대·복귀를 쓴다. 텍스트 원문·찾기·복사는 SVG처럼 원문이 있는 파일에서만 제공한다. 고정된 포스터전 자료(184건 · 218/300부 · 72.7%)를 사용하며 코드 실행과 외부 요청을 차단한다. 제품 변환·권한·만료는 후속 구현 검증 범위다. #4378, #4477
 - [압축 중](Nara-설정-비교.html?screen=packing&platform=mac), [실패](Nara-설정-비교.html?screen=packingError&platform=mac), [완료](Nara-설정-비교.html?screen=packed&platform=mac), [새 메시지](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)를 구분한다. 압축 상태는 예시 이벤트로 전환한다. 제품은 해당 세션의 실제 응답을 사용한다. #4379
 
 ### 휴대폰에서 대화를 읽는 위치와 실행 중인 작업
@@ -128,7 +128,7 @@
 [피처맵](Nara-피처맵.html#피처맵)에서 행 번호를 검색할 수 있다. 휴대폰용 시안은 비행기 모드에서도 열 수 있다. 내려받은 묶음에서 원본 PNG를 볼 때는 이미지 폴더를 함께 둔다.
 
 - 현재 피처맵의 연결 수와 검증 범위는 [시안을 읽는 방법](#시안을-읽는-방법)에 적었다. 2026-12-30 `ae670d62a6`에서 13.26의 4행을 분리해 552행 중 513행이 됐다. 직전 `main` 커밋 `c6efc65918` 당시 수치는 548행 중 509행(세부 동작 471행, 나머지 연결 행 38행)이었다.
-- `node docs/design/nara/check-feature-links.mjs`는 최신 진입점과 시안 연결을 확인한다. 행 번호 중복, 사라진 화면, 빈 화면과 중복 연결 안내를 찾는다. 제품 합격 판정은 별도로 남긴다.
+- 이슈별로 `node docs/design/nara/check-feature-links.mjs focused updates`의 화면명을 해당 설정에 맞춘다. 전체 이슈를 마친 후 `node docs/design/nara/check-feature-links.mjs all`로 최신 진입점과 시안 연결을 확인한다. 행 번호 중복, 사라진 화면, 빈 화면과 중복 연결 안내를 찾는다. 제품 합격 판정은 별도로 남긴다.
 - 320~1440px 범위에서 피처맵 여섯 탭과 1,711개 화면 링크를 확인했다. 질문 주소 두 곳을 통합하기 전에는 화면 조합 5,132개에서 가로 넘침, 경계 이탈, 겹침과 빈 화면을 검사했다. 의도한 스크롤과 말줄임은 제외한다.
 - 서버 시험의 분기 누락은 #4307에서 수정했다. Mac 식별자 수집은 #4329에서 수정했다. 호출 경로 검사 #4311은 #4337에서 수정하고 G1을 다시 통과했다. 배포용 요약 #4304는 별도로 추적한다.
 - [미확인] 전체 제품의 실제 계정별 측정, 원격 기기 간 복구, 네 플랫폼의 최신 화면 대조와 배포 검증은 남아 있다.

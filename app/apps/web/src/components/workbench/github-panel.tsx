@@ -174,6 +174,7 @@ export function GitHubPanel({ sessionId }: { sessionId: string }) {
     <div
       data-part="view"
       data-view-kind="text"
+      data-panel-scroll="github"
       className="h-full space-y-6 overflow-y-auto p-4 scroll-thin"
     >
       {data.pr && (

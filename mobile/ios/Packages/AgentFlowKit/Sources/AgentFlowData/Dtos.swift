@@ -670,13 +670,19 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let afRun: String?
         public let afRunSnake: String?
         public let forkedFrom: JsonValue?
+        public let parentSessionId: String?
         public let autonomy: String?
         public let effectiveAutonomy: String?
         public let limitResume: JsonValue?
         public let sessionMode: String?
+        public let hostLoginInUse: Bool?
 
         public var isSideChat: Bool {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
+        }
+
+        public var isWorkTask: Bool {
+            PmWorkTasksContract.isWorkTaskPurpose(purpose)
         }
 
         public var sideChatParentSessionId: String? {
@@ -706,15 +712,19 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             afRun: String?,
             afRunSnake: String?,
             forkedFrom: JsonValue? = nil,
+            parentSessionId: String? = nil,
             autonomy: String? = nil,
             effectiveAutonomy: String? = nil,
             limitResume: JsonValue? = nil,
-            sessionMode: String? = nil
+            sessionMode: String? = nil,
+            hostLoginInUse: Bool? = nil
         ) {
             self.autonomy = autonomy
             self.effectiveAutonomy = effectiveAutonomy
             self.limitResume = limitResume
             self.sessionMode = sessionMode
+            self.hostLoginInUse = hostLoginInUse == true ? true : nil
+            self.parentSessionId = parentSessionId
             self.id = id
             self.projectId = projectId
             self.title = title
@@ -739,8 +749,40 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case id, projectId, title, purpose, status, role, provider, accountId, model, effort, serviceTier, archivedAt, pinnedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
-            case forkedFrom
+            case forkedFrom, parentSessionId
             case autonomy, effectiveAutonomy, limitResume, sessionMode
+            case hostLoginInUse
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let rawHostLogin = try? container.decode(Bool.self, forKey: .hostLoginInUse)
+            self.init(
+                id: try container.decode(String.self, forKey: .id),
+                projectId: try container.decodeIfPresent(String.self, forKey: .projectId),
+                title: try container.decodeIfPresent(String.self, forKey: .title),
+                purpose: try container.decodeIfPresent(String.self, forKey: .purpose),
+                status: try container.decodeIfPresent(String.self, forKey: .status),
+                role: try container.decodeIfPresent(String.self, forKey: .role),
+                provider: try container.decodeIfPresent(String.self, forKey: .provider),
+                accountId: try container.decodeIfPresent(String.self, forKey: .accountId),
+                model: try container.decodeIfPresent(String.self, forKey: .model),
+                effort: try container.decodeIfPresent(String.self, forKey: .effort),
+                serviceTier: try container.decodeIfPresent(String.self, forKey: .serviceTier),
+                archivedAt: try container.decodeIfPresent(String.self, forKey: .archivedAt),
+                pinnedAt: try container.decodeIfPresent(String.self, forKey: .pinnedAt),
+                updatedAt: try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .updatedAt),
+                createdAt: try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt),
+                afRun: try container.decodeIfPresent(String.self, forKey: .afRun),
+                afRunSnake: try container.decodeIfPresent(String.self, forKey: .afRunSnake),
+                forkedFrom: try container.decodeIfPresent(JsonValue.self, forKey: .forkedFrom),
+                parentSessionId: try container.decodeIfPresent(String.self, forKey: .parentSessionId),
+                autonomy: try container.decodeIfPresent(String.self, forKey: .autonomy),
+                effectiveAutonomy: try container.decodeIfPresent(String.self, forKey: .effectiveAutonomy),
+                limitResume: try container.decodeIfPresent(JsonValue.self, forKey: .limitResume),
+                sessionMode: try container.decodeIfPresent(String.self, forKey: .sessionMode),
+                hostLoginInUse: rawHostLogin == true ? true : nil
+            )
         }
     }
 
@@ -882,6 +924,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let queuedMessages: [QueuedMessageDTO]?
     public let activeTodoPlan: ActiveTodoPlan?
     public let turnTiming: JsonValue?
+    public let workTasks: PmWorkTasksView?
 
     private enum CodingKeys: String, CodingKey {
         case session
@@ -890,6 +933,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         case queuedMessages
         case activeTodoPlan
         case turnTiming
+        case workTasks
     }
 
     public init(
@@ -898,7 +942,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         turns: [SessionTurnDTO]? = nil,
         queuedMessages: [QueuedMessageDTO]?,
         activeTodoPlan: ActiveTodoPlan? = nil,
-        turnTiming: JsonValue? = nil
+        turnTiming: JsonValue? = nil,
+        workTasks: PmWorkTasksView? = nil
     ) {
         self.turnTiming = turnTiming
         self.session = session
@@ -906,6 +951,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         self.turns = turns
         self.queuedMessages = queuedMessages
         self.activeTodoPlan = activeTodoPlan
+        self.workTasks = workTasks
     }
 
     public init(from decoder: Decoder) throws {
@@ -920,6 +966,11 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             self.activeTodoPlan = nil
         }
         self.turnTiming = try container.decodeIfPresent(JsonValue.self, forKey: .turnTiming)
+        do {
+            self.workTasks = try container.decodeIfPresent(PmWorkTasksView.self, forKey: .workTasks)
+        } catch {
+            self.workTasks = nil
+        }
     }
 
     static func isolatingGenuiBlocks(
@@ -939,7 +990,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             turns: turns,
             queuedMessages: queuedMessages,
             activeTodoPlan: activeTodoPlan,
-            turnTiming: turnTiming
+            turnTiming: turnTiming,
+            workTasks: workTasks
         )
     }
 }
@@ -2419,14 +2471,16 @@ extension DtoMapper {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         let linkedCardState = afRun.flatMap { afRunCardStates[$0] }
+        let resolvedProvider = dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil
+        let resolvedAccountId = dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil
         return ProjectSessionSummary(
             id: dto.id,
             projectId: resolvedProjectId,
             title: resolvedTitle,
             status: status,
             role: (dto.role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.role! : "agent"),
-            provider: dto.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.provider : nil,
-            accountId: dto.accountId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.accountId : nil,
+            provider: resolvedProvider,
+            accountId: resolvedAccountId,
             model: dto.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.model : nil,
             effort: dto.effort?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.effort : nil,
             serviceTier: ModelServiceTier.normalizedSelectedId(dto.serviceTier),
@@ -2438,8 +2492,11 @@ extension DtoMapper {
             createdAt: dto.createdAt?.text,
             isSideChat: dto.isSideChat,
             sideChatParentSessionId: dto.sideChatParentSessionId,
+            purpose: dto.purpose?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.purpose : nil,
+            parentSessionId: dto.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.parentSessionId : nil,
             autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy),
-            sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil
+            sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil,
+            hostLoginInUse: dto.hostLoginInUse == true && resolvedAccountId == nil && resolvedProvider != nil
         )
     }
 
@@ -2478,7 +2535,8 @@ extension DtoMapper {
                   dto.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "archived",
                   projectId.isEmpty,
                   !id.hasPrefix("af:"),
-                  !dto.isSideChat else {
+                  !dto.isSideChat,
+                  !dto.isWorkTask else {
                 return nil
             }
             let role = (dto.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2500,7 +2558,8 @@ extension DtoMapper {
             guard archived.isEmpty,
                   dto.status?.lowercased() != "archived",
                   projectId.isEmpty,
-                  !dto.isSideChat else {
+                  !dto.isSideChat,
+                  !dto.isWorkTask else {
                 return nil
             }
             let session = mapProjectSession(dto, afRunCardStates: afRunCardStates)
@@ -2527,6 +2586,7 @@ extension DtoMapper {
                 && session.status?.lowercased() != "archived"
                 && !projectId.isEmpty
                 && !session.isSideChat
+                && !session.isWorkTask
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2689,7 +2749,8 @@ extension DtoMapper {
             activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? []),
             activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? []),
             supplements: ServerMetaMapper.supplements(dto),
-            activityCards: activityCards
+            activityCards: activityCards,
+            workTasks: dto.workTasks
         )
     }
 

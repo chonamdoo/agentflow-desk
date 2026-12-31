@@ -464,6 +464,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(readComposerText(box)).toContain("보존할 메모");
     expect(readComposerText(box)).toContain("#918");
     expect(screen.getByRole("button", { name: "이미지 1, memo.png 빼기" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
+    replaceTextKeepingChips(box, "내가 수정한 메모");
+    expect(screen.queryByTestId("pm-starter-undo-replace")).toBeNull();
+    expect(readComposerText(box)).toBe("내가 수정한 메모[Image #1]");
     expect(send).not.toHaveBeenCalled();
   });
 

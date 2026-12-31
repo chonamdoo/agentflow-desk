@@ -1172,6 +1172,37 @@ fn parse_stt_lang(raw: Option<&str>) -> Result<Option<String>, VoiceErr> {
     Ok(Some(t.split('-').next().unwrap_or(t).to_ascii_lowercase()))
 }
 
+fn resolve_stt_engine(
+    raw_query: Option<&str>,
+    data_dir: &Path,
+) -> Result<(&'static str, Value), VoiceErr> {
+    let mut engines = url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes())
+        .filter(|(key, _)| key == "engine")
+        .map(|(_, value)| value);
+    let requested = engines.next();
+    if engines.next().is_some() {
+        return Err(bad_req("invalid_engine", "Duplicate STT engine"));
+    }
+    let engine = match requested.as_deref() {
+        Some("local") => "local",
+        Some("openai") => "openai",
+        Some("elevenlabs") => "elevenlabs",
+        Some(_) => return Err(bad_req("invalid_engine", "Unknown STT engine")),
+        None => {
+            let settings = try_read_settings_json(data_dir)
+                .map_err(|_| unavail("settings_unreadable", "Unable to read STT settings"))?;
+            if cfg_str(&settings, "/voice/dictation/engine") != Some("local") {
+                return Err(bad_req("stt_engine_required", "Specify an STT engine"));
+            }
+            return Ok(("local", settings));
+        }
+    };
+    Ok((
+        engine,
+        try_read_settings_json(data_dir).unwrap_or(Value::Null),
+    ))
+}
+
 async fn handle_stt(headers: Option<&HeaderMap>, ctx: &Batch3Context<'_>) -> RespRes {
     if ctx.body.len() > MAX_AUDIO_BYTES {
         return Err(ve(
@@ -1180,6 +1211,7 @@ async fn handle_stt(headers: Option<&HeaderMap>, ctx: &Batch3Context<'_>) -> Res
             "Audio > 25 MB",
         ));
     }
+    let (engine, settings) = resolve_stt_engine(ctx.raw_query, ctx.data_dir)?;
     let ct = headers
         .and_then(|h| h.get(CONTENT_TYPE))
         .and_then(|v| v.to_str().ok())
@@ -1197,21 +1229,6 @@ async fn handle_stt(headers: Option<&HeaderMap>, ctx: &Batch3Context<'_>) -> Res
         )
     };
     let q = parse_query_map(ctx.raw_query);
-    let settings = try_read_settings_json(ctx.data_dir).unwrap_or_else(|_| json!({}));
-    let engine = match qstr(&q, "engine") {
-        Some(e @ ("local" | "elevenlabs" | "openai")) => e,
-        Some(o) => {
-            return Err(bad_req(
-                "invalid_engine",
-                format!("Unknown STT engine: {o}"),
-            ));
-        }
-        None => match cfg_str(&settings, "/voice/dictation/engine") {
-            Some("openai") => "openai",
-            Some("local") => "local",
-            _ => "elevenlabs",
-        },
-    };
     let lang = parse_stt_lang(
         qstr(&q, "language").or_else(|| cfg_str(&settings, "/voice/dictation/language")),
     )?;

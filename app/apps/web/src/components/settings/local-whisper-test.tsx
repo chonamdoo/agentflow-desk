@@ -83,7 +83,7 @@ export function WhisperTest({
         </Button>
         {phase === "idle" && !result && !error && (
           <span className="text-2xs text-muted-foreground">
-            Records {TEST_SECONDS} seconds, then transcribes them on this machine.
+            Records {TEST_SECONDS} seconds, then transcribes them on the connected server.
           </span>
         )}
       </div>

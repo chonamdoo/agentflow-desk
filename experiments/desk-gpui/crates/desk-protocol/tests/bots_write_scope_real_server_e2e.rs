@@ -369,7 +369,10 @@ async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
         .unwrap();
     let page = "release-deck";
     let body = serde_json::json!({"pageId":page,"title":"배포","sourceKind":"page_blocks_v1","blocks":[{"kind":"SlideDeck","title":"변경","slides":[{"id":"first","heading":"검토","body":"첫 번째"},{"id":"second","heading":"승인","body":"두 번째"}]}]});
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .post(format!("{}/api/bots/{}/pages", srv.base_url, bot.bot_id))
         .bearer_auth(TEST_TOKEN)
         .json(&body)
@@ -409,7 +412,10 @@ async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
             "kind":"DataTable","title":"변경 결과","columns":columns
         }));
     dashboard["dataSnapshot"] = serde_json::json!({"columns":columns,"rows":[{"state":"통과"}]});
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .post(format!("{}/api/bots/{}/pages", srv.base_url, bot.bot_id))
         .bearer_auth(TEST_TOKEN)
         .json(&dashboard)
@@ -469,7 +475,10 @@ async fn real_server_mac_approval_lets_the_bot_tool_run_once() {
         if let Some(id) = approval_id {
             arguments["approvalId"] = Value::from(id);
         }
-        let reply: Value = reqwest::Client::new()
+        let reply: Value = reqwest::Client::builder()
+            .gzip(false)
+            .build()
+            .unwrap()
             .post(format!("{}/mcp", srv.base_url))
             .bearer_auth(TEST_TOKEN)
             .json(&serde_json::json!({
@@ -623,7 +632,7 @@ async fn real_server_create_options_hosts_and_lsp_status_round_trip() {
     let srv = spawn_isolated_server(root, &dirs[0], &dirs[1], &dirs[2], None).await;
     let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
     let add_host = http
         .post(format!("{}/api/bots/hosts", srv.base_url))
         .bearer_auth(TEST_TOKEN)

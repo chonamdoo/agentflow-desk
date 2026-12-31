@@ -134,7 +134,10 @@ async fn spawn_server(root: &Path) -> (ChildGuard, String) {
 }
 
 async fn owner_post(base_url: &str, path: &str, body: Value) -> Value {
-    let response = reqwest::Client::new()
+    let response = reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .post(format!("{base_url}{path}"))
         .bearer_auth(TOKEN)
         .json(&body)
@@ -148,7 +151,10 @@ async fn owner_post(base_url: &str, path: &str, body: Value) -> Value {
 }
 
 async fn owner_get_text(base_url: &str, path: &str) -> String {
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .gzip(false)
+        .build()
+        .unwrap()
         .get(format!("{base_url}{path}"))
         .bearer_auth(TOKEN)
         .send()

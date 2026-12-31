@@ -16,13 +16,14 @@ use desk_protocol::{
     CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry, DeskClient,
     GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
-    ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, PermissionProbeState, Project, ProjectPatchResult,
-    ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo, RESPONSE_STYLE_PRESETS,
-    RateLimitWindow, RemoteDevice, ResponseStyleSettings, SecretsListResponse, SettingsDocument,
-    TokenSaverLevel, UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode,
-    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    ImageEnginesResponse, ImageTestResponse, LimitResumeMode, MAX_RESPONSE_STYLE_CUSTOM_CHARS,
+    NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, PermissionProbeState,
+    Project, ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
+    RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
+    SecretsListResponse, SettingsDocument, SetupStatusResponse, TokenSaverLevel,
+    UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
+    UpdateStatusResponse, VoiceInventoryResponse, is_limit_resume_split_available,
+    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
@@ -59,12 +60,20 @@ use crate::ui_components::{
     device_scope_summary, format_remote_device_name, render_device_scope_pill,
 };
 
+#[path = "settings_about.rs"]
+pub(crate) mod settings_about;
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_permission_scope.rs"]
+pub(crate) mod settings_permission_scope;
 #[path = "settings_privacy.rs"]
 mod settings_privacy;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
+
+pub use settings_permission_scope::{
+    PermissionScopeEvalState, PermissionScopeSessionContext, PermissionScopeTarget,
+};
 
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
@@ -81,11 +90,12 @@ pub enum SettingsTab {
     Media,
     UpdatesNetwork,
     Shortcuts,
+    About,
 }
 
 impl SettingsTab {
     /// Ordered tabs rendered in the Settings navigation bar.
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         SettingsTab::General,
         SettingsTab::Models,
         SettingsTab::CodeReview,
@@ -93,6 +103,7 @@ impl SettingsTab {
         SettingsTab::Media,
         SettingsTab::UpdatesNetwork,
         SettingsTab::Shortcuts,
+        SettingsTab::About,
     ];
 
     pub fn label(self, lang: NaraDisplayLang) -> &'static str {
@@ -104,6 +115,7 @@ impl SettingsTab {
             Self::Media => UiCopyKey::SettingsTabMedia.text(lang),
             Self::UpdatesNetwork => UiCopyKey::SettingsTabUpdatesNetwork.text(lang),
             Self::Shortcuts => UiCopyKey::SettingsTabShortcuts.text(lang),
+            Self::About => UiCopyKey::SettingsTabAbout.text(lang),
         }
     }
 }
@@ -124,6 +136,7 @@ pub enum SettingsTextField {
     SecretValue,
     NetworkPassword,
     ProjectCodeScopeGlobs,
+    NoticesSearch,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +187,12 @@ pub struct SettingsPaneCallbacks {
         Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
     pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_updates: Arc<dyn Fn() + Send + Sync>,
+    pub on_evaluate_policy: Arc<
+        dyn Fn(u64, u64, PermissionScopeTarget, desk_protocol::PolicyEvaluateRequest) + Send + Sync,
+    >,
+    pub on_load_permission_scope_session:
+        Arc<dyn Fn(u64, u64, PermissionScopeTarget, String) + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -211,6 +230,9 @@ impl Default for SettingsPaneCallbacks {
             on_set_code_review_floor: Arc::new(|_, _, _| {}),
             on_open_provider_accounts: Arc::new(|| {}),
             on_open_cli_updates: Arc::new(|| {}),
+            on_open_updates: Arc::new(|| {}),
+            on_evaluate_policy: Arc::new(|_, _, _, _| {}),
+            on_load_permission_scope_session: Arc::new(|_, _, _, _| {}),
         }
     }
 }
@@ -661,12 +683,340 @@ impl ResponseStyleUiState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationCategoryKey {
+    NeedsYou,
+    Failure,
+    TurnCompleted,
+    Factory,
+    Automation,
+}
+
+impl NotificationCategoryKey {
+    const LEGACY_ALL: [Self; 4] = [
+        Self::NeedsYou,
+        Self::Failure,
+        Self::Factory,
+        Self::Automation,
+    ];
+    const ALL_WITH_TURN_COMPLETED: [Self; 5] = [
+        Self::NeedsYou,
+        Self::Failure,
+        Self::TurnCompleted,
+        Self::Factory,
+        Self::Automation,
+    ];
+
+    fn visible(supports_turn_completed: bool) -> &'static [Self] {
+        if supports_turn_completed {
+            &Self::ALL_WITH_TURN_COMPLETED
+        } else {
+            &Self::LEGACY_ALL
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::NeedsYou => 1 << 0,
+            Self::Failure => 1 << 1,
+            Self::TurnCompleted => 1 << 2,
+            Self::Factory => 1 << 3,
+            Self::Automation => 1 << 4,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "needs_you",
+            Self::Failure => "failure",
+            Self::TurnCompleted => "turn_completed",
+            Self::Factory => "factory",
+            Self::Automation => "automation",
+        }
+    }
+
+    fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match self {
+            Self::NeedsYou => lang.text("확인 필요", "Needs you"),
+            Self::Failure => lang.text("실패", "Failures"),
+            Self::TurnCompleted => lang.text("일반 대화 완료", "Regular chat completions"),
+            Self::Factory => lang.text("팩토리 활동", "Factory activity"),
+            Self::Automation => lang.text("자동화", "Automations"),
+        }
+    }
+
+    fn description(self, lang: NaraDisplayLang) -> &'static str {
+        match self {
+            Self::NeedsYou => lang.text(
+                "병합해야 하는 PR, 확인이 필요한 결정, 충돌, 예산 보류 항목이에요.",
+                "PRs to merge, decisions that need review, conflicts, and items held at budget.",
+            ),
+            Self::Failure => lang.text(
+                "내 대화의 실행 실패, 회귀, 정리하지 못한 작업 폴더예요.",
+                "Failed runs in your conversations, regressions, and worktrees that could not be cleaned up.",
+            ),
+            Self::TurnCompleted => lang.text(
+                "일반 대화가 끝났을 때 알려요. 신규 설치는 기본 꺼짐이며 기존·불명 설치는 확인 필요 값을 보존해요.",
+                "Notifies when a regular chat finishes. Off by default on new installs; existing or unknown installs keep their Needs you value.",
+            ),
+            Self::Factory => lang.text(
+                "자체 결정, 리뷰·병합한 PR, 팩토리 실행 실패, 일일 요약이에요.",
+                "Autonomous decisions, PRs reviewed or merged, factory run failures, and daily digests.",
+            ),
+            Self::Automation => lang.text(
+                "자동화 실행 결과와 분류 결정이에요. 자동화 실행 세션 완료는 일반 대화 완료가 아니라 여기로 분류돼요.",
+                "Automation run results and triage decisions. Automation run completions are classified here instead of regular chat completions.",
+            ),
+        }
+    }
+
+    fn get(self, categories: &NotificationCategories) -> bool {
+        match self {
+            Self::NeedsYou => categories.needs_you,
+            Self::Failure => categories.failure,
+            Self::TurnCompleted => categories.turn_completed.unwrap_or(categories.needs_you),
+            Self::Factory => categories.factory,
+            Self::Automation => categories.automation,
+        }
+    }
+
+    fn set(self, categories: &mut NotificationCategories, value: bool) {
+        match self {
+            Self::NeedsYou => categories.needs_you = value,
+            Self::Failure => categories.failure = value,
+            Self::TurnCompleted => categories.turn_completed = Some(value),
+            Self::Factory => categories.factory = value,
+            Self::Automation => categories.automation = value,
+        }
+    }
+
+    fn restore_from(
+        self,
+        categories: &mut NotificationCategories,
+        confirmed: &NotificationCategories,
+    ) {
+        match self {
+            Self::TurnCompleted => categories.turn_completed = confirmed.turn_completed,
+            other => other.set(categories, other.get(confirmed)),
+        }
+    }
+
+    fn patch_value(self, value: bool) -> Value {
+        json!({"notifications": {"categories": {(self.as_str()): value}}})
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationSummaryPreset {
+    All,
+    NeedsYou,
+    Custom,
+}
+
+impl NotificationSummaryPreset {
+    const OPTIONS: [Self; 3] = [Self::All, Self::NeedsYou, Self::Custom];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NeedsYou => "needs_you",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match self {
+            Self::All => lang.text("전체", "All"),
+            Self::NeedsYou => lang.text("확인 필요", "Needs you"),
+            Self::Custom => lang.text("직접 선택", "Custom"),
+        }
+    }
+
+    fn target(self, category: NotificationCategoryKey) -> Option<bool> {
+        match self {
+            Self::All => Some(true),
+            Self::NeedsYou => Some(matches!(
+                category,
+                NotificationCategoryKey::NeedsYou | NotificationCategoryKey::Failure
+            )),
+            Self::Custom => None,
+        }
+    }
+
+    fn derive(categories: &NotificationCategories, supports_turn_completed: bool) -> Self {
+        let visible = NotificationCategoryKey::visible(supports_turn_completed);
+        if visible.iter().all(|c| c.get(categories)) {
+            return Self::All;
+        }
+        let needs_only = categories.needs_you
+            && categories.failure
+            && visible.iter().all(|c| {
+                matches!(
+                    c,
+                    NotificationCategoryKey::NeedsYou | NotificationCategoryKey::Failure
+                ) || !c.get(categories)
+            });
+        if needs_only {
+            Self::NeedsYou
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+pub(crate) fn build_notification_preset_patch(
+    categories: &NotificationCategories,
+    supports_turn_completed: bool,
+    preset: NotificationSummaryPreset,
+) -> Option<(Value, Vec<(NotificationCategoryKey, bool)>, u8)> {
+    let mut map = serde_json::Map::new();
+    let mut updates = Vec::new();
+    let mut mask = 0u8;
+    let mut needs_you_next = None;
+    for &category in NotificationCategoryKey::visible(supports_turn_completed) {
+        let next = preset.target(category)?;
+        if category.get(categories) != next {
+            map.insert(category.as_str().to_string(), Value::Bool(next));
+            updates.push((category, next));
+            mask |= category.bit();
+            if category == NotificationCategoryKey::NeedsYou {
+                needs_you_next = Some(next);
+            }
+        }
+    }
+    if supports_turn_completed
+        && let Some(next_needs) = needs_you_next
+        && let Some(next_turn) = preset.target(NotificationCategoryKey::TurnCompleted)
+        && next_needs != next_turn
+        && !map.contains_key(NotificationCategoryKey::TurnCompleted.as_str())
+    {
+        map.insert(
+            NotificationCategoryKey::TurnCompleted.as_str().to_string(),
+            Value::Bool(next_turn),
+        );
+        updates.push((NotificationCategoryKey::TurnCompleted, next_turn));
+        mask |= NotificationCategoryKey::TurnCompleted.bit();
+    }
+    if map.is_empty() {
+        return None;
+    }
+    Some((json!({"notifications": {"categories": map}}), updates, mask))
+}
+
+#[derive(Debug, Clone)]
+struct FailedNotificationPatch {
+    patch: Value,
+    updates: Vec<(NotificationCategoryKey, bool)>,
+    kind: PendingSettingsPatchKind,
+}
+
+fn merge_failed_notification_patch(
+    existing: Option<FailedNotificationPatch>,
+    incoming: FailedNotificationPatch,
+) -> FailedNotificationPatch {
+    let Some(prev) = existing else {
+        return incoming;
+    };
+    let mut updates = prev.updates;
+    for (cat, next) in incoming.updates {
+        if let Some((_, value)) = updates
+            .iter_mut()
+            .find(|(existing_cat, _)| *existing_cat == cat)
+        {
+            *value = next;
+        } else {
+            updates.push((cat, next));
+        }
+    }
+    let mut map = serde_json::Map::new();
+    let mut mask = 0u8;
+    for &(cat, next) in &updates {
+        map.insert(cat.as_str().to_string(), Value::Bool(next));
+        mask |= cat.bit();
+    }
+    let supports_turn_completed = matches!(
+        prev.kind,
+        PendingSettingsPatchKind::NotificationCategoryBatch {
+            supports_turn_completed: true,
+            ..
+        }
+    ) || matches!(
+        incoming.kind,
+        PendingSettingsPatchKind::NotificationCategoryBatch {
+            supports_turn_completed: true,
+            ..
+        }
+    ) || updates
+        .iter()
+        .any(|(cat, _)| *cat == NotificationCategoryKey::TurnCompleted);
+    let kind = if updates.len() == 1 {
+        PendingSettingsPatchKind::NotificationCategory(updates[0].0)
+    } else {
+        PendingSettingsPatchKind::NotificationCategoryBatch {
+            mask,
+            preset: NotificationSummaryPreset::Custom,
+            supports_turn_completed,
+        }
+    };
+    FailedNotificationPatch {
+        patch: json!({"notifications": {"categories": map}}),
+        updates,
+        kind,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingSettingsPatchKind {
     Other,
     IdleCompaction,
     MobileAccountManagement,
-    MobileSecretRequests { requested: bool },
+    MobileSecretRequests {
+        requested: bool,
+    },
+    NotificationCategory(NotificationCategoryKey),
+    NotificationCategoryBatch {
+        mask: u8,
+        preset: NotificationSummaryPreset,
+        supports_turn_completed: bool,
+    },
     ResponseStyle,
+    UpdateMode,
+    LimitResumeMode {
+        requested: LimitResumeMode,
+    },
+    TransientAutoRetry {
+        requested: bool,
+    },
+}
+
+pub(crate) fn limit_resume_split_ui_enabled(
+    capabilities: Option<&Capabilities>,
+    settings: &SettingsDocument,
+) -> bool {
+    is_limit_resume_split_available(capabilities) && settings.sessions.limit_resume_mode.is_some()
+}
+
+pub(crate) fn build_sessions_auto_retry_patch(
+    split_supported: bool,
+    next_auto_retry: bool,
+    current_limit_mode: Option<LimitResumeMode>,
+) -> Value {
+    if split_supported
+        && !next_auto_retry
+        && let Some(mode) = current_limit_mode
+    {
+        json!({
+            "sessions": {
+                "autoRetry": false,
+                "limitResumeMode": mode.as_str(),
+            }
+        })
+    } else {
+        json!({
+            "sessions": {
+                "autoRetry": next_auto_retry,
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -841,6 +1191,53 @@ impl PendingPatchQueue {
             .any(|item| matches!(item, PendingSettingsPatchKind::MobileSecretRequests { .. }))
     }
 
+    fn has_limit_resume_mode(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::LimitResumeMode { .. }))
+    }
+
+    fn has_transient_auto_retry(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, PendingSettingsPatchKind::TransientAutoRetry { .. }))
+    }
+
+    fn has_notification_category(&self, category: NotificationCategoryKey) -> bool {
+        let bit = category.bit();
+        self.items.iter().any(|item| match *item {
+            PendingSettingsPatchKind::NotificationCategory(c) => c == category,
+            PendingSettingsPatchKind::NotificationCategoryBatch { mask, .. } => (mask & bit) != 0,
+            _ => false,
+        })
+    }
+
+    fn has_any_notification_category(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                PendingSettingsPatchKind::NotificationCategory(_)
+                    | PendingSettingsPatchKind::NotificationCategoryBatch { .. }
+            )
+        })
+    }
+
+    fn restore_notification_mask(
+        &self,
+        mask: u8,
+        settings: &mut SettingsDocument,
+        confirmed: &SettingsDocument,
+    ) {
+        for category in NotificationCategoryKey::ALL_WITH_TURN_COMPLETED {
+            if (mask & category.bit()) != 0 && !self.has_notification_category(category) {
+                category.restore_from(
+                    &mut settings.notifications.categories,
+                    &confirmed.notifications.categories,
+                );
+            }
+        }
+    }
+
     fn resolve_dispatch_failure(
         &self,
         kind: PendingSettingsPatchKind,
@@ -862,6 +1259,32 @@ impl PendingPatchQueue {
             }
             PendingSettingsPatchKind::MobileSecretRequests { .. } => {
                 settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
+            }
+            PendingSettingsPatchKind::NotificationCategory(category) => {
+                if !self.has_notification_category(category) {
+                    category.restore_from(
+                        &mut settings.notifications.categories,
+                        &confirmed.notifications.categories,
+                    );
+                }
+            }
+            PendingSettingsPatchKind::NotificationCategoryBatch { mask, .. } => {
+                self.restore_notification_mask(mask, settings, confirmed);
+            }
+            PendingSettingsPatchKind::UpdateMode => {
+                if !self.has(PendingSettingsPatchKind::UpdateMode) {
+                    settings.updates = confirmed.updates.clone();
+                }
+            }
+            PendingSettingsPatchKind::LimitResumeMode { .. } => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+            }
+            PendingSettingsPatchKind::TransientAutoRetry { .. } => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
+                }
             }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
         }
@@ -900,6 +1323,37 @@ impl PendingPatchQueue {
             }
             Some(PendingSettingsPatchKind::MobileSecretRequests { .. }) => {
                 settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
+                false
+            }
+            Some(PendingSettingsPatchKind::NotificationCategory(category)) => {
+                if !self.has_notification_category(category) {
+                    category.restore_from(
+                        &mut settings.notifications.categories,
+                        &confirmed.notifications.categories,
+                    );
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::NotificationCategoryBatch { mask, .. }) => {
+                self.restore_notification_mask(mask, settings, confirmed);
+                false
+            }
+            Some(PendingSettingsPatchKind::UpdateMode) => {
+                if !self.has(PendingSettingsPatchKind::UpdateMode) {
+                    settings.updates = confirmed.updates.clone();
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::LimitResumeMode { .. }) => {
+                if !self.has_limit_resume_mode() {
+                    settings.sessions.limit_resume_mode = confirmed.sessions.limit_resume_mode;
+                }
+                false
+            }
+            Some(PendingSettingsPatchKind::TransientAutoRetry { .. }) => {
+                if !self.has_transient_auto_retry() {
+                    settings.sessions.auto_retry = confirmed.sessions.auto_retry;
+                }
                 false
             }
             _ => false,
@@ -1084,6 +1538,21 @@ fn should_refresh_voice_inventory(caps: Option<&Capabilities>) -> bool {
         resolve_pane_capability_state(caps, CapabilityId::VoiceLocalStt),
         Some(CapabilityState::Available)
     )
+}
+
+fn local_voice_needs_setup(local: &VoiceInventoryResponse) -> bool {
+    if local.supported == Some(false) {
+        return true;
+    }
+    let Some(runtime) = local.runtime.as_ref() else {
+        return false;
+    };
+    let state = runtime.get("state").and_then(Value::as_str);
+    let total_bytes = runtime
+        .get("totalBytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    state == Some("failed") || (state == Some("missing") && total_bytes == 0)
 }
 
 fn sanitize_computer_feedback(
@@ -1308,6 +1777,11 @@ impl LanguagePatchTracker {
         }
     }
 
+    fn clear_pending(&mut self) {
+        self.pending_language_patches.clear();
+        self.pending_patch_is_language.clear();
+    }
+
     fn apply_error(
         &mut self,
         current: &mut SettingsDocument,
@@ -1349,6 +1823,11 @@ pub struct SettingsPane {
     personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
+    pub server_connected: bool,
+    pub server_switched_unverified: bool,
+    pub server_version_checked_at: Option<String>,
+    pub setup_status: Option<SetupStatusResponse>,
+    pub setup_status_error: Option<String>,
     pub raw_providers: Vec<PickerProvider>,
     one_shot_provider_ids: Vec<String>,
     pub role_providers: Vec<PickerProvider>,
@@ -1358,10 +1837,13 @@ pub struct SettingsPane {
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
     pub code_review: CodeReviewSettingsState,
+    pub permission_scope: settings_permission_scope::PermissionScopeState,
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
     pub(crate) privacy_state: settings_privacy::PrivacySettingsState,
+    pub(crate) about_state: settings_about::AboutSettingsState,
+    about_callbacks: settings_about::AboutNavigationCallbacks,
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
@@ -1383,11 +1865,15 @@ pub struct SettingsPane {
     pub shortcuts_preview_mac: bool,
     pub busy: bool,
     pub notice: Option<(String, bool)>,
+    notif_summary_notice: Option<(String, bool)>,
+    notif_failed_patch: Option<FailedNotificationPatch>,
+    pending_notif_patches: VecDeque<FailedNotificationPatch>,
     pub active_field: Option<SettingsTextField>,
     pub response_style_custom_input: ComposerBuffer,
     pub global_compaction_threshold_input: ComposerBuffer,
     pub idle_compaction_min_used_input: ComposerBuffer,
     pub idle_compaction_error: Option<String>,
+    pub limit_retry_advanced_open: bool,
     pending_patch_kinds: PendingPatchQueue,
     secret_request_access: SecretRequestSettingAccess,
     pub custom_model_id: ComposerBuffer,
@@ -1414,7 +1900,197 @@ impl Focusable for SettingsPane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputerPermissionActionGate {
+    Allowed,
+    CapabilityUnavailable,
+    RemoteReadOnly,
+    ConnectionUnverified,
+    PlatformUnverified,
+    PlatformUnsupported,
+}
+
+fn computer_permission_gate_pill(
+    gate: ComputerPermissionActionGate,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match gate {
+        ComputerPermissionActionGate::RemoteReadOnly => lang.text(
+            "원격 연결에서는 읽기 전용",
+            "Read-only over remote connection",
+        ),
+        ComputerPermissionActionGate::ConnectionUnverified => {
+            lang.text("로컬 연결 확인 필요", "Local connection unverified")
+        }
+        ComputerPermissionActionGate::PlatformUnverified => {
+            lang.text("기기 플랫폼 확인 필요", "Device platform unverified")
+        }
+        ComputerPermissionActionGate::PlatformUnsupported => {
+            lang.text("이 기기에서는 미지원", "Not supported on this device")
+        }
+        ComputerPermissionActionGate::Allowed
+        | ComputerPermissionActionGate::CapabilityUnavailable => "",
+    }
+}
+
+fn computer_permission_gate_message(
+    gate: ComputerPermissionActionGate,
+    lang: NaraDisplayLang,
+) -> &'static str {
+    match gate {
+        ComputerPermissionActionGate::RemoteReadOnly => lang.text(
+            "원격 연결에서는 이 기기의 시스템 권한을 변경하지 않습니다.",
+            "System permissions cannot be changed over a remote connection.",
+        ),
+        ComputerPermissionActionGate::ConnectionUnverified => lang.text(
+            "로컬 Nara 서버 연결을 확인하지 못해 권한을 변경하지 않았습니다.",
+            "Couldn't verify the local Nara server connection, so permissions were not changed.",
+        ),
+        ComputerPermissionActionGate::PlatformUnverified => lang.text(
+            "대상 기기 플랫폼을 확인하지 못해 권한을 변경하지 않았습니다.",
+            "Couldn't verify the target device platform, so permissions were not changed.",
+        ),
+        ComputerPermissionActionGate::PlatformUnsupported => lang.text(
+            "macOS 기기에서만 시스템 권한 설정과 초기화를 지원합니다.",
+            "System permission settings and resets are only supported on macOS.",
+        ),
+        ComputerPermissionActionGate::Allowed
+        | ComputerPermissionActionGate::CapabilityUnavailable => "",
+    }
+}
+
+enum ClientSlotSnapshot {
+    Unconfigured,
+    Disconnected,
+    Remote,
+    Local(Option<DeskClient>),
+}
+
+enum ComputerPermissionActionTarget {
+    Backend(DeskClient, Arc<Runtime>),
+    Callback,
+}
+
 impl SettingsPane {
+    fn snapshot_client_slot(&self, capture_client: bool) -> ClientSlotSnapshot {
+        let Some(slot) = self.client_slot.as_ref() else {
+            return ClientSlotSnapshot::Unconfigured;
+        };
+        match slot.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(client) if client.config().is_remote_attach() => ClientSlotSnapshot::Remote,
+                Some(client) => ClientSlotSnapshot::Local(capture_client.then(|| client.clone())),
+                None => ClientSlotSnapshot::Disconnected,
+            },
+            Err(_) => ClientSlotSnapshot::Disconnected,
+        }
+    }
+
+    fn evaluate_computer_permission_gate(
+        &self,
+        slot_snapshot: &ClientSlotSnapshot,
+    ) -> ComputerPermissionActionGate {
+        if !self.is_capability_available(CapabilityId::BotsComputerControl) {
+            return ComputerPermissionActionGate::CapabilityUnavailable;
+        }
+        match slot_snapshot {
+            ClientSlotSnapshot::Remote => return ComputerPermissionActionGate::RemoteReadOnly,
+            ClientSlotSnapshot::Disconnected => {
+                return ComputerPermissionActionGate::ConnectionUnverified;
+            }
+            ClientSlotSnapshot::Local(_) if !self.server_connected => {
+                return ComputerPermissionActionGate::ConnectionUnverified;
+            }
+            ClientSlotSnapshot::Local(_) | ClientSlotSnapshot::Unconfigured => {}
+        }
+        if self.server_switched_unverified {
+            return ComputerPermissionActionGate::ConnectionUnverified;
+        }
+        match self.computer_status.as_ref() {
+            None => ComputerPermissionActionGate::PlatformUnverified,
+            Some(status) if status.platform.trim().is_empty() => {
+                ComputerPermissionActionGate::PlatformUnverified
+            }
+            Some(status) if !status.platform.eq_ignore_ascii_case("macos") => {
+                ComputerPermissionActionGate::PlatformUnsupported
+            }
+            Some(_) => ComputerPermissionActionGate::Allowed,
+        }
+    }
+
+    fn computer_permission_action_gate(&self) -> ComputerPermissionActionGate {
+        let slot_snapshot = self.snapshot_client_slot(false);
+        self.evaluate_computer_permission_gate(&slot_snapshot)
+    }
+
+    fn computer_permission_gate_and_remote(&self) -> (ComputerPermissionActionGate, bool) {
+        let slot_snapshot = self.snapshot_client_slot(false);
+        let is_remote = matches!(slot_snapshot, ClientSlotSnapshot::Remote);
+        let gate = self.evaluate_computer_permission_gate(&slot_snapshot);
+        (gate, is_remote)
+    }
+
+    fn computer_permission_gate_pill_label(&self, gate: ComputerPermissionActionGate) -> String {
+        let lang = self.display_lang;
+        match gate {
+            ComputerPermissionActionGate::CapabilityUnavailable => {
+                let reason = self.capability_unavailable_text(CapabilityId::BotsComputerControl);
+                lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}")
+            }
+            _ => computer_permission_gate_pill(gate, lang).to_string(),
+        }
+    }
+
+    fn guard_computer_permission_action(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<ComputerPermissionActionTarget> {
+        let slot_snapshot = self.snapshot_client_slot(true);
+        let gate = self.evaluate_computer_permission_gate(&slot_snapshot);
+        if gate != ComputerPermissionActionGate::Allowed {
+            if gate != ComputerPermissionActionGate::CapabilityUnavailable {
+                self.computer_feedback = Some((
+                    computer_permission_gate_message(gate, self.display_lang).to_string(),
+                    true,
+                ));
+            }
+            cx.notify();
+            return None;
+        }
+        match slot_snapshot {
+            ClientSlotSnapshot::Local(Some(client)) => match self.runtime.clone() {
+                Some(runtime) => Some(ComputerPermissionActionTarget::Backend(client, runtime)),
+                None => {
+                    self.computer_feedback = Some((
+                        computer_permission_gate_message(
+                            ComputerPermissionActionGate::ConnectionUnverified,
+                            self.display_lang,
+                        )
+                        .to_string(),
+                        true,
+                    ));
+                    cx.notify();
+                    None
+                }
+            },
+            ClientSlotSnapshot::Unconfigured => Some(ComputerPermissionActionTarget::Callback),
+            ClientSlotSnapshot::Local(None)
+            | ClientSlotSnapshot::Remote
+            | ClientSlotSnapshot::Disconnected => {
+                self.computer_feedback = Some((
+                    computer_permission_gate_message(
+                        ComputerPermissionActionGate::ConnectionUnverified,
+                        self.display_lang,
+                    )
+                    .to_string(),
+                    true,
+                ));
+                cx.notify();
+                None
+            }
+        }
+    }
+
     pub(crate) fn new(
         cx: &mut Context<Self>,
         factory_stop: Entity<FactoryStopControl>,
@@ -1434,6 +2110,11 @@ impl SettingsPane {
             personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
+            server_connected: false,
+            server_switched_unverified: false,
+            server_version_checked_at: None,
+            setup_status: None,
+            setup_status_error: None,
             raw_providers: Vec::new(),
             one_shot_provider_ids: Vec::new(),
             role_providers: Vec::new(),
@@ -1443,10 +2124,13 @@ impl SettingsPane {
             selected_custom_provider_id: None,
             af_state: None,
             code_review: CodeReviewSettingsState::default(),
+            permission_scope: settings_permission_scope::PermissionScopeState::default(),
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
             privacy_state: settings_privacy::PrivacySettingsState::default(),
+            about_state: settings_about::AboutSettingsState::default(),
+            about_callbacks: settings_about::AboutNavigationCallbacks::default(),
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
@@ -1468,6 +2152,9 @@ impl SettingsPane {
             shortcuts_preview_mac: IS_MACOS,
             busy: false,
             notice: None,
+            notif_summary_notice: None,
+            notif_failed_patch: None,
+            pending_notif_patches: VecDeque::new(),
             active_field: None,
             response_style_custom_input: ComposerBuffer::default(),
             global_compaction_threshold_input: {
@@ -1484,6 +2171,7 @@ impl SettingsPane {
                 buf
             },
             idle_compaction_error: None,
+            limit_retry_advanced_open: true,
             pending_patch_kinds: PendingPatchQueue::default(),
             secret_request_access: SecretRequestSettingAccess::default(),
             custom_model_id: ComposerBuffer::default(),
@@ -1528,15 +2216,13 @@ impl SettingsPane {
         Some((client, runtime))
     }
 
-    fn spawn_computer_action<F>(&self, cx: &mut Context<Self>, work: F)
+    fn spawn_computer_action<F>(&self, runtime: Arc<Runtime>, cx: &mut Context<Self>, work: F)
     where
         F: std::future::Future<Output = (Option<ComputerStatusDto>, Result<String, String>)>
             + Send
             + 'static,
     {
-        let Some(runtime) = self.runtime.clone() else {
-            return;
-        };
+        let connection_generation = self.app_update.connection_generation;
         let (tx, rx) = async_channel::bounded(1);
         runtime.spawn(async move {
             let outcome = work.await;
@@ -1545,10 +2231,17 @@ impl SettingsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((status_opt, res)) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
+                    if view.app_update.connection_generation != connection_generation {
+                        return;
+                    }
                     if let Some(status) = status_opt {
                         view.apply_computer_status(Ok(status), cx);
                     }
-                    view.apply_computer_action_result(res, cx);
+                    view.computer_feedback = Some(match res {
+                        Ok(msg) => (msg, false),
+                        Err(msg) => (msg, true),
+                    });
+                    cx.notify();
                 });
             }
         })
@@ -1717,6 +2410,177 @@ impl SettingsPane {
         accepted
     }
 
+    fn supports_turn_completed_category(&self) -> bool {
+        self.is_capability_available(CapabilityId::NotificationsTurnCompletedCategory)
+    }
+
+    fn notification_category_disabled(&self, _category: NotificationCategoryKey) -> bool {
+        !self.settings_loaded
+            || self.server_switched_unverified
+            || self.pending_patch_kinds.has_any_notification_category()
+    }
+
+    fn notification_summary_disabled(&self) -> bool {
+        !self.settings_loaded
+            || self.server_switched_unverified
+            || self.pending_patch_kinds.has_any_notification_category()
+    }
+
+    pub(crate) fn toggle_notification_category(
+        &mut self,
+        category: NotificationCategoryKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if category == NotificationCategoryKey::TurnCompleted
+            && !self.supports_turn_completed_category()
+        {
+            return false;
+        }
+        let kind = PendingSettingsPatchKind::NotificationCategory(category);
+        if self.notification_category_disabled(category) {
+            return false;
+        }
+        let next = !category.get(&self.settings.notifications.categories);
+        let patch = category.patch_value(next);
+        let record = FailedNotificationPatch {
+            patch: patch.clone(),
+            updates: vec![(category, next)],
+            kind,
+        };
+        let accepted = self.dispatch_settings_patch_with_kind(patch, kind, None);
+        if accepted {
+            self.notif_summary_notice = None;
+            self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(record);
+            category.set(&mut self.settings.notifications.categories, next);
+        } else {
+            self.notif_summary_notice = Some((
+                self.display_lang
+                    .text(
+                        "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
+                        "Couldn't save, so only the items you just changed were reverted.",
+                    )
+                    .to_string(),
+                true,
+            ));
+            self.notif_failed_patch = Some(record);
+        }
+        cx.notify();
+        accepted
+    }
+
+    pub(crate) fn apply_notification_preset(
+        &mut self,
+        preset: NotificationSummaryPreset,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.notification_summary_disabled() {
+            return false;
+        }
+        let lang = self.display_lang;
+        if preset == NotificationSummaryPreset::Custom {
+            self.notif_summary_notice = Some((
+                lang.text(
+                    "아래 세부 분류를 바꾸면 직접 선택으로 전환돼요.",
+                    "Change any category below to switch to Custom.",
+                )
+                .to_string(),
+                false,
+            ));
+            cx.notify();
+            return false;
+        }
+        let supports_turn_completed = self.supports_turn_completed_category();
+        let Some((patch, updates, mask)) = build_notification_preset_patch(
+            &self.settings.notifications.categories,
+            supports_turn_completed,
+            preset,
+        ) else {
+            self.notif_summary_notice = Some((
+                lang.text(
+                    "이미 같은 분류 구성이에요.",
+                    "Already using this category setup.",
+                )
+                .to_string(),
+                false,
+            ));
+            cx.notify();
+            return false;
+        };
+        let kind = PendingSettingsPatchKind::NotificationCategoryBatch {
+            mask,
+            preset,
+            supports_turn_completed,
+        };
+        let record = FailedNotificationPatch {
+            patch: patch.clone(),
+            updates: updates.clone(),
+            kind,
+        };
+        let accepted = self.dispatch_settings_patch_with_kind(patch, kind, None);
+        if accepted {
+            self.notif_summary_notice = None;
+            self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(record);
+            for (category, next) in updates {
+                category.set(&mut self.settings.notifications.categories, next);
+            }
+        } else {
+            self.notif_summary_notice = Some((
+                lang.text(
+                    "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
+                    "Couldn't save, so only the items you just changed were reverted.",
+                )
+                .to_string(),
+                true,
+            ));
+            self.notif_failed_patch = Some(record);
+        }
+        cx.notify();
+        accepted
+    }
+
+    fn retry_failed_notification_patch(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.notification_summary_disabled() {
+            return false;
+        }
+        let Some(failed) = self.notif_failed_patch.clone() else {
+            return false;
+        };
+        let uses_turn_completed = failed
+            .updates
+            .iter()
+            .any(|(cat, _)| *cat == NotificationCategoryKey::TurnCompleted);
+        if uses_turn_completed && !self.supports_turn_completed_category() {
+            self.notif_failed_patch = None;
+            self.notif_summary_notice = None;
+            cx.notify();
+            return false;
+        }
+        let accepted =
+            self.dispatch_settings_patch_with_kind(failed.patch.clone(), failed.kind, None);
+        if accepted {
+            self.notif_summary_notice = None;
+            self.notif_failed_patch = None;
+            self.pending_notif_patches.push_back(failed.clone());
+            for (category, next) in failed.updates {
+                category.set(&mut self.settings.notifications.categories, next);
+            }
+        } else {
+            self.notif_summary_notice = Some((
+                self.display_lang
+                    .text(
+                        "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
+                        "Couldn't save, so only the items you just changed were reverted.",
+                    )
+                    .to_string(),
+                true,
+            ));
+        }
+        cx.notify();
+        accepted
+    }
+
     fn render_mobile_secret_requests_row(
         &self,
         palette: &'static ThemePalette,
@@ -1818,6 +2682,9 @@ impl SettingsPane {
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(self.settings_sync.pending_patches == 0);
+            if kind == PendingSettingsPatchKind::UpdateMode {
+                self.notify_sidebar_update_notice();
+            }
             self.busy = false;
             self.notice = Some((
                 UiCopyKey::SettingsLoadingRetry
@@ -1864,6 +2731,7 @@ impl SettingsPane {
             }
             self.sync_compaction_input();
             self.sync_idle_compaction_input(false);
+            self.notify_sidebar_update_notice();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.one_shot_provider_ids = Self::one_shot_provider_ids(raw_providers);
@@ -1909,10 +2777,61 @@ impl SettingsPane {
         if self.active_tab == SettingsTab::CodeReview {
             self.load_code_review_status_if_needed();
         }
-        if !server_version.trim().is_empty() {
-            self.server_version = server_version.trim().to_string();
+        let raw_policy_key = settings_permission_scope::policy_settings_fingerprint(settings_val);
+        self.permission_scope
+            .set_raw_policy_settings_key(raw_policy_key);
+        self.server_connected = true;
+        self.server_switched_unverified = false;
+        let trimmed_server_version = server_version.trim();
+        if !trimmed_server_version.is_empty() {
+            self.server_version = trimmed_server_version.to_string();
+            self.server_version_checked_at = Some(
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        } else {
+            self.server_version.clear();
+            self.server_version_checked_at = None;
+        }
+        self.sync_permission_scope_for_current_inputs(false, cx);
+        cx.notify();
+    }
+
+    pub fn set_about_callbacks(&mut self, callbacks: settings_about::AboutNavigationCallbacks) {
+        self.about_callbacks = callbacks;
+    }
+
+    pub fn apply_setup_status(
+        &mut self,
+        status: Option<SetupStatusResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.setup_status = status;
+        if self.setup_status.is_some() {
+            self.setup_status_error = None;
         }
         cx.notify();
+    }
+
+    pub fn apply_setup_status_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.setup_status = None;
+        self.setup_status_error = Some(error);
+        cx.notify();
+    }
+
+    pub fn mark_server_connection_lost(&mut self) {
+        self.server_connected = false;
+    }
+
+    pub fn step_back_about_subview(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_tab == SettingsTab::About
+            && self.about_state.subview == settings_about::AboutSubview::Notices
+        {
+            self.about_state.subview = settings_about::AboutSubview::Main;
+            self.end_field_editing(cx);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn sync_code_review_accounts(
@@ -2050,10 +2969,14 @@ impl SettingsPane {
         let popped_idle = popped_kind == Some(PendingSettingsPatchKind::IdleCompaction);
         let popped_mobile_mgmt =
             popped_kind == Some(PendingSettingsPatchKind::MobileAccountManagement);
+        let popped_update_mode = popped_kind == Some(PendingSettingsPatchKind::UpdateMode);
         let any_idle_remaining = self
             .pending_patch_kinds
             .has(PendingSettingsPatchKind::IdleCompaction);
         let any_mobile_mgmt_remaining = self.is_mobile_account_mgmt_saving();
+        let any_update_mode_remaining = self
+            .pending_patch_kinds
+            .has(PendingSettingsPatchKind::UpdateMode);
         if popped_idle && !any_idle_remaining {
             self.idle_compaction_error = None;
         }
@@ -2061,6 +2984,12 @@ impl SettingsPane {
             self.sync_compaction_input();
             self.sync_idle_compaction_input(popped_idle && settled);
             self.busy = false;
+        }
+        if popped_update_mode || (!from_patch && settled) {
+            self.notify_sidebar_update_notice();
+        }
+        if popped_update_mode && !any_update_mode_remaining {
+            self.request_settled_updates_recheck(cx);
         }
         if from_patch && saved_style {
             self.notice = Some((
@@ -2105,7 +3034,149 @@ impl SettingsPane {
                 .to_string(),
                 !saved,
             ));
+        } else if let Some(PendingSettingsPatchKind::LimitResumeMode { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_limit_resume_mode()
+        {
+            let saved = self.settings.sessions.limit_resume_mode == Some(requested);
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "사용 한도 도달 후 동작을 저장했습니다.",
+                        "Saved usage limit behavior.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 사용 한도 도달 후 동작을 바꾸지 않았습니다.",
+                        "The server did not change the usage limit behavior.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
+        } else if let Some(PendingSettingsPatchKind::TransientAutoRetry { requested }) = popped_kind
+            && !self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            let saved = self.settings.sessions.auto_retry == requested;
+            self.notice = Some((
+                if saved {
+                    self.display_lang.text(
+                        "일시 오류 재시도 설정을 저장했습니다.",
+                        "Saved transient error retry setting.",
+                    )
+                } else {
+                    self.display_lang.text(
+                        "서버가 일시 오류 재시도 설정을 바꾸지 않았습니다.",
+                        "The server did not change the transient error retry setting.",
+                    )
+                }
+                .to_string(),
+                !saved,
+            ));
+        } else if let Some(PendingSettingsPatchKind::NotificationCategoryBatch {
+            preset,
+            supports_turn_completed,
+            ..
+        }) = popped_kind
+        {
+            let settled_patch = self.pending_notif_patches.pop_front();
+            let confirmed_cats = &self.settings_sync.confirmed.notifications.categories;
+            let updates_applied = settled_patch.as_ref().is_none_or(|p| {
+                p.updates.iter().all(|(cat, next)| {
+                    if *cat == NotificationCategoryKey::TurnCompleted
+                        && confirmed_cats.turn_completed.is_none()
+                    {
+                        return false;
+                    }
+                    cat.get(confirmed_cats) == *next
+                })
+            });
+            let lang = self.display_lang;
+            if !updates_applied {
+                if self.notif_failed_patch.is_none() {
+                    self.notif_summary_notice = Some((
+                        lang.text(
+                            "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
+                            "The server did not apply the requested category change; showing the current confirmed values.",
+                        )
+                        .to_string(),
+                        true,
+                    ));
+                }
+            } else if !self.pending_patch_kinds.has_any_notification_category()
+                && self.notif_failed_patch.is_none()
+                && !matches!(self.notif_summary_notice, Some((_, true)))
+            {
+                let actual =
+                    NotificationSummaryPreset::derive(confirmed_cats, supports_turn_completed);
+                if preset == NotificationSummaryPreset::Custom {
+                    self.notif_summary_notice = None;
+                } else {
+                    let msg = if actual == preset {
+                        match preset {
+                            NotificationSummaryPreset::All => lang
+                                .text(
+                                    "지원하는 모든 분류를 켰어요.",
+                                    "Turned on all supported categories.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::NeedsYou if supports_turn_completed => lang
+                                .text(
+                                    "조치가 필요한 항목만 켰어요. 일반 성공 알림은 0건이에요.",
+                                    "Turned on only items needing action. Regular completion alerts are 0.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::NeedsYou => lang
+                                .text(
+                                    "조치가 필요한 항목만 켰어요. 구형 서버에서는 일반 대화 완료도 확인 필요에 포함돼요.",
+                                    "Turned on only items needing action. On older servers, regular completions are included in Needs you.",
+                                )
+                                .to_string(),
+                            NotificationSummaryPreset::Custom => String::new(),
+                        }
+                    } else {
+                        let actual_label = actual.label(lang);
+                        lang_format!(
+                            lang,
+                            "저장했지만 다른 화면의 변경이 있어 현재 요약은 '{actual_label}' 상태예요.",
+                            "Saved, though another screen's change leaves the summary at '{actual_label}'."
+                        )
+                    };
+                    self.notif_summary_notice = Some((msg, false));
+                }
+            }
+        } else if let Some(PendingSettingsPatchKind::NotificationCategory(_)) = popped_kind {
+            let settled_patch = self.pending_notif_patches.pop_front();
+            let confirmed_cats = &self.settings_sync.confirmed.notifications.categories;
+            let updates_applied = settled_patch.as_ref().is_none_or(|p| {
+                p.updates.iter().all(|(cat, next)| {
+                    if *cat == NotificationCategoryKey::TurnCompleted
+                        && confirmed_cats.turn_completed.is_none()
+                    {
+                        return false;
+                    }
+                    cat.get(confirmed_cats) == *next
+                })
+            });
+            if !updates_applied {
+                if self.notif_failed_patch.is_none() {
+                    self.notif_summary_notice = Some((
+                        self.display_lang
+                            .text(
+                                "서버가 요청한 분류 변경을 반영하지 않아 현재 확정값을 보여 드려요.",
+                                "The server did not apply the requested category change; showing the current confirmed values.",
+                            )
+                            .to_string(),
+                        true,
+                    ));
+                }
+            } else if !self.pending_patch_kinds.has_any_notification_category()
+                && self.notif_failed_patch.is_none()
+                && !matches!(self.notif_summary_notice, Some((_, true)))
+            {
+                self.notif_summary_notice = None;
+            }
         }
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2141,6 +3212,34 @@ impl SettingsPane {
             if rolled_back_idle {
                 self.idle_compaction_error = Some(err.clone());
             }
+            if popped_kind == Some(PendingSettingsPatchKind::UpdateMode)
+                && self.can_select_update_mode()
+            {
+                self.request_settled_updates_recheck(cx);
+            }
+            if matches!(
+                popped_kind,
+                Some(
+                    PendingSettingsPatchKind::NotificationCategory(_)
+                        | PendingSettingsPatchKind::NotificationCategoryBatch { .. }
+                )
+            ) {
+                if let Some(failed) = self.pending_notif_patches.pop_front() {
+                    self.notif_failed_patch = Some(merge_failed_notification_patch(
+                        self.notif_failed_patch.take(),
+                        failed,
+                    ));
+                }
+                self.notif_summary_notice = Some((
+                    self.display_lang
+                        .text(
+                            "저장에 실패해 방금 바꾼 항목만 되돌렸어요.",
+                            "Couldn't save, so only the items you just changed were reverted.",
+                        )
+                        .to_string(),
+                    true,
+                ));
+            }
             self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
@@ -2162,6 +3261,7 @@ impl SettingsPane {
     pub fn select_project(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_project_id = project_id;
         self.sync_selected_project_code_scope_globs(true);
+        self.sync_permission_scope_for_current_inputs(false, cx);
         cx.notify();
     }
 
@@ -2230,6 +3330,17 @@ impl SettingsPane {
         if self.selected_project_id.as_deref() == Some(res.id.as_str()) {
             self.sync_selected_project_code_scope_globs(true);
         }
+        if res.autonomy.is_some()
+            && self
+                .permission_scope
+                .restored_inheritance_project_id
+                .as_deref()
+                == Some(res.id.as_str())
+        {
+            self.permission_scope.restored_inheritance_project_id = None;
+        }
+        let relevant = self.is_project_relevant_to_permission_scope(&res.id);
+        self.sync_permission_scope_for_current_inputs(relevant, cx);
         self.notice = Some((
             lang.text(
                 "프로젝트 환경 설정이 저장되었습니다.",
@@ -2253,7 +3364,7 @@ impl SettingsPane {
                 if self
                     .computer_feedback
                     .as_ref()
-                    .is_some_and(|(msg, err)| *err || msg.ends_with("..."))
+                    .is_some_and(|(msg, err)| *err || msg.ends_with("...") || msg.ends_with('…'))
                 {
                     self.computer_feedback = None;
                 }
@@ -2318,6 +3429,74 @@ impl SettingsPane {
         }
     }
 
+    fn update_mode_label(mode: UpdateMode, lang: NaraDisplayLang) -> &'static str {
+        match mode {
+            UpdateMode::Off => lang.text("끄기", "Off"),
+            UpdateMode::Notify => lang.text("알림 받기", "Notify me"),
+            UpdateMode::Auto => lang.text("버전 확인", "Check for updates"),
+        }
+    }
+
+    fn update_mode_help(mode: UpdateMode, lang: NaraDisplayLang) -> &'static str {
+        match mode {
+            UpdateMode::Off => lang.text(
+                "새 버전을 자동으로 확인하지 않아요. 다시 확인하려면 알림 받기나 버전 확인을 선택하세요.",
+                "Does not check for new versions automatically. Choose Notify me or Check for updates to check again.",
+            ),
+            UpdateMode::Notify => lang.text(
+                "새 버전이 확인되면 설정 옆에 점 하나로 알려요. 자동으로 설치하지 않아요.",
+                "Shows a single dot next to Settings when a new version is confirmed. Does not install automatically.",
+            ),
+            UpdateMode::Auto => lang.text(
+                "주기적으로 새 버전을 확인해요. 설치는 직접 시작해요.",
+                "Checks for new versions periodically. You still start installation yourself.",
+            ),
+        }
+    }
+
+    fn displayed_update_mode(&self) -> UpdateMode {
+        if self.settings_loaded {
+            self.settings.updates.effective_mode()
+        } else {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.mode)
+                .unwrap_or_else(|| self.settings.updates.effective_mode())
+        }
+    }
+
+    fn can_select_update_mode(&self) -> bool {
+        self.settings_loaded
+            && !self
+                .pending_patch_kinds
+                .has(PendingSettingsPatchKind::UpdateMode)
+    }
+
+    pub fn select_update_mode(&mut self, mode: UpdateMode, cx: &mut Context<Self>) -> bool {
+        if !self.can_select_update_mode() || self.settings.updates.effective_mode() == mode {
+            return false;
+        }
+        self.settings.updates.mode = mode;
+        self.settings.updates.check = None;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "updates": { "mode": mode.as_str() } }),
+            PendingSettingsPatchKind::UpdateMode,
+            None,
+        );
+        self.notify_sidebar_update_notice();
+        cx.notify();
+        accepted
+    }
+
+    pub fn open_updates_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = SettingsTab::UpdatesNetwork;
+        if !self.grouped_navigation {
+            self.refresh_active_tab_data(cx);
+        }
+        (self.callbacks.on_open_updates)();
+        cx.notify();
+    }
+
     pub fn trigger_app_update_check(&mut self, refresh: bool, cx: &mut Context<Self>) -> bool {
         let Some(seq) = self
             .app_update
@@ -2378,29 +3557,138 @@ impl SettingsPane {
         }
     }
 
+    fn limit_server_confirmed(&self) -> bool {
+        self.server_connected && !self.server_switched_unverified
+    }
+
+    pub fn supports_limit_resume_split(&self) -> bool {
+        limit_resume_split_ui_enabled(self.capabilities.as_ref(), &self.settings)
+    }
+
+    pub fn select_limit_resume_mode(
+        &mut self,
+        mode: LimitResumeMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.limit_server_confirmed()
+            || !self.supports_limit_resume_split()
+            || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+            || self.settings.sessions.limit_resume_mode == Some(mode)
+        {
+            return false;
+        }
+        self.settings.sessions.limit_resume_mode = Some(mode);
+        let accepted = self.dispatch_settings_patch_with_kind(
+            json!({ "sessions": { "limitResumeMode": mode.as_str() } }),
+            PendingSettingsPatchKind::LimitResumeMode { requested: mode },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
+    pub fn toggle_sessions_auto_retry(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.limit_server_confirmed()
+            || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry()
+        {
+            return false;
+        }
+        let next = !self.settings.sessions.auto_retry;
+        let split_supported = self.supports_limit_resume_split();
+        let patch = build_sessions_auto_retry_patch(
+            split_supported,
+            next,
+            self.settings.sessions.limit_resume_mode,
+        );
+        self.settings.sessions.auto_retry = next;
+        let accepted = self.dispatch_settings_patch_with_kind(
+            patch,
+            PendingSettingsPatchKind::TransientAutoRetry { requested: next },
+            None,
+        );
+        cx.notify();
+        accepted
+    }
+
     pub fn reset_capabilities_for_connection(&mut self, cx: &mut Context<Self>) {
-        let had_any = self.capabilities.is_some();
+        let had_any = self.capabilities.is_some()
+            || !self.server_version.is_empty()
+            || self.setup_status.is_some()
+            || self.setup_status_error.is_some()
+            || self.local_voice.is_some()
+            || self.voices.is_some()
+            || !self.connected_devices.is_empty()
+            || self.server_connected;
         let had_block = self.personal.is_capability_blocked();
+        let had_limit_mode = self.settings.sessions.limit_resume_mode.is_some();
+        let had_pending = self.settings_sync.pending_patches > 0
+            || !self.pending_patch_kinds.items.is_empty()
+            || !self.language_sync.pending_language_patches.is_empty()
+            || !self.language_sync.pending_patch_is_language.is_empty()
+            || self.response_style_ui.pending_patch;
         self.capabilities = None;
+        self.settings.sessions.limit_resume_mode = None;
+        self.settings_sync.confirmed.sessions.limit_resume_mode = None;
+        self.settings.notifications.categories = self
+            .settings_sync
+            .confirmed
+            .notifications
+            .categories
+            .clone();
+        self.settings.notifications.categories.turn_completed = None;
+        self.settings_sync
+            .confirmed
+            .notifications
+            .categories
+            .turn_completed = None;
+        self.notif_summary_notice = None;
+        self.notif_failed_patch = None;
+        self.pending_notif_patches.clear();
+        self.settings_sync.pending_patches = 0;
+        self.pending_patch_kinds.items.clear();
+        self.language_sync.clear_pending();
+        self.response_style_ui.pending_patch = false;
+        self.server_version.clear();
+        self.server_version_checked_at = None;
+        self.server_connected = false;
+        self.server_switched_unverified = true;
+        self.setup_status = None;
+        self.setup_status_error = None;
+        self.af_state = None;
+        self.computer_status = None;
+        self.computer_feedback = None;
+        self.connected_devices.clear();
+        self.network_status = None;
+        self.privacy_state.diagnostics_copy_confirm = false;
         self.updates = None;
         self.update_notes = None;
         self.pending_updates_recheck = false;
         self.deferred_cli_versions.clear();
-        self.app_update
-            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
+        let next_gen = self.app_update.connection_generation.wrapping_add(1);
+        self.app_update.reset_for_connection(next_gen);
+        self.permission_scope
+            .reset_for_connection(next_gen, self.permission_scope.connected);
         self.personal.clear_capability_block();
         self.reset_personal_style();
+        self.local_voice = None;
+        self.voices = None;
         self.image_test_busy = false;
         self.notify_sidebar_update_notice();
-        if had_any || had_block {
+        if had_any || had_block || had_limit_mode || had_pending {
             cx.notify();
         }
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if capabilities.is_none() {
-            let had_any = self.capabilities.is_some();
+            let had_any = self.capabilities.is_some()
+                || self.local_voice.is_some()
+                || self.voices.is_some();
             self.capabilities = None;
+            self.local_voice = None;
+            self.voices = None;
             self.reset_personal_style();
             self.image_test_busy = false;
             if had_any {
@@ -2411,6 +3699,7 @@ impl SettingsPane {
         let next = capabilities.map(|caps| self.personal.mask_blocked_capability(caps));
         if self.capabilities != next {
             let had_personal = self.is_capability_available(CapabilityId::PersonalAssistReplyStyle);
+            let had_voice_avail = should_refresh_voice_inventory(self.capabilities.as_ref());
             self.capabilities = next;
             if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
                 || !self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
@@ -2420,8 +3709,20 @@ impl SettingsPane {
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
+            if !self.is_capability_available(CapabilityId::VoiceLocalStt) {
+                self.local_voice = None;
+            }
+            if !self.is_capability_available(CapabilityId::VoiceSpeech) {
+                self.voices = None;
+            }
             if self.active_tab == SettingsTab::CodeReview {
                 self.load_code_review_status_if_needed();
+            }
+            if self.active_tab == SettingsTab::Media
+                && should_refresh_voice_inventory(self.capabilities.as_ref())
+                && !had_voice_avail
+            {
+                (self.callbacks.on_refresh_voice)();
             }
             cx.notify();
         }
@@ -2486,6 +3787,7 @@ impl SettingsPane {
                 if !self.selected_project_is_general() {
                     (self.callbacks.on_refresh_github)();
                 }
+                self.refresh_permission_scope_if_needed(true, cx);
             }
             SettingsTab::Media => {
                 (self.callbacks.on_refresh_image_engines)(self.selected_project_id.clone());
@@ -2498,6 +3800,10 @@ impl SettingsPane {
                 let _ = self.trigger_app_update_check(false, cx);
             }
             SettingsTab::Shortcuts => {}
+            SettingsTab::About => {
+                self.about_state
+                    .ensure_notices_loaded(&self.app_update.installed);
+            }
         }
     }
 
@@ -2525,6 +3831,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => Some(&self.secret_value_input),
             SettingsTextField::NetworkPassword => Some(&self.network_password_input),
             SettingsTextField::ProjectCodeScopeGlobs => Some(&self.project_code_scope_globs_input),
+            SettingsTextField::NoticesSearch => Some(&self.about_state.notices_search_input),
         }
     }
 
@@ -2551,6 +3858,7 @@ impl SettingsPane {
             SettingsTextField::ProjectCodeScopeGlobs => {
                 Some(&mut self.project_code_scope_globs_input)
             }
+            SettingsTextField::NoticesSearch => Some(&mut self.about_state.notices_search_input),
         }
     }
 
@@ -2747,6 +4055,7 @@ impl SettingsPane {
                     SettingsTextField::ProjectCodeScopeGlobs => {
                         self.submit_project_code_scope_globs(cx);
                     }
+                    SettingsTextField::NoticesSearch => {}
                 }
                 cx.stop_propagation();
             }
@@ -3272,6 +4581,83 @@ impl SettingsPane {
             .collect()
     }
 
+    fn normalize_utility_provider_key(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+
+    fn followup_status_help(
+        lang: NaraDisplayLang,
+        show_followups: bool,
+        job_enabled: bool,
+        utility_provider: &str,
+        raw_providers: &[PickerProvider],
+        enabled_providers: &[&PickerProvider],
+        one_shot_provider_ids: &[String],
+    ) -> &'static str {
+        if !show_followups && !job_enabled {
+            return lang.text(
+                "꺼짐: 후속 제안 표시와 보조 작업 허용이 모두 꺼져 있어요. 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: both showing follow-up suggestions and the utility job are off. New suggestion calls: 0. No reply is sent for suggestions.",
+            );
+        }
+        if !show_followups {
+            return lang.text(
+                "꺼짐: 후속 제안 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: showing follow-up suggestions is off, so even with the utility job on, new suggestion calls: 0. No reply is sent for suggestions.",
+            );
+        }
+        if !job_enabled {
+            return lang.text(
+                "꺼짐: 보조 모델의 후속 제안 생성이 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent for suggestions.",
+            );
+        }
+        let normalized = Self::normalize_utility_provider_key(utility_provider);
+        if matches!(normalized.as_str(), "none" | "off" | "disabled") {
+            return lang.text(
+                "꺼짐: 보조 모델이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+                "Off: the utility model is off, so new suggestion calls: 0. No reply is sent.",
+            );
+        }
+        if normalized == "auto" {
+            return lang.text(
+                "준비 필요: 보조 모델을 직접 고른 때만 만들어요. 고르면 답이 끝날 때마다 그 모델을 한 번 더 불러요. 자동은 외부 보조 호출이 0건이고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: only created when you pick a utility model. Choosing one calls that model once more after each reply. Auto makes 0 extra helper calls, sends no reply, and does not switch to the main model.",
+            );
+        }
+        let Some(selected) = raw_providers
+            .iter()
+            .find(|p| p.id.trim().to_ascii_lowercase() == normalized)
+        else {
+            return lang.text(
+                "준비 필요: 이 목록에서 선택한 제공자를 확인할 수 없어 지원 여부를 단정할 수 없어요. 서버가 허용한 단발 글 호출 제공자·모델이면 추가 요청으로 답변을 보낼 수 있고, 아니면 호출하지 않으며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider could not be confirmed from this list. If the server allows it as a one-shot text provider and model, an extra request with the reply may run; otherwise no call is made and it does not switch to the main model.",
+            );
+        };
+        if !enabled_providers.iter().any(|p| p.id == selected.id) {
+            return lang.text(
+                "꺼짐: 선택한 제공자가 비활성화되어 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
+                "Off: the selected provider is disabled, so new suggestion calls are 0, no reply is sent for suggestions, and it does not switch to the main model.",
+            );
+        }
+        if one_shot_provider_ids.contains(&selected.id) {
+            lang.text(
+                "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
+                "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
+            )
+        } else {
+            lang.text(
+                "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+                "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+            )
+        }
+    }
+
     fn resolve_next_utility_model_choice(
         capabilities: Option<&Capabilities>,
         current_provider: &str,
@@ -3525,8 +4911,20 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_pill_button_with_disabled(id, label, active, false, palette, on_click, cx)
+    }
+
+    fn render_pill_button_with_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        active: bool,
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let id_shared: SharedString = id.into();
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -3544,7 +4942,6 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| s.bg(rgb(palette.s3)))
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(if active {
@@ -3557,9 +4954,14 @@ impl SettingsPane {
             } else {
                 rgb(palette.fg2)
             })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(label.into())
+            .child(label.into());
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| s.bg(rgb(palette.s3)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     fn render_action_button(
@@ -3570,9 +4972,21 @@ impl SettingsPane {
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::render_action_button_with_disabled(id, label, primary, false, palette, on_click, cx)
+    }
+
+    fn render_action_button_with_disabled(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        disabled: bool,
+        palette: &'static ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let id_shared: SharedString = id.into();
         let (p_bg, p_fg) = primary_action_style(palette, true);
-        div()
+        let btn = div()
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
@@ -3586,14 +5000,18 @@ impl SettingsPane {
             } else {
                 rgba(palette.line)
             })
-            .hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
             .text_size(px(type_scale::XS2))
             .line_height(px(type_scale::LH_XS2))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if primary { p_fg } else { rgb(palette.fg) })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
-            .child(label.into())
+            .child(label.into());
+        if disabled {
+            btn.opacity(opacity::MUTED)
+        } else {
+            btn.hover(|s| if primary { s } else { s.bg(rgb(palette.s3)) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, win, cx| on_click(this, win, cx)))
+        }
     }
 
     pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
@@ -3764,6 +5182,7 @@ impl SettingsPane {
             SettingsTextField::SecretValue => &self.secret_value_input,
             SettingsTextField::NetworkPassword => &self.network_password_input,
             SettingsTextField::ProjectCodeScopeGlobs => &self.project_code_scope_globs_input,
+            SettingsTextField::NoticesSearch => &self.about_state.notices_search_input,
         }
     }
 
@@ -4024,8 +5443,8 @@ impl SettingsPane {
             ));
         }
 
-        let computer_control_avail =
-            self.is_capability_available(CapabilityId::BotsComputerControl);
+        let permission_gate = self.computer_permission_action_gate();
+        let can_modify_permissions = permission_gate == ComputerPermissionActionGate::Allowed;
         let (reset_fg, reset_bg, reset_border) = danger_pill_colors(palette);
 
         let actions = div()
@@ -4050,7 +5469,7 @@ impl SettingsPane {
                 },
                 cx,
             ))
-            .when(computer_control_avail, |row| {
+            .when(can_modify_permissions, |row| {
                 let reset_btn = div()
                     .id("settings-computer-reset")
                     .flex_shrink_0()
@@ -4067,31 +5486,32 @@ impl SettingsPane {
                     .text_color(reset_fg)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
+                            return;
+                        };
                         this.computer_feedback = Some((
                             this.display_lang.text("컴퓨터 제어 권한을 초기화하고 있습니다...", "Resetting computer control permissions…").to_string(),
                             false,
                         ));
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
-                                match client.reset_computer_permissions("all").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.", "Reset the computer control permissions. Allow them again.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.", "Couldn't reset the permissions. Try again in a moment.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_reset_computer_permissions)();
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.reset_computer_permissions("all").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("컴퓨터 제어 권한을 초기화했습니다. 권한을 다시 허용해 주세요.", "Reset the computer control permissions. Allow them again.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("권한 초기화에 실패했습니다. 잠시 후 다시 시도해 주세요.", "Couldn't reset the permissions. Try again in a moment.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_reset_computer_permissions)();
+                            }
                         }
                         cx.notify();
                     }))
@@ -4102,33 +5522,30 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                            cx.notify();
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
                             return;
-                        }
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
-                                match client.open_computer_permissions("accessibility").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("손쉬운 사용 설정 화면을 열었습니다.", "Opened the Accessibility settings.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_open_computer_permissions)(
-                                "accessibility".to_string(),
-                            );
+                        };
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.open_computer_permissions("accessibility").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("손쉬운 사용 설정 화면을 열었습니다.", "Opened the Accessibility settings.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_open_computer_permissions)(
+                                    "accessibility".to_string(),
+                                );
+                            }
                         }
                     },
                     cx,
@@ -4139,45 +5556,41 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
-                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
-                            cx.notify();
+                        let Some(target) = this.guard_computer_permission_action(cx) else {
                             return;
-                        }
-                        if let Some((client, _)) = this.backend_client_and_runtime() {
-                            let lang = this.display_lang;
-this.spawn_computer_action(cx, async move {
-                                match client.open_computer_permissions("screen_recording").await {
-                                    Ok(_) => (
-                                        client.get_computer_status().await.ok(),
-                                        Ok(lang.text("화면 기록 설정 화면을 열었습니다.", "Opened the Screen Recording settings.").to_string()),
-                                    ),
-                                    Err(_) => (
-                                        None,
-                                        Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
-                                    ),
-                                }
-                            });
-                        } else if this.client_slot.is_some() {
-                            this.apply_computer_action_result(
-                                Err(this.display_lang.text("Nara 서버에 연결되지 않았습니다.", "Not connected to the Nara server.").to_string()),
-                                cx,
-                            );
-                        } else {
-                            (this.callbacks.on_open_computer_permissions)(
-                                "screen_recording".to_string(),
-                            );
+                        };
+                        match target {
+                            ComputerPermissionActionTarget::Backend(client, runtime) => {
+                                let lang = this.display_lang;
+                                this.spawn_computer_action(runtime, cx, async move {
+                                    match client.open_computer_permissions("screen_recording").await {
+                                        Ok(_) => (
+                                            client.get_computer_status().await.ok(),
+                                            Ok(lang.text("화면 기록 설정 화면을 열었습니다.", "Opened the Screen Recording settings.").to_string()),
+                                        ),
+                                        Err(_) => (
+                                            None,
+                                            Err(lang.text("시스템 설정 화면을 열지 못했습니다. macOS 시스템 설정에서 직접 확인해 주세요.", "Couldn't open System Settings. Check macOS System Settings directly.").to_string()),
+                                        ),
+                                    }
+                                });
+                            }
+                            ComputerPermissionActionTarget::Callback => {
+                                (this.callbacks.on_open_computer_permissions)(
+                                    "screen_recording".to_string(),
+                                );
+                            }
                         }
                     },
                     cx,
                 ))
                 .child(reset_btn)
             })
-            .when(!computer_control_avail, |row| {
-                let reason = self.capability_unavailable_text(CapabilityId::BotsComputerControl);
+            .when(!can_modify_permissions, |row| {
                 row.child(status_pill(
                     palette,
                     "○",
-                    lang_format!(lang, "권한 설정 {reason}", "Permission settings: {reason}"),
+                    self.computer_permission_gate_pill_label(permission_gate),
                     StatusTone::Idle,
                 ))
             });
@@ -4493,13 +5906,72 @@ this.spawn_computer_action(cx, async move {
 
         let followups_enabled = self.settings.followups.enabled;
         let followups_send = self.settings.followups.send_on_click;
+        let utility_model_available =
+            self.is_capability_available(CapabilityId::SettingsUtilityModel);
+        let followup_help = if utility_model_available {
+            let enabled_providers = self.enabled_raw_providers();
+            Self::followup_status_help(
+                ui_lang,
+                followups_enabled,
+                self.settings.utility_model.jobs.followups,
+                &self.settings.utility_model.provider,
+                &self.raw_providers,
+                &enabled_providers,
+                &self.one_shot_provider_ids,
+            )
+            .to_string()
+        } else if !followups_enabled {
+            ui_lang
+                .text(
+                    "꺼짐: 후속 제안 표시가 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                    "Off: showing follow-up suggestions is off, so new suggestion calls are 0 and no reply is sent for suggestions.",
+                )
+                .to_string()
+        } else if self.capabilities.is_none() {
+            ui_lang
+                .text(
+                    "보조 모델 기능 지원 여부를 확인하는 중입니다. 확인 전에는 추가 요청 여부를 단정할 수 없습니다.",
+                    "Checking utility model support. Whether extra requests run cannot be confirmed yet.",
+                )
+                .to_string()
+        } else {
+            ui_lang
+                .text(
+                    "이 서버에서는 보조 모델 설정이 꺼져 있습니다. 응답 완료 후 이미 만들어진 제안이 있으면 표시하고, 새 제안 생성 조건은 서버 설정을 따릅니다.",
+                    "Utility model settings are unavailable on this server. Existing suggestions are shown after replies, and new generation follows server settings.",
+                )
+                .to_string()
+        };
+        let followups_send_help = if followups_send {
+            ui_lang.text(
+                "켜짐: 제안을 누르면 확인 없이 바로 다음 메시지로 전송합니다.",
+                "On: clicking sends the suggestion immediately as the next message.",
+            )
+        } else {
+            ui_lang.text(
+                "꺼짐(기본): 제안을 누르면 입력창에 초안으로만 채웁니다. 직접 보내기 전까지 전송하지 않습니다.",
+                "Off (default): clicking fills the composer as a draft. Nothing is sent until you send it.",
+            )
+        };
         let pr_feedback_available = self.is_capability_available(CapabilityId::SessionsPrFeedback);
         let pr_feedback = self.settings.sessions.pr_feedback;
         let auto_retry = self.settings.sessions.auto_retry;
+        let split_limit_policy = self.supports_limit_resume_split();
+        let server_confirmed = self.limit_server_confirmed();
+        let limit_resume_mode = self.settings.sessions.limit_resume_mode;
+        let limit_retry_disabled = !server_confirmed
+            || self.pending_patch_kinds.has_limit_resume_mode()
+            || self.pending_patch_kinds.has_transient_auto_retry();
+        let advanced_retry_open = self.limit_retry_advanced_open;
         let mut behavior = Self::render_section_card(
             palette,
             ui_lang.text("후속 제안 · 세션 동작", "Follow-ups & Sessions"),
-            Some(if pr_feedback_available {
+            Some(if split_limit_policy {
+                ui_lang.text(
+                    "대화 후속 제안 칩, 사용 한도 도달 후 동작, 고급 일시 오류 재시도를 따로 제어합니다.",
+                    "Control follow-up chips, post-limit behavior, and transient error retries separately.",
+                )
+            } else if pr_feedback_available {
                 ui_lang.text(
                     "대화 후속 제안 칩과 PR 피드백·자동 재시도 동작을 제어합니다.",
                     "Control follow-up chips, PR feedback, and auto-retry behavior.",
@@ -4517,30 +5989,50 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 UiCopyKey::SettingsFollowupsEnabled.text(ui_lang),
-                None,
-                Self::render_toggle_button(
-                    "settings-followups-enabled",
-                    followups_enabled,
-                    on_lbl,
-                    off_lbl,
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.followups.enabled;
-                        this.settings.followups.enabled = next;
-                        this.dispatch_settings_patch(json!({ "followups": { "enabled": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                Some(followup_help),
+                div()
+                    .max_w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .when(utility_model_available, |d| {
+                        d.child(Self::render_action_button(
+                            "settings-followups-utility-link",
+                            ui_lang.text("모델 설정 열기", "Open model settings"),
+                            false,
+                            palette,
+                            |this, _, cx| {
+                                this.active_tab = SettingsTab::Models;
+                                if !this.grouped_navigation {
+                                    this.refresh_active_tab_data(cx);
+                                }
+                                (this.callbacks.on_open_provider_accounts)();
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                    })
+                    .child(Self::render_toggle_button(
+                        "settings-followups-enabled",
+                        followups_enabled,
+                        on_lbl,
+                        off_lbl,
+                        palette,
+                        |this, _, cx| {
+                            let next = !this.settings.followups.enabled;
+                            this.settings.followups.enabled = next;
+                            this.dispatch_settings_patch(json!({ "followups": { "enabled": next } }));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             ))
             .child(Self::render_setting_row(
                 palette,
                 UiCopyKey::SettingsFollowupsSendOnClick.text(ui_lang),
-                Some(
-                    UiCopyKey::SettingsFollowupsSendOnClickDesc
-                        .text(ui_lang)
-                        .to_string(),
-                ),
+                Some(followups_send_help.to_string()),
                 Self::render_toggle_button(
                     "settings-followups-send",
                     followups_send,
@@ -4597,32 +6089,388 @@ this.spawn_computer_action(cx, async move {
                     ),
                 ))
             })
-            .child(Self::render_setting_row(
-                palette,
-                ui_lang.text("일시적 오류 시 자동 재시도", "Auto-retry on transient errors"),
-                Some(
-                    ui_lang
-                        .text(
-                            "API 과부하 또는 한도 재설정 후 자동으로 이어서 실행합니다.",
-                            "Automatically resumes after API overload or rate-limit reset.",
+            .child(if split_limit_policy {
+                let current_mode = limit_resume_mode.unwrap_or(LimitResumeMode::Manual);
+                let choices: [(LimitResumeMode, &str, &str, &str); 3] = [
+                    (
+                        LimitResumeMode::Manual,
+                        "settings-sessions-limit-mode-manual",
+                        ui_lang.text("직접 계속", "Continue manually"),
+                        ui_lang.text(
+                            "예약을 만들지 않고 알림도 보내지 않습니다. 한도가 풀린 뒤 직접 이어서 보냅니다.",
+                            "Creates no reservation and sends no notification. Continue manually after the limit resets.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::Notify,
+                        "settings-sessions-limit-mode-notify",
+                        ui_lang.text("알림만", "Notify only"),
+                        ui_lang.text(
+                            "한도가 풀리면 알려 줍니다. 직접 이어 갈 때까지 작업은 멈춰 있습니다.",
+                            "Notifies you when the limit resets. Work stays paused until you continue.",
+                        ),
+                    ),
+                    (
+                        LimitResumeMode::AutoResume,
+                        "settings-sessions-limit-mode-auto-resume",
+                        ui_lang.text("자동으로 계속", "Auto-continue"),
+                        ui_lang.text(
+                            "Nara를 켜 두면 해제 시각 뒤 자동으로 이어서 실행합니다. 추가 요청·비용이 발생할 수 있습니다.",
+                            "Automatically resumes after reset while Nara stays open. May incur additional requests and cost.",
+                        ),
+                    ),
+                ];
+                let mut choice_grid = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S2U));
+                for (mode, id, title, desc) in choices {
+                    let selected = current_mode == mode;
+                    let card = div()
+                        .id(id)
+                        .flex_1()
+                        .min_w(px(dim::legacy::D180))
+                        .px(px(space::S3U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::MD))
+                        .bg(if selected {
+                            rgba(palette.sel)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border(px(border::FOCUS))
+                        .border_color(if selected {
+                            rgb(palette.ring)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                )
+                                .when(selected, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S1_5U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(palette.tint_bg(palette.done))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(palette.tint_border(palette.done))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text("선택됨", "Selected")),
+                                    )
+                                }),
                         )
-                        .to_string(),
-                ),
-                Self::render_toggle_button(
-                    "settings-sessions-auto-retry",
-                    auto_retry,
-                    on_lbl,
-                    off_lbl,
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.sessions.auto_retry;
-                        this.settings.sessions.auto_retry = next;
-                        this.dispatch_settings_patch(json!({ "sessions": { "autoRetry": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(desc),
+                        );
+                    let interactive_card = if limit_retry_disabled {
+                        card.opacity(opacity::MUTED)
+                    } else {
+                        card.hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.select_limit_resume_mode(mode, cx);
+                            }))
+                    };
+                    choice_grid = choice_grid.child(interactive_card);
+                }
+                let policy_note = if current_mode == LimitResumeMode::AutoResume {
+                    div()
+                        .id("settings-sessions-limit-cost-warning")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(palette.tint_bg(palette.needs))
+                        .border(px(border::HAIRLINE))
+                        .border_color(palette.tint_border(palette.needs))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(ui_lang.text(
+                            "자동 실행 비용 주의: '자동으로 계속'은 한도가 풀린 뒤 모델을 다시 호출하므로 추가 요청과 사용량·비용이 발생할 수 있습니다. 특정 대화만 막으려면 대화 속 한도 카드에서 '이번 예약만 취소'를 누르세요.",
+                            "Auto-continue cost notice: Auto-continue calls the model again after reset, which can incur extra requests and usage. To block a single conversation, use Cancel this reservation on its limit card.",
+                        ))
+                } else {
+                    div()
+                        .id("settings-sessions-limit-inbox-note")
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border(px(border::HAIRLINE))
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(ui_lang.text(
+                            "기기 알림 권한을 거부해도 대화 속 한도 카드와 확인함에서 해제 시각과 예약 상태를 계속 볼 수 있습니다.",
+                            "Even if device notifications are denied, you can still check reset times and reservation status in the conversation card and Inbox.",
+                        ))
+                };
+                let advanced_section = div()
+                    .id("settings-sessions-transient-retry-advanced")
+                    .w_full()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border(px(border::HAIRLINE))
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("settings-sessions-transient-retry-advanced-toggle")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.limit_retry_advanced_open = !this.limit_retry_advanced_open;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        if advanced_retry_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        13.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "고급 · 일시 오류 재시도",
+                                                "Advanced · Transient error retry",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.bg))
+                                    .border(px(border::HAIRLINE))
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "한도 후 동작과 분리",
+                                        "Separate from limit behavior",
+                                    )),
+                            ),
+                    )
+                    .when(advanced_retry_open, |box_el| {
+                        box_el.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .pb(px(space::S2_5U))
+                                .border_t(px(border::HAIRLINE))
+                                .border_color(rgba(palette.line))
+                                .child(Self::render_setting_row(
+                                    palette,
+                                    ui_lang.text(
+                                        "일시적 오류 시 자동 재시도",
+                                        "Auto-retry on transient errors",
+                                    ),
+                                    Some(
+                                        ui_lang
+                                            .text(
+                                                "서버 과부하·일시 연결 끊김에만 20초, 90초, 5분 뒤에 다시 시도합니다. 사용 한도 도달 후 알림·재개 예약에는 영향을 주지 않습니다.",
+                                                "Retries only after server overload or brief disconnects at 20s, 90s, and 5m. Does not affect usage-limit notifications or auto-resume.",
+                                            )
+                                            .to_string(),
+                                    ),
+                                    Self::render_toggle_button_with_disabled(
+                                        "settings-sessions-auto-retry",
+                                        auto_retry,
+                                        (on_lbl, off_lbl),
+                                        limit_retry_disabled,
+                                        palette,
+                                        |this, _, cx| {
+                                            let _ = this.toggle_sessions_auto_retry(cx);
+                                        },
+                                        cx,
+                                    ),
+                                )),
+                        )
+                    });
+                div()
+                    .id("settings-sessions-limit-mode-section")
+                    .w_full()
+                    .py(px(space::S2U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child(ui_lang.text(
+                                                "사용 한도 도달 후 동작",
+                                                "After reaching a usage limit",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(space::S2U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s2))
+                                            .border(px(border::HAIRLINE))
+                                            .border_color(rgba(palette.line))
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(ui_lang.text(
+                                                "연결 서버 공통",
+                                                "Shared across connected server",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(ui_lang.text(
+                                        "기본 설정에서는 사용 한도에 닿았을 때의 동작만 고릅니다. 일시 오류 재시도는 아래 '고급'에서 따로 설정합니다.",
+                                        "Choose only what happens after a usage limit resets. Transient error retries are configured separately under Advanced below.",
+                                    )),
+                            ),
+                    )
+                    .child(choice_grid)
+                    .child(policy_note)
+                    .child(advanced_section)
+            } else {
+                div()
+                    .id("settings-sessions-limit-legacy-section")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("settings-sessions-limit-legacy-notice")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border(px(border::HAIRLINE))
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(if server_confirmed {
+                                ui_lang.text(
+                                    "구형 서버 안내: 이 스위치는 짧은 일시 오류 재시도와 사용 한도 초기화 후 자동 재개를 함께 제어합니다. 분리 선택('직접 계속 · 알림만 · 자동으로 계속')은 연결 서버가 지원할 때만 열립니다.",
+                                    "Legacy server notice: This switch controls both short transient retries and automatic resume after a usage limit resets. Split choices (Continue manually, Notify only, Auto-continue) open only when the connected server supports them.",
+                                )
+                            } else {
+                                ui_lang.text(
+                                    "서버에서 지원하는 기능을 확인할 때까지 재시도와 한도 해제 후 동작을 바꿀 수 없습니다.",
+                                    "Retry and post-limit settings stay locked until the server confirms which options it supports.",
+                                )
+                            }),
+                    )
+                    .child(Self::render_setting_row(
+                        palette,
+                        ui_lang.text(
+                            "일시적 실패 후 자동 재시도",
+                            "Auto-retry after temporary failures",
+                        ),
+                        Some(
+                            ui_lang
+                                .text(
+                                    "켬: API 과부하·연결 끊김은 20초, 90초, 5분 뒤에 다시 시도하고, 사용 한도가 차면 Nara를 켜 둔 동안 한도가 풀린 뒤 정해진 계정으로 자동 재개합니다(추가 모델 요청과 사용량·비용 발생 가능). 끔: 짧은 일시 오류 재시도와 한도 후 자동 실행이 모두 꺼집니다.",
+                                    "On: retries transient API overload or disconnects at 20s, 90s, and 5m, and automatically resumes with the selected account after a usage limit resets while Nara stays open (additional model requests and usage/cost may apply). Off: turns off both short transient retries and post-limit auto-resume.",
+                                )
+                                .to_string(),
+                        ),
+                        Self::render_toggle_button_with_disabled(
+                            "settings-sessions-auto-retry",
+                            auto_retry,
+                            (on_lbl, off_lbl),
+                            limit_retry_disabled,
+                            palette,
+                            |this, _, cx| {
+                                let _ = this.toggle_sessions_auto_retry(cx);
+                            },
+                            cx,
+                        ),
+                    ))
+            })
             .child({
                 let current_compact_pct = self.settings.effective_auto_compact_threshold_percent();
                 let compact_help = match (current_compact_pct, ui_lang) {
@@ -4922,12 +6770,12 @@ this.spawn_computer_action(cx, async move {
         let cleanup = self.settings.worktrees.cleanup;
         let after_days = self.settings.worktrees.after_days;
         let automations_on = self.settings.automations.enabled;
-        let update_mode = self.settings.updates.effective_mode();
+        let update_mode = self.displayed_update_mode();
         let mut ops_card = Self::render_section_card(
             palette,
             ui_lang.text(
-                "백그라운드 · 작업트리 · 업데이트",
-                "Background · Worktrees · Updates",
+                "백그라운드 · 작업 폴더 · 업데이트",
+                "Background · Work folders · Updates",
             ),
             Some(ui_lang.text(
                 "자동 실행 켜기/끄기, 전체 정지, 작업 폴더 정리, 앱 업데이트 방식을 설정합니다.",
@@ -4961,43 +6809,73 @@ this.spawn_computer_action(cx, async move {
             ))
             .child(Self::render_setting_row(
                 palette,
-                ui_lang.text("비활성 작업트리 자동 정리", "Clean up inactive worktrees"),
-                Some(match ui_lang {
-                    NaraDisplayLang::Ko => {
-                        format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")
-                    }
-                    NaraDisplayLang::En => {
-                        format!(
-                            "Remove after {after_days} idle days (skips open PRs & dirty trees)"
+                ui_lang.text(
+                    "대화를 보관하거나 영구 삭제할 때",
+                    "When archiving or permanently deleting a chat",
+                ),
+                Some(
+                    ui_lang
+                        .text(
+                            "대화를 보관하면 앱이 만든 폴더에 변경 사항이 없을 때 설정한 기간보다 일찍 정리될 수 있어요. 대화를 영구 삭제할 때는 남아 있는 폴더를 보존해요.",
+                            "Archiving may remove a clean folder created by the app before the cleanup period ends. Permanently deleting the chat keeps any remaining folder.",
                         )
-                    }
-                }),
+                        .to_string(),
+                ),
+                div(),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("보관한 작업 폴더 다시 정리", "Re-clean archived work folders"),
+                Some(
+                    ui_lang
+                        .text(
+                            "끄면 기간에 따른 정리만 멈춰요. 사용 중이거나 변경 사항이 있는 폴더는 보존해요. 대화를 복구해도 이미 삭제한 폴더는 돌아오지 않아요.",
+                            "Turning this off only stops period-based cleanup. Folders that are in use or have changes are kept. Restoring a chat does not bring back a folder that was already removed.",
+                        )
+                        .to_string(),
+                ),
+                Self::render_toggle_button(
+                    "settings-worktree-cleanup",
+                    cleanup,
+                    on_lbl,
+                    off_lbl,
+                    palette,
+                    |this, _, cx| {
+                        let next = !this.settings.worktrees.cleanup;
+                        this.settings.worktrees.cleanup = next;
+                        this.dispatch_settings_patch(json!({ "worktrees": { "cleanup": next } }));
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ))
+            .child(Self::render_setting_row(
+                palette,
+                ui_lang.text("기간 정리 기준", "Period cleanup threshold"),
+                Some(
+                    ui_lang
+                        .text(
+                            "보관한 대화를 마지막으로 갱신한 날부터 계산해요. 1~365일 중에서 선택할 수 있어요. 기본은 7일이에요.",
+                            "Calculated from the archived chat's last updated date. Choose 1-365 days. Default is 7 days.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(Self::render_toggle_button(
-                        "settings-worktree-cleanup",
-                        cleanup,
-                        on_lbl,
-                        off_lbl,
-                        palette,
-                        |this, _, cx| {
-                            let next = !this.settings.worktrees.cleanup;
-                            this.settings.worktrees.cleanup = next;
-                            this.dispatch_settings_patch(
-                                json!({ "worktrees": { "cleanup": next } }),
-                            );
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-dec",
                         "-",
                         false,
+                        !cleanup || after_days <= 1,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days <= 1
+                            {
+                                return;
+                            }
                             let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5012,18 +6890,24 @@ this.spawn_computer_action(cx, async move {
                             .px(px(space::S2U))
                             .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(if cleanup { palette.fg } else { palette.fg3 }))
                             .child(match ui_lang {
                                 NaraDisplayLang::Ko => format!("{after_days}일"),
                                 NaraDisplayLang::En => format!("{after_days}d"),
                             }),
                     )
-                    .child(Self::render_action_button(
+                    .child(Self::render_action_button_with_disabled(
                         "settings-worktree-days-inc",
                         "+",
                         false,
+                        !cleanup || after_days >= 365,
                         palette,
                         |this, _, cx| {
+                            if !this.settings.worktrees.cleanup
+                                || this.settings.worktrees.after_days >= 365
+                            {
+                                return;
+                            }
                             let next = (this.settings.worktrees.after_days + 1).min(365);
                             this.settings.worktrees.after_days = next;
                             this.dispatch_settings_patch(
@@ -5037,52 +6921,34 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 ui_lang.text("업데이트 확인 방식", "Update check mode"),
-                None,
+                Some(
+                    ui_lang
+                        .text(
+                            "업데이트 화면 한 곳에서만 바꿀 수 있어요.",
+                            "You can only change this on the Updates screen.",
+                        )
+                        .to_string(),
+                ),
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(space::S1U))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-off",
-                        ui_lang.text("끄기", "Off"),
-                        update_mode == UpdateMode::Off,
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("settings-general-upd-mode-value")
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(Self::update_mode_label(update_mode, ui_lang)),
+                    )
+                    .child(Self::render_action_button(
+                        "settings-general-open-updates",
+                        ui_lang.text("업데이트 화면에서 변경", "Change in Updates"),
+                        false,
                         palette,
                         |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Off;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(json!({ "updates": { "mode": "off" } }));
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-notify",
-                        ui_lang.text("알림", "Notify"),
-                        update_mode == UpdateMode::Notify,
-                        palette,
-                        |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Notify;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(
-                                json!({ "updates": { "mode": "notify" } }),
-                            );
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(Self::render_pill_button(
-                        "settings-upd-mode-auto",
-                        ui_lang.text("버전 확인", "Auto-check"),
-                        update_mode == UpdateMode::Auto,
-                        palette,
-                        |this, _, cx| {
-                            this.settings.updates.mode = UpdateMode::Auto;
-                            this.settings.updates.check = None;
-                            this.dispatch_settings_patch(json!({ "updates": { "mode": "auto" } }));
-                            this.notify_sidebar_update_notice();
-                            cx.notify();
+                            this.open_updates_tab(cx);
                         },
                         cx,
                     )),
@@ -5305,13 +7171,19 @@ this.spawn_computer_action(cx, async move {
 
         if self.is_capability_available(CapabilityId::SettingsUtilityModel) {
             let util_prov = self.settings.utility_model.provider.clone();
+            let normalized_util_prov = Self::normalize_utility_provider_key(&util_prov);
+            let display_util_prov = if util_prov.trim().is_empty() {
+                "auto"
+            } else {
+                util_prov.trim()
+            };
             let util_model = self
                 .settings
                 .utility_model
                 .model
                 .clone()
                 .unwrap_or_else(|| {
-                    if util_prov == "auto" {
+                    if normalized_util_prov == "auto" {
                         lang.text("모델 없이 로컬 규칙만 사용", "Local rules only, no model")
                             .to_string()
                     } else {
@@ -5321,20 +7193,69 @@ this.spawn_computer_action(cx, async move {
             let mut util_card = Self::render_section_card(
                 palette,
                 lang.text("보조(Utility) 모델", "Utility model"),
-                Some(lang.text("제목·후속 제안·요약에 쓸 모델입니다. auto에서는 모델을 부르지 않습니다.", "Used for titles, follow-up suggestions, and summaries. With auto, no model is called.")),
+                Some(lang.text(
+                    "제목·후속 제안·요약에 쓰는 모델로 본문 모델과 분리되어 있습니다. auto에서는 외부 보조 모델을 부르지 않습니다.",
+                    "Separate from the main model, used for titles, follow-up suggestions, and summaries. With auto, no external utility model is called.",
+                )),
             );
-            let util_detail = match self.raw_providers.iter().find(|p| p.id == util_prov) {
-                Some(p) if !self.one_shot_provider_ids.contains(&p.id) => lang_format!(
+            let (followup_status, util_detail) = {
+                let enabled_providers = self.enabled_raw_providers();
+                let status = Self::followup_status_help(
                     lang,
-                    "현재: {} · 단발 글 호출을 지원하지 않아 모델을 부르지 않습니다. 다른 모델을 고르세요.",
-                    "Current: {} · It doesn't support one-shot text calls, so no model is called. Choose another model.",
-                    p.display_name
-                ),
-                _ => lang_format!(
-                    lang,
-                    "현재: {util_prov} · {util_model}",
-                    "Current: {util_prov} · {util_model}"
-                ),
+                    self.settings.followups.enabled,
+                    self.settings.utility_model.jobs.followups,
+                    &util_prov,
+                    &self.raw_providers,
+                    &enabled_providers,
+                    &self.one_shot_provider_ids,
+                );
+                let detail = if matches!(normalized_util_prov.as_str(), "none" | "off" | "disabled")
+                {
+                    lang_format!(
+                        lang,
+                        "현재: {display_util_prov} · 보조 모델이 꺼져 있어 외부 보조 호출은 0건입니다.",
+                        "Current: {display_util_prov} · The utility model is off, so external utility calls are 0."
+                    )
+                } else if normalized_util_prov == "auto" {
+                    lang_format!(
+                        lang,
+                        "현재: {display_util_prov} · {util_model}",
+                        "Current: {display_util_prov} · {util_model}"
+                    )
+                } else if let Some(p) = self
+                    .raw_providers
+                    .iter()
+                    .find(|p| p.id.trim().to_ascii_lowercase() == normalized_util_prov)
+                {
+                    if !enabled_providers.iter().any(|ep| ep.id == p.id) {
+                        lang_format!(
+                            lang,
+                            "현재: {} · 비활성화된 제공자라 보조 모델을 부르지 않습니다. 본문 모델로 바꾸지 않습니다.",
+                            "Current: {} · This provider is disabled, so no utility model is called. It does not switch to the main model.",
+                            p.display_name
+                        )
+                    } else if !self.one_shot_provider_ids.contains(&p.id) {
+                        lang_format!(
+                            lang,
+                            "현재: {} · 단발 글 호출을 지원하지 않아 보조 모델을 부르지 않습니다. 본문 모델로 바꾸지 않습니다.",
+                            "Current: {} · It doesn't support one-shot text calls, so no utility model is called. It does not switch to the main model.",
+                            p.display_name
+                        )
+                    } else {
+                        lang_format!(
+                            lang,
+                            "현재: {display_util_prov} · {util_model} · 서버가 허용한 모델일 때만 호출",
+                            "Current: {display_util_prov} · {util_model} · Called only for server-allowed models"
+                        )
+                    }
+                } else {
+                    lang_format!(
+                        lang,
+                        "현재: {display_util_prov} · 목록에서 확인할 수 없어 지원 여부를 단정할 수 없습니다. 서버가 허용한 단발 글 호출 제공자·모델이면 호출될 수 있고, 아니면 부르지 않으며 본문 모델로 바꾸지 않습니다.",
+                        "Current: {display_util_prov} · Could not be confirmed from this list. It may be called if the server allows it as a one-shot text provider and model; otherwise no call is made and it does not switch to the main model."
+                    )
+                };
+                (status, detail)
             };
             util_card = util_card.child(Self::render_setting_row(
                 palette,
@@ -5342,7 +7263,11 @@ this.spawn_computer_action(cx, async move {
                 Some(util_detail),
                 Self::render_action_button(
                     "settings-utility-provider-cycle",
-                    lang_format!(lang, "전환: {util_prov}", "Switch: {util_prov}"),
+                    lang_format!(
+                        lang,
+                        "전환: {display_util_prov}",
+                        "Switch: {display_util_prov}"
+                    ),
                     false,
                     palette,
                     |this, _, cx| this.cycle_utility_provider(cx),
@@ -5350,32 +7275,42 @@ this.spawn_computer_action(cx, async move {
                 ),
             ));
             let jobs = self.settings.utility_model.jobs.clone();
-            for (job_key, job_label, checked) in [
+            for (job_key, job_label, job_help, checked) in [
                 (
                     "followups",
                     lang.text("후속 제안 생성", "Create follow-up suggestions"),
+                    Some(followup_status.to_string()),
                     jobs.followups,
                 ),
                 (
                     "sessionTitles",
                     lang.text("세션 제목 자동 생성", "Create session titles"),
+                    Some(
+                        lang.text(
+                            "첫 답변 뒤 제목이 비어 있거나 첫 질문에서 자동으로 만든 제목이면 짧게 바꿔요. 직접 고친 제목은 덮어쓰지 않으며 본문에 지침을 섞지 않아요. auto에서는 외부 보조 호출이 없어요.",
+                            "After the first reply, creates a short title if empty or auto-created from the first message. Does not overwrite edited titles or mix instructions into the main reply. On auto, no external utility call is made.",
+                        )
+                        .to_string(),
+                    ),
                     jobs.session_titles,
                 ),
                 (
                     "noticeSummaries",
                     lang.text("확인 알림 요약", "Summarize notices"),
+                    None,
                     jobs.notice_summaries,
                 ),
                 (
                     "handoffSummaries",
                     lang.text("핸드오프 요약", "Summarize handoffs"),
+                    None,
                     jobs.handoff_summaries,
                 ),
             ] {
                 util_card = util_card.child(Self::render_setting_row(
                     palette,
                     job_label,
-                    None,
+                    job_help,
                     Self::render_toggle_button(
                         format!("settings-util-job-{job_key}"),
                         checked,
@@ -5407,6 +7342,7 @@ this.spawn_computer_action(cx, async move {
                 div()
                     .id("settings-utility-model-section")
                     .w_full()
+                    .min_w_0()
                     .child(util_card),
             );
         }
@@ -5669,6 +7605,8 @@ this.spawn_computer_action(cx, async move {
     ) -> gpui::Div {
         let lang = self.display_lang;
         let mut col = render_section_stack();
+
+        col = col.child(self.render_permission_scope_sections(palette, cx));
 
         let mut autonomy_card = Self::render_section_card(
             palette,
@@ -6186,8 +8124,24 @@ this.spawn_computer_action(cx, async move {
                     .child(Self::render_setting_row(
                         palette,
                         lang.text("프로젝트 기본 권한 모드", "Project default permission mode"),
-                        Some(lang_format!(lang, "현재: {}", "Current: {}", autonomy_label(&current_autonomy, lang))),
+                        Some(if proj.autonomy.is_none() {
+                            lang_format!(
+                                lang,
+                                "기본 상속 ({})",
+                                "Inherited default ({})",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        } else {
+                            lang_format!(
+                                lang,
+                                "현재: {}",
+                                "Current: {}",
+                                autonomy_label(&current_autonomy, lang)
+                            )
+                        }),
                         {
+                            let explicit_proj_autonomy =
+                                normalize_autonomy_level(proj.autonomy.as_deref());
                             let mut apills = div()
                                 .w_full()
                                 .min_w_0()
@@ -6195,6 +8149,16 @@ this.spawn_computer_action(cx, async move {
                                 .flex()
                                 .flex_wrap()
                                 .gap(px(space::S1U));
+                            apills = apills.child(Self::render_pill_button(
+                                "settings-proj-autonomy-inherit",
+                                lang.text("기본 상속", "Inherit default"),
+                                explicit_proj_autonomy.is_none(),
+                                palette,
+                                move |this, _, cx| {
+                                    this.clear_selected_project_autonomy_override(cx);
+                                },
+                                cx,
+                            ));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let title = lang.text(title[0], title[1]);
                                 let pid_au = proj.id.clone();
@@ -6202,13 +8166,22 @@ this.spawn_computer_action(cx, async move {
                                 apills = apills.child(Self::render_pill_button(
                                     format!("settings-proj-autonomy-{lvl}"),
                                     title,
-                                    current_autonomy == *lvl,
+                                    explicit_proj_autonomy == Some(*lvl),
                                     palette,
                                     move |this, _, _| {
+                                        if this
+                                            .permission_scope
+                                            .restored_inheritance_project_id
+                                            .as_deref()
+                                            == Some(pid_au.as_str())
+                                        {
+                                            this.permission_scope.restored_inheritance_project_id =
+                                                None;
+                                        }
                                         (this.callbacks.on_patch_project)(
                                             pid_au.clone(),
                                             ProjectSettingsPatch {
-                                                autonomy: Some(lvl_s.clone()),
+                                                autonomy: Some(Some(lvl_s.clone())),
                                                 ..Default::default()
                                             },
                                         );
@@ -6520,127 +8493,300 @@ this.spawn_computer_action(cx, async move {
         let mut col = render_section_stack();
 
         let notif = self.settings.notifications.clone();
-        let mut notif_card = Self::render_section_card(
+        let on_label = UiCopyKey::SettingsToggleOn.text(lang);
+        let off_label = UiCopyKey::SettingsToggleOff.text(lang);
+        let web_notif_card = Self::render_section_card(
             palette,
-            lang.text("알림 설정 (웹 전용)", "Notifications (web only)"),
+            lang.text("웹 알림", "Web notifications"),
+            Some(lang.text(
+                "이 서버에 연결한 웹에서만 적용돼요. 웹 설정은 Mac 시스템 알림을 제어하지 않아요.",
+                "Applies only to web sessions connected to this server. Web settings do not control Mac system notifications.",
+            )),
+        )
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("앱 안 알림", "In-app notifications"),
             Some(
-                lang.text("웹 콘솔의 토스트, 시스템 알림, 경고음, 알림 카테고리를 설정합니다. Mac 앱에는 아직 적용되지 않으며 서버 설정에만 저장됩니다.", "Set toasts, system notifications, sounds, and notification categories for the web console. They don't apply to the Mac app yet and are only saved in the server settings."),
-            ),
-        );
-        notif_card = notif_card
-            .child(Self::render_setting_row(
-                palette,
-                lang.text("인앱 토스트 알림", "In-app toasts"),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-toasts",
-                    notif.toasts,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.notifications.toasts;
-                        this.settings.notifications.toasts = next;
-                        this.dispatch_settings_patch(
-                            json!({ "notifications": { "toasts": next } }),
-                        );
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
-            .child(Self::render_setting_row(
-                palette,
                 lang.text(
-                    "시스템 알림 (창 비활성 시 · 웹 전용)",
-                    "System notifications (when the window is inactive · web only)",
-                ),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-browser",
-                    notif.browser,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.notifications.browser;
-                        this.settings.notifications.browser = next;
-                        this.dispatch_settings_patch(
-                            json!({ "notifications": { "browser": next } }),
-                        );
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
-            .child(Self::render_setting_row(
+                    "웹 화면 안에서 알림을 보여 줘요.",
+                    "Shows notifications inside the web view.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-toasts",
+                notif.toasts,
+                on_label,
+                off_label,
                 palette,
-                lang.text("알림음 (웹 전용)", "Notification sound (web only)"),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-sound",
-                    notif.sound,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
+                |this, _, cx| {
+                    let next = !this.settings.notifications.toasts;
+                    this.settings.notifications.toasts = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "toasts": next } }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("시스템 알림", "System notifications"),
+            Some(
+                lang.text(
+                    "다른 창을 보고 있을 때 브라우저 시스템 알림을 보내요.",
+                    "Sends browser system notifications when the web window is unfocused.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-browser",
+                notif.browser,
+                on_label,
+                off_label,
+                palette,
+                |this, _, cx| {
+                    let next = !this.settings.notifications.browser;
+                    this.settings.notifications.browser = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "browser": next } }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("알림음", "Notification sound"),
+            Some(
+                lang.text(
+                    "승인 요청이나 질문이 오면 짧은 알림음을 울려요.",
+                    "Plays a short chime when an approval or question arrives.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-sound",
+                notif.sound,
+                on_label,
+                off_label,
+                palette,
+                |this, _, cx| {
+                    let next = !this.settings.notifications.sound;
+                    this.settings.notifications.sound = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "sound": next } }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ));
+        let supports_turn_completed = self.supports_turn_completed_category();
+        let visible_categories = NotificationCategoryKey::visible(supports_turn_completed);
+        let summary_preset =
+            NotificationSummaryPreset::derive(&notif.categories, supports_turn_completed);
+        let summary_disabled = self.notification_summary_disabled();
+        let all_channels_off = !notif.toasts && !notif.browser && !notif.sound;
+        let all_categories_off = visible_categories.iter().all(|c| !c.get(&notif.categories));
+        let mut cat_card = Self::render_section_card(
+            palette,
+            lang.text("알림 받을 항목", "Notify me about"),
+            Some(lang.text(
+                "웹과 모바일에 함께 쓰이는 분류예요. 승인·질문은 분류를 꺼도 확인 대기로 남아요. 실제 알림 전달은 전달 권한과 기기 채널에 따라 달라져요.",
+                "Shared by web and mobile. Approvals and questions stay pending even if you turn off a category. Delivery depends on notification permissions and device channels.",
+            )),
+        );
+        if let Some((msg, true)) = &self.notif_summary_notice {
+            let retry_supported = self.notif_failed_patch.as_ref().is_some_and(|failed| {
+                supports_turn_completed
+                    || !failed
+                        .updates
+                        .iter()
+                        .any(|(cat, _)| *cat == NotificationCategoryKey::TurnCompleted)
+            });
+            let can_retry = retry_supported && !summary_disabled;
+            let mut err_row = div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(palette.tint_bg(palette.failed))
+                .border(px(border::HAIRLINE))
+                .border_color(palette.tint_border(palette.failed))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(msg.clone()),
+                );
+            if retry_supported {
+                err_row = err_row.child(Self::render_action_button_with_disabled(
+                    "settings-notif-retry",
+                    lang.text("다시 시도", "Retry"),
+                    false,
+                    !can_retry,
                     palette,
                     |this, _, cx| {
-                        let next = !this.settings.notifications.sound;
-                        this.settings.notifications.sound = next;
-                        this.dispatch_settings_patch(json!({ "notifications": { "sound": next } }));
-                        cx.notify();
+                        this.retry_failed_notification_patch(cx);
                     },
                     cx,
-                ),
-            ));
-        let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
-        for (cat_id, cat_label, on) in [
-            (
-                "needs_you",
-                lang.text("승인 · 질문", "Approvals and questions"),
-                notif.categories.needs_you,
-            ),
-            (
-                "failure",
-                lang.text("실패 · 오류", "Failures and errors"),
-                notif.categories.failure,
-            ),
-            (
-                "factory",
-                lang.text("팩토리 활동", "Factory activity"),
-                notif.categories.factory,
-            ),
-            (
-                "automation",
-                lang.text("자동화 실행", "Automation runs"),
-                notif.categories.automation,
-            ),
-        ] {
-            cat_row = cat_row.child(Self::render_toggle_button(
-                format!("settings-notif-cat-{cat_id}"),
-                on,
-                cat_label,
-                cat_label,
+                ));
+            }
+            cat_card = cat_card.child(err_row);
+        }
+        if all_channels_off || all_categories_off {
+            cat_card = cat_card.child(
+                div()
+                    .w_full()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border(px(border::HAIRLINE))
+                    .border_color(palette.tint_border(palette.needs))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(lang.text(
+                        "모든 채널이나 분류를 꺼도 승인·질문 대기는 확인함에 남아요(각 대기 1건 · 승인 전 실행 0건).",
+                        "Even with all channels or categories off, approvals and questions stay in the inbox (1 pending each, 0 executions before approval).",
+                    )),
+            );
+        }
+        let mut preset_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U));
+        for preset in NotificationSummaryPreset::OPTIONS {
+            preset_row = preset_row.child(Self::render_pill_button_with_disabled(
+                format!("settings-notif-summary-{}", preset.as_str()),
+                preset.label(lang),
+                summary_preset == preset,
+                summary_disabled,
                 palette,
                 move |this, _, cx| {
-                    let next = !on;
-                    match cat_id {
-                        "needs_you" => this.settings.notifications.categories.needs_you = next,
-                        "failure" => this.settings.notifications.categories.failure = next,
-                        "factory" => this.settings.notifications.categories.factory = next,
-                        _ => this.settings.notifications.categories.automation = next,
-                    }
-                    this.dispatch_settings_patch(json!({
-                        "notifications": {
-                            "categories": this.settings.notifications.categories
-                        }
-                    }));
-                    cx.notify();
+                    this.apply_notification_preset(preset, cx);
                 },
                 cx,
             ));
         }
-        notif_card = notif_card.child(cat_row);
-        col = col.child(notif_card);
+        cat_card = cat_card.child(Self::render_setting_row(
+            palette,
+            lang.text("요약 선택", "Summary"),
+            Some(
+                lang.text(
+                    "아래 세부 분류 값에서 자동으로 계산해요. 별도 요약 키는 저장하지 않아요.",
+                    "Calculated automatically from the category toggles below. No separate summary key is saved.",
+                )
+                .to_string(),
+            ),
+            preset_row,
+        ));
+        for &category in visible_categories {
+            let cat_id = category.as_str();
+            let on = category.get(&notif.categories);
+            cat_card = cat_card.child(Self::render_setting_row(
+                palette,
+                category.label(lang),
+                Some(category.description(lang).to_string()),
+                Self::render_toggle_button_with_disabled(
+                    format!("settings-notif-cat-{cat_id}"),
+                    on,
+                    (on_label, off_label),
+                    self.notification_category_disabled(category),
+                    palette,
+                    move |this, _, cx| {
+                        this.toggle_notification_category(category, cx);
+                    },
+                    cx,
+                ),
+            ));
+        }
+        if let Some((msg, false)) = &self.notif_summary_notice {
+            cat_card = cat_card.child(
+                div()
+                    .px(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(msg.clone()),
+            );
+        }
+        let summary_ref_card = Self::render_section_card(
+            palette,
+            lang.text("분류 요약 구성표", "Category summary table"),
+            None,
+        )
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("전체", "All"),
+            Some(
+                if supports_turn_completed {
+                    lang.text(
+                        "확인 필요 켬 · 실패 켬 · 일반 대화 완료 켬 · 팩토리 활동 켬 · 자동화 켬",
+                        "Needs you on · Failures on · Regular chat completions on · Factory activity on · Automations on",
+                    )
+                } else {
+                    lang.text(
+                        "확인 필요 켬 · 실패 켬 · 팩토리 활동 켬 · 자동화 켬",
+                        "Needs you on · Failures on · Factory activity on · Automations on",
+                    )
+                }
+                .to_string(),
+            ),
+            div(),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("확인 필요", "Needs you"),
+            Some(
+                if supports_turn_completed {
+                    lang.text(
+                        "확인 필요 켬 · 실패 켬 · 일반 대화 완료 끔 · 팩토리 활동 끔 · 자동화 끔 (일반 성공 알림 0건 · 승인·질문 대기 각 1건 · 실패 1건)",
+                        "Needs you on · Failures on · Regular chat completions off · Factory activity off · Automations off (0 regular completion alerts · 1 pending each for approval/question · 1 failure alert)",
+                    )
+                } else {
+                    lang.text(
+                        "확인 필요 켬 · 실패 켬 · 팩토리 활동 끔 · 자동화 끔 (구형 서버는 일반 대화 완료도 확인 필요에 포함돼요)",
+                        "Needs you on · Failures on · Factory activity off · Automations off (older servers include regular completions in Needs you)",
+                    )
+                }
+                .to_string(),
+            ),
+            div(),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("직접 선택", "Custom"),
+            Some(
+                lang.text(
+                    "위 두 조합과 하나라도 다르면 즉시 바뀌고 다시 열어도 같아요. 현행 신규 설치 기본값(일반 완료 끔 · 자동화 켬)도 직접 선택으로 표시돼요.",
+                    "Switches to Custom immediately whenever any toggle differs from the two presets above, and stays the same after reopening. Current new-install defaults (regular completions off · automations on) also appear as Custom.",
+                )
+                .to_string(),
+            ),
+            div(),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("자동화 분류와 예외", "Automation classification and exceptions"),
+            Some(
+                lang.text(
+                    "자동화 실행 세션 완료는 일반 완료가 아니라 자동화로 분류해요. 중지·보관·작업 연결 세션·담당자·총괄 시작 세션·추가 작업 진행 중은 완료 알림을 보내지 않아요.",
+                    "Automation run completions are classified under Automations, not regular chat completions. Stopped, archived, work-linked, PM/orchestrator-started sessions, and runs with follow-up work still active do not send completion alerts.",
+                )
+                .to_string(),
+            ),
+            div(),
+        ));
+        col = col
+            .child(web_notif_card)
+            .child(cat_card)
+            .child(summary_ref_card);
 
         let ig = self.settings.image_generation.clone();
         let mut img_card = Self::render_section_card(
@@ -7023,27 +9169,180 @@ this.spawn_computer_action(cx, async move {
             lang.text("음성 받아쓰기 · 읽어주기", "Dictation and read aloud"),
             Some(if voice_any_avail {
                 lang.text(
-                    "받아쓰기 엔진, 로컬 모델 목록 조회 및 응답 읽어주기 옵션을 설정합니다.",
-                    "Set the dictation engine, local models, and read-aloud options.",
+                    "이 Mac 받아쓰기는 기기 내 도우미(Dictation.swift · 시스템 언어)로만 처리합니다. 아래 선택은 연결한 서버에 저장되는 웹 콘솔용 설정입니다.",
+                    "Mac dictation runs only via the on-device helper (Dictation.swift, system language). The options below are saved on the connected server for the web console.",
                 )
             } else {
-                lang.text("서버 음성 엔진이 아직 비활성 상태입니다. 아래 설정만 저장되며 서버 음성 조회는 제한됩니다.", "The server voice engine is still off. The settings below are only saved, and server voice lookups are limited.")
+                lang.text(
+                    "이 Mac 받아쓰기는 기기 내 도우미로만 처리합니다. 서버 음성 엔진은 비활성 상태이며 아래 설정만 저장되고 서버 음성 조회는 제한됩니다.",
+                    "Mac dictation runs only via the on-device helper. The server voice engine is off; the settings below are only saved and server voice lookups are limited.",
+                )
             }),
         );
         let local_models_count = self
             .local_voice
             .as_ref()
-            .map(|v| v.models.len())
+            .map(|v| {
+                v.models
+                    .iter()
+                    .filter(|m| m.state.as_deref() == Some("installed"))
+                    .count()
+            })
             .unwrap_or(0);
         let cloud_voices_count = self.voices.as_ref().map(|v| v.voices.len()).unwrap_or(0);
+        let local_status_loaded = self.local_voice.is_some();
+        let local_needs_setup = self.local_voice.as_ref().is_some_and(local_voice_needs_setup);
+        let selected_local_state = self.local_voice.as_ref().and_then(|v| {
+            v.models
+                .iter()
+                .find(|m| m.id == voice.dictation.local.model)
+                .and_then(|m| m.state.as_deref())
+        });
+        let selected_local_label = match (local_status_loaded, local_needs_setup, selected_local_state) {
+            (false, _, _) => lang.text("상태 미확인", "status unconfirmed"),
+            (true, true, _) => lang.text(
+                "실행 프로그램 준비 필요 · 사용 불가",
+                "runtime setup required · unavailable",
+            ),
+            (true, false, Some("installed")) => lang.text("설치됨", "installed"),
+            (true, false, Some("downloading")) => lang.text("다운로드 중", "downloading"),
+            (true, false, Some("failed")) => lang.text(
+                "다운로드 실패 · 기존 설치 보존",
+                "download failed · existing installs kept",
+            ),
+            (true, false, _) => lang.text(
+                "모델 미설치 · 사용 불가",
+                "model not installed · unavailable",
+            ),
+        };
+        let is_ko_en_only = voice.dictation.engine == "local"
+            && voice
+                .dictation
+                .language
+                .as_deref()
+                .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("ko"))
+            && voice.dictation.local.model.ends_with(".en");
+        let installed_multilingual: Vec<&str> = if local_needs_setup {
+            Vec::new()
+        } else {
+            self.local_voice
+                .as_ref()
+                .map(|v| {
+                    v.models
+                        .iter()
+                        .filter(|m| !m.id.ends_with(".en") && m.state.as_deref() == Some("installed"))
+                        .map(|m| m.id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let engine_target_hint = match voice.dictation.engine.as_str() {
+            "browser" => lang
+                .text(
+                    "브라우저 음성 기능 · 기기 내 전용 미보장",
+                    "Browser speech · on-device-only not guaranteed",
+                )
+                .to_string(),
+            "local" if !local_status_loaded => lang
+                .text(
+                    "연결한 서버 (로컬 Whisper) · 상태 미확인",
+                    "Connected server (local Whisper) · status unconfirmed",
+                )
+                .to_string(),
+            "local" if local_needs_setup => lang
+                .text(
+                    "연결한 서버 (로컬 Whisper) · 실행 프로그램 준비 필요 · 사용 불가",
+                    "Connected server (local Whisper) · runtime setup required · unavailable",
+                )
+                .to_string(),
+            "local" => lang_format!(
+                lang,
+                "연결한 서버 (로컬 Whisper) · 설치됨 {local_models_count}개",
+                "Connected server (local Whisper) · {local_models_count} installed"
+            ),
+            "openai" => lang
+                .text(
+                    "외부 제공자 (OpenAI) · 서버 경유 외부 전송",
+                    "External provider (OpenAI) · sent externally via server",
+                )
+                .to_string(),
+            "elevenlabs" => lang
+                .text(
+                    "외부 제공자 (ElevenLabs) · 서버 경유 외부 전송",
+                    "External provider (ElevenLabs) · sent externally via server",
+                )
+                .to_string(),
+            _ => String::new(),
+        };
+        let ko_en_warning = if is_ko_en_only {
+            if !local_status_loaded {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 설치 상태는 미확인입니다(자동 교체·다운로드 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and install status is unconfirmed (no auto-switch or download).",
+                    )
+                    .to_string(),
+                )
+            } else if local_needs_setup {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 로컬 음성 실행 프로그램 준비가 필요해 현재 사용할 수 없습니다(자동 교체·다운로드·외부 전환 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and the local speech runtime needs setup, so it's unavailable (no auto-switch, download, or external fallback).",
+                    )
+                    .to_string(),
+                )
+            } else if !installed_multilingual.is_empty() {
+                Some(lang_format!(
+                    lang,
+                    "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않습니다. 설치된 다국어 모델({})을 직접 선택하세요.",
+                    "Warning: Korean is paired with an English-only model. Korean hints are ignored. Manually select an installed multilingual model ({}).",
+                    installed_multilingual.join(", ")
+                ))
+            } else {
+                Some(
+                    lang.text(
+                        "경고: 한국어와 영어 전용 모델 조합입니다. 한국어 힌트가 반영되지 않으며 설치된 다국어 모델이 없습니다(자동 교체·다운로드·외부 전환 없음).",
+                        "Warning: Korean is paired with an English-only model. Korean hints are ignored and no multilingual model is installed (no auto-switch, download, or external fallback).",
+                    )
+                    .to_string(),
+                )
+            }
+        } else {
+            None
+        };
+        let lang_model_desc = if let Some(warning) = &ko_en_warning {
+            lang_format!(
+                lang,
+                "웹 콘솔·서버 설정 전용 · 언어: {} · 모델: {} ({selected_local_label}) · {warning}",
+                "Web console/server only · Language: {} · Model: {} ({selected_local_label}) · {warning}",
+                voice.dictation.language.as_deref().unwrap_or("auto"),
+                voice.dictation.local.model
+            )
+        } else {
+            lang_format!(
+                lang,
+                "Mac 받아쓰기는 기기 내 도우미(시스템 언어)를 씁니다. 아래 값은 웹 콘솔·서버 설정 전용입니다. 언어: {} · 모델: {} ({selected_local_label})",
+                "Mac dictation uses the on-device helper (system language). The values below apply only to the web console and server. Language: {} · Model: {} ({selected_local_label})",
+                voice.dictation.language.as_deref().unwrap_or("auto"),
+                voice.dictation.local.model
+            )
+        };
         voice_card = voice_card
             .child(Self::render_setting_row(
                 palette,
                 lang.text("받아쓰기 엔진", "Dictation engine"),
                 Some(if voice_any_avail {
-                    lang_format!(lang, "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지", "Found {local_models_count} local models and {cloud_voices_count} voices")
+                    lang_format!(
+                        lang,
+                        "{engine_target_hint} · 음성 {cloud_voices_count}개 감지",
+                        "{engine_target_hint} · Found {cloud_voices_count} voices"
+                    )
                 } else {
-                    lang_format!(lang, "로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}", "Local recognition: {voice_local_reason} · Speech: {voice_speech_reason}")
+                    lang_format!(
+                        lang,
+                        "{engine_target_hint} · 로컬 인식: {voice_local_reason} · 음성 합성: {voice_speech_reason}",
+                        "{engine_target_hint} · Local recognition: {voice_local_reason} · Speech: {voice_speech_reason}"
+                    )
                 }),
                 {
                     let mut vpills = div().flex().flex_wrap().gap(px(space::S1U));
@@ -7097,15 +9396,19 @@ this.spawn_computer_action(cx, async move {
             .child(Self::render_setting_row(
                 palette,
                 lang.text("받아쓰기 언어 · 로컬 모델 (웹 전용)", "Dictation language and local model (web only)"),
-                Some(lang_format!(lang,
-                    "Mac 받아쓰기는 로컬 도우미를 사용하며, 아래 언어·모델 값은 웹 콘솔·서버 설정에만 저장됩니다. 언어: {} · 모델: {}", "Mac dictation uses a local helper. The language and model below are only saved for the web console and server settings. Language: {} · Model: {}",
-                    voice.dictation.language.as_deref().unwrap_or("auto"),
-                    voice.dictation.local.model
-                )),
+                Some(lang_model_desc),
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(space::S1_5U))
+                    .when(is_ko_en_only, |d| {
+                        d.child(status_pill(
+                            palette,
+                            "!",
+                            lang.text("한국어 힌트 미반영", "Korean hint ignored"),
+                            StatusTone::Needs,
+                        ))
+                    })
                     .child(Self::render_action_button(
                         "settings-voice-lang-cycle",
                         lang_format!(lang,
@@ -7304,7 +9607,7 @@ this.spawn_computer_action(cx, async move {
                 }),
             },
         );
-        let notice_toggle_on = self.settings.updates.effective_mode() != UpdateMode::Off;
+        let update_mode = self.displayed_update_mode();
         let app_update_section = div()
             .w_full()
             .flex()
@@ -7321,38 +9624,45 @@ this.spawn_computer_action(cx, async move {
             .child(app_update_card)
             .child(Self::render_setting_row(
                 palette,
-                lang.text("새 버전 알림", "New version notice"),
-                Some(
-                    lang.text(
-                        "새 버전이 나오면 설정 위에 표시합니다.",
-                        "Shows a notice above Settings when a new version is out.",
-                    )
-                    .to_string(),
-                ),
-                Self::render_toggle_button(
-                    "settings-app-update-notice-toggle",
-                    notice_toggle_on,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next_on = this.settings.updates.effective_mode() == UpdateMode::Off;
-                        this.settings.updates.mode = if next_on {
-                            UpdateMode::Notify
-                        } else {
-                            UpdateMode::Off
-                        };
-                        this.settings.updates.check = None;
-                        this.dispatch_settings_patch(json!({
-                            "updates": {
-                                "mode": if next_on { "notify" } else { "off" }
-                            }
-                        }));
-                        this.notify_sidebar_update_notice();
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                lang.text("업데이트 확인 방식", "Update check mode"),
+                Some(Self::update_mode_help(update_mode, lang).to_string()),
+                div()
+                    .when(!self.can_select_update_mode(), |row| {
+                        row.opacity(opacity::MUTED)
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(space::S1U))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-off",
+                        Self::update_mode_label(UpdateMode::Off, lang),
+                        update_mode == UpdateMode::Off,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Off, cx);
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-notify",
+                        Self::update_mode_label(UpdateMode::Notify, lang),
+                        update_mode == UpdateMode::Notify,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Notify, cx);
+                        },
+                        cx,
+                    ))
+                    .child(Self::render_pill_button(
+                        "settings-upd-mode-auto",
+                        Self::update_mode_label(UpdateMode::Auto, lang),
+                        update_mode == UpdateMode::Auto,
+                        palette,
+                        |this, _, cx| {
+                            let _ = this.select_update_mode(UpdateMode::Auto, cx);
+                        },
+                        cx,
+                    )),
             ));
         col = col.child(app_update_section);
 
@@ -7432,19 +9742,32 @@ this.spawn_computer_action(cx, async move {
         ));
         col = col.child(cli_updates_entry);
 
-        let current_ver = self
-            .updates
-            .as_ref()
-            .and_then(|u| u.effective_current_version())
-            .map(ToOwned::to_owned)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if self.server_version.is_empty() {
-                    "0.1.0".to_string()
-                } else {
-                    self.server_version.clone()
-                }
-            });
+        let current_ver = if self.server_connected && !self.server_switched_unverified {
+            self.updates
+                .as_ref()
+                .and_then(|u| u.effective_current_version())
+                .map(ToOwned::to_owned)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let trimmed = self.server_version.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+        } else {
+            None
+        };
+        let current_ver_label = match current_ver.as_deref() {
+            Some(ver) => lang_format!(
+                lang,
+                "현재 서버 버전 v{ver}",
+                "Current server version v{ver}"
+            ),
+            None => lang
+                .text(
+                    "현재 서버 버전 확인 불가",
+                    "Current server version unavailable",
+                )
+                .to_string(),
+        };
         let avail = self
             .updates
             .as_ref()
@@ -7462,16 +9785,7 @@ this.spawn_computer_action(cx, async move {
 
         let self_update_avail = self.is_capability_available(CapabilityId::AppSelfUpdate);
         let self_update_reason = self.capability_unavailable_text(CapabilityId::AppSelfUpdate);
-        let upd_mode_label = match self
-            .updates
-            .as_ref()
-            .and_then(|u| u.mode)
-            .unwrap_or_else(|| self.settings.updates.effective_mode())
-        {
-            UpdateMode::Off => lang.text("끄기", "Off"),
-            UpdateMode::Notify => lang.text("알림", "Notify"),
-            UpdateMode::Auto => lang.text("버전 확인", "Auto-check"),
-        };
+        let upd_mode_label = Self::update_mode_label(update_mode, lang);
         let upd_source_label = match self.updates.as_ref().and_then(|u| u.source.as_deref()) {
             Some("desktop") => lang.text("데스크톱 앱", "Desktop app"),
             Some("packaged") => lang.text("패키지", "Package"),
@@ -7538,7 +9852,7 @@ this.spawn_computer_action(cx, async move {
         );
         upd_card = upd_card.child(Self::render_setting_row(
             palette,
-            lang_format!(lang, "현재 버전 v{current_ver}", "Current version v{current_ver}"),
+            current_ver_label,
             Some(upd_desc),
             div()
                 .flex()
@@ -7861,6 +10175,7 @@ this.spawn_update_action(cx, async move {
             },
         ));
 
+        let is_remote = settings_privacy::is_remote_client_connection(self.client_slot.as_ref());
         let mut actions = div()
             .flex_shrink_0()
             .flex()
@@ -7876,7 +10191,7 @@ this.spawn_update_action(cx, async move {
                 cx,
             ));
 
-        if count > 0 {
+        if count > 0 && !is_remote {
             actions = actions.child(
                 div()
                     .id("settings-net-devices-revoke-all")
@@ -8007,26 +10322,28 @@ this.spawn_update_action(cx, async move {
                                 .child(subtitle),
                         ),
                 )
-                .child(
-                    div()
-                        .id(("settings-revoke-device", ix))
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::legacy::PX5))
-                        .rounded(px(radius::MD))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(danger_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            (this.callbacks.on_revoke_network_device)(revoke_id.clone());
-                        }))
-                        .child(lang.text("연결 해제", "Disconnect")),
-                );
+                .when(!is_remote, |row| {
+                    row.child(
+                        div()
+                            .id(("settings-revoke-device", ix))
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_fg)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                (this.callbacks.on_revoke_network_device)(revoke_id.clone());
+                            }))
+                            .child(lang.text("연결 해제", "Disconnect")),
+                    )
+                });
             list = list.child(row);
         }
         card.child(list)
@@ -8300,6 +10617,7 @@ this.spawn_update_action(cx, async move {
                 self.render_updates_network_tab(palette, is_focused, caret_visible, cx)
             }
             SettingsTab::Shortcuts => self.render_shortcuts_tab(palette, cx),
+            SettingsTab::About => self.render_about_tab(palette, is_focused, caret_visible, cx),
         };
 
         let inline_guide = if self.render_inline_guide_modal && self.app_update.guide_open {
@@ -9278,6 +11596,8 @@ pub fn measure_settings_pane_layout_in_window(
                     }
                     if tab == SettingsTab::Environment {
                         for req in [
+                            "perm-scope-policy",
+                            "perm-scope-table",
                             "autonomy-grid",
                             "autonomy-card-hdr",
                             "autonomy-guard-notice",
@@ -9519,7 +11839,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {
-        assert_eq!(SettingsTab::ALL.len(), 7);
+        assert_eq!(SettingsTab::ALL.len(), 8);
         for group in ShortcutGroup::ALL {
             assert!(
                 SHORTCUT_ENTRIES.iter().any(|entry| entry.group == group),
@@ -10346,6 +12666,35 @@ mod tests {
     }
 
     #[test]
+    fn language_patch_clear_pending_allows_next_snapshot_to_sync_display_lang() {
+        let mut sync = SettingsSyncState::default();
+        let mut lang_sync = LanguagePatchTracker::default();
+        let mut current = SettingsDocument::default();
+        let mut display_lang = NaraDisplayLang::En;
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        let _ = lang_sync.record_dispatch(Some(NaraDisplayLang::En));
+        apply_lang_to_document(&mut current, NaraDisplayLang::En);
+        assert!(!lang_sync.pending_language_patches.is_empty());
+        assert!(!lang_sync.pending_patch_is_language.is_empty());
+
+        sync.pending_patches = 0;
+        lang_sync.clear_pending();
+        assert!(lang_sync.pending_language_patches.is_empty());
+        assert!(lang_sync.pending_patch_is_language.is_empty());
+
+        lang_sync.apply_document(
+            &mut sync.confirmed,
+            &mut current,
+            &mut display_lang,
+            NaraDisplayLang::Ko,
+            (false, true, None),
+        );
+        assert_eq!(lang_sync.committed_lang, NaraDisplayLang::Ko);
+        assert_eq!(display_lang, NaraDisplayLang::Ko);
+        assert_eq!(current.effective_language(), "ko");
+    }
+
+    #[test]
     fn settings_sync_rolls_back_mobile_account_management_and_ignores_stale_snapshot() {
         let mut settings_sync = SettingsSyncState::default();
         let mut current = SettingsDocument::default();
@@ -10385,6 +12734,42 @@ mod tests {
         assert!(settings_sync.apply_settings_error(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 0);
         assert!(current.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn settings_sync_rolls_back_only_the_failed_notification_category() {
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let confirmed = current.clone();
+        let mut style = ResponseStyleUiState::default();
+        for category in [
+            NotificationCategoryKey::NeedsYou,
+            NotificationCategoryKey::Failure,
+        ] {
+            category.set(&mut current.notifications.categories, false);
+            queue.push(PendingSettingsPatchKind::NotificationCategory(category));
+        }
+        queue.resolve_patch_error(&mut current, &confirmed, &mut style);
+        assert!(current.notifications.categories.needs_you);
+        assert!(!current.notifications.categories.failure);
+        let first =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::NeedsYou);
+        let second =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::Failure);
+        assert!(!queue.has(first) && queue.has(second));
+        current.notifications.categories.needs_you = false;
+        queue.push(first);
+        queue.resolve_patch_success(
+            &mut current,
+            &confirmed,
+            &mut style,
+            ResponseStyleSettings::default(),
+            None,
+            &mut ComposerBuffer::new(),
+        );
+        assert!(current.notifications.categories.failure);
+        assert!(!current.notifications.categories.needs_you);
+        assert!(queue.has(first) && !queue.has(second));
     }
 
     #[test]
@@ -10521,6 +12906,56 @@ mod tests {
         assert!(!style_ui.pending_patch);
         assert_eq!(current.response_style.preset, "friendly");
         assert!(current.mobile.allow_account_management);
+
+        current.updates.mode = UpdateMode::Auto;
+        current.updates.check = None;
+        settings_sync.confirmed.updates = current.updates.clone();
+
+        current.mobile.allow_account_management = false;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        queue.push(PendingSettingsPatchKind::MobileAccountManagement);
+
+        current.updates.mode = UpdateMode::Off;
+        current.updates.check = None;
+        assert!(settings_sync.apply_patch_dispatch(&mut current, true));
+        queue.push(PendingSettingsPatchKind::UpdateMode);
+
+        let mut mobile_saved = settings_sync.confirmed.clone();
+        mobile_saved.mobile.allow_account_management = false;
+        let mobile_saved_style = mobile_saved.response_style.clone();
+        settings_sync.apply_settings_document(&mut current, mobile_saved, true);
+        let (popped_mobile, _) = queue.resolve_patch_success(
+            &mut current,
+            &settings_sync.confirmed,
+            &mut style_ui,
+            mobile_saved_style,
+            None,
+            &mut style_input,
+        );
+        assert_eq!(
+            popped_mobile,
+            Some(PendingSettingsPatchKind::MobileAccountManagement)
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Off);
+
+        assert!(settings_sync.apply_settings_error(&mut current, true));
+        let popped_update_err =
+            queue.resolve_patch_error(&mut current, &settings_sync.confirmed, &mut style_ui);
+        assert_eq!(
+            popped_update_err,
+            Some(PendingSettingsPatchKind::UpdateMode)
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Auto);
+
+        current.updates.mode = UpdateMode::Notify;
+        assert!(!settings_sync.apply_patch_dispatch(&mut current, false));
+        queue.resolve_dispatch_failure(
+            PendingSettingsPatchKind::UpdateMode,
+            &mut current,
+            &settings_sync.confirmed,
+            &mut style_ui,
+        );
+        assert_eq!(current.updates.effective_mode(), UpdateMode::Auto);
     }
 
     #[test]
@@ -10774,5 +13209,97 @@ mod tests {
         };
         apply_project_patch_fields(&mut patched, &invalid_res);
         assert_eq!(patched.project_mode, None);
+    }
+
+    #[test]
+    fn limit_resume_split_ui_requires_both_capabilities_and_support_field() {
+        use desk_protocol::{
+            CAPABILITIES_SCHEMA, CapabilityUnavailableReason,
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID, SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID,
+        };
+
+        let mut settings = SettingsDocument::default();
+        assert_eq!(settings.sessions.limit_resume_mode, None);
+        assert!(!limit_resume_split_ui_enabled(None, &settings));
+
+        let mut caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            ..Default::default()
+        };
+        caps.items.insert(
+            SESSIONS_LIMIT_RESUME_POLICY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Available,
+        );
+        assert!(
+            !limit_resume_split_ui_enabled(Some(&caps), &settings),
+            "must stay closed without sessions.limitResumeMode support field"
+        );
+
+        settings.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        assert!(limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        caps.items.insert(
+            SESSIONS_LIMIT_RESET_NOTIFY_CAPABILITY_ID.to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        assert!(!limit_resume_split_ui_enabled(Some(&caps), &settings));
+
+        assert_eq!(
+            build_sessions_auto_retry_patch(false, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, false, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": false, "limitResumeMode": "auto_resume" } })
+        );
+        assert_eq!(
+            build_sessions_auto_retry_patch(true, true, Some(LimitResumeMode::AutoResume)),
+            json!({ "sessions": { "autoRetry": true } })
+        );
+    }
+
+    #[test]
+    fn pending_patch_queue_rolls_back_limit_resume_mode_and_transient_retry_on_error() {
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let mut confirmed = SettingsDocument::default();
+        confirmed.sessions.limit_resume_mode = Some(LimitResumeMode::Notify);
+        confirmed.sessions.auto_retry = true;
+        current.sessions.limit_resume_mode = Some(LimitResumeMode::AutoResume);
+        current.sessions.auto_retry = false;
+        let mut style_ui = ResponseStyleUiState::default();
+
+        queue.push(PendingSettingsPatchKind::LimitResumeMode {
+            requested: LimitResumeMode::AutoResume,
+        });
+        queue.push(PendingSettingsPatchKind::TransientAutoRetry { requested: false });
+        assert!(queue.has_limit_resume_mode());
+        assert!(queue.has_transient_auto_retry());
+
+        let popped_mode = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_mode,
+            Some(PendingSettingsPatchKind::LimitResumeMode {
+                requested: LimitResumeMode::AutoResume
+            })
+        );
+        assert_eq!(
+            current.sessions.limit_resume_mode,
+            Some(LimitResumeMode::Notify)
+        );
+        assert!(!current.sessions.auto_retry);
+
+        let popped_retry = queue.resolve_patch_error(&mut current, &confirmed, &mut style_ui);
+        assert_eq!(
+            popped_retry,
+            Some(PendingSettingsPatchKind::TransientAutoRetry { requested: false })
+        );
+        assert!(current.sessions.auto_retry);
     }
 }

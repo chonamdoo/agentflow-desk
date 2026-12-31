@@ -315,7 +315,7 @@ pub struct LimitSwitchModal {
     connection: u64,
     inbox: LimitSwitchInbox,
     focus: FocusHandle,
-    previous_focus: Option<FocusHandle>,
+    pub(crate) previous_focus: Option<FocusHandle>,
     pending_focus: bool,
     scroll: ScrollHandle,
 }
@@ -645,8 +645,6 @@ pub(crate) fn render_limit_switch_dialog(
         .p(px(space::S6U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
         .child(LimitSwitchModal::render_limit_switch_body(
             state,
@@ -1022,6 +1020,7 @@ mod tests {
             effort: Some("high".into()),
             service_tier: None,
             account_id: None,
+            host_login_in_use: None,
         }
     }
 

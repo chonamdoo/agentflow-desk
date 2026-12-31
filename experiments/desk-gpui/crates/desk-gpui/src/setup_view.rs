@@ -986,7 +986,7 @@ fn onboarding_tools(
         .collect();
     rows.sort_by_key(|(status, _, _)| *status);
 
-    let mut list = render_page_list(palette);
+    let mut list = render_page_list(palette).flex_shrink_0();
     if rows.is_empty() {
         list = list.child(
             setup_text(

@@ -356,6 +356,13 @@ export const TailscaleServeState = z.enum([
 ]);
 export type TailscaleServeState = z.infer<typeof TailscaleServeState>;
 
+export const TailscaleActivePairing = z.object({
+  pairId: z.string(),
+  scope: MobileScope,
+  expiresAt: Timestamp,
+});
+export type TailscaleActivePairing = z.infer<typeof TailscaleActivePairing>;
+
 export const TailscaleStatus = z.object({
   featureEnabled: z.boolean(),
   state: TailscaleServeState,
@@ -364,15 +371,8 @@ export const TailscaleStatus = z.object({
   servePort: z.int().min(1).max(65535),
   baseUrl: z.string().nullable(),
   tsIngressPort: z.int().nonnegative().nullable(),
-  activePairing: z
-    .object({
-      pairId: z.string(),
-      scope: MobileScope,
-      expiresAt: Timestamp,
-    })
-    .nullable()
-    .optional()
-    .default(null),
+  activePairing: TailscaleActivePairing.nullable().optional().default(null),
+  activePairings: z.array(TailscaleActivePairing).optional(),
   pairedDeviceCount: z.int().nonnegative(),
   lastError: z
     .object({

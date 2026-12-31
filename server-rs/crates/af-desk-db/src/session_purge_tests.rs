@@ -81,6 +81,65 @@ fn deleted_conversation_leaves_no_usage_limit_resume_behind() {
 }
 
 #[test]
+fn deleted_conversation_leaves_no_usage_limit_notification_behind() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO sessions
+                 (id, project_id, role, started_by, purpose, work_key, scope, provider,
+                  autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s-notify-gone', 'p-1', 'worker', 'user', 'purpose', 'key', 'write',
+                     'never-seen-provider', 'standard', 'idle', '/tmp/s-notify-gone',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO session_limit_notifications
+                 (session_id, failed_turn_id, notify_at, estop_epoch, provider, model,
+                  resolved_account_id, auth_generation, provenance, revision, single_notify_grant)
+             VALUES ('s-notify-gone', 't-1', '2026-01-01T00:00:00Z', 0, 'never-seen-provider',
+                     'model', 'account', 0, 'owner:1', 'rev-1', 1);
+             INSERT INTO desk_flags (key, value, updated_at)
+             VALUES ('limit_resume_started:s-notify-gone', 't-0', 1);",
+        )?;
+        Ok(())
+    })
+    .expect("seed scheduled notification");
+    let refused = db
+        .delete_session("s-notify-gone", |_| None)
+        .expect_err("a scheduled notification holds the delete");
+    assert!(matches!(
+        refused,
+        DbError::Conflict {
+            code: "session_has_scheduled_resume",
+            ..
+        }
+    ));
+    assert!(
+        db.next_limit_notification_except(&[])
+            .expect("scheduled")
+            .is_some()
+    );
+
+    db.with_conn(|conn| hide_deleted_session_on_conn(conn, "s-notify-gone", 1_767_225_600_000))
+        .expect("hide a restored conversation again");
+
+    assert_eq!(
+        db.next_limit_notification_except(&[])
+            .expect("next notification"),
+        None
+    );
+    let flag_left: bool = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM desk_flags WHERE key = 'limit_resume_started:s-notify-gone')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("flag check");
+    assert!(!flag_left);
+    db.set_estop(true).expect("emergency stop");
+}
+
+#[test]
 fn deleted_work_conversation_leaves_nothing_in_the_task_view() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
     db.with_conn(|conn| {

@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use af_adr_lint::diff::{FileDiff, FileStatus, HunkLine, parse_unified_diff};
-use af_adr_lint::rules::is_forbidden_secret_filename;
-use af_arch_lint::glob::normalize_posix_path;
+use af_diff_text::diff::{FileDiff, FileStatus, HunkLine, parse_unified_diff};
+use af_diff_text::glob::normalize_posix_path;
+use af_diff_text::secret_names::is_forbidden_secret_filename;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::policy::{GatePolicy, is_builtin_generated_path, is_lockfile_path};

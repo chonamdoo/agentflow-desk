@@ -186,7 +186,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
-  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(0);
   await page.getByTestId("project-title-menu").click();
   await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
   await page.evaluate(
@@ -211,7 +211,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
-  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(0);
   const workTabsY = await readProjectTabsOffset();
   expect(chatTabsY).not.toBeNull();
   expect(chatTabsY ?? 0).toBeGreaterThan(0);
@@ -227,7 +227,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   const header = page.locator('[data-chat-header="true"]');
   await expect(header).toBeVisible();
   await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
-  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  await expect(page.locator("[data-opens-stop-all]")).toHaveCount(0);
 
   for (const width of [320, 390, 1024, 1440] as const) {
     await page.setViewportSize({ width, height: 844 });
@@ -382,21 +382,19 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   }
 
   await header.getByTestId("ambient-actions").click();
-  await expect(page.getByTestId("ambient-connection-menu")).toBeVisible();
-  await expect(page.getByTestId("ambient-palette-trigger")).toBeVisible();
-  await expect(page.getByTestId("ambient-estop-btn")).toBeVisible();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await expect(page.getByTestId("ambient-estop-btn")).toHaveCount(0);
   await page.evaluate(
     () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
   );
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("ambient-connection-menu")).toHaveCount(0);
-
-  await header.getByTestId("ambient-actions").click();
-  await page.getByTestId("ambient-estop-btn").click();
-  const estopDialog = page.getByTestId("ambient-estop-dialog");
-  await expect(estopDialog).toBeVisible();
-  await estopDialog.getByTestId("ambient-estop-confirm").click();
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  const engageRes = await page.request.post(`${env("CODEDEN_E2E_URL")}/api/bots/estop`, {
+    data: { active: true, reason: "nara_header_recovery_test" },
+  });
+  expect(engageRes.ok()).toBe(true);
   await expect(header.getByTestId("ambient-estop-latched")).toBeVisible();
+  await expect(header.getByTestId("ambient-actions")).toHaveAttribute("data-opens-stop-all", "");
 
   for (const width of [320, 390] as const) {
     await page.setViewportSize({ width, height: 844 });

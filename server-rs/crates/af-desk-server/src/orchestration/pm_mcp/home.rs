@@ -85,6 +85,7 @@ pub(super) async fn call(
     };
     let lock = port.session_lock(&shared.turn.session_id);
     let _guard = lock.lock().await;
+    shared.ensure_open()?;
     if port
         .orchestration()
         .fleet

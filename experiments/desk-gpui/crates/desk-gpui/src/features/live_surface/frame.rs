@@ -17,10 +17,12 @@ const MAX_FRAME_SIDE: u32 = 8192;
 pub struct LiveSurfaceFrame {
     pub image: Arc<RenderImage>,
     raw_bgra: Arc<[u8]>,
+    encoded_bytes: Arc<[u8]>,
     rotated_image: OnceLock<Arc<RenderImage>>,
     pub width: u32,
     pub height: u32,
     pub generation: u64,
+    pub codec: LiveSurfaceFrameCodec,
 }
 
 pub fn rotate_bgra_90_cw(width: u32, height: u32, src: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -66,17 +68,31 @@ impl LiveSurfaceFrame {
         }
         let (width, height) = pixels.dimensions();
         let raw_bgra: Arc<[u8]> = Arc::from(pixels.as_raw().as_slice());
+        let encoded_bytes: Arc<[u8]> = Arc::from(payload);
         let image = Arc::new(RenderImage::new([Frame::new(
             crate::features::isolate_metal_atlas_tile(pixels),
         )]));
         Ok(Self {
             image,
             raw_bgra,
+            encoded_bytes,
             rotated_image: OnceLock::new(),
             width,
             height,
             generation: header.generation,
+            codec: header.codec,
         })
+    }
+
+    pub fn capture_extension(&self) -> &'static str {
+        match self.codec {
+            LiveSurfaceFrameCodec::Png => "png",
+            LiveSurfaceFrameCodec::Jpeg => "jpg",
+        }
+    }
+
+    pub fn capture_bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.encoded_bytes)
     }
 
     pub fn display_dimensions(&self, rotated: bool) -> (u32, u32) {
@@ -256,6 +272,29 @@ pub fn map_bounds_point_to_normalized_with_rotation(
     point.validate().ok().map(|()| point)
 }
 
+pub fn build_capture_filename(display_name: &str, ext: &str, timestamp_ms: u128) -> String {
+    let mut sanitized = String::with_capacity(display_name.len().min(40));
+    let mut prev_dash = false;
+    for ch in display_name.chars() {
+        if sanitized.len() >= 40 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            sanitized.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            sanitized.push('-');
+            prev_dash = true;
+        }
+    }
+    let safe_name = if sanitized.is_empty() {
+        "surface"
+    } else {
+        sanitized.as_str()
+    };
+    format!("{safe_name}-{timestamp_ms}.{ext}")
+}
+
 pub fn map_scroll_delta_with_rotation(delta_x: f64, delta_y: f64, rotated: bool) -> (f64, f64) {
     if rotated {
         (delta_y, -delta_x)
@@ -413,5 +452,37 @@ mod tests {
         let imgs = rotated.take_images();
         assert_eq!(imgs.len(), 2);
         assert!(!Arc::ptr_eq(&imgs[0], &imgs[1]));
+    }
+
+    #[test]
+    fn capture_filename_and_bytes_match_web_contract() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([12, 34, 56, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        let header = LiveSurfaceFrameHeader {
+            version: LIVE_SURFACE_FRAME_VERSION,
+            codec: LiveSurfaceFrameCodec::Png,
+            rotation_deg: 0,
+            generation: 5,
+            frame_seq: 17,
+            timestamp_ms: 42,
+            width: 2,
+            height: 1,
+        };
+        let frame = LiveSurfaceFrame::decode(header, &png_bytes).expect("decode");
+        assert_eq!(frame.codec, LiveSurfaceFrameCodec::Png);
+        assert_eq!(frame.capture_extension(), "png");
+        assert_eq!(frame.capture_bytes().as_ref(), png_bytes.as_slice());
+
+        assert_eq!(
+            build_capture_filename("Pixel 9 Pro!", "png", 12345),
+            "Pixel-9-Pro--12345.png"
+        );
+        assert_eq!(
+            build_capture_filename("", "jpg", 67890),
+            "surface-67890.jpg"
+        );
     }
 }

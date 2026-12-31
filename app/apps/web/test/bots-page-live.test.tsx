@@ -639,7 +639,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
+      expect(screen.queryByTestId("bots-status-bar")).toBeNull();
     });
 
     expect(screen.getByTestId("desk-action-summary-card-appr-1").textContent).toContain(
@@ -911,17 +911,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       vi.useRealTimers();
     }
 
-    fireEvent.click(
-      within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"),
-    );
-    fireEvent.click(await screen.findByTestId("estop-toggle-btn"));
-    await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
-    });
-    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
-    await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
-    });
+    expect(screen.queryByTestId("bots-status-bar")).toBeNull();
+    expect(screen.queryByTestId("estop-toggle-btn")).toBeNull();
 
     expect(onTicketDispatched).toHaveBeenCalled();
   });
@@ -1075,7 +1066,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
       await waitFor(() => {
         expect(wsListener).not.toBeNull();
-        expect(screen.getByTestId("bots-status-bar").textContent).toContain("정상 동작 중");
+        expect(screen.queryByTestId("bots-status-bar")).toBeNull();
         expect(screen.getByRole("heading", { name: "Chief of Staff" })).toBeTruthy();
       });
 
@@ -1282,41 +1273,29 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     try {
       renderWithClient(<BotsPage routeBotId="bot-chief" />);
-      const statusBar = await waitFor(() => {
+      await waitFor(() => {
         expect(wsListener).not.toBeNull();
-        const bar = screen.getByTestId("bots-status-bar");
-        expect(bar.textContent).toContain("정상 동작 중");
-        return bar;
+        expect(screen.queryByTestId("bots-status-bar")).toBeNull();
       });
-
-      const more = within(statusBar).getByLabelText("운영 상태 더보기");
-      act(() => more.focus());
-      expect(document.activeElement).toBe(more);
 
       emitEstop(true, 2);
-      await waitFor(() => {
-        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
-      });
+      const statusBar = await screen.findByTestId("bots-status-bar");
+      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
       const diagnostics = within(statusBar).getByText("문제 해결 정보");
       expect(diagnostics.tagName).toBe("SUMMARY");
-      expect(document.activeElement).toBe(diagnostics);
 
       emitEstop(false, 3);
       await waitFor(() => {
-        expect(statusBar.textContent).toContain("정상 동작 중");
+        expect(screen.queryByTestId("bots-status-bar")).toBeNull();
       });
-      const restored = within(statusBar).getByLabelText("운영 상태 더보기");
-      expect(restored).not.toBe(more);
-      expect(document.activeElement).toBe(restored);
 
       const createBot = screen.getByTestId("open-create-bot-btn");
       act(() => createBot.focus());
       expect(document.activeElement).toBe(createBot);
       emitEstop(true, 4);
-      await waitFor(() => {
-        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
-      });
-      expect(document.activeElement).not.toBe(within(statusBar).getByText("문제 해결 정보"));
+      const reLatched = await screen.findByTestId("bots-status-bar");
+      expect(reLatched.textContent).toContain("전체 봇 멈춤 활성");
+      expect(document.activeElement).not.toBe(within(reLatched).getByText("문제 해결 정보"));
       expect(document.activeElement).not.toBe(screen.getByTestId("estop-toggle-btn"));
     } finally {
       stopRealtime();
@@ -1525,7 +1504,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       renderWithClient(<BotsPage routeBotId="bot-chief" />);
       await waitFor(() => expect(wsListener).not.toBeNull());
       fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
-      const statusBar = await screen.findByTestId("bots-status-bar");
+      expect(screen.queryByTestId("bots-status-bar")).toBeNull();
       await waitFor(() => {
         expect(FakeEventSource.instances).toHaveLength(1);
       });
@@ -1540,12 +1519,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
           estop: true,
         });
       });
-      expect(statusBar.textContent).not.toContain("정상 동작 중");
-      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+      expect(screen.queryByTestId("bots-status-bar")).toBeNull();
 
       statusFails = false;
       fireEvent.focus(window);
-      await waitFor(() => expect(statusBar.textContent).toContain("정상 동작 중"));
+      await waitFor(() => expect(screen.queryByTestId("bots-status-bar")).toBeNull());
 
       stream.emit("open");
       stream.emit("frame", {
@@ -1580,8 +1558,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       await act(async () => {
         await Promise.resolve();
       });
-      expect(statusBar.textContent).toContain("정상 동작 중");
-      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+      expect(screen.queryByTestId("bots-status-bar")).toBeNull();
       expect(screen.queryByTestId("stop-reason-estop")).toBeNull();
 
       stream.emit("status", {
@@ -1597,8 +1574,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         expect(within(framePanel).queryByRole("img")).toBeNull();
         expect(framePanel.textContent).toContain("직접 제어 중 · 화면 관측이 가려졌습니다");
       });
-      expect(statusBar.textContent).toContain("정상 동작 중");
-      expect(statusBar.textContent).not.toContain("전체 봇 멈춤 활성");
+      expect(screen.queryByTestId("bots-status-bar")).toBeNull();
 
       chiefName = "Chief Bot 2";
       let releaseStatus = () => {};
@@ -1619,11 +1595,11 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         });
       });
       await waitFor(() => {
-        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+        expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
       });
       await act(async () => releaseStatus());
       await waitFor(() => expect(document.body.textContent).toContain("Chief Bot 2"));
-      expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
       fireEvent.click(screen.getByTestId("bot-back-to-list-btn"));
       expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
     } finally {

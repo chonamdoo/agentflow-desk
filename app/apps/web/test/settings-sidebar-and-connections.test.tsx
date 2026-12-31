@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { McpCatalogEntry, McpMarketplaceInstallView } from "@codeden/contracts";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -14,12 +16,19 @@ import { ConnectionsHub } from "@/components/connections/connections-hub";
 import type { ExternalBotEntry } from "@/components/connections/connections-model";
 import { ExternalBotsTab } from "@/components/connections/external-bots-tab";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { resolveAboutVersions } from "@/components/settings/about-model";
+import { AboutSettings } from "@/components/settings/about-settings";
+import { NetworkSettings } from "@/components/settings/sections-network";
 import { AppShell } from "@/components/shell/app-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { platform } from "@/lib/platform";
+import { setSnapshotHost } from "@/lib/snapshot-inbox";
 import { ChannelsPage } from "@/routes/channels";
 import { SettingsPage } from "@/routes/settings";
+import { SetupPage } from "@/routes/setup";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -1467,5 +1476,664 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
     expect(await screen.findByTestId("connector-card-whatsapp")).toBeTruthy();
     expect(screen.getByTestId("connector-form-whatsapp")).toBeTruthy();
     expect(screen.getByTestId("whatsapp-access-token-input")).toBeTruthy();
+  });
+});
+
+describe("Settings About versions, device pairing inspection, and open-source notices (#4748, #4749)", () => {
+  beforeEach(() => {
+    onlineManager.setOnline(true);
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setNavOpen(false);
+      useConnectionStore.setState({
+        socket: "open",
+        auth: "ok",
+        disconnected: false,
+        hostOriginExpired: false,
+        hostInstanceId: "host-a",
+        viewOnly: false,
+      });
+    });
+  });
+
+  afterEach(() => {
+    onlineManager.setOnline(true);
+    act(() => {
+      useConnectionStore.setState({
+        socket: "open",
+        auth: "ok",
+        disconnected: false,
+        hostOriginExpired: false,
+        hostInstanceId: null,
+        viewOnly: false,
+      });
+    });
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("separates server, web bundle, and real CLI versions, prevents false latest on failed/uninstalled/offline/host-replaced states, and triggers 0 mutations on open", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const updateSettingsSpy = vi.spyOn(client, "updateSettings");
+    const completeSetupSpy = vi.spyOn(client, "completeSetup");
+    const cliTriggerSpy = vi.spyOn(client, "triggerProviderCliUpdate");
+    const pairSpy = vi.spyOn(client.network.tailscale, "pair");
+    const signOutSpy = vi.spyOn(client.network, "signOutDevice");
+
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...baseSnapshot,
+      serverVersion: "0.7.15",
+    });
+    vi.spyOn(client, "getUpdates").mockResolvedValue({
+      current: "0.7.15",
+      latest: "0.7.15",
+      updateAvailable: false,
+      enabled: true,
+      mode: "notify",
+      checkedAt: "2026-12-31T04:40:00.000Z",
+      error: null,
+      command: "pnpm build",
+      source: "source",
+      state: "idle",
+      target: null,
+      progress: null,
+      installError: null,
+      canRestart: false,
+      restartCommand: "pnpm dev",
+      installed: [],
+      rollbackTo: null,
+      canRollback: false,
+      warning: null,
+    });
+    vi.spyOn(client, "getSetupStatus").mockResolvedValue({
+      checkedAt: "2026-12-31T04:41:00.000Z",
+      setupCompleted: true,
+      ready: true,
+      warnings: [],
+      checks: [
+        {
+          id: "claude",
+          label: "Claude CLI",
+          state: "error",
+          installed: true,
+          version: null,
+          executablePath: "/usr/local/bin/claude",
+          loggedIn: null,
+          authMethod: null,
+          account: null,
+          loginExpiresAt: null,
+          message: "버전 조회 시간 초과",
+          fix: null,
+          durationMs: 1200,
+        },
+        {
+          id: "codex",
+          label: "Codex CLI",
+          state: "missing",
+          installed: false,
+          version: null,
+          executablePath: null,
+          loggedIn: null,
+          authMethod: null,
+          account: null,
+          loginExpiresAt: null,
+          message: "실행 파일 없음",
+          fix: null,
+          durationMs: 40,
+        },
+      ],
+    });
+
+    const { queryClient } = renderWithClient(<AboutSettings webBundleVersion="0.7.10" />, client, {
+      withRouter: true,
+    });
+    setSnapshotHost(queryClient, "host-a");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+    expect(screen.getByTestId("about-secondary-version").textContent).toContain("웹 번들 v0.7.10");
+    expect(screen.getByTestId("about-status-banner").textContent).toContain(
+      "웹 번들과 연결된 서버 버전이 달라요",
+    );
+
+    const claudeRow = await screen.findByTestId("about-version-row-cli-claude");
+    expect(claudeRow.textContent).toContain("확인 실패");
+    expect(claudeRow.textContent).not.toContain("최신");
+
+    const codexRow = await screen.findByTestId("about-version-row-cli-codex");
+    expect(codexRow.textContent).toContain("미설치");
+    expect(within(codexRow).queryByRole("button")).toBeNull();
+
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
+    expect(completeSetupSpy).not.toHaveBeenCalled();
+    expect(cliTriggerSpy).not.toHaveBeenCalled();
+    expect(pairSpy).not.toHaveBeenCalled();
+    expect(signOutSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 확인 불가");
+    });
+    expect(screen.getByTestId("about-version-row-server").textContent).not.toContain("0.7.15");
+    expect(screen.getByTestId("about-version-row-server").textContent).not.toContain("최신");
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("about-version-badge-server").textContent).toBe("오프라인");
+    });
+    expect(screen.getByTestId("about-version-row-server").textContent).not.toContain("0.7.15");
+    expect(screen.getByTestId("about-version-row-web-bundle").textContent).toContain("v0.7.10");
+  });
+
+  it("preserves saved settings and restores focus to About setup button after closing /setup", async () => {
+    mockDesktopViewport(1280);
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    const completedSnapshot = {
+      ...baseSnapshot,
+      settings: {
+        ...baseSnapshot.settings,
+        appearance: {
+          ...baseSnapshot.settings.appearance,
+          language: "ko" as const,
+          theme: "dark" as const,
+        },
+        setup: { ...baseSnapshot.settings.setup, completed: true },
+      },
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(completedSnapshot);
+    const updateSettingsSpy = vi.spyOn(client, "updateSettings");
+    const completeSetupSpy = vi.spyOn(client, "completeSetup");
+
+    const root = createRootRoute({ component: AppShell });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsAboutRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const setupRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/setup",
+      component: () => <SetupPage />,
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([settingsRoute, setupRoute]),
+      history: createMemoryHistory({
+        initialEntries: ["/settings/about"],
+        initialIndex: 0,
+      }),
+    });
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const setupLink = await screen.findByTestId("about-go-setup");
+    fireEvent.click(setupLink);
+
+    const closeSetupBtn = await screen.findByTestId("setup-close");
+    fireEvent.click(closeSetupBtn);
+
+    const returnedSetupLink = await screen.findByTestId("about-go-setup");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(returnedSetupLink);
+    });
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
+    expect(completeSetupSpy).not.toHaveBeenCalled();
+    expect(useLocaleStore.getState().language).toBe("ko");
+  });
+
+  it("shows connection requests with scope and expiry, dismisses one without approving or dropping others, and locks read-only users", async () => {
+    const client = createMockClient();
+    const pairSpy = vi.spyOn(client.network.tailscale, "pair");
+    const enableSpy = vi.spyOn(client.network.tailscale, "enable");
+    const signOutSpy = vi.spyOn(client.network, "signOutDevice");
+
+    const requests = [
+      {
+        id: "req-1",
+        device: "내 iPhone",
+        scope: "mobile:standard",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+      {
+        id: "req-2",
+        device: "태블릿 브라우저",
+        scope: "mobile:readonly",
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ] as const;
+
+    const first = renderWithClient(
+      <AboutSettings extraConnectionRequests={requests} readOnlyOverride={false} />,
+      client,
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("about-go-pairing"));
+    expect(await screen.findByTestId("about-pairing-request-req-1")).toBeTruthy();
+    expect(screen.getByTestId("about-pairing-request-req-2").textContent).toContain("만료됨");
+    expect(screen.getByTestId("about-pairing-request-req-1").textContent).toContain(
+      "mobile:standard",
+    );
+
+    fireEvent.click(screen.getByTestId("about-dismiss-request-req-1"));
+    expect(screen.queryByTestId("about-pairing-request-req-1")).toBeNull();
+    expect(screen.getByTestId("about-pairing-request-req-2")).toBeTruthy();
+    expect(screen.getByTestId("about-pairing-status").textContent).toContain("실제 승인 0건");
+    expect(pairSpy).not.toHaveBeenCalled();
+    expect(enableSpy).not.toHaveBeenCalled();
+    expect(signOutSpy).not.toHaveBeenCalled();
+    first.unmount();
+
+    act(() => {
+      useConnectionStore.setState({ viewOnly: true });
+    });
+    const readonlyView = renderWithClient(
+      <>
+        <AboutSettings extraConnectionRequests={requests} />
+        <NetworkSettings />
+      </>,
+      client,
+      { withRouter: true },
+    );
+
+    fireEvent.click(await screen.findByTestId("about-go-pairing"));
+    const dismissBtn = (await screen.findByTestId(
+      "about-dismiss-request-req-1",
+    )) as HTMLButtonElement;
+    expect(dismissBtn.disabled).toBe(true);
+    expect(await screen.findByTestId("tailscale-remote-readonly")).toBeTruthy();
+    readonlyView.unmount();
+  });
+
+  it("opens real bundled THIRD_PARTY_NOTICES.txt offline, searches packages without side effects, and distinguishes missing, unsupported, and mismatch states", async () => {
+    const repoNotices = readFileSync(
+      resolve(import.meta.dirname, "../../../THIRD_PARTY_NOTICES.txt"),
+      "utf8",
+    );
+    const writeClipboard = vi.spyOn(platform, "writeClipboard").mockResolvedValue(true);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    const client = createMockClient();
+    const updateSettingsSpy = vi.spyOn(client, "updateSettings");
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    });
+    const offlineView = renderWithClient(<AboutSettings webBundleVersion="0.7.10" />, client, {
+      withRouter: true,
+    });
+
+    expect((await screen.findByTestId("about-privacy-policy-status")).textContent).toBe("미확인");
+    fireEvent.click(screen.getByTestId("about-open-notices"));
+    expect(await screen.findByTestId("about-notices-section")).toBeTruthy();
+    expect(screen.getByTestId("about-notice-upstreams").textContent).toContain(
+      "CodeDen Upstream Notice",
+    );
+
+    const searchInput = screen.getByTestId("about-notice-search") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "react@19" } });
+    expect(screen.getByTestId("about-notice-list").textContent).toContain("react@19.3.1");
+
+    fireEvent.change(searchInput, { target: { value: "serde" } });
+    expect(screen.getByTestId("about-notice-list").textContent).toContain("serde@1.0.229");
+
+    fireEvent.click(screen.getByTestId("about-notice-mode-raw"));
+    const rawPre = screen.getByTestId("about-notices-raw");
+    expect(rawPre.textContent).toContain("serde@1.0.229");
+    expect(repoNotices).toContain("serde@1.0.229");
+
+    expect(writeClipboard).not.toHaveBeenCalled();
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    offlineView.unmount();
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: false, socket: "open" });
+    });
+    const missingView = renderWithClient(
+      <AboutSettings
+        initialView="notices"
+        loadDeployedNotice={async () => ({ kind: "missing", reason: "HTTP 404" })}
+      />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("about-notice-missing-empty")).toBeTruthy();
+    expect(screen.getByTestId("about-notice-state-badge").textContent).toBe("파일 없음");
+    missingView.unmount();
+
+    const unsupportedView = renderWithClient(
+      <AboutSettings initialView="notices" noticeSupport="unsupported" />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("about-notice-unsupported-empty")).toBeTruthy();
+    expect(screen.getByTestId("about-notice-state-badge").textContent).toBe("미지원 환경");
+    unsupportedView.unmount();
+
+    const errorView = renderWithClient(
+      <AboutSettings
+        initialView="notices"
+        loadDeployedNotice={async () => ({ kind: "error", reason: "HTTP 500" })}
+      />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByTestId("about-notice-error-empty")).toBeTruthy();
+    expect(screen.getByTestId("about-notice-state-badge").textContent).toBe("확인 실패");
+    errorView.unmount();
+
+    const mismatchView = renderWithClient(
+      <AboutSettings
+        initialView="notices"
+        webBundleVersion="0.7.10"
+        loadDeployedNotice={async () => ({
+          kind: "ok",
+          text: `${repoNotices}\n- stale-pkg@0.0.1 (MIT)\n`,
+          versionHeader: "0.7.9",
+        })}
+      />,
+      client,
+      { withRouter: true },
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("about-notice-state-badge").textContent).toBe("버전 불일치"),
+    );
+    expect(screen.getByTestId("about-notice-status-banner")).toBeTruthy();
+    mismatchView.unmount();
+  });
+
+  it("blocks stale host data when snapshot host is cleared to null and environment fails, and never marks unverified updates latest", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...baseSnapshot,
+      serverVersion: "0.7.15",
+    });
+    const getUpdatesSpy = vi.spyOn(client, "getUpdates").mockResolvedValueOnce({
+      current: "0.7.15",
+      latest: "0.7.15",
+      updateAvailable: false,
+      enabled: true,
+      mode: "notify",
+      checkedAt: "2026-12-31T04:40:00.000Z",
+      error: null,
+      command: "pnpm build",
+      source: "source",
+      state: "idle",
+      target: null,
+      progress: null,
+      installError: null,
+      canRestart: false,
+      restartCommand: "pnpm dev",
+      installed: [],
+      rollbackTo: null,
+      canRollback: false,
+      warning: null,
+      cliUpdateSummary: [
+        {
+          provider: "claude",
+          currentVersion: "1.2.3",
+          latestVersion: "1.2.3",
+          displayState: "up_to_date",
+          checkedAt: "2026-12-31T04:40:00.000Z",
+        },
+      ],
+    });
+    getUpdatesSpy.mockRejectedValue(new Error("environment unavailable"));
+    vi.spyOn(client, "getSetupStatus").mockRejectedValue(new Error("setup unavailable"));
+
+    const { queryClient } = renderWithClient(<AboutSettings webBundleVersion="0.7.10" />, client, {
+      withRouter: true,
+    });
+    setSnapshotHost(queryClient, "host-a", "2026-12-31T04:45:00.000Z");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+
+    act(() => {
+      setSnapshotHost(queryClient, null);
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 확인 불가");
+    });
+    expect(screen.getByTestId("about-version-row-server").textContent).not.toContain("0.7.15");
+    expect(screen.getByTestId("update-check-status-text").textContent).not.toContain("최신");
+    expect(screen.queryByTestId("about-version-row-cli-claude")).toBeNull();
+  });
+
+  it("classifies CLI summary unavailable/unknown as failed/unverified and uses snapshot timestamp only", () => {
+    const vm = resolveAboutVersions({
+      isKo: true,
+      webBundleVersion: "0.7.10",
+      activeHostId: "host-a",
+      snapshotHostId: "host-a",
+      snapshotServerVersion: "0.7.15",
+      snapshotCheckedAt: "2026-12-31T05:00:00.000Z",
+      online: true,
+      connectionLost: false,
+      hostOriginExpired: false,
+      readOnly: false,
+      updateHostId: "host-a",
+      updateStatus: {
+        current: "",
+        latest: "0.7.15",
+        updateAvailable: false,
+        enabled: true,
+        mode: "notify",
+        checkedAt: "2026-12-31T01:00:00.000Z",
+        error: null,
+        command: "pnpm build",
+        source: "source",
+        state: "idle",
+        target: null,
+        progress: null,
+        installError: null,
+        canRestart: false,
+        restartCommand: "pnpm dev",
+        installed: [],
+        rollbackTo: null,
+        canRollback: false,
+        warning: null,
+        cliUpdateSummary: [
+          {
+            provider: "claude",
+            currentVersion: "1.2.3",
+            latestVersion: null,
+            displayState: "unavailable",
+            checkedAt: "2026-12-31T01:00:00.000Z",
+          },
+          {
+            provider: "codex",
+            currentVersion: "2.0.0",
+            latestVersion: null,
+            displayState: "unknown",
+            checkedAt: "2026-12-31T01:00:00.000Z",
+          },
+          {
+            provider: "gemini",
+            currentVersion: "3.0.0",
+            latestVersion: null,
+            displayState: "unsupported_install_method",
+            checkedAt: "2026-12-31T01:00:00.000Z",
+          },
+        ],
+      },
+    });
+    const serverRow = vm.items.find((item) => item.id === "server");
+    expect(serverRow?.checkedAt).toBe("2026-12-31T05:00:00.000Z");
+
+    const claude = vm.items.find((item) => item.id === "cli-claude");
+    expect(claude?.state).toBe("bad");
+    expect(claude?.badge).toBe("확인 실패");
+
+    const codex = vm.items.find((item) => item.id === "cli-codex");
+    expect(codex?.state).toBe("neutral");
+    expect(codex?.badge).toBe("미확인");
+
+    const gemini = vm.items.find((item) => item.id === "cli-gemini");
+    expect(gemini?.state).toBe("neutral");
+    expect(gemini?.badge).toBe("미확인");
+  });
+
+  it("shows open request without details on pairing_open and locks pairing controls when owner access fails closed", async () => {
+    const client = createMockClient();
+    const tailscaleSpy = vi.spyOn(client.network.tailscale, "status").mockResolvedValue({
+      featureEnabled: true,
+      state: "pairing_open",
+      enabled: true,
+      magicDnsName: "desk.tail.ts.net",
+      servePort: 443,
+      baseUrl: "https://desk.tail.ts.net",
+      tsIngressPort: 443,
+      activePairing: null,
+      pairedDeviceCount: 0,
+      lastError: null,
+    });
+
+    const openView = renderWithClient(<AboutSettings initialView="pairing" />, client, {
+      withRouter: true,
+    });
+    expect(await screen.findByTestId("about-pairing-open-unverified")).toBeTruthy();
+    expect(screen.queryByTestId("about-pairing-empty")).toBeNull();
+    expect(screen.getByTestId("about-pairing-open-unverified").textContent).toContain(
+      "열린 요청 있음 · 상세 확인 불가",
+    );
+    openView.unmount();
+
+    tailscaleSpy.mockClear();
+    vi.spyOn(client.diagnostics, "getRealtimeAuthContext").mockRejectedValue(
+      new Error("auth unavailable"),
+    );
+    const lockedView = renderWithClient(
+      <AboutSettings
+        initialView="pairing"
+        extraConnectionRequests={[
+          {
+            id: "req-lock",
+            device: "잠금 테스트 기기",
+            scope: "mobile:readonly",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          },
+        ]}
+      />,
+      client,
+      { withRouter: true },
+    );
+    const dismissBtn = (await screen.findByTestId(
+      "about-dismiss-request-req-lock",
+    )) as HTMLButtonElement;
+    expect(dismissBtn.disabled).toBe(true);
+    expect(tailscaleSpy).not.toHaveBeenCalled();
+    lockedView.unmount();
+  });
+
+  it("distinguishes checking from host replacement on null snapshot host, hides open-without-details after dismissing activePairing, marks offline pairing unverified, and keeps tailscale locked until new host auth resolves", async () => {
+    const client = createMockClient();
+    const baseSnapshot = await client.getSnapshot();
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({
+      ...baseSnapshot,
+      serverVersion: "0.7.15",
+    });
+    const updatesSpy = vi
+      .spyOn(client, "getUpdates")
+      .mockImplementation(() => new Promise(() => {}));
+
+    const checkingView = renderWithClient(<AboutSettings webBundleVersion="0.7.10" />, client, {
+      withRouter: true,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+
+    act(() => {
+      setSnapshotHost(checkingView.queryClient, null);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-version-badge-server").textContent).toBe("확인 중");
+    });
+    expect(screen.queryByTestId("about-status-banner")?.textContent ?? "").not.toContain(
+      "서버가 교체되어",
+    );
+
+    act(() => {
+      setSnapshotHost(checkingView.queryClient, "host-a", "2026-12-31T05:00:00.000Z");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-primary-version").textContent).toContain("서버 v0.7.15");
+    });
+    checkingView.unmount();
+    updatesSpy.mockRestore();
+
+    const activePairSpy = vi.spyOn(client.network.tailscale, "status").mockResolvedValue({
+      featureEnabled: true,
+      state: "pairing_open",
+      enabled: true,
+      magicDnsName: "desk.tail.ts.net",
+      servePort: 443,
+      baseUrl: "https://desk.tail.ts.net",
+      tsIngressPort: 443,
+      activePairing: {
+        pairId: "pair-1",
+        scope: "mobile:readonly",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      },
+      pairedDeviceCount: 0,
+      lastError: null,
+    });
+    const dismissView = renderWithClient(<AboutSettings initialView="pairing" />, client, {
+      withRouter: true,
+    });
+    const dismissBtn = await screen.findByTestId("about-dismiss-request-pair-1");
+    fireEvent.click(dismissBtn);
+    expect(screen.queryByTestId("about-pairing-open-unverified")).toBeNull();
+    expect(screen.getByTestId("about-pairing-dismissed-open")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    });
+    expect(await screen.findByTestId("about-pairing-unverified")).toBeTruthy();
+    expect(screen.queryByTestId("about-pairing-empty")).toBeNull();
+
+    act(() => {
+      useConnectionStore.setState({ disconnected: false, socket: "open" });
+    });
+    const callsOnHostA = activePairSpy.mock.calls.length;
+    vi.spyOn(client.diagnostics, "getRealtimeAuthContext").mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+    act(() => {
+      setSnapshotHost(dismissView.queryClient, null);
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("about-pairing-unverified")).toBeTruthy();
+    });
+    expect(activePairSpy.mock.calls.length).toBe(callsOnHostA);
+    dismissView.unmount();
   });
 });

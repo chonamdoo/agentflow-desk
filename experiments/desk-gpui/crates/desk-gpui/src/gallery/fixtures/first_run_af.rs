@@ -7,13 +7,21 @@ use crate::first_run_af::{
     FirstRunAfCallbacks, FirstRunAfNotice, FirstRunAfState, render_first_run_af_banner,
 };
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
-use crate::theme::{ThemePalette, space};
+use crate::theme::{ThemePalette, dim, space};
 use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["first_run_af.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(FirstRunAf, SOURCES;
-    "typical", Typical, typical, || sv(&["id:first-run-af-banner"]), None;
+    "typical", Typical, typical, || sv(&[
+        "id:first-run-af-banner",
+        "af 도구 설정을 마치지 못했어요",
+        "터미널에서 af 쓰기",
+        "af scope init 한 번 실행하기",
+        "id:first-run-af-path-copy",
+        "id:first-run-af-scope-recheck",
+        "다시 확인",
+    ]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -43,7 +51,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         );
         let content = div()
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(dim::legacy::D720))
             .flex()
             .flex_col()
             .gap(px(space::S3U))

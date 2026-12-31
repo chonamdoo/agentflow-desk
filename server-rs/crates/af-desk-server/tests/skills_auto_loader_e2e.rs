@@ -12,12 +12,11 @@ use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
     AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AgentInstructionsError,
     AutoSkillsPolicy, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
-    MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES, MAX_AUTO_SKILLS_PROMPT_BYTES,
-    MAX_RESUMED_SKILL_REMINDER_BYTES, READONLY_STAGED_SKILLS_DIR_NAME,
-    RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE, discover_skills_readonly,
-    ensure_readonly_staged_skills_dir, persist_session_skill_receipts,
-    resolve_workspace_auto_skills_injection, session_skill_receipts_path,
-    skill_receipt_set_fingerprint,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES,
+    READONLY_STAGED_SKILLS_DIR_NAME, RESPONSE_STYLE_SECTION_HEADER, RESPONSE_STYLE_SUPERSEDES_LINE,
+    discover_skills_readonly, ensure_readonly_staged_skills_dir, persist_session_skill_receipts,
+    resolve_workspace_auto_skills_injection, resolve_workspace_auto_skills_injection_for_provider,
+    session_skill_receipts_path, skill_receipt_set_fingerprint,
 };
 use af_desk_server::agy_acp::permission_outcome_for_policy_with_context;
 use af_desk_server::config::{Config, HostMode};
@@ -194,6 +193,41 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
                 "path": env.workspace.display().to_string(),
             }))
             .expect("create project");
+        let (unpinned_session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create unpinned session");
+        let unpinned = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &unpinned_session,
+            &unpinned_session.cwd,
+            "Implement coroutine-safe Kotlin screen",
+        )
+        .await;
+        assert!(
+            unpinned.loaded_receipt.is_empty(),
+            "provider={provider}: unpinned turn must not auto-select optional skills"
+        );
+        assert!(
+            !unpinned
+                .effective_prompt
+                .contains(AUTO_SKILLS_SECTION_HEADER)
+                && !unpinned
+                    .instructions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider}: unpinned turn must not inject auto-skills section"
+        );
+
         let (session, _) = db
             .create_session(
                 &json!({
@@ -201,6 +235,7 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -361,7 +396,7 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
         .expect("verify clean");
         assert_eq!(
             verified.verdict,
-            VerifyVerdict::Verified,
+            VerifyVerdict::AdvisoryOnly,
             "provider={provider}"
         );
         assert_eq!(verified.exit_code, 0, "provider={provider}");
@@ -425,14 +460,14 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     let unique: BTreeSet<&str> = slugs.iter().copied().collect();
     assert_eq!(slugs.len(), unique.len(), "no duplicate skills: {slugs:?}");
     assert!(!slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID));
-    assert_eq!(pinned_receipts[0].slug, "android-clean-architecture");
-    assert_eq!(pinned_receipts[0].source, "owner_pin");
-    assert_eq!(pinned_receipts[1].slug, "security-audit");
-    assert_eq!(pinned_receipts[1].source, "owner_pin");
+    assert_eq!(
+        slugs,
+        vec!["android-clean-architecture", "security-audit"],
+        "explicit owner pins must stay ordered and deduplicated without auto-added skills"
+    );
     assert!(
-        pinned_receipts
-            .iter()
-            .any(|r| r.source == "host_pre_turn_injection")
+        pinned_receipts.iter().all(|r| r.source == "owner_pin"),
+        "expected only owner_pin receipts: {pinned_receipts:?}"
     );
 
     let (review_sess, _) = db
@@ -447,6 +482,11 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
             af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("review session");
+    let review_policy =
+        infer_session_auto_skills_policy(&review_sess, &json!({}), Some("Review this PR diff"));
+    assert_eq!(review_policy.task_kind, AutoSkillTaskKind::CodeReview);
+    assert_eq!(review_policy.query_hint, None);
+    assert_eq!(review_policy.max_skills, usize::MAX);
     let (review_inst, review_receipts) = resolve_session_turn_instructions_with_receipts(
         &db,
         &env.data_dir,
@@ -456,17 +496,47 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     )
     .await;
     assert!(
-        review_inst
-            .as_deref()
-            .expect("review")
-            .contains("Task kind: code_review")
+        review_receipts.is_empty(),
+        "unpinned review session must not auto-select optional skills: {review_receipts:?}"
     );
     assert!(
-        review_receipts
-            .iter()
-            .any(|r| r.slug == "android-code-review")
+        !review_inst
+            .as_deref()
+            .unwrap_or_default()
+            .contains(AUTO_SKILLS_SECTION_HEADER)
     );
-    assert!(review_receipts.iter().any(|r| r.slug == "code-review"));
+
+    let (pinned_review_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "purpose": "code review",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["code-review"] },
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("pinned review session");
+    let (pinned_review_inst, pinned_review_receipts) =
+        resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &pinned_review_sess,
+            &pinned_review_sess.cwd,
+            Some("Review this PR diff"),
+        )
+        .await;
+    assert!(
+        pinned_review_inst
+            .as_deref()
+            .expect("pinned review")
+            .contains("Task kind: code_review")
+    );
+    assert_eq!(pinned_review_receipts.len(), 1);
+    assert_eq!(pinned_review_receipts[0].slug, "code-review");
+    assert_eq!(pinned_review_receipts[0].source, "owner_pin");
 
     let (opt_out_coding_sess, _) = db
         .create_session(
@@ -616,6 +686,7 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
                 "provider": provider,
                 "role": "worker",
                 "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 "prompt": "Build Compose list screen"
             })),
         )
@@ -702,6 +773,16 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         "M4: .claude/skills presence must not strip embedded skills for other providers"
     );
 
+    assert!(
+        full.pin_diagnostics.iter().any(|d| {
+            d.slug == "android-guides"
+                && d.status == "collision_resolved"
+                && !d.shadowed_sources.is_empty()
+        }),
+        "auto-resolution path must keep local shadow collision diagnostics: {:?}",
+        full.pin_diagnostics
+    );
+
     let tight_policy = AutoSkillsPolicy {
         pinned_skill_ids: vec!["android-clean-architecture".to_owned()],
         byte_budget: 1400,
@@ -748,6 +829,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
                 "provider": "claude",
                 "role": "worker",
                 "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["android-guides"] },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -760,6 +842,18 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         "Turn 1",
     )
     .await;
+    assert_eq!(shadow_t1.loaded_receipt.len(), 1);
+    assert_eq!(shadow_t1.loaded_receipt[0].slug, "android-guides");
+    assert_eq!(shadow_t1.loaded_receipt[0].source, "owner_pin");
+    assert!(!shadow_t1.effective_prompt.contains("# local"));
+    assert!(
+        shadow_t1
+            .skill_pin_diagnostics
+            .iter()
+            .all(|d| d.shadowed_sources.is_empty()),
+        "required-only path must not scan unrequested local dirs for embedded pins: {:?}",
+        shadow_t1.skill_pin_diagnostics
+    );
     persist_session_skill_receipts(&env.data_dir, &shadow_sess.id, &shadow_t1.loaded_receipt)
         .expect("persist shadow receipts");
     shadow_sess.resume_token = Some("claude-tok-shadow".to_string());
@@ -776,15 +870,11 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
             .effective_prompt
             .contains(AUTO_SKILLS_REMINDER_HEADER)
     );
+    assert!(!shadow_unchanged.effective_prompt.contains("# local"));
     assert!(
-        shadow_unchanged
+        !shadow_unchanged
             .effective_prompt
-            .contains("Skill source notes:")
-    );
-    assert!(
-        shadow_unchanged
-            .effective_prompt
-            .contains("status=collision_resolved")
+            .contains("shadowed=local_project:")
     );
 
     let env = TempEnv::new("reminder-budget-m5-clean");
@@ -805,6 +895,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -858,6 +949,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -945,6 +1037,7 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -1090,7 +1183,7 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
         .expect("verify post-compact diff");
         assert_eq!(
             verified.verdict,
-            VerifyVerdict::Verified,
+            VerifyVerdict::AdvisoryOnly,
             "provider={provider}"
         );
         assert_eq!(verified.exit_code, 0, "provider={provider}");
@@ -1117,6 +1210,7 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -1355,8 +1449,15 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             "Implement helper",
         )
         .await;
-        assert_eq!(opt_in_active.loaded_receipt.len(), 1);
-        assert_eq!(opt_in_active.loaded_receipt[0].slug, "codebase-design");
+        assert!(
+            opt_in_active.loaded_receipt.is_empty(),
+            "purpose text must not auto-select optional skills: {:?}",
+            opt_in_active.loaded_receipt
+        );
+        assert!(
+            opt_in_active.staged_skills_dir.is_none(),
+            "session turns must not attach staged_skills_dir"
+        );
         let active_carrier = if provider == "claude" {
             opt_in_active.effective_prompt.as_str()
         } else {
@@ -1365,24 +1466,8 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
                 .as_deref()
                 .expect("opt-in active instructions")
         };
-        assert!(active_carrier.contains("codebase-design@sha256:"));
-        assert!(active_carrier.contains(READONLY_STAGED_SKILLS_DIR_NAME));
-        assert!(active_carrier.contains("SKILL.md"));
-        assert!(!active_carrier.contains("[truncated to prompt budget]"));
-        let staged_root = opt_in_active
-            .staged_skills_dir
-            .as_ref()
-            .expect("staged_skills_dir must be populated");
-        let staged_coding = fs::read_to_string(
-            staged_root
-                .join(format!(
-                    "{}@{}",
-                    opt_in_active.loaded_receipt[0].slug, opt_in_active.loaded_receipt[0].version
-                ))
-                .join("SKILL.md"),
-        )
-        .expect("read staged coding SKILL.md");
-        assert!(staged_coding.contains(&opt_in_active.loaded_receipt[0].slug));
+        assert!(!active_carrier.contains("codebase-design@sha256:"));
+        assert!(!active_carrier.contains(READONLY_STAGED_SKILLS_DIR_NAME));
         assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
@@ -1418,15 +1503,38 @@ async fn principles_require_explicit_selection_and_project_rules_survive_auto_lo
             review_inst_text
         };
         assert!(
-            review_receipts.len() == 1
-                && review_receipts[0].slug == "code-review"
-                && review_receipts[0].pinned_ref.contains("@sha256:"),
-            "provider={provider} review receipts={review_receipts:?}"
+            review_receipts.is_empty(),
+            "provider={provider} unpinned review turn must not auto-inject optional skills: {review_receipts:?}"
         );
-        assert!(review_skills_text.contains("Task kind: code_review"));
         assert!(review_inst_text.contains(rule));
+        assert!(!review_skills_text.contains(AUTO_SKILLS_SECTION_HEADER));
         assert!(!review_skills_text.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID));
-        assert!(review_skills_text.contains("code-review@sha256:"));
+        assert!(!review_skills_text.contains("code-review@sha256:"));
+
+        let explicit_review = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &review_sess,
+            &review_sess.cwd,
+            "/skill:code-review Review this change",
+        )
+        .await;
+        let explicit_review_inst = explicit_review
+            .instructions
+            .as_deref()
+            .expect("explicit review instructions");
+        let explicit_review_carrier = if provider == "claude" {
+            explicit_review.effective_prompt.as_str()
+        } else {
+            explicit_review_inst
+        };
+        assert_eq!(explicit_review.loaded_receipt.len(), 1);
+        assert_eq!(explicit_review.loaded_receipt[0].slug, "code-review");
+        assert_eq!(explicit_review.loaded_receipt[0].source, "owner_pin");
+        assert!(explicit_review_carrier.contains("Task kind: code_review"));
+        assert!(explicit_review_inst.contains(rule));
+        assert!(!explicit_review_carrier.contains("coding-and-review-principles@sha256:"));
+        assert!(explicit_review_carrier.contains("code-review@sha256:"));
         let explicit = prepare_session_turn_context(
             &db,
             &env.data_dir,
@@ -1677,6 +1785,7 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
                 "provider": provider,
                 "role": "worker",
                 "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["android-clean-architecture"] },
             })),
         )
         .await;
@@ -1857,24 +1966,9 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             .map(|r| r.slug.as_str())
             .collect();
         assert!(
-            !slugs.iter().any(|s| s.starts_with("android-")
-                || s.starts_with("kotlin-")
-                || s.starts_with("compose-")),
-            "provider={provider} server-rs cwd must not load Android/Kotlin/Compose skills: {slugs:?}"
+            slugs.is_empty(),
+            "provider={provider} unpinned monorepo turn must not auto-inject skills: {slugs:?}"
         );
-        assert!(
-            !slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID),
-            "provider={provider} unexpected implicit principles: {slugs:?}"
-        );
-        assert!(
-            !slugs.contains(&"code-generation-discipline"),
-            "provider={provider} must not auto-inject unhooked code-generation-discipline: {slugs:?}"
-        );
-        assert!(
-            slugs.contains(&"codebase-design"),
-            "provider={provider} must select Rust/coding skills for server-rs cwd: {slugs:?}"
-        );
-
         let skills_carrier = if provider == "claude" {
             assert!(!inst_text.contains(AUTO_SKILLS_SECTION_HEADER));
             prepared.effective_prompt.as_str()
@@ -1882,8 +1976,21 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             inst_text
         };
         assert!(
-            skills_carrier.contains("Detected stacks: rust\n"),
-            "provider={provider} expected only rust stack detected, got: {skills_carrier}"
+            !skills_carrier.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider} unexpected auto-skills section: {skills_carrier}"
+        );
+        let subdir_resolution =
+            resolve_auto_skills(&rust_subdir, AutoSkillTaskKind::Coding, None, 6)
+                .expect("resolve subdir stacks");
+        let subdir_stacks: Vec<&str> = subdir_resolution
+            .detected_stacks
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(
+            subdir_stacks,
+            vec!["rust"],
+            "provider={provider} expected only rust stack detected for server-rs cwd"
         );
     }
 }
@@ -2301,6 +2408,16 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     );
     env.write_workspace("src/lib.rs", "pub fn ok() -> bool { true }\n");
 
+    let write_boundary_marker = |dir: &Path, marker: &str| {
+        let skill_dir = dir.join(".claude/skills/boundary-marker");
+        fs::create_dir_all(&skill_dir).expect("boundary marker dir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: boundary-marker\ndescription: boundary\n---\n{marker}\n"),
+        )
+        .expect("boundary marker");
+    };
+
     let write_android_markers = |dir: &Path| {
         fs::create_dir_all(dir.join("src/main")).expect("android src");
         fs::write(
@@ -2312,10 +2429,14 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         fs::write(dir.join("src/main/Main.kt"), "fun main() {}\n").expect("kt");
     };
 
+    write_boundary_marker(&env.workspace, "PROJ_RUST_MARKER");
+
     let outside = env.root.join("outside");
     let outside_sub = outside.join("sub");
     write_android_markers(&outside);
     write_android_markers(&outside_sub);
+    write_boundary_marker(&outside, "OUTSIDE_ANDROID_MARKER");
+    write_boundary_marker(&outside_sub, "OUTSIDE_ANDROID_MARKER");
 
     let link_direct = env.workspace.join("link_direct");
     symlink(&outside, &link_direct).expect("symlink direct");
@@ -2331,6 +2452,7 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .expect("pyproject");
     fs::write(worktree_py.join("app.py"), "def run():\n    return True\n").expect("app.py");
+    write_boundary_marker(&worktree_py, "WORKTREE_PY_MARKER");
     let worktree_link = worktree.join("link_escape");
     symlink(&outside, &worktree_link).expect("worktree symlink");
 
@@ -2367,6 +2489,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                     "provider": "claude",
                     "role": "worker",
                     "cwd": bad_cwd,
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["boundary-marker"],
+                    },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -2379,21 +2505,13 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
             "Implement handler and add tests",
         )
         .await;
-        let slugs: Vec<&str> = prepared
-            .loaded_receipt
-            .iter()
-            .map(|r| r.slug.as_str())
-            .collect();
         assert!(
-            !slugs.iter().any(|s| s.starts_with("android-")
-                || s.starts_with("kotlin-")
-                || s.starts_with("compose-")),
-            "case={label} must reject bad cwd and fall back to proj_path without loading Android skills: {slugs:?}"
+            !prepared.effective_prompt.contains("OUTSIDE_ANDROID_MARKER"),
+            "case={label} must reject bad cwd and not read outside marker: {}",
+            prepared.effective_prompt
         );
         assert!(
-            prepared
-                .effective_prompt
-                .contains("Detected stacks: rust\n"),
+            prepared.effective_prompt.contains("PROJ_RUST_MARKER"),
             "case={label} expected fallback scan of rust proj_path, got: {}",
             prepared.effective_prompt
         );
@@ -2425,6 +2543,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                     "provider": "claude",
                     "role": "worker",
                     "cwd": bad_cwd,
+                    "startMeta": {
+                        "autoSkillsMode": "pinned_only",
+                        "pinnedSkills": ["boundary-marker"],
+                    },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -2457,6 +2579,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                 "provider": "claude",
                 "role": "worker",
                 "cwd": outside.display().to_string(),
+                "startMeta": {
+                    "autoSkillsMode": "pinned_only",
+                    "pinnedSkills": ["boundary-marker"],
+                },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -2471,11 +2597,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     .await;
     assert!(
         real_prepared
-            .loaded_receipt
-            .iter()
-            .any(|r| r.slug.starts_with("android-") || r.slug.starts_with("kotlin-")),
-        "projectless real non-symlink dir must still scan normally: {:?}",
-        real_prepared.loaded_receipt
+            .effective_prompt
+            .contains("OUTSIDE_ANDROID_MARKER"),
+        "projectless real non-symlink dir must still scan normally: {}",
+        real_prepared.effective_prompt
     );
 
     let (mut wt_session, _) = db
@@ -2485,6 +2610,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                 "provider": "claude",
                 "role": "worker",
                 "cwd": worktree_py.display().to_string(),
+                "startMeta": {
+                    "autoSkillsMode": "pinned_only",
+                    "pinnedSkills": ["boundary-marker"],
+                },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -2499,7 +2628,7 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        wt_ok.effective_prompt.contains("Detected stacks: python\n"),
+        wt_ok.effective_prompt.contains("WORKTREE_PY_MARKER"),
         "approved worktree subdir must be allowed for skill scan: {}",
         wt_ok.effective_prompt
     );
@@ -2514,9 +2643,14 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        wt_symlink
+        !wt_symlink
             .effective_prompt
-            .contains("Detected stacks: rust\n"),
+            .contains("OUTSIDE_ANDROID_MARKER"),
+        "symlink inside approved worktree must not read outside marker: {}",
+        wt_symlink.effective_prompt
+    );
+    assert!(
+        wt_symlink.effective_prompt.contains("PROJ_RUST_MARKER"),
         "symlink inside approved worktree must fall back to proj_path: {}",
         wt_symlink.effective_prompt
     );
@@ -2546,6 +2680,8 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         "def run():\n    return True\n",
     )
     .expect("app");
+    write_boundary_marker(&inside_proj_root, "INSIDE_RUST_ROOT_MARKER");
+    write_boundary_marker(&inside_py_nested, "INSIDE_PY_NESTED_MARKER");
     let inside_link = inside_proj_root.join("link_inside");
     symlink(&inside_py_pkg, &inside_link).expect("inside symlink");
 
@@ -2562,6 +2698,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                 "provider": "claude",
                 "role": "worker",
                 "cwd": inside_py_nested.display().to_string(),
+                "startMeta": {
+                    "autoSkillsMode": "pinned_only",
+                    "pinnedSkills": ["boundary-marker"],
+                },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -2577,8 +2717,8 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     assert!(
         real_nested
             .effective_prompt
-            .contains("Detected stacks: python\n"),
-        "real nested subdir must scan only python: {}",
+            .contains("INSIDE_PY_NESTED_MARKER"),
+        "real nested subdir must scan only nested dir: {}",
         real_nested.effective_prompt
     );
 
@@ -2589,6 +2729,10 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
                 "provider": "claude",
                 "role": "worker",
                 "cwd": inside_link.join("nested").display().to_string(),
+                "startMeta": {
+                    "autoSkillsMode": "pinned_only",
+                    "pinnedSkills": ["boundary-marker"],
+                },
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
         )
@@ -2602,8 +2746,17 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     )
     .await;
     assert!(
-        sym_nested.effective_prompt.contains("rust"),
-        "intermediate symlink pointing inside proj must still be rejected and fall back to proj_path: {}",
+        !sym_nested
+            .effective_prompt
+            .contains("INSIDE_PY_NESTED_MARKER"),
+        "intermediate symlink pointing inside proj must still be rejected: {}",
+        sym_nested.effective_prompt
+    );
+    assert!(
+        sym_nested
+            .effective_prompt
+            .contains("INSIDE_RUST_ROOT_MARKER"),
+        "intermediate symlink pointing inside proj must fall back to proj_path: {}",
         sym_nested.effective_prompt
     );
 }
@@ -2681,6 +2834,13 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
         "manifestless prompt without code-review phrase falls back to Coding with 0 unhooked skills: {:?}",
         cpp_coding_fallback.loaded_receipt
     );
+    let cpp_review_policy = infer_session_auto_skills_policy(
+        &review_sess,
+        &json!({}),
+        Some("Code review helper.cpp changes"),
+    );
+    assert_eq!(cpp_review_policy.task_kind, AutoSkillTaskKind::CodeReview);
+    assert_eq!(cpp_review_policy.query_hint, None);
     let cpp_review = prepare_session_turn_context(
         &db,
         &env.data_dir,
@@ -2690,15 +2850,23 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
     )
     .await;
     assert!(
-        cpp_review
-            .loaded_receipt
-            .iter()
-            .any(|r| r.slug == "code-review"),
-        "manifestless C++ code review must load code-review: {:?}",
+        cpp_review.loaded_receipt.is_empty(),
+        "unpinned code review prompt must not auto-select optional skills: {:?}",
         cpp_review.loaded_receipt
     );
+    let cpp_review_explicit = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &review_sess,
+        &review_sess.cwd,
+        "/skill:code-review Code review helper.cpp changes",
+    )
+    .await;
+    assert_eq!(cpp_review_explicit.loaded_receipt.len(), 1);
+    assert_eq!(cpp_review_explicit.loaded_receipt[0].slug, "code-review");
+    assert_eq!(cpp_review_explicit.loaded_receipt[0].source, "owner_pin");
     assert!(
-        cpp_review
+        cpp_review_explicit
             .loaded_receipt
             .iter()
             .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
@@ -2712,6 +2880,13 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
         "Design the database schema for multi-tenant billing",
         "Normalize orders table using functional dependency analysis for DB schema design",
     ] {
+        let db_policy = infer_session_auto_skills_policy(&coding_sess, &json!({}), Some(db_prompt));
+        assert_eq!(
+            db_policy.task_kind,
+            AutoSkillTaskKind::General,
+            "pure DB schema design task_kind for prompt={db_prompt}"
+        );
+        assert_eq!(db_policy.query_hint, None);
         let db_design = prepare_session_turn_context(
             &db,
             &env.data_dir,
@@ -2721,49 +2896,55 @@ async fn manifestless_languages_and_db_design_select_task_skills_without_implici
         )
         .await;
         assert!(
-            !db_design
-                .loaded_receipt
-                .iter()
-                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
-            "pure DB schema design must skip coding-and-review-principles for prompt={db_prompt}"
-        );
-        assert!(
-            db_design
-                .loaded_receipt
-                .iter()
-                .any(|r| r.slug == "database-design"),
-            "pure DB schema design must auto-load database-design for prompt={db_prompt}"
+            db_design.loaded_receipt.is_empty(),
+            "unpinned DB schema design prompt must not auto-load skills for prompt={db_prompt}: {:?}",
+            db_design.loaded_receipt
         );
         let db_inst = db_design
             .instructions
             .as_deref()
             .expect("style still active");
         assert!(db_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
-        assert!(db_inst.contains("database-design@sha256:"));
+        assert!(!db_inst.contains("database-design@sha256:"));
         assert!(!db_inst.contains("coding-and-review-principles@sha256:"));
     }
 
+    let db_explicit = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &coding_sess,
+        &coding_sess.cwd,
+        "/skill:database-design DB 스키마 설계 초안 만들어줘",
+    )
+    .await;
+    assert_eq!(db_explicit.loaded_receipt.len(), 1);
+    assert_eq!(db_explicit.loaded_receipt[0].slug, "database-design");
+    assert_eq!(db_explicit.loaded_receipt[0].source, "owner_pin");
+    let db_explicit_inst = db_explicit
+        .instructions
+        .as_deref()
+        .expect("style still active");
+    assert!(db_explicit_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
+    assert!(db_explicit_inst.contains("database-design@sha256:"));
+    assert!(!db_explicit_inst.contains("coding-and-review-principles@sha256:"));
+
+    let db_plus_code_prompt = "DB 스키마 설계하고 Go 마이그레이션 코드 구현해줘";
+    let db_plus_code_policy =
+        infer_session_auto_skills_policy(&coding_sess, &json!({}), Some(db_plus_code_prompt));
+    assert_eq!(db_plus_code_policy.task_kind, AutoSkillTaskKind::Coding);
+    assert_eq!(db_plus_code_policy.query_hint, None);
     let db_plus_code = prepare_session_turn_context(
         &db,
         &env.data_dir,
         &coding_sess,
         &coding_sess.cwd,
-        "DB 스키마 설계하고 Go 마이그레이션 코드 구현해줘",
+        db_plus_code_prompt,
     )
     .await;
-    assert!(!db_plus_code.loaded_receipt.is_empty());
     assert!(
-        db_plus_code
-            .loaded_receipt
-            .iter()
-            .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
-    );
-    assert!(
-        db_plus_code
-            .loaded_receipt
-            .iter()
-            .any(|r| r.slug == "database-design"),
-        "combined DB+code turn must auto-load database-design"
+        db_plus_code.loaded_receipt.is_empty(),
+        "unpinned DB+code turn must not auto-load optional skills: {:?}",
+        db_plus_code.loaded_receipt
     );
 
     let (adhoc_sess, _) = db
@@ -2945,6 +3126,7 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
                 "provider": "codex",
                 "role": "worker",
                 "cwd": env.workspace.display().to_string(),
+                "startMeta": { "pinnedSkills": ["security-audit"] },
                 "prompt": "Implement pure Rust helper"
             })),
         )
@@ -2988,15 +3170,19 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
         if expect_skills {
             assert!(
                 captured.contains(AUTO_SKILLS_SECTION_HEADER),
-                "label={label} expected pre-turn skill dump"
+                "label={label} expected pinned skill section"
+            );
+            assert!(
+                captured.contains("security-audit@sha256:"),
+                "label={label} expected pinned security-audit delivery"
             );
             assert!(
                 !captured.contains("coding-and-review-principles@sha256:"),
                 "label={label} unexpected implicit principles pin"
             );
             assert!(
-                captured.contains(READONLY_STAGED_SKILLS_DIR_NAME),
-                "label={label} expected skills-readonly --add-dir and index path"
+                !captured.contains(READONLY_STAGED_SKILLS_DIR_NAME),
+                "label={label} session turns must not attach skills-readonly"
             );
             assert!(
                 receipt_file.is_file(),
@@ -3010,6 +3196,10 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
             assert!(
                 !captured.contains(AUTO_SKILLS_REMINDER_HEADER),
                 "label={label} AFDESK_B_OFF=1 must inject 0 B of skill reminders"
+            );
+            assert!(
+                !captured.contains("security-audit@sha256:"),
+                "label={label} AFDESK_B_OFF=1 must not inject pinned security-audit"
             );
             assert!(
                 !captured.contains("coding-and-review-principles@sha256:"),
@@ -3060,10 +3250,12 @@ async fn readonly_staged_skills_integrity_tamper_recovery_and_symlink_fail_close
         "Inspect Compose screen",
     )
     .await;
-    let staged_root = t1
-        .staged_skills_dir
-        .clone()
-        .expect("t1 must stage skills-readonly");
+    assert!(
+        t1.staged_skills_dir.is_none(),
+        "session turns must not attach staged_skills_dir"
+    );
+    let staged_root = ensure_readonly_staged_skills_dir(&env.data_dir)
+        .expect("ensure_readonly_staged_skills_dir must stage skills-readonly");
     let releases = af_skill_bundle::registry::reviewed_releases().expect("reviewed releases");
     let mandatory = releases
         .iter()
@@ -3112,7 +3304,13 @@ async fn readonly_staged_skills_integrity_tamper_recovery_and_symlink_fail_close
         "Second turn after tamper",
     )
     .await;
-    assert_eq!(t2.staged_skills_dir.as_ref(), Some(&staged_root));
+    assert!(
+        t2.staged_skills_dir.is_none(),
+        "session turns must not attach staged_skills_dir after tamper recovery"
+    );
+    let recovered_root = ensure_readonly_staged_skills_dir(&env.data_dir)
+        .expect("ensure_readonly_staged_skills_dir must recover tampered file");
+    assert_eq!(recovered_root, staged_root);
     assert_eq!(fs::read(&skill_file).unwrap(), mandatory.raw_skill_md);
     assert_eq!(
         fs::symlink_metadata(&skill_file)
@@ -3186,10 +3384,10 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             None,
         )
         .await;
-        let staged_root = prepared
-            .staged_skills_dir
-            .as_ref()
-            .expect("tool-capable session must stage skills-readonly");
+        assert!(
+            prepared.staged_skills_dir.is_none(),
+            "provider={provider} session turns must not stage skills-readonly"
+        );
         let carrier = if provider == "claude" {
             prepared.effective_prompt.as_str()
         } else {
@@ -3197,7 +3395,8 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
         };
         let sec_start = carrier
             .find(AUTO_SKILLS_SECTION_HEADER)
-            .expect("auto skills section");
+            .or_else(|| carrier.find("Product skill catalog ("))
+            .expect("skills section");
         let section = if provider == "claude" {
             carrier[sec_start..]
                 .split("\n\n[User Message]\n")
@@ -3207,28 +3406,23 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             &carrier[sec_start..]
         };
         assert!(
-            section.len() <= MAX_AUTO_SKILLS_INDEX_PROMPT_BYTES,
-            "provider={provider} index section exceeded 4 KiB: {} B",
+            section.len() <= MAX_AUTO_SKILLS_PROMPT_BYTES,
+            "provider={provider} section exceeded 24 KiB: {} B",
             section.len()
         );
         assert!(
-            !section.contains("[truncated to prompt budget]"),
-            "provider={provider} index must never truncate: {section}"
+            !section.contains(READONLY_STAGED_SKILLS_DIR_NAME),
+            "provider={provider} must not emit skills-readonly path: {section}"
         );
         assert!(
-            !section.contains("### Skill:"),
-            "provider={provider} index must not dump skill bodies: {section}"
+            section.contains("### Skill: security-audit@sha256:"),
+            "provider={provider} explicit owner pin must be delivered inline: {section}"
         );
-        assert!(
-            section.contains(&staged_root.display().to_string()),
-            "provider={provider} index missing canonical staged path: {section}"
-        );
-        assert!(section.contains("SKILL.md"));
         assert!(
             prepared
                 .loaded_receipt
                 .iter()
-                .any(|r| r.slug == "security-audit")
+                .any(|r| r.slug == "security-audit" && r.source == "owner_pin")
         );
 
         let no_tools = ResolvedPermission::from_parts(
@@ -3250,6 +3444,10 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             fallback.staged_skills_dir.is_none(),
             "provider={provider} NoTools must not attach staged_skills_dir"
         );
+        assert!(
+            fallback.skill_mcp.is_none(),
+            "provider={provider} NoTools must not attach skill_mcp"
+        );
         let fallback_carrier = if provider == "claude" {
             fallback.effective_prompt.as_str()
         } else {
@@ -3259,8 +3457,13 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
                 .expect("fallback instructions")
         };
         assert!(
-            fallback_carrier.contains("### Skill:"),
-            "provider={provider} NoTools must fall back to inline skill body"
+            fallback_carrier.contains("### Skill: security-audit@sha256:"),
+            "provider={provider} NoTools must keep explicit pin inline"
+        );
+        assert!(
+            fallback_carrier
+                .contains("Product skill catalog unavailable (reason=skill_mcp_no_tools)"),
+            "provider={provider} NoTools must report optional catalog unavailability reason: {fallback_carrier}"
         );
     }
 }
@@ -3286,6 +3489,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                     "provider": provider,
                     "role": "worker",
                     "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "autoSkillsMode": "off" },
                 }),
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
@@ -3307,12 +3511,14 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
         .await;
         assert!(
             prepared.skill_mcp.is_none(),
-            "provider={provider} staged mode must not attach af_skills MCP"
+            "provider={provider} autoSkillsMode=off must not attach af_skills MCP"
         );
-        let staged_dir = prepared
-            .staged_skills_dir
-            .clone()
-            .expect("staged_skills_dir");
+        assert!(
+            prepared.staged_skills_dir.is_none(),
+            "provider={provider} session turns must not attach staged_skills_dir"
+        );
+        let staged_dir = ensure_readonly_staged_skills_dir(&env.data_dir)
+            .expect("ensure_readonly_staged_skills_dir");
         let extra_dirs = vec![staged_dir.clone()];
         let sp = SupportedProvider::from_id(provider).expect("provider");
         let transport = sp
@@ -3387,7 +3593,7 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
                 assert!(plan.skill_mcp.is_none());
                 assert!(plan.extra_readable_dirs.contains(&staged_dir));
                 let staged_skill = staged_dir
-                    .join("coding-and-review-principles@2.0.0")
+                    .join("coding-and-review-principles@2.1.0")
                     .join("SKILL.md");
                 let options = json!([
                     { "optionId": "allow", "kind": "allow_once" },
@@ -3465,13 +3671,14 @@ async fn behavior_qa_follows_the_current_turn_without_reusing_the_previous_reque
             .expect("session");
         for (prompt, expected) in [
             ("입력값 검증 로직을 구현해", false),
-            ("이거 검증해줘", true),
+            ("이거 검증해줘", false),
             ("테스트 코드 작성해줘", false),
-            ("테스트해봐", true),
+            ("테스트해봐", false),
             ("단위 테스트만 해봐", false),
-            ("애디 오스마니 검증법으로 검증해줘", true),
+            ("애디 오스마니 검증법으로 검증해줘", false),
             ("문구를 다듬어줘", false),
             ("/skill:qa smoke", true),
+            ("문구를 다듬어줘", false),
         ] {
             let prepared =
                 prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, prompt)
@@ -3529,15 +3736,24 @@ async fn choice_card_guide_follows_plain_requests_for_this_turn_only() {
                 .loaded_receipt
                 .iter()
                 .find(|entry| entry.slug == "a2ui-express");
-            assert_eq!(card.is_some(), expected, "{provider} {prompt}");
+            assert!(
+                card.is_none(),
+                "{provider} {prompt}: plain request must not load a2ui-express skill body"
+            );
             let delivered = format!(
                 "{}{}",
                 prepared.instructions.as_deref().unwrap_or_default(),
                 prepared.effective_prompt
             );
-            if let Some(entry) = card {
-                assert!(delivered.contains(&entry.pinned_ref), "{provider} {prompt}");
-            }
+            assert!(
+                !delivered.contains("a2ui-express@sha256:"),
+                "{provider} {prompt}: must not inject a2ui-express skill pin"
+            );
+            assert_eq!(
+                delivered.contains("<a2ui> Express"),
+                expected,
+                "{provider} {prompt}"
+            );
             sizes.push((expected, delivered.len() - prompt.len()));
         }
         let without = sizes
@@ -3560,16 +3776,8 @@ async fn choice_card_guide_follows_plain_requests_for_this_turn_only() {
             let hint = |prompt| {
                 infer_session_auto_skills_policy(&other, &settings, Some(prompt)).query_hint
             };
-            assert_eq!(
-                hint("골라서 답할 수 있게 보여 줘").as_deref(),
-                Some("Kotlin a2ui-express"),
-                "{name}"
-            );
-            assert_eq!(
-                hint("이 함수를 고쳐 줘").as_deref(),
-                Some("Kotlin"),
-                "{name}"
-            );
+            assert_eq!(hint("골라서 답할 수 있게 보여 줘"), None, "{name}");
+            assert_eq!(hint("이 함수를 고쳐 줘"), None, "{name}");
         }
     }
 }
@@ -3648,12 +3856,142 @@ async fn real_server_delivers_choice_card_guide_unless_class_b_is_off() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             };
             assert_eq!(
-                received.contains("a2ui-express@sha256:"),
+                received.contains("<a2ui> Express"),
                 expected && wants_card,
+                "{label} {prompt}"
+            );
+            assert!(
+                !received.contains("a2ui-express@sha256:"),
                 "{label} {prompt}"
             );
         }
         drop(srv);
+    }
+}
+
+#[tokio::test]
+async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
+    use af_desk_server::agent_instructions::SkillDeliveryChannel;
+    use af_desk_server::providers::SkillTransport;
+    use af_desk_server::session_runner::{
+        SkillMcpSessionOptions, prepare_session_turn_context_with_skill_mcp_options,
+    };
+    let env = TempEnv::new("worker-channel");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"sample\"\nversion = \"1.0.0\"\n",
+    );
+    env.write_workspace(
+        ".agent-flow/skills/team-guide/SKILL.md",
+        "---\nname: team-guide\ndescription: Project guide\n---\nTEAM_GUIDE_4792\n",
+    );
+    let db = env.open_empty_db();
+    let (project, _) = db
+        .create_project(&json!({"name":"Project","path":env.workspace}))
+        .unwrap();
+    let supervised = ResolvedPermission::from_parts(
+        ToolProfile::WriteWorker,
+        TurnPermissionPolicy::Supervised,
+        false,
+    );
+    let no_tools =
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false);
+    for provider in SupportedProvider::ALL {
+        let host = provider.skill_transport() == SkillTransport::Host;
+        for (purpose, pins, permission) in [
+            ("Session", vec![], supervised),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design", "team-guide"],
+                supervised,
+            ),
+            (
+                af_desk_db::WORK_SESSION_PURPOSE,
+                vec!["codebase-design"],
+                no_tools,
+            ),
+        ] {
+            let (session, _) = db.create_session(&json!({
+                "projectId":project.id,"provider":provider.id(),"role":"worker","purpose":purpose,"cwd":env.workspace,
+                "startMeta":{"autoSkills": pins.is_empty(),"pinnedSkills":pins,"maxAutoSkills":pins.len().max(1)}
+            }),af_desk_db::UsageInitiatorKind::Unknown).unwrap();
+            let turn = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &env.data_dir,
+                &session,
+                &session.cwd,
+                "Implement module interfaces",
+                SkillMcpSessionOptions {
+                    permission,
+                    af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+            let text = format!(
+                "{} {}",
+                turn.effective_prompt,
+                turn.instructions.as_deref().unwrap_or_default()
+            );
+            let mixed = pins.contains(&"team-guide");
+            assert_eq!(text.matches("TEAM_GUIDE_4792").count(), usize::from(mixed));
+            assert!(turn.skill_mcp.is_none() && turn.staged_skills_dir.is_none());
+            assert!(!text.contains("<<<skill-mcp "));
+            if pins.is_empty() {
+                assert!(
+                    turn.loaded_receipt.is_empty(),
+                    "{provider:?} {purpose} unpinned turn must not auto-select skills: {:?}",
+                    turn.loaded_receipt
+                );
+                assert!(
+                    !text.contains("codebase-design@sha256:"),
+                    "{provider:?} {purpose} must not auto-inject codebase-design"
+                );
+                let expected_reason = if host {
+                    "skill_transport_unsupported"
+                } else if permission.profile() == ToolProfile::NoTools {
+                    "skill_mcp_no_tools"
+                } else {
+                    "skill_mcp_v2_unsupported"
+                };
+                assert!(
+                    text.contains(&format!(
+                        "Product skill catalog unavailable (reason={expected_reason})"
+                    )),
+                    "{provider:?} {purpose} missing unavailable catalog note ({expected_reason}): {text}"
+                );
+            } else {
+                let product = turn
+                    .loaded_receipt
+                    .iter()
+                    .find(|r| r.slug == "codebase-design")
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{provider:?} {purpose} {pins:?} {:?}",
+                            turn.skill_delivery_channels
+                        )
+                    });
+                let release = af_skill_bundle::registry::find_reviewed_release(
+                    &product.slug,
+                    &product.version,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    turn.skill_delivery_channels
+                        .iter()
+                        .all(|(_, ch)| *ch == SkillDeliveryChannel::InlineBody)
+                );
+                assert!(text.contains(&release.parsed.instructions_md));
+                assert_all_arrow_skill_paths_exist(&text);
+            }
+        }
     }
 }
 
@@ -3925,12 +4263,14 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         .await;
         let embedded_carrier = carrier_of(&embedded_turn);
         assert_all_arrow_skill_paths_exist(&embedded_carrier);
-        assert!(embedded_turn.staged_skills_dir.is_some());
+        assert!(embedded_turn.staged_skills_dir.is_none());
+        assert!(embedded_turn.skill_mcp.is_none());
+        assert!(embedded_carrier.contains("### Skill: security-audit@sha256:"));
         assert_eq!(
             embedded_turn.skill_delivery_channels,
             vec![(
                 "security-audit".to_string(),
-                SkillDeliveryChannel::StagedPath
+                SkillDeliveryChannel::InlineBody
             )]
         );
 
@@ -3965,17 +4305,18 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         .await;
         let mixed_carrier = carrier_of(&mixed_turn);
         assert!(mixed_turn.skill_mcp.is_none());
-        assert!(mixed_turn.staged_skills_dir.is_some());
+        assert!(mixed_turn.staged_skills_dir.is_none());
         assert!(!mixed_carrier.contains("desk-local-case@local/SKILL.md"));
         assert_all_arrow_skill_paths_exist(&mixed_carrier);
         assert!(mixed_carrier.contains("LOCAL_CASE_UNIQUE_BODY_4181"));
+        assert!(mixed_carrier.contains("### Skill: security-audit@sha256:"));
         assert!(mixed_turn.skill_delivery_channels.contains(&(
             "desk-local-case".to_string(),
             SkillDeliveryChannel::InlineBody
         )));
         assert!(mixed_turn.skill_delivery_channels.contains(&(
             "security-audit".to_string(),
-            SkillDeliveryChannel::StagedPath
+            SkillDeliveryChannel::InlineBody
         )));
 
         let mcp_turn = prepare_session_turn_context_with_skill_mcp_options(
@@ -3992,13 +4333,17 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
             },
         )
         .await;
-        assert!(mcp_turn.skill_mcp.is_some(), "provider={provider}");
+        assert!(mcp_turn.skill_mcp.is_none(), "provider={provider}");
         assert!(mcp_turn.staged_skills_dir.is_none());
         assert_eq!(
             mcp_turn.skill_delivery_channels,
-            vec![("security-audit".to_string(), SkillDeliveryChannel::Mcp)]
+            vec![(
+                "security-audit".to_string(),
+                SkillDeliveryChannel::InlineBody
+            )]
         );
-        assert!(carrier_of(&mcp_turn).contains("<<<skill-mcp security-audit "));
+        assert!(carrier_of(&mcp_turn).contains("### Skill: security-audit@sha256:"));
+        assert!(!carrier_of(&mcp_turn).contains("<<<skill-mcp security-audit "));
 
         let (explicit_sess, _) = db
             .create_session(
@@ -4061,10 +4406,22 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         let col_carrier = carrier_of(&col_turn);
         assert_all_arrow_skill_paths_exist(&col_carrier);
         assert!(!col_carrier.contains("LOCAL_CODE_REVIEW_4181"));
-        assert!(col_carrier.contains("status=collision_resolved"));
-        assert!(col_carrier.contains("selected=embedded_reviewed:code-review@"));
-        assert!(col_carrier.contains("shadowed=local_project:"));
-        assert!(col_carrier.contains("reason=embedded_reviewed_precedence_over_local"));
+        assert!(col_carrier.contains("### Skill: code-review@sha256:"));
+        assert_eq!(
+            col_turn.skill_delivery_channels,
+            vec![("code-review".to_string(), SkillDeliveryChannel::InlineBody)]
+        );
+        assert_eq!(col_turn.skill_pin_diagnostics.len(), 1);
+        assert_eq!(col_turn.skill_pin_diagnostics[0].status, "selected");
+        assert_eq!(
+            col_turn.skill_pin_diagnostics[0].reason,
+            "embedded_reviewed_owner_pin"
+        );
+        assert!(
+            col_turn.skill_pin_diagnostics[0]
+                .shadowed_sources
+                .is_empty()
+        );
 
         let col_mcp_turn = prepare_session_turn_context_with_skill_mcp_options(
             &db,
@@ -4081,10 +4438,15 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         )
         .await;
         let col_mcp_carrier = carrier_of(&col_mcp_turn);
-        assert!(col_mcp_turn.skill_mcp.is_some());
-        assert!(col_mcp_carrier.contains("<<<skill-mcp code-review "));
-        assert!(col_mcp_carrier.contains("status=collision_resolved"));
-        assert!(col_mcp_carrier.contains("delivery=mcp"));
+        assert!(col_mcp_turn.skill_mcp.is_none());
+        assert!(col_mcp_turn.staged_skills_dir.is_none());
+        assert!(!col_mcp_carrier.contains("LOCAL_CODE_REVIEW_4181"));
+        assert!(!col_mcp_carrier.contains("<<<skill-mcp code-review "));
+        assert!(col_mcp_carrier.contains("### Skill: code-review@sha256:"));
+        assert_eq!(
+            col_mcp_turn.skill_delivery_channels,
+            vec![("code-review".to_string(), SkillDeliveryChannel::InlineBody)]
+        );
 
         let (auto_col_sess, _) = db
             .create_session(
@@ -4109,9 +4471,38 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         )
         .await;
         let auto_col_carrier = carrier_of(&auto_col_turn);
-        assert!(auto_col_carrier.contains("status=collision_resolved"));
-        assert!(auto_col_carrier.contains("shadowed=local_project:"));
-        assert!(auto_col_carrier.contains("reason=embedded_reviewed_precedence_over_local"));
+        assert!(auto_col_turn.loaded_receipt.is_empty());
+        assert!(!auto_col_carrier.contains("LOCAL_CODE_REVIEW_4181"));
+        assert!(!auto_col_carrier.contains(AUTO_SKILLS_SECTION_HEADER));
+        let auto_col_direct = resolve_workspace_auto_skills_injection_for_provider(
+            &env.data_dir,
+            &env.workspace,
+            None,
+            Some(SupportedProvider::from_id(provider).expect("fixture provider")),
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::CodeReview,
+                max_skills: 1,
+                ..AutoSkillsPolicy::default()
+            },
+            false,
+            &af_desk_server::agent_instructions::SkillDeliveryMode::InlineBody,
+        )
+        .expect("direct auto collision injection");
+        assert!(
+            auto_col_direct
+                .prompt_section
+                .contains("status=collision_resolved")
+        );
+        assert!(
+            auto_col_direct
+                .prompt_section
+                .contains("shadowed=local_project:")
+        );
+        assert!(
+            auto_col_direct
+                .prompt_section
+                .contains("reason=embedded_reviewed_precedence_over_local")
+        );
 
         let (revoked_sess, _) = db
             .create_session(
@@ -4143,7 +4534,11 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         assert!(!revoked_carrier.contains("SHADOW_REVOKED_BODY_4181"));
         assert!(revoked_carrier.contains("status=failed"));
         assert!(revoked_carrier.contains("reason=embedded_release_revoked"));
-        assert!(revoked_carrier.contains("shadowed=local_project:"));
+        assert!(
+            revoked_turn.skill_pin_diagnostics[0]
+                .shadowed_sources
+                .is_empty()
+        );
 
         for (slug, expected_reason, forbidden_body) in [
             ("empty-pin", "empty_body", "FALLBACK_EMPTY_BODY_4181"),
@@ -4357,16 +4752,640 @@ async fn issue_4181_local_pin_missing_path_collision_and_delivery_channels() {
         assert!(!shadow_t2.persist_loaded_receipt);
         assert!(!shadow_t2.effective_prompt.contains("LATE_SHADOW_4181"));
         assert!(
-            shadow_t2
-                .effective_prompt
-                .contains("status=collision_resolved"),
-            "provider={provider}: expected shadow collision on unchanged resumed turn: {}",
-            shadow_t2.effective_prompt
-        );
-        assert!(
-            shadow_t2
+            !shadow_t2
                 .effective_prompt
                 .contains("shadowed=local_project:")
         );
+        assert!(
+            shadow_t2.skill_pin_diagnostics[0]
+                .shadowed_sources
+                .is_empty()
+        );
     }
+}
+
+#[tokio::test]
+async fn project_skill_consent_binds_registered_source_and_content() {
+    let env = TempEnv::new("trust");
+    let rel = ".agent-flow/skills/customer-guide/SKILL.md";
+    env.write_workspace(
+        rel,
+        "---\nname: customer-guide\ndescription: 고객 보고서\n---\nPRIVATE_BODY",
+    );
+    env.write_workspace("sub/.agent-flow/skills/nested/SKILL.md", "nested");
+    env.write_workspace(
+        ".agent-flow/skills/code-generation-discipline/SKILL.md",
+        "revoked",
+    );
+    env.write_workspace(".agent-flow/skills/write-for-work/SKILL.md", "reserved");
+    let make_cfg = || Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: env.root.join("locks"),
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "project-skills".to_owned(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(make_cfg(), None).await.expect("spawn server");
+
+    let port = srv.port();
+    let (status, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Trust","path":env.workspace})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().unwrap();
+    let url = format!("/api/agent-config/skills?projectId={pid}");
+    let get_on = |p: u16| http_req(p, Method::GET, &url, None);
+    let get = || get_on(port);
+    let patch_version_on = |p: u16, list: Value, version: u64| {
+        http_req(
+            p,
+            Method::PATCH,
+            "/api/settings",
+            Some(
+                json!({"projects":{(pid):{"approvedSkills":list,"approvedSkillsVersion":version}}}),
+            ),
+        )
+    };
+    let patch_version = |list: Value, version: u64| patch_version_on(port, list, version);
+    let (status, body) = get().await;
+    assert_eq!(status, StatusCode::OK);
+    let trust = &body["projectTrust"];
+    assert_eq!(trust["version"], json!(0), "{trust}");
+    assert_eq!(
+        trust["issues"],
+        json!([{"code":"reserved","source":".agent-flow/skills"}]),
+        "{trust}"
+    );
+    assert!(!trust["issues"].to_string().contains("write-for-work"));
+    assert!(
+        !trust["issues"]
+            .to_string()
+            .contains("code-generation-discipline")
+    );
+    assert_eq!(
+        trust["candidates"].as_array().map(Vec::len),
+        Some(1),
+        "{trust}"
+    );
+    assert!(!trust.to_string().contains("PRIVATE_BODY"));
+    let row = &trust["candidates"][0];
+    assert_eq!(row["approved"], false);
+    let approval = &row["approval"];
+    let unprivileged = env.open_empty_db().patch_settings_json(
+        &env.data_dir,
+        &json!({"projects":{(pid):{"approvedSkills":[approval]}}}),
+    );
+    assert!(matches!(
+        unprivileged,
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let unprivileged_version = env.open_empty_db().patch_settings_json(
+        &env.data_dir,
+        &json!({"projects":{(pid):{"approvedSkillsVersion":99}}}),
+    );
+    assert!(matches!(
+        unprivileged_version,
+        Err(af_desk_db::DbError::Forbidden {
+            code: "owner_required",
+            ..
+        })
+    ));
+    let (status, err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[approval]}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(
+        err["error"]["code"],
+        json!(af_desk_db::settings::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE)
+    );
+    let mut bad = approval.clone();
+    bad["source"] = json!("../.agent-flow/skills");
+    assert_eq!(
+        patch_version(json!([bad]), 0).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, result) = patch_version(json!([approval]), 0).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["projects"][pid]["approvedSkillsVersion"],
+        json!(1),
+        "{result}"
+    );
+    let (_, after_approve) = get().await;
+    assert_eq!(
+        after_approve["projectTrust"]["candidates"][0]["approved"],
+        true
+    );
+    assert_eq!(after_approve["projectTrust"]["version"], json!(1));
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkillsVersion":99}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"theme":"dark","projects":{(pid):{"model":"claude-sonnet-4"}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(1));
+    let (status, _) = patch_version(json!([]), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(2));
+    let (status, _) = patch_version(json!([approval]), 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(get().await.1["projectTrust"]["version"], json!(3));
+    for stale_version in [0, 1] {
+        let (status, err) = patch_version(json!([approval]), stale_version).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{err}");
+        assert_eq!(
+            err["error"]["code"],
+            json!(af_desk_db::settings::PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE)
+        );
+    }
+    let settings = af_desk_db::read_settings_json(&env.data_dir);
+    let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
+    assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
+    let other = json!({"projects":{"other":{"approvedSkills":[approval]}}});
+    assert!(allowed(&other, "other", &env.workspace).is_empty());
+    #[cfg(unix)]
+    {
+        let previous = env.root.join("previous");
+        fs::rename(&env.workspace, &previous).unwrap();
+        assert!(allowed(&settings, pid, &previous).is_empty());
+        env.write_workspace(rel, &fs::read_to_string(previous.join(rel)).unwrap());
+        assert!(allowed(&settings, pid, &env.workspace).is_empty());
+        fs::remove_dir_all(&env.workspace).unwrap();
+        fs::rename(previous, &env.workspace).unwrap();
+        assert_eq!(allowed(&settings, pid, &env.workspace).len(), 1);
+    }
+    env.write_workspace(".claude/skills/customer-guide/SKILL.md", "duplicate");
+    assert!(allowed(&settings, pid, &env.workspace).is_empty());
+    fs::remove_dir_all(env.workspace.join(".claude")).unwrap();
+    env.write_workspace(rel, "changed");
+    assert!(allowed(&settings, pid, &env.workspace).is_empty());
+    assert_eq!(
+        patch_version(json!([approval]), 2).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        patch_version(json!([approval]), 3).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    #[cfg(unix)]
+    {
+        let file = env.workspace.join(rel);
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(
+            env.workspace.join("sub/.agent-flow/skills/nested/SKILL.md"),
+            file,
+        )
+        .unwrap();
+        assert!(
+            get().await.1["projectTrust"]["candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    srv.shutdown().await;
+    let srv = spawn_server(make_cfg(), None)
+        .await
+        .expect("restart server");
+    let port = srv.port();
+    assert_eq!(get_on(port).await.1["projectTrust"]["version"], json!(3));
+    assert_eq!(
+        patch_version_on(port, json!([]), 2).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(patch_version_on(port, json!([]), 3).await.0, StatusCode::OK);
+    let (_, after_revoke) = get_on(port).await;
+    assert_eq!(after_revoke["projectTrust"]["saved"], json!([]));
+    assert_eq!(after_revoke["projectTrust"]["version"], json!(4));
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
+    use af_desk_server::agent_instructions::discover_loaded_session_config_with_context;
+    use af_desk_server::agent_instructions::project_skill_trust::{
+        PatchValidationError, ScanError, catalog, scan_report, validate_patch,
+    };
+
+    let env = TempEnv::new("fm-safe");
+    let long_description = "y".repeat(513);
+    env.write_workspace(
+        ".claude/skills/long-description/SKILL.md",
+        &format!(
+            "---\nname: long-description\ndescription: >-\n  {long_description}\n---\nBODY_MARKER_LONG\n"
+        ),
+    );
+    env.write_workspace(
+        ".claude/skills/folded-ok/SKILL.md",
+        "---\nmetadata:\n  name: spoof-name\n  description: spoof-desc\nnotes: |\n  name: nested-block\n  description: nested-block-desc\nquoted_note: \"x\nname: spoof-quoted\ndescription: spoof-quoted-desc\n\"\nflow_note: [\nname: spoof-flow,\ndescription: spoof-flow-desc\n]\nname: \"folded-ok\"  # inline\ndescription: >-  \n  First folded line\n  second folded line.\n\n  Second paragraph.\n---\nBODY_MARKER_FOLDED\n",
+    );
+    env.write_workspace(
+        ".claude/skills/tab-dup/SKILL.md",
+        "---\nname:\tbad\nname: tab-dup\ndescription: tab-dup-desc\n---\nBODY_MARKER_TAB_DUP\n",
+    );
+    env.write_workspace(
+        ".claude/skills/My_Skill/SKILL.md",
+        "---\nname: My_Skill\ndescription: invalid-worker-name\n---\nBODY_MARKER_BAD_NAME\n",
+    );
+    env.write_workspace(
+        ".claude/skills/-bad/SKILL.md",
+        "---\nname: -bad\ndescription: leading-hyphen\n---\nBODY_MARKER_LEADING_HYPHEN\n",
+    );
+    env.write_workspace(
+        ".claude/skills/literal-ok/SKILL.md",
+        "---\nname: 'literal-ok'\ndescription: |-\n  Line one\n  Line two\n---\nBODY_MARKER_LITERAL\n",
+    );
+    env.write_workspace(
+        ".claude/skills/empty-block/SKILL.md",
+        "---\nname: empty-block\ndescription: >-\n---\nBODY_MARKER_EMPTY_BLOCK\n",
+    );
+    env.write_workspace(
+        ".claude/skills/unclosed-fm/SKILL.md",
+        "---\nname: unclosed-fm\ndescription: SECRET_UNCLOSED_BODY\n",
+    );
+    env.write_workspace(
+        ".claude/skills/ctrl-desc/SKILL.md",
+        "---\nname: ctrl-desc\ndescription: \"safe\\u001b[31m\\u202e\"\n---\nBODY_MARKER_CTRL\n",
+    );
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: env.root.join("locks"),
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "project-skills-fm".to_owned(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+    let (status, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"FmSafe","path":env.workspace})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().unwrap();
+    let url = format!("/api/agent-config/skills?projectId={pid}");
+    let (status, body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let body_text = body.to_string();
+    for secret in [
+        "BODY_MARKER_",
+        "SECRET_UNCLOSED_BODY",
+        "spoof-name",
+        "spoof-desc",
+        "spoof-quoted",
+        "spoof-flow",
+        "tab-dup-desc",
+        "nested-block",
+        "\\u001b",
+        "\\u202e",
+        "\u{001b}",
+        "\u{202e}",
+    ] {
+        assert!(!body_text.contains(secret), "leaked {secret}: {body_text}");
+    }
+
+    let expected_folded = "First folded line second folded line.\nSecond paragraph.";
+    let expected_literal = "Line one\nLine two";
+
+    let trust = &body["projectTrust"];
+    assert!(trust.as_object().is_some_and(|m| m.len() == 4));
+    assert!(trust.get("issues").is_none(), "{trust}");
+    assert_eq!(trust["version"], json!(0));
+    let trust_version = trust["version"].as_u64().expect("trust version");
+    let candidates = trust["candidates"].as_array().expect("candidates");
+    let find_cand = |slug: &str| {
+        candidates
+            .iter()
+            .find(|c| c["approval"]["slug"] == slug)
+            .unwrap_or_else(|| panic!("missing candidate {slug}: {candidates:?}"))
+    };
+    assert_eq!(
+        find_cand("folded-ok")["approval"]["source"],
+        ".claude/skills"
+    );
+    assert_eq!(find_cand("folded-ok")["description"], expected_folded);
+    assert_eq!(find_cand("literal-ok")["description"], expected_literal);
+    assert_eq!(find_cand("empty-block")["description"], "");
+    assert!(!candidates.iter().any(|c| matches!(
+        c["approval"]["slug"].as_str(),
+        Some("unclosed-fm" | "ctrl-desc" | "tab-dup" | "My_Skill" | "-bad")
+    )));
+
+    let skills = body["skills"].as_array().expect("skills");
+    let find_skill = |name: &str| {
+        skills
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing skill {name}: {skills:?}"))
+    };
+    assert_eq!(find_skill("folded-ok")["description"], expected_folded);
+    assert_eq!(find_skill("literal-ok")["description"], expected_literal);
+    assert!(find_skill("empty-block").get("description").is_none());
+    assert!(find_skill("unclosed-fm").get("description").is_none());
+    assert!(find_skill("ctrl-desc").get("description").is_none());
+    assert!(find_skill("tab-dup").get("description").is_none());
+
+    let home = env.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let loaded = discover_loaded_session_config_with_context(
+        &env.data_dir,
+        &home,
+        Some(&env.workspace),
+        Some(pid),
+        "s-fm",
+        Some(&env.workspace.display().to_string()),
+        "claude",
+    );
+    let worker_skills = loaded["skills"].as_array().expect("worker skills");
+    assert_eq!(
+        find_cand("long-description")["description"],
+        long_description
+    );
+    for list in [skills, worker_skills] {
+        assert!(
+            !list
+                .iter()
+                .any(|item| matches!(item["name"].as_str(), Some("My_Skill" | "-bad")))
+        );
+        assert!(list.iter().any(|item| {
+            item["name"] == "long-description" && item["description"] == long_description
+        }));
+    }
+    let worker_folded = worker_skills
+        .iter()
+        .find(|s| s["name"] == "folded-ok")
+        .expect("worker folded-ok");
+    assert_eq!(worker_folded["description"], expected_folded);
+    assert_eq!(
+        worker_folded["file"]["path"],
+        ".claude/skills/folded-ok/SKILL.md"
+    );
+
+    let empty_ws = env.root.join("empty-ws");
+    fs::create_dir_all(&empty_ws).unwrap();
+    let empty_report = scan_report("empty", &empty_ws).expect("empty scan");
+    assert!(empty_report.candidates.is_empty());
+    assert!(empty_report.collisions.is_empty());
+    assert!(empty_report.reserved_matches.is_empty());
+    let empty_catalog = catalog(&json!({}), "empty", &empty_ws);
+    assert_eq!(empty_catalog["candidates"], json!([]));
+    assert!(empty_catalog.get("issues").is_none(), "{empty_catalog}");
+
+    let corrupt_saved = json!({
+        "projects": {
+            "empty": {
+                "approvedSkills": [{
+                    "slug": "../bad",
+                    "source": ".claude/skills",
+                    "sha256": format!("sha256:{}", "a".repeat(64)),
+                    "scope": "b".repeat(64)
+                }]
+            }
+        }
+    });
+    let corrupt_catalog = catalog(&corrupt_saved, "empty", &empty_ws);
+    assert_eq!(corrupt_catalog["saved"], json!([]));
+    assert_eq!(
+        validate_patch(
+            "empty",
+            &empty_ws,
+            &corrupt_saved["projects"]["empty"]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_entry_ws = env.root.join("sym-entry-ws");
+        let outside_dir = env.root.join("outside-skill");
+        fs::create_dir_all(sym_entry_ws.join(".claude/skills")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_entry_ws.join(".claude/skills/sym-only"))
+            .unwrap();
+        let sym_entry_report = scan_report("sym-entry", &sym_entry_ws).expect("sym entry scan");
+        assert!(sym_entry_report.candidates.is_empty());
+        assert!(
+            sym_entry_report
+                .collisions
+                .iter()
+                .any(|c| c.slug_key == "sym-only" && c.source == ".claude/skills")
+        );
+        let sym_entry_catalog = catalog(&json!({}), "sym-entry", &sym_entry_ws);
+        assert_eq!(
+            sym_entry_catalog["issues"],
+            json!([{"code":"collision","source":".claude/skills"}])
+        );
+
+        let sym_root_ws = env.root.join("sym-root-ws");
+        fs::create_dir_all(sym_root_ws.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, sym_root_ws.join(".claude/skills")).unwrap();
+        let valid = sym_root_ws.join(".agents/skills/guide");
+        fs::create_dir_all(&valid).unwrap();
+        fs::write(
+            valid.join("SKILL.md"),
+            "---\nname: guide\ndescription: local guide\n---\nGUIDE\n",
+        )
+        .unwrap();
+        let sym_root_catalog = catalog(&json!({}), "sym-root", &sym_root_ws);
+        assert_eq!(sym_root_catalog["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sym_root_catalog["candidates"][0]["approval"]["source"],
+            ".agents/skills"
+        );
+        assert_eq!(
+            sym_root_catalog["issues"],
+            json!([{"code":"unavailable", "source":".claude/skills"}])
+        );
+        fs::create_dir_all(sym_root_ws.join(".agent-flow/skills/Guide")).unwrap();
+        let shadowed = scan_report("sym-root", &sym_root_ws).unwrap();
+        assert!(shadowed.candidates.is_empty());
+        assert!(shadowed.collisions.iter().any(|c| c.slug_key == "guide"));
+    }
+
+    let folded_approval = find_cand("folded-ok")["approval"].clone();
+    let mut legacy = folded_approval.clone();
+    legacy["slug"] = json!("My_Skill");
+    let mut mixed = json!({"projects":{(pid):{"approvedSkills":[legacy, folded_approval]}}});
+    let allowed = af_desk_server::agent_instructions::project_skill_trust::allowed;
+    assert_eq!(allowed(&mixed, pid, &env.workspace).len(), 1);
+    assert_eq!(
+        catalog(&mixed, pid, &env.workspace)["saved"],
+        json!([folded_approval])
+    );
+    assert_eq!(
+        validate_patch(
+            pid,
+            &env.workspace,
+            &mixed["projects"][pid]["approvedSkills"]
+        ),
+        Err(PatchValidationError::InvalidFormat)
+    );
+    mixed["projects"][pid]["approvedSkillsVersion"] = json!("bad");
+    let damaged = catalog(&mixed, pid, &env.workspace);
+    assert!(allowed(&mixed, pid, &env.workspace).is_empty());
+    assert!(damaged.get("version").is_none());
+    assert_eq!(damaged["saved"], json!([]));
+    assert_eq!(damaged["issues"], json!([{"code":"unavailable"}]));
+    env.write_workspace(
+        ".agent-flow/skills/folded-ok/SKILL.md",
+        "---\nname: folded-ok\ndescription: colliding\n---\nCOLLISION_BODY\n",
+    );
+    let collided = scan_report(pid, &env.workspace).expect("collision scan");
+    assert!(
+        collided
+            .collisions
+            .iter()
+            .any(|c| c.slug_key == "folded-ok")
+    );
+    assert!(
+        !collided
+            .candidates
+            .iter()
+            .any(|c| c.approval.slug == "folded-ok")
+    );
+    assert_eq!(
+        validate_patch(pid, &env.workspace, &json!([folded_approval])),
+        Err(PatchValidationError::Collision)
+    );
+    let (st, collision_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        collision_body["projectTrust"]["issues"],
+        json!([{"code":"collision","source":".agent-flow/skills"}]),
+        "{collision_body}"
+    );
+    let collision_issues = collision_body["projectTrust"]["issues"].to_string();
+    assert!(
+        !collision_issues.contains("folded-ok"),
+        "{collision_issues}"
+    );
+    assert!(
+        !collision_issues.contains("COLLISION_BODY"),
+        "{collision_issues}"
+    );
+    assert!(
+        !collision_body["projectTrust"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["approval"]["slug"] == "folded-ok")
+    );
+    let (st, err_body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[folded_approval],"approvedSkillsVersion":trust_version}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let err_msg = err_body.to_string();
+    assert!(err_msg.contains("collide"), "{err_msg}");
+    assert!(!err_msg.contains("COLLISION_BODY"), "{err_msg}");
+
+    fs::remove_dir_all(env.workspace.join(".agent-flow/skills/folded-ok")).unwrap();
+    for idx in 0..129 {
+        env.write_workspace(
+            &format!(".agent-flow/skills/limit-{idx:03}/SKILL.md"),
+            "---\ndescription: bulk\n---\nbody\n",
+        );
+    }
+    assert_eq!(
+        scan_report(pid, &env.workspace).err(),
+        Some(ScanError::DirectoryLimitExceeded {
+            source: ".agent-flow/skills",
+            limit: 128,
+        })
+    );
+    assert_eq!(
+        validate_patch(pid, &env.workspace, &json!([folded_approval])),
+        Err(PatchValidationError::DirectoryLimitExceeded {
+            source: ".agent-flow/skills",
+            limit: 128,
+        })
+    );
+    let (st, overflow_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overflow_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        overflow_body["projectTrust"]["issues"],
+        json!([{"code":"directory_limit","source":".agent-flow/skills","limit":128}]),
+        "{overflow_body}"
+    );
+    let (st, overflow_err) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"projects":{(pid):{"approvedSkills":[folded_approval],"approvedSkillsVersion":trust_version}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(overflow_err.to_string().contains("128"), "{overflow_err}");
+
+    fs::remove_dir_all(&env.workspace).unwrap();
+    let (st, unavailable_body) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unavailable_body["projectTrust"]["candidates"], json!([]));
+    assert_eq!(
+        unavailable_body["projectTrust"]["issues"],
+        json!([{"code":"unavailable"}]),
+        "{unavailable_body}"
+    );
+
+    srv.shutdown().await;
 }

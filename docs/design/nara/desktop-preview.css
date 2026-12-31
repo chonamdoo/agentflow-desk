@@ -1,0 +1,1182 @@
+.app.naraDesktopPreview {
+  --dp-r-xs: var(--r-xs, 4px);
+  --dp-r-sm: var(--r-sm, 6px);
+  --dp-r-md: var(--r-md, 10px);
+  --dp-r-lg: var(--r-lg, 16px);
+  --dp-r-pill: var(--r-pill, 999px);
+  --dp-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+.app.naraDesktopPreview .historyHead,
+.app.naraDesktopPreview .turnRail,
+.app.naraDesktopPreview .activityRow {
+  display: none;
+}
+
+.app.naraDesktopPreview .workspace {
+  min-width: 0;
+  min-height: 0;
+}
+
+.app.naraDesktopPreview .chat {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.app.naraDesktopPreview .historyWrap .historyLog article {
+  width: min(640px, calc(100% - 36px));
+  padding-top: var(--s5u, 20px);
+  padding-bottom: var(--s5u, 20px);
+}
+
+.app.naraDesktopPreview .compose {
+  padding-top: var(--s2u, 8px);
+  padding-bottom: var(--s3_5u, 14px);
+}
+
+.app.naraDesktopPreview .compose > div {
+  width: min(640px, calc(100% - 36px));
+}
+
+.app.naraDesktopPreview .naraPreviewTurnProse {
+  margin: var(--s1_5u, 6px) 0 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2_5u, 10px);
+}
+
+.app.naraDesktopPreview .naraPreviewTurnProse > p {
+  margin: 0;
+  color: var(--fg2);
+  font-size: var(--t3, 14px);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.app.naraDesktopPreview .naraPreviewTurnProse > p strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.app.naraDesktopPreview .naraPreviewOutGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1_5u, 6px);
+  margin-top: var(--s1u, 4px);
+}
+
+.app.naraDesktopPreview .naraPreviewOutHead {
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+  font-weight: 500;
+}
+
+.app.naraDesktopPreview .naraPreviewOutList {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--s0_5u, 2px);
+}
+
+.app.naraDesktopPreview .naraPreviewOutRow {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s1_5u, 6px);
+  width: 100%;
+  min-height: 40px;
+  padding: 0 var(--s2u, 8px);
+  border-radius: var(--dp-r-md);
+  background: transparent;
+  color: var(--fg2);
+  text-align: left;
+  transition: background var(--dur-1, 120ms), color var(--dur-1, 120ms);
+}
+
+.app.naraDesktopPreview .naraPreviewOutRow:hover {
+  background: var(--hov);
+  color: var(--fg);
+}
+
+.app.naraDesktopPreview .naraPreviewOutRow[aria-current="true"] {
+  background: var(--sel);
+  color: var(--fg);
+}
+
+.app.naraDesktopPreview .naraPreviewOutIcon {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  color: var(--fg3);
+}
+
+.app.naraDesktopPreview .naraPreviewOutRow[aria-current="true"] .naraPreviewOutIcon {
+  color: var(--fg);
+}
+
+.app.naraDesktopPreview .naraPreviewOutName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--t2, 13px);
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.app.naraDesktopPreview .naraPreviewOutKind {
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+  white-space: nowrap;
+}
+
+.app.naraDesktopPreview .threadDock {
+  position: static;
+  flex: none;
+  width: clamp(360px, 46%, 540px);
+  max-width: 58%;
+  min-width: 320px;
+  min-height: 0;
+  height: auto;
+  box-shadow: none;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app.naraDesktopPreview .threadDock[hidden] {
+  display: none;
+}
+
+.app.naraDesktopPreview .threadDock > .threadpop {
+  display: none;
+}
+
+.app.naraDesktopPreview .naraPreviewDockHost {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.app.naraDesktopPreview .naraPreviewNarrowBar {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: var(--s1_5u, 6px);
+  min-height: 44px;
+  padding: var(--s1u, 4px) var(--s2u, 8px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.app.naraDesktopPreview .naraPreviewBackBtn {
+  min-height: 32px;
+  padding: 0 var(--s2u, 8px);
+  border-radius: var(--dp-r-md);
+  color: var(--fg2);
+  font-size: var(--t2, 13px);
+  font-weight: 500;
+  gap: var(--s1_5u, 6px);
+}
+
+.app.naraDesktopPreview .naraPreviewBackBtn:hover {
+  background: var(--hov);
+  color: var(--fg);
+}
+
+.app.naraDesktopPreview .naraPreviewFileStrip {
+  display: none;
+  flex: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s1u, 4px);
+  padding: var(--s1_5u, 6px) var(--s2u, 8px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.app.naraDesktopPreview .naraPreviewStripBtn {
+  min-height: 28px;
+  padding: 0 var(--s1_5u, 6px);
+  border-radius: var(--dp-r-md);
+  border: 1px solid transparent;
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+  justify-content: center;
+  gap: var(--s1u, 4px);
+  white-space: nowrap;
+}
+
+.app.naraDesktopPreview .naraPreviewStripBtn[aria-current="true"] {
+  background: var(--s2);
+  border-color: var(--line);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.light .app.naraDesktopPreview .naraPreviewStripBtn[aria-current="true"] {
+  background: var(--bg);
+}
+
+.naraPreviewViewer.htmlResult {
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+  width: 100%;
+  max-width: none;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.naraPreviewViewer.htmlResult > header.naraPreviewHead {
+  flex: none;
+  height: auto;
+  min-height: 44px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1_5u, 6px);
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.naraPreviewTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: var(--s1_5u, 6px);
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.naraPreviewTitleIcon,
+.naraPreviewCopyIcon,
+.naraPreviewNoticeIcon {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.naraPreviewTitleGroup svg {
+  color: var(--fg3);
+  flex: none;
+}
+
+.naraPreviewFileName {
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.naraPreviewActions {
+  display: flex;
+  align-items: center;
+  gap: var(--s1u, 4px);
+  flex: none;
+  margin-left: auto;
+}
+
+.naraPreviewModeGroup {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--dp-r-md);
+  border: 1px solid var(--line);
+  background: var(--s2);
+}
+
+.naraPreviewViewer.htmlResult .naraPreviewModeGroup button {
+  min-height: 28px;
+  min-width: 0;
+  padding: 0 var(--s2u, 8px);
+  border-radius: var(--dp-r-sm);
+  font-size: var(--t1, 12px);
+  font-weight: 500;
+  color: var(--fg3);
+  white-space: nowrap;
+}
+
+.naraPreviewViewer.htmlResult .naraPreviewModeGroup button[aria-pressed="true"] {
+  background: var(--s3);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: var(--sh1);
+}
+
+.light .naraPreviewViewer.htmlResult .naraPreviewModeGroup button[aria-pressed="true"] {
+  background: var(--bg);
+}
+
+.naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewActionBtn {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0 var(--s2u, 8px);
+  border-radius: var(--dp-r-sm);
+  font-size: var(--t1, 12px);
+  font-weight: 500;
+  color: var(--fg2);
+  gap: var(--s1u, 4px);
+  white-space: nowrap;
+}
+
+.naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewActionBtn:hover {
+  background: var(--hov);
+  color: var(--fg);
+}
+
+.naraPreviewViewer.htmlResult > header.naraPreviewHead .naraPreviewActionBtn[data-copied="true"] {
+  color: var(--green);
+}
+
+.naraPreviewNotice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--s2u, 8px);
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--t1, 12px);
+  background: var(--s2);
+  color: var(--fg3);
+}
+
+.naraPreviewNotice[hidden] {
+  display: none;
+}
+
+.naraPreviewNotice[data-tone="warn"] {
+  background: var(--ambs);
+  color: var(--amb);
+}
+
+.naraPreviewNotice svg {
+  flex: none;
+}
+
+.naraPreviewBody {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.naraPreviewPad {
+  padding: var(--s3_5u, 14px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3u, 12px);
+  min-width: 0;
+}
+
+.naraPreviewHtmlPage {
+  border: 1px solid var(--line);
+  border-radius: var(--dp-r-md);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.naraPreviewHtmlHero {
+  padding: var(--s3_5u, 14px);
+  background: var(--s1);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1_5u, 6px);
+}
+
+.naraPreviewEyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1_5u, 6px);
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewPill {
+  padding: 2px var(--s2u, 8px);
+  border-radius: var(--dp-r-pill);
+  background: var(--s2);
+  color: var(--fg2);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.naraPreviewHtmlHero h2 {
+  margin: 0;
+  font-size: var(--t5, 18px);
+  line-height: 1.35;
+  color: var(--fg);
+}
+
+.naraPreviewHtmlHero p {
+  margin: 0;
+  font-size: var(--t2, 13px);
+  color: var(--fg2);
+}
+
+.naraPreviewMetaGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s2u, 8px);
+  padding: var(--s3u, 12px) var(--s3_5u, 14px);
+  border-bottom: 1px solid var(--line);
+}
+
+.naraPreviewMetaBox {
+  border-radius: var(--dp-r-md);
+  background: var(--s1);
+  padding: var(--s2u, 8px) var(--s2_5u, 10px);
+}
+
+.naraPreviewMetaBox small {
+  display: block;
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewMetaBox strong {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--t2, 13px);
+  color: var(--fg);
+}
+
+.naraPreviewFormBox {
+  padding: var(--s3u, 12px) var(--s3_5u, 14px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u, 8px);
+  border-bottom: 1px solid var(--line);
+}
+
+.naraPreviewFormHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewFormHead b {
+  font-size: var(--t2, 13px);
+  color: var(--fg);
+}
+
+.naraPreviewFormHead span {
+  font-size: var(--t1, 12px);
+  color: var(--fg4);
+}
+
+.naraPreviewFieldGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewField {
+  border: 1px solid var(--line);
+  border-radius: var(--dp-r-md);
+  background: var(--s1);
+  padding: var(--s1_5u, 6px) var(--s2_5u, 10px);
+}
+
+.naraPreviewField span {
+  display: block;
+  font-size: 11px;
+  color: var(--fg4);
+}
+
+.naraPreviewField strong {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--t2, 13px);
+  font-weight: 500;
+  color: var(--fg2);
+}
+
+.naraPreviewCtaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  flex-wrap: wrap;
+}
+
+.naraPreviewStaticBtn {
+  padding: 6px var(--s3u, 12px);
+  border-radius: var(--dp-r-md);
+  background: var(--s2);
+  color: var(--fg3);
+  font-size: var(--t2, 13px);
+  font-weight: 600;
+  border: 1px solid var(--line);
+}
+
+.naraPreviewSectionTable {
+  padding: var(--s3u, 12px) var(--s3_5u, 14px);
+}
+
+.naraPreviewSectionTable h3 {
+  margin: 0 0 var(--s2u, 8px);
+  font-size: var(--t2, 13px);
+  color: var(--fg);
+}
+
+.naraPreviewKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewKpiCard {
+  border-radius: var(--dp-r-md);
+  background: var(--s2);
+  padding: var(--s2u, 8px) var(--s2_5u, 10px);
+  min-width: 0;
+}
+
+.naraPreviewKpiCard small {
+  display: block;
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewKpiCard strong {
+  display: block;
+  margin-top: 3px;
+  font-size: var(--t5, 18px);
+  color: var(--fg);
+}
+
+.naraPreviewKpiCard span {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--fg3);
+}
+
+.naraPreviewReportBox {
+  border-radius: var(--dp-r-lg);
+  border: 1px solid var(--line);
+  background: var(--lift);
+  padding: var(--s3u, 12px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewBoxHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  flex-wrap: wrap;
+}
+
+.naraPreviewBoxHead h3 {
+  margin: 0;
+  font-size: var(--t2, 13px);
+  color: var(--fg);
+}
+
+.naraPreviewBoxHead span {
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewBarList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewBarBtn {
+  width: 100%;
+  min-height: 0;
+  padding: var(--s1_5u, 6px);
+  border-radius: var(--dp-r-md);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.naraPreviewBarBtn[aria-pressed="true"] {
+  background: var(--hov);
+}
+
+.naraPreviewBarLabel {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  font-size: var(--t2, 13px);
+}
+
+.naraPreviewBarLabel span {
+  color: var(--fg2);
+}
+
+.naraPreviewBarLabel strong {
+  color: var(--fg);
+  white-space: nowrap;
+}
+
+.naraPreviewBarTrack {
+  position: relative;
+  height: 10px;
+  width: 100%;
+  border-radius: var(--dp-r-pill);
+  background: var(--s3);
+  overflow: hidden;
+}
+
+.naraPreviewBarTick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--edge);
+}
+
+.naraPreviewBarFill {
+  position: relative;
+  height: 100%;
+  border-radius: var(--dp-r-pill);
+  background: var(--fg2);
+}
+
+.naraPreviewBarBtn[aria-pressed="true"] .naraPreviewBarFill {
+  background: var(--blue);
+}
+
+.naraPreviewChartNote {
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+  padding-top: var(--s2u, 8px);
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  flex-wrap: wrap;
+}
+
+.naraPreviewChartNote strong {
+  color: var(--fg);
+}
+
+.naraPreviewSvgChart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.naraPreviewTableScroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border-radius: var(--dp-r-md);
+  border: 1px solid var(--line);
+}
+
+.naraPreviewTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--t2, 13px);
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.naraPreviewTable thead th {
+  background: var(--s2);
+  color: var(--fg2);
+  font-size: var(--t1, 12px);
+  font-weight: 600;
+  padding: var(--s2u, 8px) var(--s2_5u, 10px);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.naraPreviewTable tbody td,
+.naraPreviewTable tbody th,
+.naraPreviewTable tfoot td,
+.naraPreviewTable tfoot th {
+  padding: var(--s2u, 8px) var(--s2_5u, 10px);
+  border-bottom: 1px solid var(--line);
+  color: var(--fg2);
+  white-space: nowrap;
+}
+
+.naraPreviewTable tbody th {
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.naraPreviewTable tfoot th,
+.naraPreviewTable tfoot td {
+  border-bottom: 0;
+  background: var(--s1);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.naraPreviewNum {
+  text-align: right;
+}
+
+.naraPreviewTableBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  flex-wrap: wrap;
+}
+
+.naraPreviewMd {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2_5u, 10px);
+  color: var(--fg);
+  font-size: var(--t3, 14px);
+  line-height: 1.65;
+}
+
+.naraPreviewMd h1 {
+  margin: 0;
+  font-size: var(--t5, 18px);
+}
+
+.naraPreviewMd h2 {
+  margin: var(--s1u, 4px) 0 0;
+  font-size: var(--t4, 16px);
+}
+
+.naraPreviewMd p {
+  margin: 0;
+  color: var(--fg2);
+}
+
+.naraPreviewMd blockquote {
+  margin: 0;
+  padding: var(--s2u, 8px) var(--s3u, 12px);
+  border-left: 2px solid var(--edge);
+  background: var(--s1);
+  border-radius: 0 var(--dp-r-sm) var(--dp-r-sm) 0;
+  color: var(--fg2);
+  font-size: var(--t2, 13px);
+}
+
+.naraPreviewMd ul {
+  margin: 0;
+  padding-left: var(--s5u, 20px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1_5u, 6px);
+  color: var(--fg2);
+}
+
+.naraPreviewMd code {
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  background: var(--s2);
+  padding: 2px 5px;
+  border-radius: var(--dp-r-xs);
+  color: var(--fg);
+}
+
+.naraPreviewMd pre,
+.naraPreviewNbCode {
+  margin: 0;
+  padding: var(--s3u, 12px);
+  border-radius: var(--dp-r-md);
+  border: 1px solid var(--line);
+  background: var(--well);
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  line-height: 1.6;
+  overflow-x: auto;
+  color: var(--fg);
+  white-space: pre;
+}
+
+.naraPreviewNbCell {
+  border: 1px solid var(--line);
+  border-radius: var(--dp-r-md);
+  background: var(--s1);
+  overflow: hidden;
+}
+
+.naraPreviewNbHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s2);
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewNbTag {
+  font-family: var(--dp-mono);
+  font-weight: 600;
+  color: var(--fg2);
+}
+
+.naraPreviewNbMd {
+  padding: var(--s3u, 12px);
+  font-size: var(--t2, 13px);
+  color: var(--fg2);
+}
+
+.naraPreviewNbMd strong {
+  display: block;
+  font-size: var(--t3, 14px);
+  color: var(--fg);
+  margin-bottom: 4px;
+}
+
+.naraPreviewNbCode {
+  border: 0;
+  border-radius: 0;
+}
+
+.naraPreviewNbOut {
+  border-top: 1px solid var(--line);
+  padding: var(--s2_5u, 10px) var(--s3u, 12px);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u, 8px);
+}
+
+.naraPreviewNbOutLabel {
+  font-family: var(--dp-mono);
+  font-size: 11px;
+  color: var(--fg4);
+}
+
+.naraPreviewNbOut pre {
+  margin: 0;
+  padding: 0;
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  line-height: 1.6;
+  color: var(--fg2);
+  overflow-x: auto;
+}
+
+.naraPreviewSvgWrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.naraPreviewZoomBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u, 8px);
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+  flex-wrap: wrap;
+}
+
+.naraPreviewZoomControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.naraPreviewZoomControls button {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0 var(--s1_5u, 6px);
+  justify-content: center;
+  font-size: var(--t1, 12px);
+}
+
+.naraPreviewSvgStage {
+  flex: 1;
+  background: var(--well);
+  padding: var(--s4u, 16px);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  overflow: auto;
+}
+
+.naraPreviewPosterCanvas {
+  max-width: none;
+  border-radius: var(--dp-r-md);
+  box-shadow: var(--sh2);
+  flex: none;
+}
+
+.naraPreviewSourceWrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+}
+
+.naraPreviewSourceBar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2u, 8px);
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.naraPreviewFindBox {
+  position: relative;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.naraPreviewFindBox svg {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--fg4);
+  pointer-events: none;
+}
+
+.naraPreviewFindBox input {
+  width: 100%;
+  height: 28px;
+  padding: 0 var(--s2u, 8px) 0 28px;
+  border-radius: var(--dp-r-sm);
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--fg);
+  font-size: var(--t1, 12px);
+}
+
+.naraPreviewFindMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1u, 4px);
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  color: var(--fg3);
+}
+
+.naraPreviewFindMeta[hidden] {
+  display: none;
+}
+
+.naraPreviewFindMeta button {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+.naraPreviewSourcePre {
+  margin: 0;
+  padding: 0;
+  max-height: none;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--well);
+  font-family: var(--dp-mono);
+  font-size: var(--t1, 12px);
+  line-height: 1.65;
+  white-space: normal;
+}
+
+.naraPreviewSourceTable {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.naraPreviewSourceTable tr[data-match="true"] {
+  background: var(--sel);
+}
+
+.naraPreviewSourceTable .ln {
+  width: 40px;
+  padding: 0 var(--s2u, 8px);
+  text-align: right;
+  user-select: none;
+  color: var(--fg4);
+  border-right: 1px solid var(--line);
+  vertical-align: top;
+}
+
+.naraPreviewSourceTable .lc {
+  padding: 0 var(--s3u, 12px);
+  white-space: pre;
+  color: var(--fg);
+  vertical-align: top;
+}
+
+dialog.previewLarge.naraPreviewDialog {
+  width: min(920px, calc(100% - 32px));
+  height: min(720px, calc(100% - 32px));
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 16px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--dp-r-lg);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--sh2);
+  overflow: hidden;
+}
+
+dialog.previewLarge.naraPreviewDialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.previewLarge > .htmlResult {
+  background: transparent;
+  box-shadow: none;
+}
+
+dialog.previewLarge > .htmlResult > header,
+dialog.naraPreviewDialog .naraPreviewNotice,
+dialog.naraPreviewDialog .naraPreviewViewer.htmlResult > header.naraPreviewHead {
+  background: transparent;
+  border-bottom: 0;
+}
+
+dialog.previewLarge.naraPreviewDialog::backdrop {
+  background: var(--scrim);
+}
+
+.naraPreviewToast {
+  position: fixed;
+  left: 50%;
+  bottom: var(--s4u, 16px);
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: var(--s1_5u, 6px) var(--s3u, 12px);
+  border-radius: var(--dp-r-pill);
+  background: var(--solid);
+  color: var(--ink);
+  font-size: var(--t1, 12px);
+  font-weight: 600;
+  box-shadow: var(--sh2);
+  max-width: calc(100% - 24px);
+  text-align: center;
+}
+
+.naraPreviewToast[hidden] {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  .app.naraDesktopPreview .workspace:has(.threadDock) .chat {
+    opacity: 1;
+  }
+  .app.naraDesktopPreview .threadDock {
+    position: static;
+    width: 56%;
+    min-width: 300px;
+    max-width: 62%;
+    box-shadow: none;
+  }
+  .app.naraDesktopPreview .historyWrap .historyLog article,
+  .app.naraDesktopPreview .compose > div {
+    width: calc(100% - 24px);
+  }
+}
+
+@media (max-width: 680px) {
+  .app.naraDesktopPreview[data-dock-open="true"] .chat {
+    display: none;
+  }
+  .app.naraDesktopPreview[data-dock-open="true"] .threadDock:not([hidden]) {
+    display: flex;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    flex: 1;
+    border-left: 0;
+  }
+  .app.naraDesktopPreview[data-dock-open="false"] .threadDock {
+    display: none;
+  }
+  .app.naraDesktopPreview[data-dock-open="false"] .chat {
+    display: flex;
+    flex: 1;
+  }
+  .app.naraDesktopPreview .naraPreviewNarrowBar {
+    display: flex;
+  }
+  .app.naraDesktopPreview .naraPreviewFileStrip {
+    display: grid;
+  }
+  .app.naraDesktopPreview .naraPreviewMetaGrid,
+  .app.naraDesktopPreview .naraPreviewFieldGrid,
+  .app.naraDesktopPreview .naraPreviewKpiGrid {
+    grid-template-columns: 1fr;
+  }
+  .app.naraDesktopPreview .naraPreviewPad {
+    padding: var(--s3u, 12px);
+  }
+  dialog.previewLarge.naraPreviewDialog {
+    width: calc(100% - 16px);
+    height: calc(100% - 16px);
+  }
+}
+
+@media (max-height: 420px) {
+  .app.naraDesktopPreview .titlebar {
+    height: 40px;
+  }
+  .app.naraDesktopPreview .naraPreviewNarrowBar {
+    min-height: 36px;
+    padding: 2px var(--s2u, 8px);
+  }
+  .app.naraDesktopPreview .naraPreviewFileStrip {
+    padding: var(--s1u, 4px) var(--s2u, 8px);
+  }
+  .app.naraDesktopPreview .naraPreviewStripBtn {
+    min-height: 28px;
+  }
+  .app.naraDesktopPreview .naraPreviewViewer.htmlResult > header.naraPreviewHead {
+    min-height: 36px;
+    padding: var(--s1u, 4px) var(--s2_5u, 10px);
+  }
+  .app.naraDesktopPreview .naraPreviewNotice {
+    padding: var(--s1u, 4px) var(--s2_5u, 10px);
+  }
+  .app.naraDesktopPreview .compose {
+    padding-top: var(--s1u, 4px);
+    padding-bottom: var(--s1_5u, 6px);
+  }
+}

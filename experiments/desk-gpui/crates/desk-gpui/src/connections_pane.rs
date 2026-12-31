@@ -1335,16 +1335,11 @@ impl Render for ConnectionsPane {
                             .child(item.label.clone()),
                     )
                     .child(self.identifier(item))
-                    .child(
-                        div()
-                            .bg(rgb(palette.s2))
-                            .p(px(space::legacy::PX15))
-                            .rounded(px(radius::MD))
-                            .child(note),
-                    )
+                    .child(note)
                     .child(back);
                 root = root.child(
                     crate::ui_components::decision::Decision {
+                        kind: crate::ui_components::decision::DecisionKind::Standard,
                         title: "연결을 해제할까요?",
                         submit: "연결 해제",
                         enabled: true,

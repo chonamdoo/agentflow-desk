@@ -13,6 +13,42 @@ pub(crate) use af_desk_db_access::personal_safety::{
 use crate::migrate::DeskDb;
 use af_desk_db_access::AccessDb;
 
+fn append_guarded_personal_reply_style_event_on_conn(
+    tx: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    enabled: bool,
+) -> Result<(serde_json::Value, serde_json::Value), crate::DbError> {
+    #[derive(serde::Serialize)]
+    struct SettingsUpdated<'a> {
+        settings: &'a serde_json::Value,
+    }
+    let origin = crate::write::ensure_limit_resume_settings_write_allowed_on_conn(tx)?;
+    let mut current = crate::write::try_read_persisted_settings_json_on_conn(tx, data_dir)?;
+    crate::write::merge_settings_value(
+        &mut current,
+        &serde_json::json!({ "personalAssist": { "replyStyleEnabled": enabled } }),
+    );
+    af_desk_db_base::write::ensure_limit_resume_policy_for_initial_seed_on_tx(
+        tx,
+        &mut current,
+        af_desk_db_core::now_millis(),
+    )?;
+    let policy = crate::settings::resolve_sessions_limit_policy(&current, origin);
+    let projected =
+        crate::settings::project_settings_for_read_with_reply_style_and_limit_resume_policy(
+            &current, enabled, policy,
+        );
+    af_desk_db_core::append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
+    Ok((current, projected))
+}
+
 impl DeskDb {
     pub fn disable_personal_feature_state_only(&self) -> Result<(), crate::DbError> {
         AccessDb(&self.handle).disable_personal_feature_state_only()
@@ -24,7 +60,7 @@ impl DeskDb {
     ) -> Result<(), crate::DbError> {
         AccessDb(&self.handle).set_personal_feature_disabled(
             data_dir,
-            crate::write::append_personal_reply_style_event_on_conn,
+            append_guarded_personal_reply_style_event_on_conn,
             crate::write::write_settings_file_best_effort,
         )
     }
@@ -40,7 +76,7 @@ impl DeskDb {
             data_dir,
             evidence,
             session,
-            crate::write::append_personal_reply_style_event_on_conn,
+            append_guarded_personal_reply_style_event_on_conn,
             crate::write::write_settings_file_best_effort,
         )
     }
@@ -162,7 +198,7 @@ impl DeskDb {
             data_dir,
             evidence,
             session,
-            crate::write::append_personal_reply_style_event_on_conn,
+            append_guarded_personal_reply_style_event_on_conn,
             crate::write::write_settings_file_best_effort,
         )
     }

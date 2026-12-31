@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_adr_lint::diff::parse_unified_diff;
+use af_diff_text::diff::parse_unified_diff;
 use af_review_gate::disposition::{
     LineSpan, apply_corroboration, corroborate_dual_submissions, corroborate_submissions,
     finding_line_span, is_non_defect_blocking, violates_i9,

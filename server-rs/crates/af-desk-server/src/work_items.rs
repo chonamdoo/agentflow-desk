@@ -226,9 +226,18 @@ pub async fn test_prepare_session_work_items_mcp(
     .await
 }
 
-fn supports_scoped_session_mcp(provider: SupportedProvider) -> bool {
-    provider.skill_transport() != SkillTransport::Host
-        && provider.todo_tracking_capability().scoped_mcp
+fn supports_scoped_session_mcp(provider: SupportedProvider, scope: SessionMcpScope) -> bool {
+    match scope {
+        SessionMcpScope::WorkTask => provider.supports_session_work_tools_mcp(),
+        SessionMcpScope::WorkItems
+        | SessionMcpScope::Report
+        | SessionMcpScope::WorkItemsAndReport
+        | SessionMcpScope::SideChatDeliver
+        | SessionMcpScope::SecretRequest => {
+            provider.skill_transport() != SkillTransport::Host
+                && provider.todo_tracking_capability().scoped_mcp
+        }
+    }
 }
 
 /// Issues a per-turn session-scoped MCP token and provider attachment when the host `/mcp` listener is active.
@@ -241,7 +250,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
     provider: SupportedProvider,
     scope: SessionMcpScope,
 ) -> Option<ActiveSessionWorkItemsMcp> {
-    if !supports_scoped_session_mcp(provider) {
+    if !supports_scoped_session_mcp(provider, scope) {
         return None;
     }
     let sid = session_id.trim().to_string();
@@ -3200,7 +3209,10 @@ mod tests {
                 super::SessionMcpScope::SideChatDeliver,
             )
             .await;
-            let supports_scoped_mcp = super::supports_scoped_session_mcp(provider);
+            let supports_scoped_mcp = super::supports_scoped_session_mcp(
+                provider,
+                super::SessionMcpScope::SideChatDeliver,
+            );
             let attachment = if supports_scoped_mcp {
                 supported_count += 1;
                 let active = active.expect("side chat active mcp");
@@ -3394,6 +3406,115 @@ mod tests {
         assert_eq!(super::cleanup_stale_side_chat_deliver_mcp_files(&dir), 1);
         assert!(!stale.exists());
         drop(desk_listener);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn work_task_mcp_capability_is_isolated_from_other_session_scopes_across_registry() {
+        use crate::providers::SupportedProvider;
+
+        let dir = std::env::temp_dir().join(format!("af-work-task-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db = std::sync::Arc::new(
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        let token_count = || -> i64 {
+            db.with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM mcp_tokens", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })
+            .expect("count mcp_tokens")
+        };
+
+        for provider in SupportedProvider::ALL {
+            let other_allowed = provider.skill_transport() != super::SkillTransport::Host
+                && provider.todo_tracking_capability().scoped_mcp;
+            let work_task_allowed = provider.supports_session_work_tools_mcp();
+            assert_eq!(
+                super::supports_scoped_session_mcp(provider, super::SessionMcpScope::WorkTask),
+                work_task_allowed,
+                "{}",
+                provider.id()
+            );
+            for scope in [
+                super::SessionMcpScope::WorkItems,
+                super::SessionMcpScope::Report,
+                super::SessionMcpScope::WorkItemsAndReport,
+                super::SessionMcpScope::SideChatDeliver,
+                super::SessionMcpScope::SecretRequest,
+            ] {
+                assert_eq!(
+                    super::supports_scoped_session_mcp(provider, scope),
+                    other_allowed,
+                    "{}",
+                    provider.id()
+                );
+            }
+            if provider == SupportedProvider::Grok {
+                assert!(!work_task_allowed);
+                assert!(!other_allowed);
+            }
+        }
+
+        let before = token_count();
+        assert!(
+            super::maybe_prepare_session_work_items_mcp(
+                &db,
+                &dir,
+                &state,
+                &sess.id,
+                None,
+                SupportedProvider::Claude,
+                super::SessionMcpScope::WorkTask,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(token_count(), before);
+
+        state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
+        for provider in SupportedProvider::ALL {
+            let before_provider = token_count();
+            let active = super::maybe_prepare_session_work_items_mcp(
+                &db,
+                &dir,
+                &state,
+                &sess.id,
+                None,
+                provider,
+                super::SessionMcpScope::WorkTask,
+            )
+            .await;
+            if provider.supports_session_work_tools_mcp() {
+                let active = active.expect("supported work task mcp");
+                assert_eq!(
+                    active.attachment.allowed_tool_names,
+                    super::SessionMcpScope::WorkTask
+                        .tools()
+                        .iter()
+                        .map(|name| (*name).to_string())
+                        .collect::<Vec<_>>(),
+                    "{}",
+                    provider.id()
+                );
+                active.close().await;
+            } else {
+                assert!(active.is_none(), "{}", provider.id());
+                assert_eq!(token_count(), before_provider, "{}", provider.id());
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
