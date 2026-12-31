@@ -2815,7 +2815,7 @@ impl SettingsPane {
                 if self
                     .computer_feedback
                     .as_ref()
-                    .is_some_and(|(msg, err)| *err || msg.ends_with("..."))
+                    .is_some_and(|(msg, err)| *err || msg.ends_with("...") || msg.ends_with('…'))
                 {
                     self.computer_feedback = None;
                 }
@@ -3086,6 +3086,7 @@ impl SettingsPane {
         self.setup_status_error = None;
         self.af_state = None;
         self.computer_status = None;
+        self.computer_feedback = None;
         self.connected_devices.clear();
         self.network_status = None;
         self.privacy_state.diagnostics_copy_confirm = false;
