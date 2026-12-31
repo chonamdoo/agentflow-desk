@@ -497,12 +497,17 @@ fn verify_worker_device(
         now_ms,
     )
     .map(|_| ())
-    .map_err(|_| {
-        (
+    .map_err(|err| match err {
+        DbError::Forbidden { .. } | DbError::Gone { .. } | DbError::NotFound { .. } => (
             StatusCode::FORBIDDEN,
             "forbidden",
             "Remote worker authorization is no longer valid.".to_owned(),
-        )
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Remote worker authorization could not be checked.".to_owned(),
+        ),
     })
 }
 
