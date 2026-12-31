@@ -2798,7 +2798,7 @@ impl DeskPmBackend {
         .await
         .map_err(db_error)?;
         let id = slice.slice_id.clone();
-        match self.start_pinned_slice(slice, task, composition).await {
+        match self.start_pinned_slice(slice, task, composition, None).await {
             Ok(run) => run_db(&self.db, move |db| {
                 db.record_pm_swarm_slice_run(&id, &run.run_id)
             })
@@ -2820,7 +2820,9 @@ impl DeskPmBackend {
         slice: &PmSwarmSlice,
         prompt: &str,
         composition: Option<&str>,
+        turn_closed: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<PmStartedRun, PmToolError> {
+        ensure_pm_turn_open(turn_closed)?;
         let project_root = self.project_root().await?;
         let cwd = resolve_af_project_cwd(&self.data_dir, &slice.project_id).unwrap_or(project_root);
         let mut body = json!({
@@ -2875,6 +2877,7 @@ impl DeskPmBackend {
         };
         let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
             .map(ToString::to_string);
+        ensure_pm_turn_open(turn_closed)?;
         let effective_autonomy = run_db(&self.db, move |db| {
             let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2910,6 +2913,7 @@ impl DeskPmBackend {
         let pin = worker_pin_from_start_body(&body, &argv);
         let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
             .map_err(|(code, message)| PmToolError::new(code, message))?;
+        ensure_pm_turn_open(turn_closed)?;
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();
@@ -3173,8 +3177,29 @@ impl PmMcpBackend for DeskPmBackend {
                 .await
                 .map_err(db_error)?
                 .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
-            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref())
+            self.start_pinned_slice(&slice, &run.prompt, run.composition.as_deref(), None)
                 .await
+        })
+    }
+
+    fn start_af_run_checked(
+        &self,
+        run: PmStartRun,
+        turn_closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> BoxBackendFuture<'_, Result<PmStartedRun, PmToolError>> {
+        Box::pin(async move {
+            ensure_pm_turn_open(Some(turn_closed.as_ref()))?;
+            let slice = run_db(&self.db, move |db| db.get_pm_swarm_slice(&run.slice_id))
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| PmToolError::new("slice_not_found", "Claimed slice is missing"))?;
+            self.start_pinned_slice(
+                &slice,
+                &run.prompt,
+                run.composition.as_deref(),
+                Some(turn_closed.as_ref()),
+            )
+            .await
         })
     }
 
@@ -3467,9 +3492,29 @@ impl PmTurnMcp {
 
 pub use crate::role_turn_types::PmTurnSpec;
 
+fn ensure_pm_turn_open(
+    turn_closed: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), PmToolError> {
+    if turn_closed.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(PmToolError::new(
+            "turn_ended",
+            "This turn has already ended. Tool call rejected.",
+        ));
+    }
+    Ok(())
+}
+
 impl PmTurnHandle for PmTurnMcp {
     fn pm_swarm_attachment(&self) -> PmSwarmMcpAttachment {
         self.attachment()
+    }
+
+    fn close(&self) {
+        self.handle.close();
+    }
+
+    fn closed_flag(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.handle.closed_flag())
     }
 }
 
