@@ -186,7 +186,13 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: DECISION_SOURCES,
-        expect: Some(|| super::sv(&["id:decision-card", "봇 일시 정지", "답변 멈추기"])),
+        expect: Some(|| {
+            super::sv(&[
+                "id:decision-card",
+                "봇 일시 정지",
+                "배포 도우미의 새 실행을 멈춥니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 진행 중인 답변은 대화에서 답변 멈추기를 눌러 멈추세요. 다른 봇과 예약 설정은 유지됩니다.",
+            ])
+        }),
         min_nodes: None,
     },
     GalleryEntry {
@@ -533,6 +539,7 @@ fn chat_with_pages(
     chat_with(fx, messages, demo_bot(), |pane, _| {
         if pages_enabled {
             pane.on_pages = Some(Arc::new(|_, _, _| {}));
+            pane.open_bot_header_menu_at(gpui::point(px(0.0), px(0.0)));
         }
     })
 }
@@ -564,11 +571,11 @@ fn chat_with_cards(
     let theme = fx.theme;
     let pane = fx.app.new(|cx| {
         let mut pane = BotsPane::new(cx, noop_callbacks());
-        prepare(&mut pane, cx);
         pane.set_theme(theme, cx);
         pane.set_bots(vec![bot], Some(BOT_ID.to_string()), cx);
         pane.select_bot_external(BOT_ID.to_string(), cx);
         pane.set_bot_approval_cards(cards, cx);
+        prepare(&mut pane, cx);
         pane.on_load_bot_messages_page = Some(Arc::new(|_| {}));
         pane.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
         let generation = pane.current_request_generation(BOT_ID);

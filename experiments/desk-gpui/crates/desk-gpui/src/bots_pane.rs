@@ -9602,6 +9602,10 @@ impl BotsPane {
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.work_board_open {
+            self.work_board_focus.focus(window);
+            return;
+        }
         self.skill_release_form.clear_focus();
         self.delegate_af.clear_focus();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10122,6 +10126,14 @@ impl BotsPane {
             .count() as u64;
         let pending = self.approval_cards_for_bot(bot_id).len() as u64;
         (running, pending)
+    }
+
+    pub(crate) fn open_bot_header_menu_at(&mut self, position: Point<Pixels>) {
+        self.context_menu = None;
+        self.bot_header_menu_pos = Some(position);
+        self.bot_header_menu_active_index = Some(0);
+        self.bot_header_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
     }
 
     pub(crate) fn close_bot_header_menu(&mut self) {
@@ -13391,7 +13403,9 @@ impl Render for BotsPane {
         }
         if self.work_board_restore_focus {
             self.work_board_restore_focus = false;
-            self.focus_handle.focus(window);
+            if self.work_board_focus.contains_focused(window, cx) || window.focused(cx).is_none() {
+                self.focus_handle.focus(window);
+            }
         }
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
@@ -14988,7 +15002,7 @@ impl BotsPane {
         if self.on_pages.is_some() && self.connected && !self.scope_is_unverified() {
             let pages_pane = pane_weak.clone();
             items.push(crate::ui_components::choice_menu::MenuItem::Action {
-                id: "bots-menu-pages",
+                id: "bot-pages",
                 label: "자료".to_string(),
                 checked: false,
                 disabled: false,
@@ -15321,7 +15335,8 @@ impl BotsPane {
                             .when(!can_fetch, |d| d.opacity(opacity::MUTED))
                             .when(can_fetch, |d| {
                                 d.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.work_board_focus.focus(window);
                                         this.request_work_board_load(
                                             retry_bid.clone(),
                                             retry_bucket,
@@ -15433,7 +15448,8 @@ impl BotsPane {
                             .when(!can_fetch, |d| d.opacity(opacity::MUTED))
                             .when(can_fetch, |d| {
                                 d.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.work_board_focus.focus(window);
                                         this.request_work_board_load(
                                             more_bid.clone(),
                                             more_bucket,
@@ -15918,11 +15934,7 @@ impl BotsPane {
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.context_menu = None;
-                    this.bot_header_menu_pos = Some(event.position);
-                    this.bot_header_menu_active_index = Some(0);
-                    this.bot_header_menu_scroll
-                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    this.open_bot_header_menu_at(event.position);
                     this.focus_handle.focus(window);
                     cx.notify();
                 }),
