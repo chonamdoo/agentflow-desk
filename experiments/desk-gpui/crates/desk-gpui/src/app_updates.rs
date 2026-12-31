@@ -1425,9 +1425,7 @@ pub fn render_mac_manual_install_guide_modal(
         .max_w_full()
         .p(px(space::S6U))
         .rounded(px(radius::XL))
-        .bg(rgb(palette.surface_popover))
-        .border_1()
-        .border_color(rgba(palette.border_strong))
+        .bg(rgb(palette.s1))
         .shadow(palette.lift_3())
         .flex()
         .flex_col()
@@ -1439,8 +1437,6 @@ pub fn render_mac_manual_install_guide_modal(
             div()
                 .w_full()
                 .pb(px(space::S3U))
-                .border_b_1()
-                .border_color(rgba(palette.line))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1454,20 +1450,12 @@ pub fn render_mac_manual_install_guide_modal(
                         .child(lang.text("Mac 앱 설치", "Install the Mac app")),
                 )
                 .child(
-                    release_button_control("mac-update-guide-close", palette)
-                        .size(px(space::S7U))
-                        .rounded(px(radius::MD))
-                        .hover(|s| s.bg(rgb(palette.surface_elevated)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| close_top(cx))
-                        .child(icon_svg(
-                            IconName::Close,
-                            space::S4U,
-                            Hsla::from(rgb(palette.text_secondary)),
-                        )),
+                    crate::ui_components::render_modal_close_button(
+                        "mac-update-guide-close",
+                        lang.text("닫기", "Close"),
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| close_top(cx)),
                 ),
         )
         .child(
@@ -1499,8 +1487,6 @@ pub fn render_mac_manual_install_guide_modal(
                     div()
                         .w_full()
                         .pt(px(space::S3_5U))
-                        .border_t_1()
-                        .border_color(rgba(palette.line))
                         .text_size(px(type_scale::BODY))
                         .line_height(px(type_scale::LH_BODY))
                         .text_color(rgb(palette.text_tertiary))

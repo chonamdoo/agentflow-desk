@@ -1,10 +1,12 @@
-use super::{render_modal_scrim, render_primary_button, render_secondary_button};
-use crate::theme::{ThemePalette, border, modal_layout, radius, space, type_scale};
+use super::{
+    render_modal_close_button, render_modal_scrim, render_primary_button, render_secondary_button,
+};
+use crate::theme::{ThemePalette, modal_layout, radius, space, type_scale};
 #[cfg(any(test, feature = "test-support"))]
 use gpui::{Bounds, Pixels};
 use gpui::{
     Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Styled, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
+    Styled, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{Arc, Mutex};
@@ -109,8 +111,6 @@ impl Decision {
             .gap(px(space::S2U))
             .px(px(space::legacy::PX22))
             .py(px(space::S4U))
-            .border_t_1()
-            .border_color(rgba(palette.line2))
             .child(
                 render_secondary_button("decision-cancel", "취소", palette)
                     .track_focus(&focus.cancel)
@@ -152,9 +152,9 @@ impl Decision {
             })
         });
         let card = div()
-            .w(px(modal_layout::AVATAR_GRID_WIDTH_PX
-                + space::legacy::PX22 * 2.
-                + border::HAIRLINE * 2.))
+            .w(px(
+                modal_layout::AVATAR_GRID_WIDTH_PX + space::legacy::PX22 * 2.
+            ))
             .max_w_full()
             .max_h_full()
             .min_h_0()
@@ -162,8 +162,6 @@ impl Decision {
             .flex_col()
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_2())
             .overflow_hidden()
             .child(
@@ -174,16 +172,13 @@ impl Decision {
                     .flex_shrink_0()
                     .px(px(space::S5U))
                     .py(px(space::S4U))
-                    .border_b_1()
-                    .border_color(rgba(palette.line2))
                     .text_size(px(type_scale::MESSAGE))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child(self.title)
                     .child(
-                        render_secondary_button("decision-close", "×", palette)
+                        render_modal_close_button("decision-close", "닫기", palette)
                             .track_focus(&focus.close)
-                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 finish(this, false, window, cx)
                             })),
@@ -196,7 +191,6 @@ impl Decision {
                     .min_h_0()
                     .px(px(space::legacy::PX22))
                     .py(px(space::S4U))
-                    .bg(rgb(palette.bg))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(palette.fg2))
                     .child(body),

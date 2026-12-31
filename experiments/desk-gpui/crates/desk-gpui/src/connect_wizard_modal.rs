@@ -1,7 +1,7 @@
-use crate::theme::{border, component_size, dim};
+use crate::theme::{border, dim};
 use crate::ui_components::{
-    render_fixed_row_between, render_fixed_wrap_row_tight, render_padded_section_column,
-    render_wrap_row,
+    render_fixed_row_between, render_fixed_wrap_row_tight, render_modal_close_button,
+    render_padded_section_column, render_wrap_row,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use desk_protocol::{
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
     SharedString, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
     prelude::*, px, rgb, rgba, size,
@@ -20,7 +20,6 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::connections_pane::connector_kind_label;
-use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
 };
@@ -1768,8 +1767,6 @@ impl Render for ConnectWizardModal {
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .shadow(palette.lift_3())
             .p(px(space::S5U))
             .flex()
@@ -1777,26 +1774,13 @@ impl Render for ConnectWizardModal {
             .gap(px(space::S3U))
             .child(
                 render_fixed_row_between().child(header_left).child(
-                    div()
-                        .id("wizard-close-btn")
-                        .flex_shrink_0()
-                        .size(px(component_size::CONTROL_SM))
-                        .rounded_full()
-                        .bg(rgb(palette.s2))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    render_modal_close_button("wizard-close-btn", "닫기", palette).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.state.clear_secrets();
                             cx.notify();
                             on_close();
-                        }))
-                        .child(icon_svg(
-                            IconName::Close,
-                            14.0,
-                            Hsla::from(rgb(palette.fg2)),
-                        )),
+                        }),
+                    ),
                 ),
             );
 

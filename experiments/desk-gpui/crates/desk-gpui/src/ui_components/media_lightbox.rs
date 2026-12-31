@@ -5,15 +5,14 @@ use desk_protocol::file_viewer::{
     etags_match_strict, is_executable_gallery_item, is_strong_etag,
 };
 use gpui::{
-    AnyElement, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, RenderImage, Styled, StyledImage, div, img, px, rgb,
     rgba,
 };
 
-use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ShortcutMods, ThemeMode, ThemePalette, border, component_size,
-    danger_pill_colors, radius, space, type_scale,
+    MONO_FONT_FAMILY, ShortcutMods, ThemeMode, ThemePalette, border, danger_pill_colors, radius,
+    space, type_scale,
 };
 use crate::ui_components::file_viewer::{
     MAX_CONFLICT_AUTO_RETRIES, RevocationAction, VersionConflictAction, decode_raster_preview_bytes,
@@ -595,23 +594,12 @@ pub fn render_media_lightbox(
     }
     let on_close = Arc::clone(&callbacks.on_close);
     header_right = header_right.child(
-        div()
-            .id("ml-close")
-            .size(px(component_size::CONTROL_MD))
-            .rounded(px(radius::SM))
-            .bg(rgb(stage_palette.s2))
-            .border(px(border::HAIRLINE))
-            .border_color(rgba(stage_palette.line))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, _| on_close())
-            .child(icon_svg(
-                IconName::Close,
-                component_size::ICON_MD,
-                Hsla::from(rgb(stage_palette.fg)),
-            )),
+        crate::ui_components::render_modal_close_button(
+            "ml-close",
+            lang.text("닫기", "Close"),
+            stage_palette,
+        )
+        .on_mouse_down(MouseButton::Left, move |_, _, _| on_close()),
     );
 
     let header = div()
@@ -777,8 +765,6 @@ pub fn render_media_lightbox(
         .h_full()
         .rounded(px(radius::LG))
         .bg(rgb(stage_palette.sunk))
-        .border(px(border::HAIRLINE))
-        .border_color(rgba(stage_palette.line))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -789,9 +775,6 @@ pub fn render_media_lightbox(
                 .flex_shrink_0()
                 .px(px(space::S4U))
                 .py(px(space::S1_5U))
-                .bg(rgb(stage_palette.s1))
-                .border_b_1()
-                .border_color(rgba(stage_palette.line))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(stage_palette.fg2))
                 .child(status.to_string()),
