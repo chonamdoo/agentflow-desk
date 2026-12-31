@@ -5311,10 +5311,12 @@ mod tests {
         }
 
         fn view(&self, session_id: &str) -> serde_json::Value {
-            self.runtime
-                .db
-                .limit_resume_view(session_id, true, crate::session_runner::next_turn_account)
-                .expect("view")
+            crate::session_extensions::limit_resume_view(
+                &self.runtime.db,
+                &self.runtime.data_dir,
+                session_id,
+            )
+            .expect("view")
         }
     }
 
@@ -5410,9 +5412,10 @@ mod tests {
 
                 assert_eq!(desk.turns(&session), 1, "{provider} {label}");
                 let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
-                assert_eq!(next, None, "{provider} {label}");
-                let reason = desk.view(&session)["reason"].clone();
-                assert_eq!(reason, "stopped", "{provider} {label}");
+                let held = label == "invalid sessions";
+                assert_eq!(next.is_some(), held, "{provider} {label}");
+                let reason = if held { "policy_denied" } else { "stopped" };
+                assert_eq!(desk.view(&session)["reason"], reason, "{provider} {label}");
             }
         }
     }
@@ -5428,7 +5431,7 @@ mod tests {
             desk.runtime.db.pause_pm_work_task("work-0").expect("pause");
             desk.hit_limit(&session, 1);
             let next = desk.runtime.db.next_limit_resume_except(&[]).expect("next");
-            assert!(next.is_some(), "{provider}: the pause came first");
+            assert_eq!(next, None, "{provider}: the pause came first");
 
             desk.resume_once().await;
 
