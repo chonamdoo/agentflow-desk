@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use af_skill_bundle::lock::is_lower_hex;
 use serde_json::Value;
@@ -18,7 +18,9 @@ pub(super) const ZERO_HOST_KEY: &str = "00000000000000000000000000000000";
 pub(super) const ZERO_SNAPSHOT_SHA256: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 const HOST_META_MAX_BYTES: usize = 64;
-const HOST_OBS_MAX_EVENTS: usize = 128;
+
+pub(super) const HOST_PENDING_READ_TTL: Duration = Duration::from_secs(10);
+pub(super) const HOST_PENDING_READ_MAX_COUNT: usize = 8;
 
 #[cfg(unix)]
 const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -26,6 +28,8 @@ const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_RPC_MAX_REQUEST_BYTES: usize = 8192;
 #[cfg(unix)]
 const HOST_RPC_MAX_CONCURRENT_CONNS: usize = 8;
+#[cfg(unix)]
+const HOST_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProductSkillCatalogOpKind {
@@ -41,14 +45,30 @@ pub enum ProductSkillCatalogOutcome {
     Denied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductSkillCatalogFileKind {
+    Body,
+    Reference,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductSkillCatalogEvent {
     pub op: ProductSkillCatalogOpKind,
     pub outcome: ProductSkillCatalogOutcome,
+    pub skill_id: Option<String>,
+    pub file_kind: Option<ProductSkillCatalogFileKind>,
     pub source: Option<String>,
     pub version: Option<String>,
     pub bytes: Option<u64>,
+    pub truncated: bool,
+    pub unobservable: bool,
     pub reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingReadReservation {
+    pub(super) id: u64,
+    pub(super) created_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +77,16 @@ pub(super) struct PendingReadReceipt {
     pub(super) source: String,
     pub(super) version: String,
     pub(super) bytes: u64,
-    pub(super) count: usize,
+    pub(super) reservations: VecDeque<PendingReadReservation>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ExpiredPendingRead {
+    pub(super) skill_id: String,
+    pub(super) file_kind: Option<ProductSkillCatalogFileKind>,
+    pub(super) source: String,
+    pub(super) version: String,
+    pub(super) bytes: u64,
 }
 
 #[cfg(unix)]
@@ -107,6 +136,10 @@ impl ProductSkillCatalogHost {
     ) -> Result<Self, String> {
         use std::sync::atomic::AtomicUsize;
 
+        if listener.set_nonblocking(true).is_err() {
+            cleanup_socket_paths(&paths);
+            return Err("failed to configure skill host socket".to_string());
+        }
         let active_conns = Arc::new(AtomicUsize::new(0));
         let loop_shutdown = Arc::clone(&shutdown_flag);
         let thread_result = std::thread::Builder::new()
@@ -136,11 +169,7 @@ impl ProductSkillCatalogHost {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        if let Some(join_handle) = handle
-            && verify_socket_paths(&self.paths)
-            && let Ok(stream) = std::os::unix::net::UnixStream::connect(&self.paths.sock)
-        {
-            drop(stream);
+        if let Some(join_handle) = handle {
             let _ = join_handle.join();
         }
         cleanup_socket_paths(&self.paths);
@@ -215,14 +244,57 @@ pub(super) fn grant_matches(provided: &str, expected: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
 }
 
-pub(super) fn push_event(
-    events: &mut VecDeque<ProductSkillCatalogEvent>,
-    event: ProductSkillCatalogEvent,
-) {
-    if events.len() >= HOST_OBS_MAX_EVENTS {
-        events.pop_front();
+pub(super) fn classify_file_kind(rel_path: &str) -> Option<ProductSkillCatalogFileKind> {
+    if rel_path == "SKILL.md" {
+        Some(ProductSkillCatalogFileKind::Body)
+    } else if is_safe_skill_rel_path(rel_path) {
+        Some(ProductSkillCatalogFileKind::Reference)
+    } else {
+        None
     }
-    events.push_back(event);
+}
+
+pub(super) fn prune_expired_pending_reads(
+    pending_reads: &mut BTreeMap<(String, String), PendingReadReceipt>,
+    now: Instant,
+    ttl: Duration,
+) -> Vec<ExpiredPendingRead> {
+    let mut expired = Vec::new();
+    pending_reads.retain(|(skill_id, rel_path), entry| {
+        while let Some(front) = entry.reservations.front() {
+            if now.saturating_duration_since(front.created_at) >= ttl {
+                entry.reservations.pop_front();
+                expired.push(ExpiredPendingRead {
+                    skill_id: skill_id.clone(),
+                    file_kind: classify_file_kind(rel_path),
+                    source: entry.source.clone(),
+                    version: entry.version.clone(),
+                    bytes: entry.bytes,
+                });
+            } else {
+                break;
+            }
+        }
+        !entry.reservations.is_empty()
+    });
+    expired
+}
+
+pub(super) fn pending_read_count(
+    pending_reads: &BTreeMap<(String, String), PendingReadReceipt>,
+) -> usize {
+    pending_reads
+        .values()
+        .map(|entry| entry.reservations.len())
+        .sum()
+}
+
+pub(super) fn pending_reserved_bytes(
+    pending_reads: &BTreeMap<(String, String), PendingReadReceipt>,
+) -> u64 {
+    pending_reads.values().fold(0u64, |acc, entry| {
+        acc.saturating_add(entry.bytes.saturating_mul(entry.reservations.len() as u64))
+    })
 }
 
 pub(super) fn error_reason(err: &ProductSkillCatalogError) -> &'static str {
@@ -237,6 +309,7 @@ pub(super) fn error_reason(err: &ProductSkillCatalogError) -> &'static str {
         ProductSkillCatalogError::UnknownFile => "unknown_file",
         ProductSkillCatalogError::BodyNotYetRead => "body_not_yet_read",
         ProductSkillCatalogError::BudgetExhausted { .. } => "budget_exhausted",
+        ProductSkillCatalogError::PendingLimitExceeded => "pending_limit_exceeded",
         ProductSkillCatalogError::IntegrityMismatch => "integrity_mismatch",
         ProductSkillCatalogError::Io(_) => "io_error",
     }
@@ -446,6 +519,25 @@ enum ParsedRpcRequest {
 }
 
 #[cfg(unix)]
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+#[cfg(unix)]
 fn accept_loop(
     listener: std::os::unix::net::UnixListener,
     catalog: Arc<ProductSkillCatalogState>,
@@ -453,16 +545,23 @@ fn accept_loop(
     active_conns: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     loop {
+        if shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if shutdown_flag.load(Ordering::Acquire) {
-                    write_reply(&mut stream, false);
+                    let _ = write_reply(&mut stream, false);
                     break;
+                }
+                if stream.set_nonblocking(false).is_err() {
+                    let _ = write_reply(&mut stream, false);
+                    continue;
                 }
                 let prev = active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= HOST_RPC_MAX_CONCURRENT_CONNS {
                     active_conns.fetch_sub(1, Ordering::AcqRel);
-                    write_reply(&mut stream, false);
+                    let _ = write_reply(&mut stream, false);
                     continue;
                 }
                 let guard = ActiveConnGuard(Arc::clone(&active_conns));
@@ -479,6 +578,12 @@ fn accept_loop(
                     break;
                 }
             }
+            Err(err) if is_transient_accept_error(&err) => {
+                if shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(HOST_ACCEPT_POLL_INTERVAL);
+            }
             Err(_) => break,
         }
     }
@@ -492,27 +597,46 @@ fn handle_client_stream(
     if stream.set_read_timeout(Some(HOST_RPC_TIMEOUT)).is_err()
         || stream.set_write_timeout(Some(HOST_RPC_TIMEOUT)).is_err()
     {
-        write_reply(stream, false);
+        let _ = write_reply(stream, false);
         return;
     }
-    if catalog.is_shutdown() {
-        write_reply(stream, false);
+    if !catalog.can_send_reply() {
+        let _ = write_reply(stream, false);
         return;
     }
     let Some(line) = read_ndjson_line(stream) else {
-        write_reply(stream, false);
+        let _ = write_reply(stream, false);
         return;
     };
     let Ok(req) = parse_rpc_request(&line) else {
-        write_reply(stream, false);
+        let _ = write_reply(stream, false);
         return;
     };
-    if catalog.is_shutdown() {
-        write_reply(stream, false);
+    if !catalog.can_send_reply() {
+        let _ = write_reply(stream, false);
         return;
     }
-    let ok = dispatch_rpc_request(req, catalog);
-    write_reply(stream, ok);
+    match dispatch_rpc_request(req, catalog) {
+        DispatchOutcome::Reply(true) => {
+            let allowed = catalog.can_send_reply();
+            let _ = write_reply(stream, allowed);
+        }
+        DispatchOutcome::Reply(false) => {
+            let _ = write_reply(stream, false);
+        }
+        DispatchOutcome::ReadReserved {
+            name,
+            rel,
+            reservation_id,
+        } => {
+            if !catalog.can_send_reply() {
+                catalog.rollback_pending_read(&name, &rel, reservation_id);
+                let _ = write_reply(stream, false);
+            } else if !write_reply(stream, true) {
+                catalog.rollback_pending_read(&name, &rel, reservation_id);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -536,12 +660,11 @@ fn read_ndjson_line(stream: &mut std::os::unix::net::UnixStream) -> Option<Vec<u
 }
 
 #[cfg(unix)]
-fn write_reply(stream: &mut std::os::unix::net::UnixStream, ok: bool) {
+fn write_reply(stream: &mut std::os::unix::net::UnixStream, ok: bool) -> bool {
     use std::io::Write;
 
     let payload: &[u8] = if ok { b"ok\n" } else { b"no\n" };
-    let _ = stream.write_all(payload);
-    let _ = stream.flush();
+    stream.write_all(payload).is_ok() && stream.flush().is_ok()
 }
 
 #[cfg(unix)]
@@ -631,20 +754,42 @@ fn parse_rpc_request(line: &[u8]) -> Result<ParsedRpcRequest, &'static str> {
 }
 
 #[cfg(unix)]
-fn dispatch_rpc_request(req: ParsedRpcRequest, catalog: &ProductSkillCatalogState) -> bool {
+enum DispatchOutcome {
+    Reply(bool),
+    ReadReserved {
+        name: String,
+        rel: String,
+        reservation_id: u64,
+    },
+}
+
+#[cfg(unix)]
+fn dispatch_rpc_request(
+    req: ParsedRpcRequest,
+    catalog: &ProductSkillCatalogState,
+) -> DispatchOutcome {
     match req {
         ParsedRpcRequest::List {
             grant,
             cursor,
             limit,
-        } => catalog
-            .list_page_via_host(&grant, limit, cursor.as_deref())
-            .is_ok(),
+        } => DispatchOutcome::Reply(
+            catalog
+                .list_page_via_host(&grant, limit, cursor.as_deref())
+                .is_ok(),
+        ),
         ParsedRpcRequest::Read { grant, name, rel } => {
-            catalog.read_file_via_host(&grant, &name, &rel).is_ok()
+            match catalog.read_file_via_host(&grant, &name, &rel) {
+                Ok(reservation_id) => DispatchOutcome::ReadReserved {
+                    name,
+                    rel,
+                    reservation_id,
+                },
+                Err(_) => DispatchOutcome::Reply(false),
+            }
         }
         ParsedRpcRequest::Delivered { grant, name, rel } => {
-            catalog.confirm_delivered(&grant, &name, &rel).is_ok()
+            DispatchOutcome::Reply(catalog.confirm_delivered(&grant, &name, &rel).is_ok())
         }
     }
 }

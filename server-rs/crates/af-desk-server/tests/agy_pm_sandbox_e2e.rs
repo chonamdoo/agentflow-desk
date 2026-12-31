@@ -1710,6 +1710,7 @@ async fn macos_live_agy_acp_initialize_and_session_new_succeed_under_production_
         extra_readable_dirs: vec![prod_att],
         skill_mcp_args: vec![],
         skill_mcp_config_path: None,
+        allow_skill_catalog_unix_socket: false,
         staged_skills_dir_name: Some("skills-readonly".to_string()),
         allowed_loopback_ports: vec![],
         denied_home_dirs: SupportedProvider::ALL

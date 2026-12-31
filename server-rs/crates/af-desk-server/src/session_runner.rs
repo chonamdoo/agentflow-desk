@@ -5160,6 +5160,21 @@ async fn prepare_session_turn_context_inner(
 
 fn format_product_catalog_unavailable_note(reason: &str) -> String {
     let detail = match reason {
+        "auto_skills_disabled" => "optional skill catalog is disabled by session policy",
+        "skill_mcp_disabled" => "skill MCP is disabled by AF_B_OFF=1",
+        "skill_transport_unsupported" => {
+            "provider does not support isolated skill catalog transport"
+        }
+        "skill_mcp_no_tools" => "optional skill catalog is unavailable when tools are disabled",
+        "skill_mcp_unattended_rejected" => {
+            "optional skill catalog is unavailable under unattended reject policy"
+        }
+        "skill_mcp_unattended_restricted" => {
+            "optional skill catalog is unavailable under unattended permission restrictions"
+        }
+        "skill_mcp_permission_missing" => {
+            "optional skill catalog is unavailable without session permission context"
+        }
         "skill_mcp_v2_unsupported" => "af skill mcp v2 is unsupported or probe failed",
         "skill_mcp_v2_prepare_failed" => "product skill catalog MCP failed to initialize",
         _ => "product skill catalog is unavailable",
@@ -5167,6 +5182,34 @@ fn format_product_catalog_unavailable_note(reason: &str) -> String {
     format!(
         "Product skill catalog unavailable (reason={reason}): {detail}. Continuing without optional skill catalog."
     )
+}
+
+fn product_catalog_block_reason(
+    official: SupportedProvider,
+    options: &TurnContextResolveOptions,
+    turn_policy_enabled: bool,
+) -> Option<&'static str> {
+    if options.auto_skills_class_b_off {
+        return None;
+    }
+    if !turn_policy_enabled {
+        return Some("auto_skills_disabled");
+    }
+    if options.skill_mcp_class_b_off {
+        return Some("skill_mcp_disabled");
+    }
+    if official.skill_transport() == crate::providers::SkillTransport::Host {
+        return Some("skill_transport_unsupported");
+    }
+    match options.skill_mcp_permission {
+        None => Some("skill_mcp_permission_missing"),
+        Some(perm) if matches!(perm.policy(), TurnPermissionPolicy::UnattendedReject) => {
+            Some("skill_mcp_unattended_rejected")
+        }
+        Some(perm) if matches!(perm.profile(), ToolProfile::NoTools) => Some("skill_mcp_no_tools"),
+        Some(perm) if perm.rejects_interactive_prompts() => Some("skill_mcp_unattended_restricted"),
+        Some(_) => None,
+    }
 }
 
 fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
@@ -5290,12 +5333,6 @@ async fn prepare_session_turn_context_with_options(
                 .unwrap_or_else(|| data_dir.to_path_buf())
         })
     });
-    let allows_worker_skill_catalog = !options.auto_skills_class_b_off
-        && !options.skill_mcp_class_b_off
-        && official.skill_transport() != crate::providers::SkillTransport::Host
-        && options
-            .skill_mcp_permission
-            .is_some_and(|perm| perm.allows_skill_mcp(IsolationScope::Session));
     let catalog_attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
     let catalog_turn_scope = match options
         .turn_id
@@ -5326,7 +5363,9 @@ async fn prepare_session_turn_context_with_options(
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
         let policy_byte_budget = turn_policy.byte_budget;
-        let catalog_requested = allows_worker_skill_catalog && turn_policy.enabled;
+        let catalog_block_reason =
+            product_catalog_block_reason(official, &options, turn_policy.enabled);
+        let allows_worker_skill_catalog = catalog_block_reason.is_none();
         let catalog_af_override = options.skill_mcp_af_bin_override.clone();
         let (injection, worker_skill_catalog, catalog_v2_ready, unavailable_reason) =
             tokio::task::spawn_blocking(move || {
@@ -5347,8 +5386,8 @@ async fn prepare_session_turn_context_with_options(
                             &data_dir_owned,
                         ),
                     };
-                let unavailable_reason = if !catalog_requested {
-                    None
+                let unavailable_reason = if let Some(reason) = catalog_block_reason {
+                    Some(reason)
                 } else if worker_skill_catalog.is_none() {
                     Some("catalog_unavailable")
                 } else if !catalog_v2_ready {
@@ -5380,7 +5419,7 @@ async fn prepare_session_turn_context_with_options(
                     None,
                     None,
                     false,
-                    catalog_requested.then_some("catalog_unavailable"),
+                    catalog_block_reason.or(Some("catalog_unavailable")),
                 )
             });
         (
@@ -8475,13 +8514,100 @@ enum GatedSessionAttemptOutcome {
     PolicyDenied(crate::policy_shadow::StopEnforceError),
 }
 
+fn revoke_and_drop_session_skill_mcp(
+    session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+) {
+    if let Some(active) = session_skill_mcp.take() {
+        active.revoke_product_catalog();
+    }
+}
+
+fn sync_product_catalog_index_rule_text(
+    target: &mut String,
+    old_rule: &str,
+    new_rule: Option<&str>,
+) {
+    if old_rule.is_empty() || !target.contains(old_rule) {
+        return;
+    }
+    *target = target.replacen(old_rule, new_rule.unwrap_or(""), 1);
+}
+
+struct RetrySkillMcpArgs<'a> {
+    db: &'a Arc<DeskDb>,
+    state: &'a Arc<SessionRuntimeState>,
+    data_dir: &'a Path,
+    session: &'a SessionRecord,
+    preferred_cwd: &'a str,
+    prompt: &'a str,
+    permission: ResolvedPermission,
+    turn_id: &'a str,
+}
+
+async fn refresh_session_skill_mcp_for_retry(
+    args: RetrySkillMcpArgs<'_>,
+    session_skill_mcp: &mut Option<Arc<crate::skill_mcp::ActiveSkillMcpSession>>,
+    effective_prompt: &mut String,
+    base_unquoted_effective_prompt: &mut String,
+    instructions: &mut TurnInstructions,
+) -> bool {
+    let old_rule = session_skill_mcp
+        .as_ref()
+        .map(|active| active.compact_index_section.clone());
+    revoke_and_drop_session_skill_mcp(session_skill_mcp);
+    let Some(old_rule) = old_rule else {
+        return false;
+    };
+    let host_counter = session_host_counter(args.state, args.db, args.data_dir, args.session).await;
+    let home_dir = Some(resolve_turn_home_dir(&args.state.env, args.data_dir));
+    let refreshed = prepare_session_turn_context_with_options(
+        args.db,
+        args.data_dir,
+        args.session,
+        args.preferred_cwd,
+        args.prompt,
+        chrono::Utc::now().date_naive(),
+        permission_turn_options(
+            args.permission,
+            host_counter,
+            home_dir,
+            Some(args.turn_id.to_string()),
+        ),
+    )
+    .await;
+    let new_rule = refreshed
+        .skill_mcp
+        .as_ref()
+        .map(|active| active.compact_index_section.clone());
+    sync_product_catalog_index_rule_text(effective_prompt, &old_rule, new_rule.as_deref());
+    sync_product_catalog_index_rule_text(
+        base_unquoted_effective_prompt,
+        &old_rule,
+        new_rule.as_deref(),
+    );
+    if instructions
+        .as_deref()
+        .is_some_and(|text| text.contains(&old_rule))
+    {
+        *instructions = refreshed.instructions;
+    }
+    *session_skill_mcp = refreshed.skill_mcp;
+    true
+}
+
 async fn run_gated_session_turn_attempt(
     ctx: &GatedSessionAttemptCtx<'_>,
     cli: &ProviderCli,
     transport: &TurnTransport,
     evidence_sink: &TurnExecutionEvidenceSink,
     cancel_rx: &mut oneshot::Receiver<()>,
+    skill_mcp: Option<&crate::skill_mcp::ActiveSkillMcpSession>,
 ) -> GatedSessionAttemptOutcome {
+    let revoke_skill_mcp = || {
+        if let Some(active) = skill_mcp {
+            active.revoke_product_catalog();
+        }
+    };
     if !crate::session_cli_process::ensure_session_cli_clear_before_turn(
         ctx.db,
         ctx.session_id,
@@ -8489,6 +8615,7 @@ async fn run_gated_session_turn_attempt(
     )
     .await
     {
+        revoke_skill_mcp();
         return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
             af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
             af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_MESSAGE,
@@ -8579,17 +8706,20 @@ async fn run_gated_session_turn_attempt(
     let (enforced, disabled_providers) = match policy_check {
         Ok((Ok(enforced), disabled_providers)) => (enforced, disabled_providers),
         Ok((Err(reason), _)) if !reason.is_stop_reason() => {
+            revoke_skill_mcp();
             return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
                 reason.as_str(),
                 crate::policy_shadow::stop_deny_message(reason),
             ))));
         }
         Ok((Err(reason), _)) => {
+            revoke_skill_mcp();
             return GatedSessionAttemptOutcome::PolicyDenied(
                 crate::policy_shadow::StopEnforceError::Denied(reason),
             );
         }
         Err(err) => {
+            revoke_skill_mcp();
             return GatedSessionAttemptOutcome::PolicyDenied(
                 crate::policy_shadow::StopEnforceError::StateUnavailable(err),
             );
@@ -8599,6 +8729,7 @@ async fn run_gated_session_turn_attempt(
         || (enforced.ask == af_protocol::policy::ApprovalAskPolicy::Reject
             && ctx.expected_ask != af_protocol::policy::ApprovalAskPolicy::Reject)
     {
+        revoke_skill_mcp();
         return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
             "policy_changed",
             "Execution autonomy policy tightened before provider launch.",
@@ -8613,6 +8744,7 @@ async fn run_gated_session_turn_attempt(
         {
             Ok(guard) => guard,
             Err(_) => {
+                revoke_skill_mcp();
                 return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
                     crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
                     crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
@@ -8625,6 +8757,7 @@ async fn run_gated_session_turn_attempt(
     if let Some(material) = ctx.material
         && let Err(err) = material.recheck(ctx.db, ctx.data_dir).await
     {
+        revoke_skill_mcp();
         return GatedSessionAttemptOutcome::Finished(Box::new(Err(err)));
     }
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
@@ -8748,13 +8881,17 @@ async fn run_gated_session_turn_attempt(
         tokio::select! {
             biased;
             _ = cancel_rx => {
+                revoke_skill_mcp();
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
                 let _ = tokio::time::timeout(ctx.cancel_timeout, &mut cli_fut).await;
                 GatedSessionAttemptOutcome::Cancelled
             }
-            result = &mut cli_fut => GatedSessionAttemptOutcome::Finished(Box::new(result)),
+            result = &mut cli_fut => {
+                revoke_skill_mcp();
+                GatedSessionAttemptOutcome::Finished(Box::new(result))
+            }
         }
     };
     let drain_report =
@@ -11416,7 +11553,7 @@ pub fn spawn_session_turn_with_provenance(
         )
         .await;
         let prepared_project_path = prepared_turn.project_path.clone();
-        let mut session_skill_mcp = prepared_turn.skill_mcp.clone();
+        let mut session_skill_mcp = prepared_turn.skill_mcp;
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
         let mut instructions = prepared_turn.instructions;
@@ -11462,6 +11599,7 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(pair) => pair,
                 Err(err) => {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     reseed_guard.revert_now().await;
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -11506,6 +11644,7 @@ pub fn spawn_session_turn_with_provenance(
             {
                 Ok(ask_turn) => ask_turn,
                 Err(err) => {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
                     if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -11543,6 +11682,7 @@ pub fn spawn_session_turn_with_provenance(
             ) {
                 Ok(rt) => rt,
                 Err(err) => {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     reseed_guard.revert_now().await;
                     let should_drain = {
                         let session_lock = state.session_lock(&session.id);
@@ -11615,6 +11755,7 @@ pub fn spawn_session_turn_with_provenance(
                         .with_claude_config_dir_override(claude_override);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
+                            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                             reseed_guard.revert_now().await;
                             release_active_turn_slot(&state, &session.id, &turn_id);
                             return;
@@ -11625,6 +11766,7 @@ pub fn spawn_session_turn_with_provenance(
                         Ok(Some(auth_generation)) => Some((target_aid, auth_generation)),
                         Ok(None) => None,
                         Err(pre_err) => {
+                            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                             reseed_guard.revert_now().await;
                             let session_lock = state.session_lock(&session.id);
                             let _session_guard = session_lock.lock().await;
@@ -11926,6 +12068,7 @@ pub fn spawn_session_turn_with_provenance(
                     Some(lease)
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
                     }
@@ -11948,6 +12091,7 @@ pub fn spawn_session_turn_with_provenance(
                     return;
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
                     }
@@ -12111,6 +12255,7 @@ pub fn spawn_session_turn_with_provenance(
         ) {
             Ok(transport) => apply_runtime_launch(transport),
             Err(err) => {
+                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
@@ -12163,6 +12308,7 @@ pub fn spawn_session_turn_with_provenance(
         stage_timing.mark_spawn_finished();
 
         if cancel_rx.try_recv().is_ok() {
+            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
             }
@@ -12247,6 +12393,7 @@ pub fn spawn_session_turn_with_provenance(
                 &cli_fut_transport,
                 &evidence_sink,
                 &mut cancel_rx,
+                session_skill_mcp.as_deref(),
             )
             .await
             {
@@ -12306,8 +12453,25 @@ pub fn spawn_session_turn_with_provenance(
                     )
                     .await;
                 }
+                let had_skill_mcp = refresh_session_skill_mcp_for_retry(
+                    RetrySkillMcpArgs {
+                        db: &db,
+                        state: &state,
+                        data_dir: &data_dir,
+                        session: &session,
+                        preferred_cwd: &preferred_cwd,
+                        prompt: &prompt,
+                        permission,
+                        turn_id: &turn_id,
+                    },
+                    &mut session_skill_mcp,
+                    &mut effective_prompt,
+                    &mut base_unquoted_effective_prompt,
+                    &mut instructions,
+                )
+                .await;
                 let maybe_fallback_transport = rebuild_claude_auto_fallback_transport(
-                    had_inline_report_mcp,
+                    had_inline_report_mcp || had_skill_mcp,
                     fallback_transport,
                     session_inline_report_mcp.as_ref(),
                     &trace,
@@ -12393,6 +12557,7 @@ pub fn spawn_session_turn_with_provenance(
                         &fallback_fut_transport,
                         &evidence_sink,
                         &mut cancel_rx,
+                        session_skill_mcp.as_deref(),
                     )
                     .await
                     {
@@ -12403,8 +12568,11 @@ pub fn spawn_session_turn_with_provenance(
                             None
                         }
                     };
-                } else if let Some(active) = session_inline_report_mcp.take() {
-                    active.discard();
+                } else {
+                    if let Some(active) = session_inline_report_mcp.take() {
+                        active.discard();
+                    }
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                 }
             }
         }
@@ -12471,6 +12639,7 @@ pub fn spawn_session_turn_with_provenance(
                 prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
+                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                 let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
                 let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
@@ -12678,6 +12847,7 @@ pub fn spawn_session_turn_with_provenance(
                             &reseed_fut_transport,
                             &evidence_sink,
                             &mut cancel_rx,
+                            session_skill_mcp.as_deref(),
                         )
                         .await
                         {
@@ -12688,7 +12858,11 @@ pub fn spawn_session_turn_with_provenance(
                                 None
                             }
                         };
+                    } else {
+                        revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     }
+                } else {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                 }
             }
         }
@@ -12723,6 +12897,7 @@ pub fn spawn_session_turn_with_provenance(
                     _ = tokio::time::sleep(delay) => false,
                 };
                 if sleep_cancelled {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     maybe_outcome = None;
                     break;
                 }
@@ -12797,6 +12972,27 @@ pub fn spawn_session_turn_with_provenance(
                     inline_reports_capability_enabled,
                 )
                 .await;
+                let mut retry_skill_session = session.clone();
+                if stale_resume_cleared {
+                    retry_skill_session.resume_token = None;
+                }
+                refresh_session_skill_mcp_for_retry(
+                    RetrySkillMcpArgs {
+                        db: &db,
+                        state: &state,
+                        data_dir: &data_dir,
+                        session: &retry_skill_session,
+                        preferred_cwd: &preferred_cwd,
+                        prompt: &prompt,
+                        permission,
+                        turn_id: &turn_id,
+                    },
+                    &mut session_skill_mcp,
+                    &mut effective_prompt,
+                    &mut base_unquoted_effective_prompt,
+                    &mut instructions,
+                )
+                .await;
                 let Ok(retry_base) = provider.try_launch_in(
                     Some(&data_dir),
                     &TurnRequest {
@@ -12842,6 +13038,7 @@ pub fn spawn_session_turn_with_provenance(
                         cwd: Some(cli.cwd.as_path()),
                     },
                 ) else {
+                    revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                     break;
                 };
                 active_transport = apply_runtime_launch(retry_base);
@@ -12853,6 +13050,7 @@ pub fn spawn_session_turn_with_provenance(
                     &tr_fut_transport,
                     &evidence_sink,
                     &mut cancel_rx,
+                    session_skill_mcp.as_deref(),
                 )
                 .await
                 {
@@ -12877,6 +13075,7 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         let Some(mut outcome) = maybe_outcome else {
+            revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
             if let Some(active_sr) = session_secret_request_mcp {
                 active_sr.close().await;
             }
@@ -13428,6 +13627,25 @@ pub fn spawn_session_turn_with_provenance(
                                 inline_reports_capability_enabled,
                             )
                             .await;
+                            let mut b_skill_session = active_session.clone();
+                            b_skill_session.resume_token = None;
+                            refresh_session_skill_mcp_for_retry(
+                                RetrySkillMcpArgs {
+                                    db: &db,
+                                    state: &state,
+                                    data_dir: &data_dir,
+                                    session: &b_skill_session,
+                                    preferred_cwd: &preferred_cwd,
+                                    prompt: &prompt,
+                                    permission,
+                                    turn_id: &turn_id,
+                                },
+                                &mut session_skill_mcp,
+                                &mut effective_prompt,
+                                &mut base_unquoted_effective_prompt,
+                                &mut instructions,
+                            )
+                            .await;
                             let Ok(b_base) = provider.try_launch_in(
                                 Some(&data_dir),
                                 &TurnRequest {
@@ -13471,6 +13689,7 @@ pub fn spawn_session_turn_with_provenance(
                                     cwd: Some(cli.cwd.as_path()),
                                 },
                             ) else {
+                                revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
                                 break;
                             };
                             let b_transport = apply_runtime_launch(b_base);
@@ -13488,6 +13707,7 @@ pub fn spawn_session_turn_with_provenance(
                                 &b_tr,
                                 &b_ev_sink,
                                 &mut cancel_rx,
+                                session_skill_mcp.as_deref(),
                             )
                             .await;
                             retry_resolved_id = b_resolved_id;
@@ -13866,6 +14086,7 @@ pub fn spawn_session_turn_with_provenance(
                 ));
             }
         }
+        revoke_and_drop_session_skill_mcp(&mut session_skill_mcp);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }

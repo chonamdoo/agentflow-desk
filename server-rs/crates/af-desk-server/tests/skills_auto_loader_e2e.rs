@@ -3461,8 +3461,9 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
             "provider={provider} NoTools must keep explicit pin inline"
         );
         assert!(
-            !fallback_carrier.contains("Product skill catalog unavailable"),
-            "provider={provider} NoTools must not emit optional catalog unavailability note"
+            fallback_carrier
+                .contains("Product skill catalog unavailable (reason=skill_mcp_no_tools)"),
+            "provider={provider} NoTools must report optional catalog unavailability reason: {fallback_carrier}"
         );
     }
 }
@@ -3952,14 +3953,19 @@ async fn registered_providers_deliver_worker_skills_using_reachable_channels() {
                     !text.contains("codebase-design@sha256:"),
                     "{provider:?} {purpose} must not auto-inject codebase-design"
                 );
-                if !host && permission.profile() != ToolProfile::NoTools {
-                    assert!(
-                        text.contains(
-                            "Product skill catalog unavailable (reason=skill_mcp_v2_unsupported)"
-                        ),
-                        "{provider:?} {purpose} missing unavailable catalog note: {text}"
-                    );
-                }
+                let expected_reason = if host {
+                    "skill_transport_unsupported"
+                } else if permission.profile() == ToolProfile::NoTools {
+                    "skill_mcp_no_tools"
+                } else {
+                    "skill_mcp_v2_unsupported"
+                };
+                assert!(
+                    text.contains(&format!(
+                        "Product skill catalog unavailable (reason={expected_reason})"
+                    )),
+                    "{provider:?} {purpose} missing unavailable catalog note ({expected_reason}): {text}"
+                );
             } else {
                 let product = turn
                     .loaded_receipt
@@ -5147,12 +5153,16 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         "claude",
     );
     let worker_skills = loaded["skills"].as_array().expect("worker skills");
-    assert_eq!(find_cand("long-description")["description"], long_description);
+    assert_eq!(
+        find_cand("long-description")["description"],
+        long_description
+    );
     for list in [skills, worker_skills] {
-        assert!(!list.iter().any(|item| matches!(
-            item["name"].as_str(),
-            Some("My_Skill" | "-bad")
-        )));
+        assert!(
+            !list
+                .iter()
+                .any(|item| matches!(item["name"].as_str(), Some("My_Skill" | "-bad")))
+        );
         assert!(list.iter().any(|item| {
             item["name"] == "long-description" && item["description"] == long_description
         }));
