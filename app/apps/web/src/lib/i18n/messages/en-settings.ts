@@ -221,10 +221,16 @@ export const enSettings = {
     "Off: showing follow-up chips is off, so even with the utility job on, new suggestion calls: 0. No reply is sent for suggestions.",
   "settings.general.followupsOffJobHelp":
     "Off: the follow-up utility job is off, so new suggestion calls: 0. No reply is sent for suggestions.",
+  "settings.general.followupsOffProviderHelp":
+    "Off: the utility model is off, so new suggestion calls are 0 and no reply is sent.",
+  "settings.general.followupsOffDisabledProviderHelp":
+    "Off: the selected provider is disabled, so new suggestion calls are 0, no reply is sent for suggestions, and it does not switch to the main model.",
   "settings.general.followupsReadyHelp":
     "Ready: after each reply, a separate utility model may receive the reply in an extra request to suggest up to 4 prompts. It runs only for server-allowed models, and suggestion count does not show request count or cost.",
   "settings.general.followupsUnsupportedHelp":
-    "Setup needed: if the selected provider does not support one-shot text calls, new suggestion calls are 0 and it does not switch to the main model. Values not listed here (including aliases) depend on whether the server allows that provider and model for one-shot text calls.",
+    "Setup needed: the selected provider does not support one-shot text calls, so new suggestion calls are 0 and it does not switch to the main model.",
+  "settings.general.followupsUnconfirmedHelp":
+    "Setup needed: the selected provider could not be confirmed from this list. If the server allows it as a one-shot text provider and model, an extra request with the reply may run; otherwise no call is made and it does not switch to the main model.",
   "settings.general.followupsAutoLink": "Utility model settings",
   "settings.general.followupsSend": "Send on click",
   "settings.general.followupsSendHelp": "Off: a click fills the composer so you can edit first.",

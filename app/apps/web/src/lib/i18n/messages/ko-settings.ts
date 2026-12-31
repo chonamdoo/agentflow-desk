@@ -216,10 +216,16 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "꺼짐: 후속 칩 표시가 꺼져 있어 보조 작업 허용이 켜져 있어도 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
   "settings.general.followupsOffJobHelp":
     "꺼짐: 유틸리티 모델의 후속 제안이 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+  "settings.general.followupsOffProviderHelp":
+    "꺼짐: 보조 모델이 꺼져 있어 새 제안용 보조 호출은 0건이고 답변을 보내지 않아요.",
+  "settings.general.followupsOffDisabledProviderHelp":
+    "꺼짐: 선택한 제공자가 비활성화되어 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsReadyHelp":
     "사용 가능: 답이 끝날 때마다 본문 모델과 분리된 보조 모델에 답변을 보내 추가 요청으로 제안을 최대 4개까지 만들 수 있어요. 서버가 허용한 모델일 때만 호출하며, 제안 수로 요청 수나 요금은 알 수 없어요.",
   "settings.general.followupsUnsupportedHelp":
-    "준비 필요: 선택한 제공자가 단발 글 호출을 지원하지 않으면 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요. 목록에 없는 값이나 별칭은 서버가 허용한 단발 글 호출 제공자·모델인지에 따라 달라져요.",
+    "준비 필요: 선택한 제공자는 단발 글 호출을 지원하지 않아 새 제안용 보조 호출은 0건이며 본문 모델로 바꾸지 않아요.",
+  "settings.general.followupsUnconfirmedHelp":
+    "준비 필요: 이 목록에서 선택한 제공자를 확인할 수 없어 지원 여부를 단정할 수 없어요. 서버가 허용한 단발 글 호출 제공자·모델이면 추가 요청으로 답변을 보낼 수 있고, 아니면 호출하지 않으며 본문 모델로 바꾸지 않아요.",
   "settings.general.followupsAutoLink": "유틸리티 모델 설정",
   "settings.general.followupsSend": "클릭 시 바로 전송",
   "settings.general.followupsSendHelp": "끄면 클릭 시 입력창에 채워져 먼저 수정할 수 있습니다.",

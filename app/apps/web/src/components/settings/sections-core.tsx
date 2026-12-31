@@ -178,18 +178,37 @@ function useWorktreeDays(saved: number, update: SaveWorktreeDays) {
   return [draft ?? saved, (days: number) => store.save(days, update)] as const;
 }
 
+function normalizeUtilityProviderKey(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.length === 0 ? "auto" : trimmed.toLowerCase();
+}
+
 function followupHelpKey(
   showFollowups: boolean,
   jobEnabled: boolean,
   utilityProvider: string,
   providers: readonly { id: string; capabilities: { oneShot?: boolean } }[],
+  disabledProviders: readonly string[],
 ) {
   if (!showFollowups && !jobEnabled) return "settings.general.followupsOffBothHelp" as const;
   if (!showFollowups) return "settings.general.followupsOffShowHelp" as const;
   if (!jobEnabled) return "settings.general.followupsOffJobHelp" as const;
-  if (utilityProvider === "auto") return "settings.general.followupsAutoHelp" as const;
-  const selected = providers.find((p) => p.id === utilityProvider);
-  return selected?.capabilities.oneShot === true
+  const normalized = normalizeUtilityProviderKey(utilityProvider);
+  if (normalized === "none" || normalized === "off" || normalized === "disabled") {
+    return "settings.general.followupsOffProviderHelp" as const;
+  }
+  if (normalized === "auto") return "settings.general.followupsAutoHelp" as const;
+  if (
+    disabledProviders.some((id) => {
+      const key = id.trim();
+      return key.length > 0 && !key.includes(":") && key.toLowerCase() === normalized;
+    })
+  ) {
+    return "settings.general.followupsOffDisabledProviderHelp" as const;
+  }
+  const selected = providers.find((p) => p.id.trim().toLowerCase() === normalized);
+  if (!selected) return "settings.general.followupsUnconfirmedHelp" as const;
+  return selected.capabilities.oneShot === true
     ? ("settings.general.followupsReadyHelp" as const)
     : ("settings.general.followupsUnsupportedHelp" as const);
 }
@@ -202,12 +221,13 @@ export function GeneralSettings() {
   const providers = useEnabledProviders();
   const showPrFeedback = isCapabilityAvailable(capabilities, "sessions.pr_feedback");
   const showUtilityModel = isCapabilityAvailable(capabilities, "settings.utility_model");
-  const utilityAuto = settings.utilityModel.provider === "auto";
+  const utilityAuto = normalizeUtilityProviderKey(settings.utilityModel.provider) === "auto";
   const followupStatusKey = followupHelpKey(
     settings.followups.enabled,
     settings.utilityModel.jobs.followups,
     settings.utilityModel.provider,
     providers,
+    settings.providers.disabled,
   );
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
@@ -621,12 +641,13 @@ export function UtilitySettings() {
       t("settings.utility.job.handoffSummaries.help"),
     ],
   ] as const;
-  const utilityAuto = settings.utilityModel.provider === "auto";
+  const utilityAuto = normalizeUtilityProviderKey(settings.utilityModel.provider) === "auto";
   const followupStatusKey = followupHelpKey(
     settings.followups.enabled,
     settings.utilityModel.jobs.followups,
     settings.utilityModel.provider,
     providers,
+    settings.providers.disabled,
   );
   const capable = providers.filter((p) => p.capabilities.oneShot === true);
   const hasConnectedNonOneShot = providers.length > 0 && capable.length === 0;

@@ -5129,6 +5129,13 @@ this.spawn_computer_action(cx, async move {
                 &self.one_shot_provider_ids,
             )
             .to_string()
+        } else if !followups_enabled {
+            ui_lang
+                .text(
+                    "꺼짐: 후속 제안 표시가 꺼져 있어 새 제안용 보조 호출은 0건이고 제안을 만들려고 답변을 보내지 않아요.",
+                    "Off: showing follow-up suggestions is off, so new suggestion calls are 0 and no reply is sent for suggestions.",
+                )
+                .to_string()
         } else if self.capabilities.is_none() {
             ui_lang
                 .text(
