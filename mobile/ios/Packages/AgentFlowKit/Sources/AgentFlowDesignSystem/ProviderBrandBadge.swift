@@ -271,11 +271,11 @@ public struct ProviderAccountIcon: View {
                 .font(.system(size: fontSize, weight: .semibold))
                 .foregroundStyle(isUnknown ? palette.amb : palette.fg)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
                 .padding(.horizontal, AgentFlowSpace.u1)
                 .frame(minWidth: 15, minHeight: 14)
                 .background(shape.fill(isUnknown ? palette.ambs : palette.s3))
                 .overlay(shape.strokeBorder(stroke, lineWidth: AgentFlowBorder.focus))
+                .fixedSize()
                 .offset(x: AgentFlowSpace.u1_5, y: AgentFlowSpace.u0_5)
         }
         .padding(.trailing, AgentFlowSpace.u1_5)

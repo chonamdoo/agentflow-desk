@@ -98,6 +98,7 @@ final class IosChatParityTests: XCTestCase {
         XCTAssertTrue(screen.texts().contains { $0.contains(ComposerPermissionDisplay.phoneNotice) })
 
         XCTAssertTrue(screen.press("composer-model-row-a-1"))
+        XCTAssertTrue(screen.press("composer-model-apply"))
         XCTAssertEqual(probe.selection?.model, "a-1")
         XCTAssertEqual(probe.selection?.effort, "low")
 

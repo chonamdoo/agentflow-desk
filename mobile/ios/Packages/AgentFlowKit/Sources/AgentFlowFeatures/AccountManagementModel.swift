@@ -39,6 +39,13 @@ final class AccountManagementModel {
     }
 
     var canRelayCallback: Bool { repository.canRelayCallback }
+    var hasCreatedAccount: Bool { createdAccountId != nil }
+
+    func clearLoginError() {
+        if createdAccountId == nil && attempt == nil && !isStarting {
+            loginError = nil
+        }
+    }
 
     func addAccountAndLogIn(provider: ProviderId, alias: String, existingNames: [String] = []) async {
         guard !isStarting, !isAccessRevoked else { return }

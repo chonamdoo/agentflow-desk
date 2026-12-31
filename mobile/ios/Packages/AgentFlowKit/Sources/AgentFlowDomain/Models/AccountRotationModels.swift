@@ -37,10 +37,15 @@ extension ProviderAccountItem {
 
     public var isOutOfQuota: Bool { isLimited || remainingPercent == 0 }
 
-    public var isUsable: Bool {
-        enabled && !isBillingInactive && !isOutOfQuota
+    public var isConnectedSubscriptionAccount: Bool {
+        enabled && isSubscriptionCli
             && verificationState != "needs_login"
             && !Self.signedOutAuthStates.contains(authState ?? "")
+    }
+
+    public var isUsable: Bool {
+        isConnectedSubscriptionAccount
+            && !isBillingInactive && !isOutOfQuota
             && !Self.blockingFailures.contains(failureClass ?? "")
     }
 

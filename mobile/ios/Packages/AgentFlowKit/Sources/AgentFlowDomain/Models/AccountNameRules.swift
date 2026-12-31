@@ -43,6 +43,15 @@ public enum AccountNameRules {
         options: [.caseInsensitive]
     )
     private static let asciiTwoLetters = try? NSRegularExpression(pattern: "\\A[A-Za-z]{2}")
+    private static let emailPattern = try? NSRegularExpression(pattern: "\\S+@\\S+\\.\\S+")
+    private static let pathPattern = try? NSRegularExpression(
+        pattern: "(?:^|\\s)(?:/|~/?|[A-Za-z]:\\\\)\\S+|/(?:Users|home|private|var|tmp|opt|etc)/\\S+",
+        options: [.caseInsensitive]
+    )
+    private static let tokenPattern = try? NSRegularExpression(
+        pattern: "(?:\\b(?:bearer|basic)\\s+\\S+|\\b(?:sk|pk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_.-]{6,}|\\bAIza[A-Za-z0-9_-]{10,}|\\bya29\\.[A-Za-z0-9_.-]{10,}|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})",
+        options: [.caseInsensitive]
+    )
 
     public static func normalize(_ raw: String) -> String {
         raw.precomposedStringWithCanonicalMapping
@@ -59,7 +68,14 @@ public enum AccountNameRules {
         if name.contains("://") || name.contains(":\\") || name.hasPrefix("/") || name.hasPrefix("~/") {
             return false
         }
-        if name.range(of: "\\S+@\\S+\\.\\S+", options: .regularExpression) != nil {
+        let fullRange = NSRange(name.startIndex..., in: name)
+        if emailPattern?.firstMatch(in: name, range: fullRange) != nil {
+            return false
+        }
+        if pathPattern?.firstMatch(in: name, range: fullRange) != nil {
+            return false
+        }
+        if tokenPattern?.firstMatch(in: name, range: fullRange) != nil {
             return false
         }
         return true
@@ -206,14 +222,30 @@ public enum ComposerAccountResolution: Equatable, Sendable {
 
 public struct ComposerAccountDirectory: Equatable, Sendable {
     public static let unloaded = ComposerAccountDirectory(accountsByProvider: [:], hasLoaded: false)
+    public static let hostDefaultAlias = "기본 계정"
+
+    public static func isHostDefaultAccountId(_ accountId: String, provider: String) -> Bool {
+        let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanAccountId = accountId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !cleanProvider.isEmpty && cleanAccountId == "host:\(cleanProvider)"
+    }
 
     public let hasLoaded: Bool
     private let accountsByProvider: [String: [ComposerAccountInfo]]
     private let lookup: [AccountKey: ComposerAccountInfo]
+    private let registeredSubscriptionProviders: Set<String>
+    private let rawLabelsByKey: [AccountKey: String]
 
-    public init(accountsByProvider: [String: [ComposerAccountInfo]], hasLoaded: Bool) {
+    public init(
+        accountsByProvider: [String: [ComposerAccountInfo]],
+        hasLoaded: Bool,
+        registeredSubscriptionProviders: Set<String> = [],
+        rawLabelsByKey: [AccountKey: String] = [:]
+    ) {
         self.hasLoaded = hasLoaded
         self.accountsByProvider = accountsByProvider
+        self.registeredSubscriptionProviders = registeredSubscriptionProviders
+        self.rawLabelsByKey = rawLabelsByKey
         var map: [AccountKey: ComposerAccountInfo] = [:]
         for items in accountsByProvider.values {
             for item in items {
@@ -224,7 +256,25 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
     }
 
     public init(accounts: [ProviderAccountItem], hasLoaded: Bool) {
-        let grouped = Dictionary(grouping: accounts) { $0.provider.wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        var rawLabels: [AccountKey: String] = [:]
+        var registeredProviders = Set<String>()
+        var connected: [ProviderAccountItem] = []
+        for item in accounts {
+            let provider = item.provider.wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let trimmedLabel = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedLabel.isEmpty {
+                rawLabels[AccountKey(provider: provider, accountId: item.id)] = trimmedLabel
+            }
+            if item.isSubscriptionCli {
+                registeredProviders.insert(provider)
+            }
+            if item.isConnectedSubscriptionAccount {
+                connected.append(item)
+            }
+        }
+        let grouped = Dictionary(grouping: connected) {
+            $0.provider.wire.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
         var resolved: [String: [ComposerAccountInfo]] = [:]
         for (provider, items) in grouped {
             let sorted = items.sorted { lhs, rhs in
@@ -234,12 +284,7 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
                 if leftOrd != rightOrd { return leftOrd < rightOrd }
                 return lhs.id < rhs.id
             }
-            let badgeMap = AccountNameRules.badges(
-                for: sorted.map {
-                    (id: $0.id, alias: AccountNameRules.safeDisplayAlias(displayAlias: $0.displayAlias, label: $0.label))
-                }
-            )
-            resolved[provider] = sorted.map { item in
+            let infos = sorted.map { item in
                 let alias = AccountNameRules.safeDisplayAlias(displayAlias: item.displayAlias, label: item.label)
                 let quota: String? = {
                     if item.isApiKeyBilling { return nil }
@@ -259,13 +304,19 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
                     providerName: item.providerName,
                     alias: alias,
                     defaultDisplayNumber: item.defaultDisplayNumber,
-                    badge: badgeMap[item.id] ?? "",
+                    badge: "",
                     priority: item.priority,
                     quotaSummary: quota
                 )
             }
+            resolved[provider] = Self.rebadged(infos)
         }
-        self.init(accountsByProvider: resolved, hasLoaded: hasLoaded)
+        self.init(
+            accountsByProvider: resolved,
+            hasLoaded: hasLoaded,
+            registeredSubscriptionProviders: registeredProviders,
+            rawLabelsByKey: rawLabels
+        )
     }
 
     public static func fallback(from models: [ComposerModel], providers: ProviderDirectory) -> ComposerAccountDirectory {
@@ -292,25 +343,72 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
                 }
                 return candidate
             }()
-            seenByProvider[key.provider, default: []].append((id: key.accountId, alias: extractedAlias, providerName: providerName))
+            let finalAlias = extractedAlias.isEmpty && isHostDefaultAccountId(key.accountId, provider: key.provider)
+                ? hostDefaultAlias
+                : extractedAlias
+            seenByProvider[key.provider, default: []].append((id: key.accountId, alias: finalAlias, providerName: providerName))
         }
         var resolved: [String: [ComposerAccountInfo]] = [:]
         for (provider, items) in seenByProvider {
-            let badgeMap = AccountNameRules.badges(for: items.map { ($0.id, $0.alias) })
-            resolved[provider] = items.enumerated().map { index, item in
+            let infos = items.enumerated().map { index, item in
                 ComposerAccountInfo(
                     id: item.id,
                     provider: provider,
                     providerName: item.providerName,
                     alias: item.alias,
                     defaultDisplayNumber: nil,
-                    badge: badgeMap[item.id] ?? "",
+                    badge: "",
                     priority: index,
                     quotaSummary: nil
                 )
             }
+            resolved[provider] = rebadged(infos)
         }
         return ComposerAccountDirectory(accountsByProvider: resolved, hasLoaded: !resolved.isEmpty)
+    }
+
+    public func mergingHostDefaults(from models: [ComposerModel], providers: ProviderDirectory) -> ComposerAccountDirectory {
+        guard hasLoaded else {
+            return Self.fallback(from: models, providers: providers)
+        }
+        var updated = accountsByProvider
+        var seenAdded = Set<AccountKey>()
+        var didChange = false
+        for model in models where !model.isDefaultReset {
+            let key = AccountKey(provider: model.provider, accountId: model.accountId)
+            guard Self.isHostDefaultAccountId(key.accountId, provider: key.provider),
+                  lookup[key] == nil,
+                  seenAdded.insert(key).inserted else {
+                continue
+            }
+            let providerName: String = {
+                if let label = model.providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                    return label
+                }
+                if let existing = updated[key.provider]?.first?.providerName, !existing.isEmpty {
+                    return existing
+                }
+                return providers.name(for: key.provider)
+            }()
+            let info = Self.hostDefaultInfo(accountId: key.accountId, provider: key.provider, providerName: providerName)
+            var items = updated[key.provider] ?? []
+            items.append(info)
+            updated[key.provider] = Self.rebadged(items)
+            didChange = true
+        }
+        guard didChange else { return self }
+        return ComposerAccountDirectory(
+            accountsByProvider: updated,
+            hasLoaded: hasLoaded,
+            registeredSubscriptionProviders: registeredSubscriptionProviders,
+            rawLabelsByKey: rawLabelsByKey
+        )
+    }
+
+    public func rawLabel(provider: String, accountId: String) -> String? {
+        let key = AccountKey(provider: provider, accountId: accountId)
+        guard !key.provider.isEmpty, !key.accountId.isEmpty else { return nil }
+        return rawLabelsByKey[key]
     }
 
     public func accounts(for provider: String) -> [ComposerAccountInfo] {
@@ -343,11 +441,59 @@ public struct ComposerAccountDirectory: Equatable, Sendable {
         guard hasLoaded else { return .unspecified }
         let providerAccounts = accountsByProvider[cleanProvider] ?? []
         if cleanAccountId.isEmpty {
+            if providerAccounts.count == 1, let only = providerAccounts.first {
+                return .single(only)
+            }
+            if providerAccounts.isEmpty, !registeredSubscriptionProviders.contains(cleanProvider) {
+                return .single(Self.hostDefaultInfo(provider: cleanProvider, providerName: cleanProvider))
+            }
             return .unknown
         }
-        guard let matched = lookup[AccountKey(provider: cleanProvider, accountId: cleanAccountId)] else {
-            return .unknown
+        if let matched = lookup[AccountKey(provider: cleanProvider, accountId: cleanAccountId)] {
+            return providerAccounts.count >= 2 ? .multi(matched) : .single(matched)
         }
-        return providerAccounts.count >= 2 ? .multi(matched) : .single(matched)
+        if Self.isHostDefaultAccountId(cleanAccountId, provider: cleanProvider) {
+            let info = Self.hostDefaultInfo(
+                accountId: cleanAccountId,
+                provider: cleanProvider,
+                providerName: providerAccounts.first?.providerName ?? cleanProvider
+            )
+            if providerAccounts.isEmpty {
+                return .single(info)
+            }
+            let combined = Self.rebadged(providerAccounts + [info])
+            let matched = combined.first { $0.id == info.id } ?? info
+            return .multi(matched)
+        }
+        return .unknown
+    }
+
+    private static func hostDefaultInfo(accountId: String? = nil, provider: String, providerName: String) -> ComposerAccountInfo {
+        ComposerAccountInfo(
+            id: accountId ?? "host:\(provider)",
+            provider: provider,
+            providerName: providerName,
+            alias: hostDefaultAlias,
+            defaultDisplayNumber: nil,
+            badge: "",
+            priority: Int.max,
+            quotaSummary: nil
+        )
+    }
+
+    private static func rebadged(_ items: [ComposerAccountInfo]) -> [ComposerAccountInfo] {
+        let badgeMap = AccountNameRules.badges(for: items.map { ($0.id, $0.alias) })
+        return items.map { item in
+            ComposerAccountInfo(
+                id: item.id,
+                provider: item.provider,
+                providerName: item.providerName,
+                alias: item.alias,
+                defaultDisplayNumber: item.defaultDisplayNumber,
+                badge: badgeMap[item.id] ?? "",
+                priority: item.priority,
+                quotaSummary: item.quotaSummary
+            )
+        }
     }
 }

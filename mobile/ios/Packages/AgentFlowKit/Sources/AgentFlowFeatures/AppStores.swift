@@ -2016,9 +2016,7 @@ public final class AppStores {
             invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.providersRevision &+= 1
             projects.send(.load)
-            if !accountFailover.state.isLoading {
-                accountFailover.send(.load)
-            }
+            accountFailover.send(.load)
         case .estopUpdated:
             halt.send(.refresh)
             bots.send(.load)

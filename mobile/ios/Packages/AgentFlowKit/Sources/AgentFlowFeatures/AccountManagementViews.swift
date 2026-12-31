@@ -85,7 +85,7 @@ struct AccountManagementSheet: View {
     var body: some View {
         switch route {
         case .add(let provider, let providerName, let existingNames):
-            if model.isStarting || model.attempt != nil || model.loginError != nil {
+            if model.attempt != nil || model.hasCreatedAccount {
                 AccountLoginSheet(model: model, title: providerName, onClose: onClose) {
                     Task { await model.addAccountAndLogIn(provider: provider, alias: alias, existingNames: existingNames) }
                 }
@@ -94,9 +94,13 @@ struct AccountManagementSheet: View {
                     providerName: providerName,
                     existingNames: existingNames,
                     alias: $alias,
+                    errorMessage: model.loginError,
+                    isSubmitting: model.isStarting,
+                    onEditAlias: { model.clearLoginError() },
                     onClose: onClose
-                ) {
-                    Task { await model.addAccountAndLogIn(provider: provider, alias: alias, existingNames: existingNames) }
+                ) { submittedAlias in
+                    alias = submittedAlias
+                    Task { await model.addAccountAndLogIn(provider: provider, alias: submittedAlias, existingNames: existingNames) }
                 }
             }
         case .login(let accountId, let title):
@@ -116,16 +120,19 @@ struct AccountManagementSheet: View {
 private struct AccountNameTextField: UIViewRepresentable {
     @Binding var text: String
     @Binding var isComposing: Bool
+    let commitRequest: Int
     let placeholder: String
     let textColor: Color
     let placeholderColor: Color
-    let onSubmit: () -> Void
+    let onCommittedSubmit: (String) -> Void
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: AccountNameTextField
+        var lastCommitRequest: Int
 
         init(_ parent: AccountNameTextField) {
             self.parent = parent
+            self.lastCommitRequest = parent.commitRequest
         }
 
         @objc func editingChanged(_ textField: UITextField) {
@@ -141,11 +148,16 @@ private struct AccountNameTextField: UIViewRepresentable {
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
             if textField.markedTextRange != nil {
+                textField.unmarkText()
+            }
+            let stillComposing = textField.markedTextRange != nil
+            let committed = textField.text ?? ""
+            parent.isComposing = stillComposing
+            parent.text = committed
+            if stillComposing {
                 return false
             }
-            parent.isComposing = false
-            parent.text = textField.text ?? ""
-            parent.onSubmit()
+            parent.onCommittedSubmit(committed)
             return true
         }
     }
@@ -186,6 +198,21 @@ private struct AccountNameTextField: UIViewRepresentable {
         if field.markedTextRange == nil, field.text != text {
             field.text = text
         }
+        if context.coordinator.lastCommitRequest != commitRequest {
+            context.coordinator.lastCommitRequest = commitRequest
+            if field.markedTextRange != nil {
+                field.unmarkText()
+            }
+            let stillComposing = field.markedTextRange != nil
+            let committed = field.text ?? ""
+            DispatchQueue.main.async {
+                self.isComposing = stillComposing
+                self.text = committed
+                if !stillComposing {
+                    self.onCommittedSubmit(committed)
+                }
+            }
+        }
     }
 }
 #endif
@@ -195,16 +222,20 @@ struct AccountAddSheet: View {
     let providerName: String
     var existingNames: [String] = []
     @Binding var alias: String
+    var errorMessage: String? = nil
+    var isSubmitting: Bool = false
+    var onEditAlias: (() -> Void)? = nil
     let onClose: () -> Void
-    let onSubmit: () -> Void
+    let onSubmit: (String) -> Void
     @State private var isComposing = false
+    @State private var commitRequest = 0
 
     private var validation: AccountNameValidation {
         AccountNameRules.validate(alias, existingNames: existingNames)
     }
 
     private var canSubmit: Bool {
-        !isComposing && validation.isValid
+        !isSubmitting && validation.isValid
     }
 
     private var hintText: String {
@@ -254,6 +285,13 @@ struct AccountAddSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("account-add-alias-hint")
                 }
+                if isSubmitting {
+                    ProgressView("계정을 추가하고 있습니다.").font(AgentFlowFont.xxs)
+                }
+                if let errorMessage, !errorMessage.isEmpty {
+                    NaraNote(message: errorMessage, tone: .failed)
+                        .accessibilityIdentifier("account-add-error")
+                }
                 Text(AccountLoginCopy.managementBody)
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
@@ -261,6 +299,9 @@ struct AccountAddSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, AgentFlowSpace.u3)
+        }
+        .onChange(of: alias) { _, _ in
+            onEditAlias?()
         }
         .accessibilityIdentifier("account-add-sheet")
     }
@@ -271,10 +312,11 @@ struct AccountAddSheet: View {
         AccountNameTextField(
             text: $alias,
             isComposing: $isComposing,
+            commitRequest: commitRequest,
             placeholder: "예) 업무용",
             textColor: palette.fg,
             placeholderColor: palette.fg3,
-            onSubmit: submitIfValid
+            onCommittedSubmit: submitCommitted
         )
         #else
         TextField("예) 업무용", text: $alias)
@@ -288,8 +330,22 @@ struct AccountAddSheet: View {
     }
 
     private func submitIfValid() {
-        guard canSubmit else { return }
-        onSubmit()
+        guard !isSubmitting else { return }
+        #if os(iOS)
+        if isComposing {
+            commitRequest += 1
+            return
+        }
+        #endif
+        submitCommitted(alias)
+    }
+
+    private func submitCommitted(_ candidate: String) {
+        guard !isSubmitting,
+              AccountNameRules.validate(candidate, existingNames: existingNames).isValid else {
+            return
+        }
+        onSubmit(candidate)
     }
 }
 
