@@ -3,6 +3,7 @@ import {
   AfStateSchema,
   AGENT_EVENT_TYPES,
   AgentEvent,
+  AgentSkillListResponse,
   ArchivedSessionsPage,
   Automation,
   agentEventToNewEvent,
@@ -26,6 +27,7 @@ import {
   isKnownInboxItemKind,
   LIMIT_RESUME_REASONS,
   Project,
+  ProjectSkillApproval,
   ProviderStatus,
   Role,
   RuntimeResponse,
@@ -965,6 +967,144 @@ describe("§40 unified session role policy", () => {
       expect(
         TranscriptSearchQuery.safeParse({ q: "needle", role: disallowed }).success,
         disallowed,
+      ).toBe(false);
+    }
+  });
+});
+
+describe("AgentSkillListResponse legacy projectTrust compatibility", () => {
+  const validSha = `sha256:${"a".repeat(64)}`;
+  const validScope = "b".repeat(64);
+  const makeApproval = (slug: string, extra: Record<string, unknown> = {}) => ({
+    slug,
+    source: ".agent-flow/skills" as const,
+    sha256: validSha,
+    scope: validScope,
+    ...extra,
+  });
+  const makeCandidate = (slug: string, extra: Record<string, unknown> = {}) => ({
+    approval: makeApproval(slug),
+    description: `${slug} description`,
+    approved: true,
+    ...extra,
+  });
+  const unsupportedLegacySlugs = ["My_Skill", "-bad", "BadName", "tool_x"] as const;
+
+  it("drops unsupported legacy slugs from unversioned responses", () => {
+    const validApproval = makeApproval("guide");
+    const validCandidate = makeCandidate("guide");
+    const parsed = AgentSkillListResponse.safeParse({
+      skills: [],
+      projectTrust: {
+        candidates: [validCandidate, ...unsupportedLegacySlugs.map((slug) => makeCandidate(slug))],
+        saved: [validApproval, ...unsupportedLegacySlugs.map((slug) => makeApproval(slug))],
+        limit: 24,
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.projectTrust).toEqual({
+      candidates: [validCandidate],
+      saved: [validApproval],
+      limit: 24,
+    });
+    expect(parsed.data.projectTrust?.version).toBeUndefined();
+    expect(parsed.data.projectTrust?.issues).toBeUndefined();
+  });
+
+  it("keeps ProjectSkillApproval strict and rejects malformed legacy entries", () => {
+    expect(ProjectSkillApproval.safeParse(makeApproval("guide")).success).toBe(true);
+    for (const slug of unsupportedLegacySlugs) {
+      expect(ProjectSkillApproval.safeParse(makeApproval(slug)).success, slug).toBe(false);
+    }
+    const invalidResponses = [
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { sha256: "bad" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { source: ".other/skills" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { scope: "bad" })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("My_Skill", { extra: true })],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), makeApproval("../escape")],
+        limit: 24,
+      },
+      {
+        candidates: [],
+        saved: [makeApproval("guide"), { ...makeApproval("My_Skill"), slug: 123 }],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("guide"), makeCandidate("My_Skill", { description: 123 })],
+        saved: [],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("guide"), makeCandidate("My_Skill", { approved: "yes" })],
+        saved: [],
+        limit: 24,
+      },
+      {
+        candidates: [makeCandidate("My_Skill")],
+        saved: [],
+        limit: 0,
+      },
+    ];
+    for (const projectTrust of invalidResponses) {
+      expect(AgentSkillListResponse.safeParse({ skills: [], projectTrust }).success).toBe(false);
+    }
+  });
+
+  it("rejects unsupported slugs when version or issues exist", () => {
+    for (const meta of [{ version: 1 }, { issues: [{ code: "unavailable" as const }] }]) {
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [makeCandidate("guide"), makeCandidate("My_Skill")],
+            saved: [makeApproval("guide")],
+            limit: 24,
+            ...meta,
+          },
+        }).success,
+      ).toBe(false);
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [makeCandidate("guide")],
+            saved: [makeApproval("guide"), makeApproval("My_Skill")],
+            limit: 24,
+            ...meta,
+          },
+        }).success,
+      ).toBe(false);
+    }
+    for (const version of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+      expect(
+        AgentSkillListResponse.safeParse({
+          skills: [],
+          projectTrust: {
+            candidates: [],
+            saved: [],
+            limit: 24,
+            version,
+          },
+        }).success,
       ).toBe(false);
     }
   });

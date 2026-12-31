@@ -4722,6 +4722,13 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
     };
 
     let env = TempEnv::new("fm-safe");
+    let long_description = "y".repeat(513);
+    env.write_workspace(
+        ".claude/skills/long-description/SKILL.md",
+        &format!(
+            "---\nname: long-description\ndescription: >-\n  {long_description}\n---\nBODY_MARKER_LONG\n"
+        ),
+    );
     env.write_workspace(
         ".claude/skills/folded-ok/SKILL.md",
         "---\nmetadata:\n  name: spoof-name\n  description: spoof-desc\nnotes: |\n  name: nested-block\n  description: nested-block-desc\nquoted_note: \"x\nname: spoof-quoted\ndescription: spoof-quoted-desc\n\"\nflow_note: [\nname: spoof-flow,\ndescription: spoof-flow-desc\n]\nname: \"folded-ok\"  # inline\ndescription: >-  \n  First folded line\n  second folded line.\n\n  Second paragraph.\n---\nBODY_MARKER_FOLDED\n",
@@ -4859,6 +4866,16 @@ async fn project_skill_frontmatter_and_scan_diagnostics_are_safe() {
         "claude",
     );
     let worker_skills = loaded["skills"].as_array().expect("worker skills");
+    assert_eq!(find_cand("long-description")["description"], long_description);
+    for list in [skills, worker_skills] {
+        assert!(!list.iter().any(|item| matches!(
+            item["name"].as_str(),
+            Some("My_Skill" | "-bad")
+        )));
+        assert!(list.iter().any(|item| {
+            item["name"] == "long-description" && item["description"] == long_description
+        }));
+    }
     let worker_folded = worker_skills
         .iter()
         .find(|s| s["name"] == "folded-ok")

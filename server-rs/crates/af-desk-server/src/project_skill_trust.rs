@@ -251,7 +251,7 @@ pub fn allowed(settings: &Value, pid: &str, root: &Path) -> Vec<Candidate> {
         Ok(report) => report.candidates,
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
             eprintln!(
-                "project_skill_trust: directory {source} exceeded {limit}-entry limit for project {pid}; failing closed"
+                "project_skill_trust: directory {source} exceeded {limit}-entry limit; failing closed"
             );
             Vec::new()
         }
@@ -339,7 +339,7 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
         Ok(report) => {
             if !report.collisions.is_empty() || !report.reserved_matches.is_empty() {
                 eprintln!(
-                    "project_skill_trust: skipped {} colliding and {} reserved project skill entries for project {pid}",
+                    "project_skill_trust: skipped {} colliding and {} reserved project skill entries",
                     report.collisions.len(),
                     report.reserved_matches.len()
                 );
@@ -368,7 +368,7 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
                 .map(|item| {
                     json!({
                         "approval":item.approval,
-                        "description":item.skill.description.chars().take(512).collect::<String>(),
+                        "description":item.skill.description,
                         "approved":saved.contains(&item.approval)
                     })
                 })
@@ -377,7 +377,7 @@ pub fn catalog(settings: &Value, pid: &str, root: &Path) -> Value {
         }
         Err(ScanError::DirectoryLimitExceeded { source, limit }) => {
             eprintln!(
-                "project_skill_trust: directory {source} exceeded {limit}-entry limit for project {pid}; failing closed"
+                "project_skill_trust: directory {source} exceeded {limit}-entry limit; failing closed"
             );
             let issue = match SkillSource::from_dir(source) {
                 Some(source) => CatalogIssue::DirectoryLimit { source, limit },

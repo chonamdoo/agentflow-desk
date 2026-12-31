@@ -4943,7 +4943,11 @@ fn collect_native_skill_files(
         }
         let (fm_name, fm_desc) = parse_frontmatter_fields(&skill_md, Some(&entry_path));
         let skill_name = fm_name.unwrap_or_else(|| dir_name.to_string());
-        if skill_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+        if skill_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            || (spec.root == "project"
+                && (!af_skill_bundle::skill_md::is_valid_skill_name(&skill_name)
+                    || !af_skill_bundle::skill_md::is_valid_skill_name(dir_name)))
+        {
             continue;
         }
         let rel_path = format!("{}/{dir_name}/SKILL.md", spec.rel_prefix);
