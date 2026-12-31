@@ -28,7 +28,7 @@ if legacy_file.is_file():
 matched_legacy_fps = set()
 
 SRC_EXTS = (".rs", ".ts", ".tsx", ".js", ".jsx", ".kt", ".kts", ".swift", ".py", ".css")
-FIXTURE_DIRS = ("fixtures/", "testdata/", "golden/")
+FIXTURE_DIR_NAMES = ("fixtures", "testdata", "golden")
 UPPER_CONST_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9]*_[A-Z0-9_]+$")
 WEB_COUNT_RE = re.compile(r"(?:expect\(\s*totalVarRefs\s*\)\s*\.toBe\(\s*[1-9]\d*\s*,?\s*\)|totalVarRefs\s*===\s*[1-9]\d*)")
 MACRO_OPEN_RE = re.compile(r"\s*!\s*[(\[{]")
@@ -36,7 +36,8 @@ RUST_CHAR_LIT_RE = re.compile(r"b?'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\}|.)
 
 def is_fixture_path_literal(s: str) -> bool:
     norm = posixpath.normpath(s.replace("\\", "/")).lower()
-    return any(tok in norm for tok in FIXTURE_DIRS)
+    parts = norm.split("/")[:-1]
+    return any(part in FIXTURE_DIR_NAMES for part in parts)
 
 def match_rust_char_literal(src: str, i: int) -> int:
     c = src[i]
