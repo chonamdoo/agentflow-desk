@@ -1177,3 +1177,203 @@ fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn project_skill_approval_version_guards_legacy_tampering_clearing_and_atomicity() {
+    let dir = temp_dir("skill-approval-version");
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let entry = json!({
+        "slug": "customer-guide",
+        "source": ".agent-flow/skills",
+        "sha256": format!("sha256:{}", "a".repeat(64)),
+        "scope": "b".repeat(64),
+    });
+
+    assert_eq!(
+        read_project_skill_approval_version(&read_settings_json(&dir), "p1"),
+        0
+    );
+
+    let legacy = json!({
+        "projects": {
+            "p1": { "approvedSkills": [entry] },
+            "p2": { "approvedSkills": [] }
+        }
+    });
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(&legacy).expect("serialize legacy"),
+    )
+    .expect("write legacy settings");
+    assert_eq!(
+        read_project_skill_approval_version(&read_settings_json(&dir), "p1"),
+        0
+    );
+
+    let normal = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "theme": "dark", "projects": { "p1": { "model": "claude-sonnet-4" } } }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("normal settings save preserves legacy approval");
+    assert_eq!(normal["projects"]["p1"]["approvedSkills"], json!([entry]));
+    assert!(
+        normal["projects"]["p1"]
+            .get("approvedSkillsVersion")
+            .is_none()
+    );
+
+    let missing_version = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "projects": { "p1": { "approvedSkills": [] } } }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect_err("missing version must conflict");
+    assert!(matches!(
+        missing_version,
+        DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            ..
+        }
+    ));
+
+    let non_owner_version = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "projects": { "p1": { "approvedSkillsVersion": 5 } } }),
+            SettingsWriter::Other,
+        )
+        .expect_err("non-owner cannot touch approvedSkillsVersion");
+    assert!(matches!(
+        non_owner_version,
+        DbError::Forbidden {
+            code: "owner_required",
+            ..
+        }
+    ));
+
+    for bad_patch in [
+        json!({ "projects": { "p1": { "approvedSkillsVersion": 0 } } }),
+        json!({ "projects": { "p1": { "approvedSkillsVersion": 99 } } }),
+        json!({ "projects": { "p1": { "approvedSkillsVersion": null } } }),
+        json!({ "projects": { "p1": { "approvedSkills": null, "approvedSkillsVersion": 0 } } }),
+        json!({ "projects": { "p1": { "approvedSkills": [], "approvedSkillsVersion": "0" } } }),
+        json!({ "projects": { "p1": { "approvedSkills": [], "approvedSkillsVersion": -1 } } }),
+        json!({
+            "projects": {
+                "p1": { "approvedSkills": [], "approvedSkillsVersion": AF_ATTACH_SAFE_INTEGER_MAX + 1 }
+            }
+        }),
+        json!({ "projects": { "p1": null } }),
+        json!({ "projects": null }),
+    ] {
+        let err = db
+            .patch_settings_json_for_actor(&dir, &bad_patch, SettingsWriter::LocalOwner)
+            .expect_err("invalid or clearing patch must fail");
+        assert!(
+            matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ),
+            "{bad_patch}: {err:?}"
+        );
+    }
+
+    let first_write = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "projects": { "p1": { "approvedSkills": [], "approvedSkillsVersion": 0 } } }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("legacy version 0 write must advance version");
+    assert_eq!(first_write["projects"]["p1"]["approvedSkills"], json!([]));
+    assert_eq!(
+        first_write["projects"]["p1"]["approvedSkillsVersion"],
+        json!(1)
+    );
+    assert_eq!(
+        read_project_skill_approval_version(&read_settings_json(&dir), "p2"),
+        0
+    );
+
+    let same_version_tamper = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({ "projects": { "p1": { "approvedSkillsVersion": 1 } } }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect_err("direct write of current server version must fail");
+    assert!(matches!(
+        same_version_tamper,
+        DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            ..
+        }
+    ));
+
+    let partial_conflict = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "projects": {
+                    "p1": { "approvedSkills": [entry], "approvedSkillsVersion": 1 },
+                    "p2": { "approvedSkills": [entry], "approvedSkillsVersion": 9 }
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect_err("stale sibling project must abort entire patch");
+    assert!(matches!(
+        partial_conflict,
+        DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            ..
+        }
+    ));
+    let after_conflict = read_settings_json(&dir);
+    assert_eq!(
+        after_conflict["projects"]["p1"]["approvedSkills"],
+        json!([])
+    );
+    assert_eq!(
+        after_conflict["projects"]["p1"]["approvedSkillsVersion"],
+        json!(1)
+    );
+    assert_eq!(
+        after_conflict["projects"]["p2"]["approvedSkills"],
+        json!([])
+    );
+    assert!(
+        after_conflict["projects"]["p2"]
+            .get("approvedSkillsVersion")
+            .is_none()
+    );
+
+    let corrupt = json!({
+        "projects": {
+            "p1": { "approvedSkills": [entry], "approvedSkillsVersion": "bad" }
+        }
+    });
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(&corrupt).expect("serialize corrupt"),
+    )
+    .expect("write corrupt settings");
+    assert!(try_read_persisted_settings_json(&dir).is_err());
+    assert!(read_settings_json(&dir)["projects"]["p1"].is_null());
+    assert!(
+        db.patch_settings_json_for_actor(
+            &dir,
+            &json!({ "projects": { "p1": { "approvedSkills": [], "approvedSkillsVersion": 0 } } }),
+            SettingsWriter::LocalOwner,
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

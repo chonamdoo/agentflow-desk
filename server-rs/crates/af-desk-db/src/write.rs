@@ -6659,9 +6659,12 @@ fn apply_settings_patch_on_conn_with_reply_style(
             }
         }
     }
+    let skill_approval_versions =
+        crate::settings::validate_project_skill_approval_patch_against_base(&base, patch)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     crate::idle_compaction::settle_idle_compaction_fields(&mut base, patch);
     merge_settings_value(&mut base, patch);
+    crate::settings::apply_project_skill_approval_versions(&mut base, &skill_approval_versions);
     crate::settings_contract::mark_chosen_image_quality(&mut base, patch);
     crate::settings::sync_patch_touched_aliases(&mut base, patch);
     crate::settings::validate_merged_settings(&base)?;

@@ -1421,39 +1421,346 @@ pub fn resolve_workspace_auto_skills_injection(
     )
 }
 
+enum FrontmatterSplit<'a> {
+    None,
+    Unclosed,
+    Closed { frontmatter: &'a str, body: &'a str },
+}
+
+#[derive(Default)]
+struct FrontmatterHeader {
+    name: Option<String>,
+    description: Option<String>,
+    invalid_name: bool,
+    invalid_description: bool,
+    invalid_frontmatter: bool,
+}
+
+enum BlockParseOutcome {
+    Empty,
+    Value(String),
+    Invalid,
+}
+
+fn strip_line_ending_lf(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn leading_space_count(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn has_forbidden_scalar_char(text: &str, allow_newline: bool) -> bool {
+    if af_skill_bundle::yaml_scalar::contains_forbidden_unicode(text)
+        || text.contains(['\u{2028}', '\u{2029}'])
+    {
+        return true;
+    }
+    !allow_newline && text.contains('\n')
+}
+
+fn split_markdown_frontmatter(raw: &str) -> FrontmatterSplit<'_> {
+    let mut lines = raw.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return FrontmatterSplit::None;
+    };
+    if strip_line_ending_lf(first) != "---" {
+        return FrontmatterSplit::None;
+    }
+    let fm_start = first.len();
+    let mut offset = fm_start;
+    for line in lines {
+        if strip_line_ending_lf(line) == "---" {
+            let body_start = offset + line.len();
+            return FrontmatterSplit::Closed {
+                frontmatter: &raw[fm_start..offset],
+                body: &raw[body_start..],
+            };
+        }
+        offset += line.len();
+    }
+    FrontmatterSplit::Unclosed
+}
+
+fn strip_yaml_inline_comment(text: &str) -> &str {
+    let mut prev_space = false;
+    for (idx, ch) in text.char_indices() {
+        if ch == '#' && prev_space {
+            return text[..idx].trim_end();
+        }
+        prev_space = ch == ' ';
+    }
+    text.trim_end()
+}
+
+fn parse_yaml_block_scalar_header(rest: &str) -> Option<(bool, Option<usize>)> {
+    let (folded, mut tail) = if let Some(after) = rest.strip_prefix('>') {
+        (true, after)
+    } else if let Some(after) = rest.strip_prefix('|') {
+        (false, after)
+    } else {
+        return None;
+    };
+    let mut seen_chomp = false;
+    let mut indent: Option<usize> = None;
+    while let Some(ch) = tail.chars().next() {
+        match ch {
+            '-' | '+' if !seen_chomp => {
+                seen_chomp = true;
+                tail = &tail[1..];
+            }
+            '1'..='9' if indent.is_none() => {
+                indent = ch.to_digit(10).map(|d| d as usize);
+                tail = &tail[1..];
+            }
+            _ => break,
+        }
+    }
+    let valid_tail =
+        tail.is_empty() || (tail.starts_with(' ') && tail.trim_start().starts_with('#'));
+    valid_tail.then_some((folded, indent))
+}
+
+fn parse_yaml_block_scalar_body<'a>(
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    folded: bool,
+    explicit_indent: Option<usize>,
+) -> BlockParseOutcome {
+    let mut block_indent = explicit_indent;
+    let mut content_lines: Vec<&str> = Vec::new();
+    let mut invalid = false;
+
+    while let Some(&raw_line) = lines.peek() {
+        let line = strip_line_ending_lf(raw_line);
+        if line.trim_matches(' ').is_empty() {
+            if line.contains('\t') {
+                invalid = true;
+                lines.next();
+                continue;
+            }
+            if let Some(indent) = block_indent {
+                if line.len() > indent {
+                    content_lines.push(&line[indent..]);
+                } else {
+                    content_lines.push("");
+                }
+            } else {
+                content_lines.push("");
+            }
+            lines.next();
+            continue;
+        }
+        let spaces = leading_space_count(line);
+        if spaces == 0 && line.starts_with('\t') {
+            invalid = true;
+            lines.next();
+            continue;
+        }
+        let indent = match block_indent {
+            Some(existing) => existing,
+            None if spaces > 0 => {
+                block_indent = Some(spaces);
+                spaces
+            }
+            None => break,
+        };
+        if spaces < indent {
+            break;
+        }
+        let stripped = &line[indent..];
+        if has_forbidden_scalar_char(stripped, false) {
+            invalid = true;
+        }
+        content_lines.push(stripped);
+        lines.next();
+    }
+
+    if invalid {
+        return BlockParseOutcome::Invalid;
+    }
+    while content_lines.last().is_some_and(|l| l.is_empty()) {
+        content_lines.pop();
+    }
+    while content_lines.first().is_some_and(|l| l.is_empty()) {
+        content_lines.remove(0);
+    }
+    if content_lines.is_empty() {
+        return BlockParseOutcome::Empty;
+    }
+
+    let out = if folded {
+        let mut folded_out = String::new();
+        let mut prev_empty = false;
+        let mut prev_more_indented = false;
+        for (idx, line) in content_lines.iter().enumerate() {
+            if line.is_empty() {
+                folded_out.push('\n');
+                prev_empty = true;
+                prev_more_indented = false;
+                continue;
+            }
+            let more_indented = line.starts_with(' ');
+            if idx > 0 && !prev_empty {
+                if more_indented || prev_more_indented {
+                    folded_out.push('\n');
+                } else {
+                    folded_out.push(' ');
+                }
+            }
+            folded_out.push_str(line);
+            prev_empty = false;
+            prev_more_indented = more_indented;
+        }
+        folded_out
+    } else {
+        content_lines.join("\n")
+    };
+    let trimmed = out.trim_matches('\n');
+    if trimmed.trim().is_empty() || has_forbidden_scalar_char(trimmed, true) {
+        BlockParseOutcome::Empty
+    } else {
+        BlockParseOutcome::Value(trimmed.to_string())
+    }
+}
+
+fn parse_yaml_single_line_scalar(rest: &str, allow_newline: bool) -> Option<String> {
+    if let Ok(Some((decoded, tail))) = af_skill_bundle::yaml_scalar::scan_quoted(rest) {
+        let comment_follows = tail.starts_with(' ') && tail.trim_start().starts_with('#');
+        if (!tail.is_empty() && !comment_follows)
+            || has_forbidden_scalar_char(&decoded, allow_newline)
+        {
+            return None;
+        }
+        let trimmed = decoded.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let first = rest.chars().next()?;
+    if matches!(
+        first,
+        '"' | '\'' | '|' | '>' | '&' | '*' | '!' | '[' | '{' | '}' | ']' | ',' | '%' | '@' | '`'
+    ) {
+        return None;
+    }
+    let plain = strip_yaml_inline_comment(rest).trim();
+    if plain.is_empty()
+        || matches!(plain, "-" | "?" | ":")
+        || ["- ", "? ", ": "].iter().any(|p| plain.starts_with(p))
+        || has_forbidden_scalar_char(plain, allow_newline)
+    {
+        return None;
+    }
+    Some(plain.to_string())
+}
+
+fn match_top_level_skill_key(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('#') {
+        return None;
+    }
+    for key in ["name", "description"] {
+        if let Some(after_key) = line.strip_prefix(key)
+            && let Some(after_colon) = after_key.strip_prefix(':')
+            && (after_colon.is_empty()
+                || after_colon.starts_with(' ')
+                || after_colon.starts_with('\t'))
+        {
+            return Some((key, after_colon));
+        }
+    }
+    None
+}
+
+fn extract_frontmatter_header(frontmatter: &str) -> FrontmatterHeader {
+    let mut header = FrontmatterHeader::default();
+    if frontmatter.len() > af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES {
+        header.invalid_frontmatter = true;
+        return header;
+    }
+    let mut seen_name = false;
+    let mut seen_description = false;
+    let mut lines = frontmatter.split_inclusive('\n').peekable();
+    while let Some(raw_line) = lines.next() {
+        let line = strip_line_ending_lf(raw_line);
+        let Some((key, after_colon)) = match_top_level_skill_key(line) else {
+            continue;
+        };
+        if after_colon.starts_with('\t') {
+            if key == "name" {
+                header.invalid_name = true;
+            } else {
+                header.invalid_description = true;
+            }
+            continue;
+        }
+        let rest = after_colon.trim_start_matches(' ');
+        if key == "name" {
+            if seen_name {
+                header.invalid_frontmatter = true;
+                return header;
+            }
+            seen_name = true;
+            if rest.is_empty() || rest.starts_with('#') {
+                header.invalid_name = true;
+                continue;
+            }
+            match parse_yaml_single_line_scalar(rest, false) {
+                Some(val) => header.name = Some(val),
+                None => header.invalid_name = true,
+            }
+        } else {
+            if seen_description {
+                header.invalid_frontmatter = true;
+                return header;
+            }
+            seen_description = true;
+            if rest.is_empty() || rest.starts_with('#') {
+                continue;
+            }
+            if rest.starts_with('>') || rest.starts_with('|') {
+                let Some((folded, explicit_indent)) = parse_yaml_block_scalar_header(rest) else {
+                    header.invalid_description = true;
+                    continue;
+                };
+                match parse_yaml_block_scalar_body(&mut lines, folded, explicit_indent) {
+                    BlockParseOutcome::Empty => {}
+                    BlockParseOutcome::Value(val) => header.description = Some(val),
+                    BlockParseOutcome::Invalid => header.invalid_description = true,
+                }
+            } else {
+                match parse_yaml_single_line_scalar(rest, true) {
+                    Some(val) => header.description = Some(val),
+                    None => header.invalid_description = true,
+                }
+            }
+        }
+    }
+    header
+}
+
 fn parse_local_markdown_entry(
     raw: &str,
     default_name: &str,
     reason: &str,
 ) -> Option<ResolvedAutoSkill> {
-    let normalized = raw.replace("\r\n", "\n");
-    let (frontmatter, body) = if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---\n") {
-            (&rest[..end], rest[end + 5..].trim().to_string())
-        } else {
-            ("", normalized.trim().to_string())
+    let (header, body) = match split_markdown_frontmatter(raw) {
+        FrontmatterSplit::Closed { frontmatter, body } => {
+            let header = extract_frontmatter_header(frontmatter);
+            if header.invalid_frontmatter || header.invalid_name || header.invalid_description {
+                return None;
+            }
+            (header, body.replace("\r\n", "\n").trim().to_string())
         }
-    } else {
-        ("", normalized.trim().to_string())
+        FrontmatterSplit::Unclosed => return None,
+        FrontmatterSplit::None => (
+            FrontmatterHeader::default(),
+            raw.replace("\r\n", "\n").trim().to_string(),
+        ),
     };
     if body.is_empty() {
         return None;
     }
-    let mut name = default_name.to_string();
-    let mut description = String::new();
-    for line in frontmatter.lines() {
-        if let Some(v) = line.trim().strip_prefix("name:") {
-            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-            if !cleaned.is_empty() {
-                name = cleaned.to_string();
-            }
-        } else if let Some(v) = line.trim().strip_prefix("description:") {
-            let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-            if !cleaned.is_empty() {
-                description = cleaned.to_string();
-            }
-        }
-    }
+    let name = header.name.unwrap_or_else(|| default_name.to_string());
+    let description = header.description.unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
     let sha256 = format!(
@@ -3906,30 +4213,25 @@ fn parse_frontmatter_fields(
     let Some(raw) = read_regular_utf8_guarded(path, guard_dir) else {
         return (None, None);
     };
-    let mut lines = raw.lines();
-    if lines.next().map(str::trim) != Some("---") {
+    let FrontmatterSplit::Closed { frontmatter, .. } = split_markdown_frontmatter(&raw) else {
+        return (None, None);
+    };
+    let header = extract_frontmatter_header(frontmatter);
+    if header.invalid_frontmatter {
         return (None, None);
     }
-    let mut name = None;
-    let mut description = None;
-    for line in lines.take(40) {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-            if val.is_empty() {
-                continue;
-            }
-            match k.trim() {
-                "name" if name.is_none() => name = Some(val.to_string()),
-                "description" if description.is_none() => description = Some(val.to_string()),
-                _ => {}
-            }
-        }
-    }
-    (name, description)
+    (
+        if header.invalid_name {
+            None
+        } else {
+            header.name
+        },
+        if header.invalid_description {
+            None
+        } else {
+            header.description
+        },
+    )
 }
 
 struct NativeScanSpec<'a> {
@@ -3967,7 +4269,10 @@ fn collect_native_skill_files(
         let Some(dir_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if dir_name.starts_with('.') || dir_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+        if dir_name.starts_with('.')
+            || dir_name == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            || has_forbidden_scalar_char(dir_name, false)
+        {
             continue;
         }
         let skill_md = entry_path.join("SKILL.md");

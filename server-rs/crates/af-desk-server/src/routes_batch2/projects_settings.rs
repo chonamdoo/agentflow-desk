@@ -799,23 +799,65 @@ pub async fn handle(
             let _held = saves_budgets.then(crate::budget_store::one_save_at_a_time);
             crate::mobile_project_scope::check_settings_projects(&aliases, &write_scope, &body)?;
             if let Some(projects) = body.get("projects").and_then(Value::as_object) {
+                let touches_skills = projects.values().any(|entry| {
+                    entry
+                        .get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
+                        .is_some()
+                        || entry
+                            .get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_VERSION_KEY)
+                            .is_some()
+                });
+                let persisted = if touches_skills {
+                    Some(af_desk_db::settings::try_read_persisted_settings_json(
+                        &data_dir_for_write,
+                    )?)
+                } else {
+                    None
+                };
                 for (pid, entry) in projects {
-                    let Some(list) = entry.get("approvedSkills") else {
+                    let Some(list) = entry.get(af_desk_db::settings::PROJECT_APPROVED_SKILLS_KEY)
+                    else {
                         continue;
                     };
                     let project = db.get_project(pid)?;
-                    if (project.archived_at.is_some()
-                        && list.as_array().is_none_or(|items| !items.is_empty()))
-                        || !crate::agent_instructions::project_skill_trust::valid_patch(
-                            &project.id,
-                            Path::new(&project.path),
-                            list,
-                        )
+                    if let Some(base) = persisted.as_ref() {
+                        af_desk_db::settings::validate_project_skill_approval_entry_against_base(
+                            base, pid, entry,
+                        )?;
+                    }
+                    if project.archived_at.is_some()
+                        && list.as_array().is_none_or(|items| !items.is_empty())
                     {
                         return Err(af_desk_db::DbError::InvalidInput {
                             code: "invalid_settings_patch",
                             message: "Refresh the project skills and approve the current files."
                                 .to_owned(),
+                        });
+                    }
+                    if let Err(err) =
+                        crate::agent_instructions::project_skill_trust::validate_patch(
+                            &project.id,
+                            Path::new(&project.path),
+                            list,
+                        )
+                    {
+                        use crate::agent_instructions::project_skill_trust::PatchValidationError;
+                        let message = match err {
+                            PatchValidationError::DirectoryLimitExceeded { source, limit } => {
+                                format!(
+                                    "Project skill directory '{source}' exceeds the {limit}-item limit; reduce entries and refresh."
+                                )
+                            }
+                            PatchValidationError::Collision => {
+                                "Project skill names collide or are reserved; resolve conflicts and refresh."
+                                    .to_owned()
+                            }
+                            _ => "Refresh the project skills and approve the current files."
+                                .to_owned(),
+                        };
+                        return Err(af_desk_db::DbError::InvalidInput {
+                            code: "invalid_settings_patch",
+                            message,
                         });
                     }
                 }

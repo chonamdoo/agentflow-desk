@@ -69,6 +69,7 @@ export const ProjectSkillTrust = z.object({
   ),
   saved: z.array(ProjectSkillApproval),
   limit: z.number().int().positive(),
+  version: z.number().int().nonnegative(),
 });
 export type ProjectSkillTrust = z.infer<typeof ProjectSkillTrust>;
 

@@ -132,6 +132,7 @@ const SETTINGS: &[(&str, Rule)] = &[
         Rule::Value(effort_or_null),
     ),
     ("projects.*.approvedSkills", Rule::Known),
+    ("projects.*.approvedSkillsVersion", Rule::Known),
     ("projects.*.autonomy", Rule::Known),
     ("projects.*.provider", Rule::Known),
     ("projects.*.defaultProvider", Rule::Known),

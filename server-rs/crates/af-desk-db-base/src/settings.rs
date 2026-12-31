@@ -780,14 +780,203 @@ impl OptInSettingsPatchTouch {
     }
 }
 
+pub const PROJECT_APPROVED_SKILLS_KEY: &str = "approvedSkills";
+pub const PROJECT_APPROVED_SKILLS_VERSION_KEY: &str = "approvedSkillsVersion";
+pub const PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE: &str =
+    "project_skill_approval_version_conflict";
+
+fn is_valid_project_skill_approval_version(value: &Value) -> bool {
+    value
+        .as_u64()
+        .is_some_and(|n| n <= AF_ATTACH_SAFE_INTEGER_MAX)
+}
+
+fn has_project_skill_approval_state(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|obj| {
+        obj.contains_key(PROJECT_APPROVED_SKILLS_KEY)
+            || obj.contains_key(PROJECT_APPROVED_SKILLS_VERSION_KEY)
+    })
+}
+
+pub fn read_project_skill_approval_version(settings: &Value, project_id: &str) -> u64 {
+    read_project_settings_entry(settings, project_id)
+        .and_then(|entry| entry.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
+        .and_then(Value::as_u64)
+        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .unwrap_or(0)
+}
+
 pub fn touches_project_skill_approvals(patch: &Value) -> bool {
     patch
         .get("projects")
         .and_then(Value::as_object)
         .is_some_and(|map| {
-            map.values()
-                .any(|entry| entry.get("approvedSkills").is_some())
+            map.values().any(|entry| {
+                entry.get(PROJECT_APPROVED_SKILLS_KEY).is_some()
+                    || entry.get(PROJECT_APPROVED_SKILLS_VERSION_KEY).is_some()
+            })
         })
+}
+
+pub fn validate_project_skill_approval_entry_against_base(
+    base: &Value,
+    pid: &str,
+    entry: &Value,
+) -> Result<Option<u64>, DbError> {
+    let Some(obj) = entry.as_object() else {
+        return Ok(None);
+    };
+    let list = obj.get(PROJECT_APPROVED_SKILLS_KEY);
+    let version = obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY);
+    if list.is_none() && version.is_none() {
+        return Ok(None);
+    }
+    let Some(list) = list else {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} is managed by the server"
+        )));
+    };
+    if !list.is_array() {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_KEY} must be an array"
+        )));
+    }
+    let Some(version) = version else {
+        return Err(DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            message: format!(
+                "Refresh project skills for '{pid}' and retry with the current \
+                 {PROJECT_APPROVED_SKILLS_VERSION_KEY}."
+            ),
+        });
+    };
+    let Some(expected) = version
+        .as_u64()
+        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
+    else {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
+        )));
+    };
+    let current = base
+        .get("projects")
+        .and_then(Value::as_object)
+        .and_then(|projects| projects.get(pid))
+        .and_then(Value::as_object)
+        .and_then(|saved| saved.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
+        .and_then(Value::as_u64)
+        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .unwrap_or(0);
+    if expected != current {
+        return Err(DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            message: format!(
+                "Project skills approval for '{pid}' changed (expected version {expected}, \
+                 current version {current}). Refresh and retry."
+            ),
+        });
+    }
+    let next = current
+        .checked_add(1)
+        .filter(|n| *n <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .ok_or_else(|| DbError::Conflict {
+            code: PROJECT_SKILL_APPROVAL_VERSION_CONFLICT_CODE,
+            message: format!("Project skills approval version exhausted for '{pid}'."),
+        })?;
+    Ok(Some(next))
+}
+
+fn validate_project_skill_approval_static_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(projects) = patch.get("projects").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (pid, entry) in projects {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let list = obj.get(PROJECT_APPROVED_SKILLS_KEY);
+        let version = obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY);
+        if list.is_none() && version.is_some() {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} is managed by the server"
+            )));
+        }
+        if list.is_some_and(|v| !v.is_array()) {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{PROJECT_APPROVED_SKILLS_KEY} must be an array"
+            )));
+        }
+        if version.is_some_and(|v| !is_valid_project_skill_approval_version(v)) {
+            return Err(invalid_settings_patch(format!(
+                "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_project_skill_approval_patch_against_base(
+    base: &Value,
+    patch: &Value,
+) -> Result<Vec<(String, u64)>, DbError> {
+    let Some(patch_projects_val) = patch.get("projects") else {
+        return Ok(Vec::new());
+    };
+    let base_projects = base.get("projects").and_then(Value::as_object);
+    if patch_projects_val.is_null() {
+        if base_projects.is_some_and(|map| map.values().any(has_project_skill_approval_state)) {
+            return Err(invalid_settings_patch(format!(
+                "projects with {PROJECT_APPROVED_SKILLS_KEY} cannot be removed via PATCH /api/settings"
+            )));
+        }
+        return Ok(Vec::new());
+    }
+    let Some(patch_projects) = patch_projects_val.as_object() else {
+        return Ok(Vec::new());
+    };
+    let mut updates = Vec::new();
+    for (pid, entry) in patch_projects {
+        if entry.is_null() {
+            if base_projects
+                .and_then(|map| map.get(pid))
+                .is_some_and(has_project_skill_approval_state)
+            {
+                return Err(invalid_settings_patch(format!(
+                    "projects.{pid}.{PROJECT_APPROVED_SKILLS_KEY} cannot be removed via PATCH /api/settings"
+                )));
+            }
+            continue;
+        }
+        if let Some(next) = validate_project_skill_approval_entry_against_base(base, pid, entry)? {
+            updates.push((pid.clone(), next));
+        }
+    }
+    Ok(updates)
+}
+
+pub fn apply_project_skill_approval_versions(settings: &mut Value, updates: &[(String, u64)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    let projects = root
+        .entry("projects".to_string())
+        .or_insert_with(|| json!({}));
+    if !projects.is_object() {
+        *projects = json!({});
+    }
+    let Some(projects_map) = projects.as_object_mut() else {
+        return;
+    };
+    for (pid, next) in updates {
+        let entry = projects_map.entry(pid.clone()).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry[PROJECT_APPROVED_SKILLS_VERSION_KEY] = json!(*next);
+    }
 }
 
 pub fn inspect_opt_in_settings_patch(patch: &Value) -> OptInSettingsPatchTouch {
@@ -1966,6 +2155,14 @@ fn validate_project_override_entry(
             )));
         }
     }
+    if obj
+        .get(PROJECT_APPROVED_SKILLS_VERSION_KEY)
+        .is_some_and(|v| !is_valid_project_skill_approval_version(v))
+    {
+        return Err(invalid_settings_patch(format!(
+            "projects.{pid}.{PROJECT_APPROVED_SKILLS_VERSION_KEY} must be a non-negative integer"
+        )));
+    }
     Ok(())
 }
 
@@ -2475,6 +2672,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_compaction_settings_patch(patch)?;
     af_desk_db_core::validate_idle_compaction_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
+    validate_project_skill_approval_static_patch(patch)?;
     if let Some(providers) = patch.get("providers") {
         let Some(obj) = providers.as_object() else {
             return Err(DbError::InvalidInput {
@@ -3282,6 +3480,24 @@ pub fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value, DbErro
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Invalid persisted selfImprovement settings",
+        )
+        .into());
+    }
+    if parsed
+        .get("projects")
+        .and_then(Value::as_object)
+        .is_some_and(|projects| {
+            projects.values().any(|entry| {
+                entry
+                    .as_object()
+                    .and_then(|obj| obj.get(PROJECT_APPROVED_SKILLS_VERSION_KEY))
+                    .is_some_and(|v| !is_valid_project_skill_approval_version(v))
+            })
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid persisted project skill approval version",
         )
         .into());
     }
