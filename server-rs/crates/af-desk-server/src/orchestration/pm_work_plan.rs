@@ -68,20 +68,12 @@ impl PmWorkFields {
                 })?,
         };
         let depends_on = read_ref_list(args, "dependsOn")?;
-        let requires_full_results = read_ref_list(args, "requiresFullResults")?;
-        if completion == WorkCompletion::Checks && !requires_full_results.is_empty() {
+        if completion == WorkCompletion::Checks && args.contains_key("requiresFullResults") {
             return Err(invalid(
                 "`requiresFullResults` is only supported for human_choice or human_approval tasks",
             ));
         }
-        let mut seen = BTreeSet::new();
-        for reference in &requires_full_results {
-            if !seen.insert(reference.as_str()) {
-                return Err(invalid(
-                    "`requiresFullResults` must not contain duplicate slice refs",
-                ));
-            }
-        }
+        let requires_full_results = read_ref_list(args, "requiresFullResults")?;
         Ok(Self {
             kind: optional_text(args, "kind", MAX_KIND_CHARS)?,
             title: optional_text(args, "title", MAX_TITLE_CHARS)?,

@@ -15,8 +15,7 @@ use tokio::task::JoinSet;
 
 use super::pm_mcp::PmToolError;
 use super::pm_runtime::{DeskPmBackend, read_run_facts};
-pub(super) use af_desk_db::pm_swarm::work::{MAX_EARLIER_RESULT_CHARS, chosen_work_result_content as chosen_content, has_untruncated_work_result};
-pub(super) use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
+use super::pm_work_view::{RunFacts, RunStatus, WorkSnapshot};
 use super::role_wake::{InboxDeliveryFuture, SessionInboxHost};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
@@ -26,6 +25,10 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::session_state::{
     SessionRuntimeState, WorkDigestFuture, WorkTasksHost, WorkTasksViewFuture,
+};
+pub(super) use af_desk_db::pm_swarm::work::chosen_work_result_content as chosen_content;
+use af_desk_db::pm_swarm::work::{
+    MAX_EARLIER_RESULT_CHARS, accepted_work_result_content, has_untruncated_work_result,
 };
 
 const BUSY_INTERVAL: Duration = Duration::from_secs(5);
@@ -697,11 +700,7 @@ impl WorkSupervisor {
             slot.release().await;
             return false;
         }
-        let Some(first_message) = first_message(
-            task,
-            &work,
-            &snapshot.tasks,
-        ) else {
+        let Some(first_message) = first_message(task, &work, &snapshot.tasks) else {
             slot.release().await;
             return false;
         };
@@ -913,7 +912,7 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
         .and_then(Value::as_str)
         .map(|choice| format!("\n사용자가 고른 것: {choice}"))
         .unwrap_or_default();
-    let raw = chosen_content(result).unwrap_or_default();
+    let raw = accepted_work_result_content(task).unwrap_or_default();
     let (content, total_chars) = match raw.char_indices().nth(MAX_EARLIER_RESULT_CHARS) {
         Some((byte_idx, _)) => (
             &raw[..byte_idx],
@@ -938,11 +937,7 @@ fn earlier_result(task: &PmWorkTask) -> EarlierResult {
     }
 }
 
-fn first_message(
-    task: &PmWorkTask,
-    work: &str,
-    siblings: &[PmWorkTask],
-) -> Option<String> {
+fn first_message(task: &PmWorkTask, work: &str, siblings: &[PmWorkTask]) -> Option<String> {
     let finish = match task.completion {
         WorkCompletion::HumanChoice => {
             "사용자가 고를 수 있게 서로 다른 결과를 2개 이상 만들어 `desk.session.work.submit_result`의 `options`로 내요."
@@ -957,6 +952,7 @@ fn first_message(
         .filter(|other| {
             other.slice.plan_id == task.slice.plan_id
                 && other.slice.project_id == task.slice.project_id
+                && other.slice.plan_sha == task.slice.plan_sha
                 && other.slice.state != SliceState::Withdrawn
                 && needed.contains(other.slice_ref.as_str())
         })

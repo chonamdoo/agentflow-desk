@@ -323,8 +323,11 @@ fn row_to_work_task(row: &Row<'_>) -> rusqlite::Result<PmWorkTask> {
         owner_message: None,
         slice,
     };
-    let plan = row.get_ref(34)?.as_str().map_err(|_| bad_column(34, "plan"))?;
-    if plan.contains("requiresFullResults") {
+    let plan = row
+        .get_ref(34)?
+        .as_str()
+        .map_err(|_| bad_column(34, "plan"))?;
+    if plan.trim() != "{}" {
         task.requires_full_results = parse_requires_full_results(plan, &task)
             .map_err(|_| bad_column(34, "requiresFullResults"))?;
     }
@@ -637,11 +640,41 @@ pub fn chosen_work_result_content(result: &Value) -> Option<&str> {
     }
 }
 
-pub fn has_untruncated_work_result(task: &PmWorkTask) -> bool {
-    if !task.runs_in_session() || !task.is_accepted() || task.slice.state == SliceState::Withdrawn {
-        return false;
+pub fn accepted_work_result_content(task: &PmWorkTask) -> Option<&str> {
+    if !task.runs_in_session()
+        || !task.plan_approved
+        || !task.is_accepted()
+        || task.slice.state == SliceState::Withdrawn
+    {
+        return None;
     }
-    let Some(raw) = task.result.as_ref().and_then(chosen_work_result_content) else {
+    let result = task.result.as_ref()?;
+    match result.get("type").and_then(Value::as_str) {
+        Some("result") => match task.completion {
+            WorkCompletion::HumanChoice => {
+                let chosen = result.pointer("/choice/id").and_then(Value::as_str)?;
+                let options = result
+                    .pointer("/content/options")
+                    .and_then(Value::as_array)?;
+                options
+                    .iter()
+                    .find(|option| option.get("id").and_then(Value::as_str) == Some(chosen))
+                    .and_then(|option| option.get("content").and_then(Value::as_str))
+            }
+            WorkCompletion::HumanApproval if result["choice"].is_null() => {
+                result.pointer("/content/content").and_then(Value::as_str)
+            }
+            _ => None,
+        },
+        Some("send" | "send_check") if result["choice"].is_null() => {
+            result.pointer("/content/body").and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+pub fn has_untruncated_work_result(task: &PmWorkTask) -> bool {
+    let Some(raw) = accepted_work_result_content(task) else {
         return false;
     };
     !raw.trim().is_empty() && raw.char_indices().nth(MAX_EARLIER_RESULT_CHARS).is_none()
@@ -674,17 +707,17 @@ fn parse_requires_full_results(body_json: &str, task: &PmWorkTask) -> Result<Vec
     let Some(raw_required) = planned.get("requiresFullResults") else {
         return Ok(Vec::new());
     };
+    if !task.runs_in_session() {
+        return Err(invalid_plan_error(
+            "`requiresFullResults` is only supported for human_choice or human_approval tasks",
+        ));
+    }
     let items = raw_required
         .as_array()
         .filter(|items| items.len() <= MAX_DEPENDENCIES)
         .ok_or_else(|| {
             invalid_plan_error("Stored `requiresFullResults` must be a short array of slice refs")
         })?;
-    if !task.runs_in_session() && !items.is_empty() {
-        return Err(invalid_plan_error(
-            "`requiresFullResults` is only supported for human_choice or human_approval tasks",
-        ));
-    }
     let mut seen = HashSet::with_capacity(items.len());
     let mut required = Vec::with_capacity(items.len());
     for item in items {
@@ -722,16 +755,20 @@ fn missing_full_results_on_conn(
         return Ok(Vec::new());
     }
     let siblings = list_on_conn(conn, &task.parent_session_id)?;
-    Ok(task.requires_full_results.iter()
+    Ok(task
+        .requires_full_results
+        .iter()
         .filter(|needed| {
             !siblings.iter().any(|other| {
                 other.slice.plan_id == task.slice.plan_id
                     && other.slice.project_id == task.slice.project_id
+                    && other.slice.plan_sha == task.slice.plan_sha
                     && &other.slice_ref == *needed
                     && has_untruncated_work_result(other)
             })
         })
-        .cloned().collect())
+        .cloned()
+        .collect())
 }
 
 fn check_startable(
@@ -748,6 +785,7 @@ fn check_startable(
         !siblings.iter().any(|other| {
             other.slice.plan_id == task.slice.plan_id
                 && other.slice.project_id == task.slice.project_id
+                && other.slice.plan_sha == task.slice.plan_sha
                 && other.slice_ref == *needed
                 && (other.is_accepted()
                     || (other.completion == WorkCompletion::Checks

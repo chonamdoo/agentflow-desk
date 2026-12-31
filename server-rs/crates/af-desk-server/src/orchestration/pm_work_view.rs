@@ -14,7 +14,6 @@ use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo
 
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
-
 const MAX_ACTIVITY_CHARS: usize = 200;
 const MAX_DIRECT_MESSAGES: usize = 8;
 const MAX_DIRECT_CHARS: usize = 2_000;
@@ -147,6 +146,7 @@ impl WorkSnapshot {
                 !self.tasks.iter().any(|other| {
                     other.slice.plan_id == task.slice.plan_id
                         && other.slice.project_id == task.slice.project_id
+                        && other.slice.plan_sha == task.slice.plan_sha
                         && other.slice_ref == *needed
                         && has_untruncated_work_result(other)
                 })
@@ -188,6 +188,7 @@ impl WorkSnapshot {
             .filter(|other| {
                 other.slice.plan_id == task.slice.plan_id
                     && other.slice.project_id == task.slice.project_id
+                    && other.slice.plan_sha == task.slice.plan_sha
                     && task.depends_on.contains(&other.slice_ref)
                     && (!self.is_done(other)
                         || (check_full
@@ -393,6 +394,7 @@ impl WorkSnapshot {
                 .is_none_or(|run| run.status != RunStatus::Blocked)
             && self.is_unfinished(task)
             && !self.estop
+            && self.missing_full_result_refs(task).is_empty()
             && (matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
                 || standing.is(WorkStatus::NeedsReview, "no_result"))
     }
@@ -432,6 +434,8 @@ impl WorkSnapshot {
             None => {
                 if let Some(refusal) = self.provider_refusals.get(&task.slice.slice_id) {
                     Standing::new(WorkStatus::Paused, &refusal.code)
+                } else if self.has_unmet_dependency(task) {
+                    Standing::new(WorkStatus::Waiting, "dependency")
                 } else if self.session_lacks_mcp(task) {
                     Standing::new(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)
                 } else {
