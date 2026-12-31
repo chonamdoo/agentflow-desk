@@ -5006,6 +5006,10 @@ struct SkillEntryObservation {
     source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tree_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_sha256: Option<String>,
     status: &'static str,
     reason: &'static str,
     missing: bool,
@@ -5170,6 +5174,18 @@ fn sanitize_skill_pin_reason(raw: &str) -> &'static str {
     }
 }
 
+fn split_skill_receipt_digest(version: &str, raw: &str) -> (Option<String>, Option<String>) {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if version.is_empty() || !af_skill_bundle::lock::is_lower_hex(hex, 64) {
+        return (None, None);
+    }
+    if version == crate::agent_instructions::LOCAL_SKILL_VERSION {
+        (None, Some(hex.to_owned()))
+    } else {
+        (Some(hex.to_owned()), None)
+    }
+}
+
 fn build_skill_entry_observations(
     pin_diagnostics: &[SkillPinDiagnostic],
     delivery_channels: &[(String, SkillDeliveryChannel)],
@@ -5207,6 +5223,9 @@ fn build_skill_entry_observations(
                 .or_else(|| matched_receipt.and_then(|r| sanitize_skill_source_label(&r.source)))
         };
         let version = matched_receipt.and_then(|r| sanitize_skill_version_label(&r.version));
+        let (tree_sha256, body_sha256) = matched_receipt.map_or((None, None), |r| {
+            split_skill_receipt_digest(r.version.trim(), r.sha256.trim())
+        });
         let missing = failed || channel.is_none();
         let body_delivered_to_worker = delivered_allowed
             && inline_bodies_sent
@@ -5215,6 +5234,8 @@ fn build_skill_entry_observations(
             slug: sanitize_skill_slug_label(&diag.slug),
             source,
             version,
+            tree_sha256,
+            body_sha256,
             status,
             reason: sanitize_skill_pin_reason(&diag.reason),
             missing,
@@ -5237,10 +5258,14 @@ fn build_skill_entry_observations(
         let body_delivered_to_worker = delivered_allowed
             && inline_bodies_sent
             && channel == Some(SkillDeliveryChannel::InlineBody);
+        let (tree_sha256, body_sha256) =
+            split_skill_receipt_digest(receipt.version.trim(), receipt.sha256.trim());
         out.push(SkillEntryObservation {
             slug: sanitize_skill_slug_label(&receipt.slug),
             source: sanitize_skill_source_label(&receipt.source),
             version: sanitize_skill_version_label(&receipt.version),
+            tree_sha256,
+            body_sha256,
             status: "selected",
             reason: "auto_resolved",
             missing: channel.is_none(),
